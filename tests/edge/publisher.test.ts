@@ -203,7 +203,7 @@ describe("edge manifest publisher", () => {
     });
     expect(await scan(w, "alpha")).toMatchObject({ status: "unavailable" });
     expect(await scan(w, "beta")).toEqual({ status: "withdrawn", scope: "edition" });
-  });
+  }, 30_000); // Hashes 230,000 ids, which takes seconds on a CI runner.
 
   it("does not fail a publish because a kept shard could not be checked", async () => {
     await w.publisher().bootstrap({ generation: 1 });
