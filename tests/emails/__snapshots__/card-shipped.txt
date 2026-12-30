@@ -22,4 +22,5 @@ Tracking can take up to a day to show the first scan.
 --
 You are receiving this email because order ord_test_1001 shipped.
 This is a service message about your order, not marketing.
+Questions? Email help@example.com.
 Rapt Cards · https://raptcards.com/

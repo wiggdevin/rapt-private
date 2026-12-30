@@ -67,7 +67,7 @@ exports[`transactional email snapshots > gift-received renders stable HTML and t
 {
   "from": "Rapt Cards <orders@send.raptcards.com>",
   "html": undefined,
-  "idempotencyKey": "gift_received/ord_test_1001",
+  "idempotencyKey": "gift_received/gift_test_0001",
   "subject": "Sample Buyer sent you a Rapt Cards card",
   "tags": [
     {

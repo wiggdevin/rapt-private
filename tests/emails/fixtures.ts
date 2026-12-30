@@ -1,6 +1,8 @@
+import { DEFAULT_BRAND } from "../../src/emails/index.js";
 import type {
   CardShippedInput,
   DeletionReceiptInput,
+  EmailBrandConfig,
   GiftReceivedInput,
   OrderConfirmationInput,
 } from "../../src/emails/index.js";
@@ -9,6 +11,12 @@ import type {
  * Synthetic fixtures only. Names are placeholders, addresses use the reserved
  * example.com domain, and no value here belongs to a real customer or order.
  */
+export const TEST_BRAND: EmailBrandConfig = {
+  ...DEFAULT_BRAND,
+  helpUrl: "https://raptcards.com/help/scan",
+  contactEmail: "help@example.com",
+};
+
 export const orderConfirmationFixture: OrderConfirmationInput = {
   orderId: "ord_test_1001",
   customerName: "Sample Buyer",
@@ -37,20 +45,22 @@ export const cardShippedFixture: CardShippedInput = {
 };
 
 export const giftReceivedFixture: GiftReceivedInput = {
+  notificationId: "gift_test_0001",
   orderId: "ord_test_1001",
   recipientName: "Sample Recipient",
   senderName: "Sample Buyer",
   cardName: "Our Date Book",
-  helpUrl: "https://raptcards.com/help/scan",
 };
 
 export const provisionalReceiptFixture: DeletionReceiptInput = {
   orderId: "ord_test_1001",
   customerName: "Sample Buyer",
   receiptId: "del-ord_test_1001-g2",
+  orderGeneration: 2,
   status: "PROVISIONAL",
   issuedAt: "2027-01-20T16:45:00.000Z",
   internalPrefixEmptyVerifiedAt: "2027-01-20T16:45:00.000Z",
+  horizonSatisfied: true,
   externalCopies: {
     ai_vendor: "confirmed",
     downloaded_print_composite: "not_applicable",
@@ -72,3 +82,20 @@ export const finalReceiptFixture: DeletionReceiptInput = {
 };
 
 export const TEST_RECIPIENT = "buyer@example.com";
+
+/** Scan-link shapes that must never get into an email through any URL field. */
+export const SCAN_LINKS: readonly string[] = [
+  "https://raptcards.com/c/TESTCODE",
+  "https://raptcards.com/e/TESTCODE",
+  "https://www.raptcards.com/c/TESTCODE",
+  "https://RAPTCARDS.com/C/TESTCODE",
+  "https://raptcards.com//c/TESTCODE",
+  "https://raptcards.com/x/../c/TESTCODE",
+  "https://raptcards.com/%63/TESTCODE",
+  "https://raptcards.com/c",
+  "https://app.raptcards.com/e/TESTCODE",
+  "https://raptcards.com/help?next=https://raptcards.com/c/TESTCODE",
+  "https://raptcards.com/help?next=https%3A%2F%2Fraptcards.com%2Fc%2FTESTCODE",
+  "https://tracking.example.com/r?u=https%3A%2F%2Fraptcards.com%2Fe%2FTESTCODE",
+  "https://tracking.example.com/r#https://raptcards.com/c/TESTCODE",
+];

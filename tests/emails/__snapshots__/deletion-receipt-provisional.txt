@@ -6,7 +6,7 @@ Hi Sample Buyer,
 
 We refunded $31.14 to the card you paid with. Refunds usually take 5 to 10 business days to appear on your statement.
 
-The photos and personalized media for this order have been deleted from our storage. We are still waiting for at least one outside partner to confirm that its copy is gone. We will send a final receipt when they do.
+The photos and personalized media for this order have been deleted from our storage. Deletion is not yet confirmed for: Print partner. We will send a final receipt once every digital copy listed below is confirmed.
 
 Order number: ord_test_1001
 Receipt number: del-ord_test_1001-g2
@@ -17,9 +17,12 @@ Downloaded print file: No copy was held
 Print partner: Deletion requested, awaiting confirmation
 Receipt issued: January 20, 2027 at 16:45 UTC
 
-Keep this email as your record. Deleted media cannot be recovered. No action is needed from you.
+This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.
+
+Keep this email as your record. We keep no backup of personalized media, so we cannot restore it. No action is needed from you.
 
 --
 You are receiving this email because a deletion was requested for Rapt Cards order ord_test_1001.
 This is a service message about your order, not marketing.
+Questions? Email help@example.com.
 Rapt Cards · https://raptcards.com/

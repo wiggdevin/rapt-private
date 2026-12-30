@@ -18,5 +18,6 @@ Get help scanning: https://raptcards.com/help/scan
 
 --
 You are receiving this email because a Rapt Cards card was sent to you.
-This is a service message about your order, not marketing.
+This is a one-time message about that card, not marketing.
+Questions? Email help@example.com.
 Rapt Cards · https://raptcards.com/

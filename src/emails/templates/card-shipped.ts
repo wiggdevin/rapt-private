@@ -2,7 +2,7 @@ import { button, details, heading, link, note, paragraph } from "../blocks.js";
 import type { EmailBlock } from "../blocks.js";
 import { formatDate } from "../format.js";
 import type { CardShippedData } from "../schemas.js";
-import { greeting } from "./types.js";
+import { ORDER_MESSAGE_KIND, greeting } from "./types.js";
 import type { TemplateContent, TemplateContext } from "./types.js";
 
 function deliveryWindow(estimate: NonNullable<CardShippedData["estimatedDelivery"]>): string {
@@ -34,6 +34,8 @@ export function cardShipped(data: CardShippedData, _ctx: TemplateContext): Templ
 
   return {
     subject: `Your card has shipped (order ${data.orderId})`,
+    fallbackSubject: "Your card has shipped",
+    kind: ORDER_MESSAGE_KIND,
     preheader: data.estimatedDelivery
       ? `Printed and on its way. Estimated delivery ${deliveryWindow(data.estimatedDelivery)}.`
       : "Printed and on its way. Your tracking link is inside.",

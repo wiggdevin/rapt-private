@@ -3,15 +3,24 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  InMemoryDurableDeletionStore,
+  InMemoryMediaBucket,
+  RaceFreeDeletionFence,
+} from "../../src/deletion/fence.js";
+import {
   DEFAULT_BRAND,
   EMAIL_TEMPLATE_NAMES,
   EmailValidationError,
+  MAX_SUBJECT_LENGTH,
   SENDING_DOMAIN,
+  isScanLink,
   renderEmail,
   toResendRequest,
 } from "../../src/emails/index.js";
 import type { EmailRequest, RenderedEmail } from "../../src/emails/index.js";
 import {
+  SCAN_LINKS,
+  TEST_BRAND,
   TEST_RECIPIENT,
   cardShippedFixture,
   finalReceiptFixture,
@@ -30,9 +39,19 @@ const CASES: Array<[name: string, request: EmailRequest]> = [
 
 const hrefs = (html: string): string[] => [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1] ?? "");
 
+function validationError(fn: () => unknown): EmailValidationError {
+  try {
+    fn();
+  } catch (error) {
+    expect(error).toBeInstanceOf(EmailValidationError);
+    return error as EmailValidationError;
+  }
+  throw new Error("expected an EmailValidationError");
+}
+
 describe("transactional email snapshots", () => {
   it.each(CASES)("%s renders stable HTML and text", async (name, request) => {
-    const email = renderEmail(request);
+    const email = renderEmail(request, TEST_BRAND);
     await expect(email.html).toMatchFileSnapshot(`./__snapshots__/${name}.html`);
     await expect(email.text).toMatchFileSnapshot(`./__snapshots__/${name}.txt`);
     expect({ ...email, html: undefined, text: undefined }).toMatchSnapshot();
@@ -44,11 +63,14 @@ describe("transactional email snapshots", () => {
 });
 
 describe("rules that hold for every email", () => {
-  const rendered: Array<[string, RenderedEmail]> = CASES.map(([name, request]) => [name, renderEmail(request)]);
+  const rendered: Array<[string, RenderedEmail]> = CASES.map(([name, request]) => [
+    name,
+    renderEmail(request, TEST_BRAND),
+  ]);
 
   it.each(rendered)("%s is deterministic", (name, email) => {
     const request = CASES.find(([n]) => n === name)![1];
-    expect(renderEmail(request)).toEqual(email);
+    expect(renderEmail(request, TEST_BRAND)).toEqual(email);
   });
 
   it.each(rendered)("%s sends from the verified domain", (_name, email) => {
@@ -61,8 +83,12 @@ describe("rules that hold for every email", () => {
     expect(email.html).not.toMatch(/url\(|@import|javascript:|data:|\son[a-z]+=/i);
   });
 
-  it.each(rendered)("%s links only to https", (_name, email) => {
-    for (const href of hrefs(email.html)) expect(href).toMatch(/^https:\/\//);
+  it.each(rendered)("%s links only to https and never to a scan link", (_name, email) => {
+    for (const href of hrefs(email.html)) {
+      expect(href).toMatch(/^https:\/\//);
+      expect(isScanLink(href.replace(/&amp;/g, "&"))).toBe(false);
+    }
+    expect(email.html + email.text).not.toMatch(/raptcards\.com\/+(c|e)(\/|\b)/i);
   });
 
   it.each(rendered)("%s is a complete, balanced HTML document", (_name, email) => {
@@ -79,18 +105,24 @@ describe("rules that hold for every email", () => {
   it.each(rendered)("%s has a single-line subject and a text body", (_name, email) => {
     expect(email.subject).not.toMatch(/[\r\n]/);
     expect(email.subject.length).toBeGreaterThan(10);
-    expect(email.subject.length).toBeLessThanOrEqual(78);
+    expect(email.subject.length).toBeLessThanOrEqual(MAX_SUBJECT_LENGTH);
     expect(email.text).not.toMatch(/<[a-z/]/i);
     expect(email.text.length).toBeGreaterThan(100);
   });
 
-  it.each(rendered)("%s keeps names and addresses out of tags and idempotency keys", (_name, email) => {
+  it.each(rendered)("%s has an idempotency key with no names or addresses in it or the tags", (_name, email) => {
+    expect(email.idempotencyKey).toMatch(/^[a-z_]+\/[A-Za-z0-9_.:/-]+$/);
     const meta = JSON.stringify([email.tags, email.idempotencyKey]);
     expect(meta).not.toMatch(/Sample|@|Example Street/);
     for (const tag of email.tags) {
       expect(tag.name).toMatch(/^[A-Za-z0-9_-]{1,256}$/);
       expect(tag.value).toMatch(/^[A-Za-z0-9_-]{1,256}$/);
     }
+  });
+
+  it.each(rendered)("%s names the configured contact address in the footer", (_name, email) => {
+    expect(email.text).toContain("Questions? Email help@example.com.");
+    expect(email.html).toContain("Questions? Email help@example.com.");
   });
 
   it("puts every text line of the plain body into the HTML body too", () => {
@@ -106,6 +138,183 @@ describe("rules that hold for every email", () => {
         expect(htmlText).toContain(words);
       }
     }
+  });
+});
+
+describe("subject length", () => {
+  const longId = "o".repeat(64);
+  const long: Array<[string, EmailRequest]> = [
+    ["Your order is confirmed", { template: "order_confirmation", data: { ...orderConfirmationFixture, orderId: longId } }],
+    ["Your card has shipped", { template: "card_shipped", data: { ...cardShippedFixture, orderId: longId } }],
+    [
+      "Refund and deletion receipt (provisional)",
+      { template: "deletion_receipt", data: { ...provisionalReceiptFixture, orderId: longId } },
+    ],
+    ["Deletion receipt (final)", { template: "deletion_receipt", data: { ...finalReceiptFixture, orderId: longId } }],
+    [
+      "How to bring your card to life",
+      { template: "gift_received", data: { ...giftReceivedFixture, senderName: "S".repeat(120) } },
+    ],
+  ];
+
+  it.each(long)("falls back to %j when the full subject is too long", (expected, request) => {
+    const email = renderEmail(request);
+    expect(email.subject).toBe(expected);
+    expect(email.html).toContain(`<title>${expected}</title>`);
+  });
+
+  it("keeps the full subject at exactly the limit and falls back one character over", () => {
+    const fixed = " sent you a Rapt Cards card".length;
+    const atLimit = "S".repeat(MAX_SUBJECT_LENGTH - fixed);
+    const kept = renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, senderName: atLimit } });
+    expect(kept.subject).toBe(`${atLimit} sent you a Rapt Cards card`);
+    expect(kept.subject).toHaveLength(MAX_SUBJECT_LENGTH);
+
+    const over = renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, senderName: `${atLimit}S` } });
+    expect(over.subject).toBe("How to bring your card to life");
+  });
+
+  it("stays within the limit with the longest brand name allowed", () => {
+    const brand = { ...DEFAULT_BRAND, brandName: "B".repeat(60) };
+    for (const [, request] of CASES) {
+      expect(renderEmail(request, brand).subject.length).toBeLessThanOrEqual(MAX_SUBJECT_LENGTH);
+    }
+  });
+});
+
+describe("scan links can never reach an email", () => {
+  it.each(SCAN_LINKS)("isScanLink flags %s", (url) => {
+    expect(isScanLink(url)).toBe(true);
+  });
+
+  it.each([
+    "https://raptcards.com/",
+    "https://raptcards.com/help/scan",
+    "https://raptcards.com/orders/ord_test_1001",
+    "https://raptcards.com/cards",
+    "https://raptcards.com/editions/1",
+    "https://tracking.example.com/c/123",
+    "https://tracking.example.com/t/TEST0000000001",
+  ])("isScanLink allows %s", (url) => {
+    expect(isScanLink(url)).toBe(false);
+  });
+
+  it.each(SCAN_LINKS)("%s is rejected by every URL field", (url) => {
+    const attempts: Array<() => unknown> = [
+      () => renderEmail({ template: "order_confirmation", data: { ...orderConfirmationFixture, orderUrl: url } }),
+      () => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl: url } }),
+      () => renderEmail({ template: "gift_received", data: giftReceivedFixture }, { ...DEFAULT_BRAND, helpUrl: url }),
+      () => renderEmail({ template: "gift_received", data: giftReceivedFixture }, { ...DEFAULT_BRAND, siteUrl: url }),
+    ];
+    for (const attempt of attempts) {
+      const error = validationError(attempt);
+      expect(error.message).not.toContain("TESTCODE");
+    }
+  });
+
+  it("gives the gift email no URL field at all", () => {
+    for (const key of ["helpUrl", "scanUrl", "url", "link"]) {
+      const error = validationError(() =>
+        renderEmail({
+          template: "gift_received",
+          data: { ...giftReceivedFixture, [key]: "https://raptcards.com/help/scan" } as never,
+        }),
+      );
+      expect(error.issues).toEqual([{ path: "", code: "unrecognized_keys", message: "has 1 unrecognized key(s)" }]);
+    }
+  });
+
+  it.each([
+    "https://example.com/orders/1",
+    "https://raptcards.com.example.com/orders/1",
+    "https://evil-raptcards.com/orders/1",
+    "https://app.raptcards.com/orders/1",
+    "https://raptcards.com:8443/orders/1",
+    "http://raptcards.com/orders/1",
+  ])("orderUrl and helpUrl must be on an allow-listed Rapt host: %s", (url) => {
+    validationError(() =>
+      renderEmail({ template: "order_confirmation", data: { ...orderConfirmationFixture, orderUrl: url } }),
+    );
+    validationError(() =>
+      renderEmail({ template: "gift_received", data: giftReceivedFixture }, { ...DEFAULT_BRAND, helpUrl: url }),
+    );
+  });
+});
+
+describe("validation errors never echo what was rejected", () => {
+  const marker = "leak.marker@example.com";
+  const order = orderConfirmationFixture;
+  const receipt = provisionalReceiptFixture;
+  const shipped: EmailRequest = { template: "card_shipped", data: cardShippedFixture };
+
+  const attempts: Array<[string, () => unknown]> = [
+    ["a string field", () => renderEmail({ template: "order_confirmation", data: { ...order, orderId: marker } })],
+    ["an enum field", () => renderEmail({ template: "deletion_receipt", data: { ...receipt, status: marker as never } })],
+    [
+      "a nested enum field",
+      () =>
+        renderEmail({
+          template: "deletion_receipt",
+          data: { ...receipt, externalCopies: { ...receipt.externalCopies, ai_vendor: marker as never } },
+        }),
+    ],
+    ["a currency", () => renderEmail({ template: "order_confirmation", data: { ...order, currency: marker } })],
+    ["a short currency", () => renderEmail({ template: "order_confirmation", data: { ...order, currency: "zzq" } })],
+    [
+      "an unknown key name",
+      () => renderEmail({ template: "order_confirmation", data: { ...order, [marker]: 1, zzq: 1 } as never }),
+    ],
+    [
+      "an unknown key value",
+      () => renderEmail({ template: "order_confirmation", data: { ...order, extra: marker } as never }),
+    ],
+    [
+      "an unknown item key",
+      () =>
+        renderEmail({
+          template: "order_confirmation",
+          data: { ...order, items: [{ description: "Card", quantity: 1, unitAmountCents: 1, [marker]: 1 } as never] },
+        }),
+    ],
+    ["a timestamp", () => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, shippedAt: marker } })],
+    [
+      "a URL",
+      () => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl: `http://${marker}/` } }),
+    ],
+    [
+      "a literal",
+      () => renderEmail({ template: "deletion_receipt", data: { ...receipt, horizonSatisfied: marker as never } }),
+    ],
+    ["a wrong type", () => renderEmail({ template: "order_confirmation", data: { ...order, totalCents: marker as never } })],
+    ["a brand address", () => renderEmail(shipped, { ...DEFAULT_BRAND, fromAddress: marker })],
+    ["a recipient", () => toResendRequest(renderEmail(shipped), `${marker} x`)],
+  ];
+
+  it.each(attempts)("for %s", (_name, attempt) => {
+    const error = validationError(attempt);
+    const everything = JSON.stringify([error.message, error.issues, String(error.stack)]);
+    expect(everything).not.toContain("leak.marker");
+    expect(everything).not.toMatch(/zzq/i);
+    expect(error.issues.length).toBeGreaterThan(0);
+    for (const issue of error.issues) expect(issue.code).toMatch(/^[a-z_]+$/);
+  });
+
+  it("still says which field failed and why", () => {
+    const error = validationError(() =>
+      renderEmail({ template: "order_confirmation", data: { ...order, orderId: marker } }),
+    );
+    expect(error.issues).toEqual([{ path: "orderId", code: "invalid_string", message: "is not in the expected format" }]);
+    expect(error.message).toBe("Invalid order_confirmation data: orderId is not in the expected format");
+  });
+
+  it("does not echo an unknown template name", () => {
+    let message = "";
+    try {
+      renderEmail({ template: marker, data: {} } as never);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe("Unknown email template");
   });
 });
 
@@ -137,15 +346,38 @@ describe("order confirmation", () => {
     expect(minimal.text).toContain("Hi,");
     expect(minimal.text).toContain("Total paid: $15.00");
     expect(minimal.text).not.toContain("Shipping");
+    expect(minimal.text).not.toContain("Questions?");
     expect(hrefs(minimal.html)).toEqual([]);
   });
 
-  it("formats currencies by their own minor unit", () => {
-    const yen = renderEmail({
-      template: "order_confirmation",
-      data: { ...orderConfirmationFixture, currency: "JPY", totalCents: 3114 },
-    });
-    expect(yen.text).toContain("Total paid: ¥3,114");
+  it.each([
+    ["USD", "$31.14"],
+    ["cad", "CA$31.14"],
+    ["GBP", "£31.14"],
+    ["EUR", "€31.14"],
+    ["AUD", "A$31.14"],
+  ])("formats the supported currency %s", (currency, expected) => {
+    const rendered = renderEmail({ template: "order_confirmation", data: { ...orderConfirmationFixture, currency } });
+    expect(rendered.text).toContain(`Total paid: ${expected}`);
+  });
+
+  it.each(["ZZZ", "JPY", "XXX", "US", "DOLLARS", ""])("refuses the unsupported currency %j", (currency) => {
+    validationError(() =>
+      renderEmail({ template: "order_confirmation", data: { ...orderConfirmationFixture, currency } }),
+    );
+  });
+
+  it("refuses unknown keys on a line item instead of dropping them", () => {
+    const error = validationError(() =>
+      renderEmail({
+        template: "order_confirmation",
+        data: {
+          ...orderConfirmationFixture,
+          items: [{ description: "Card", quantity: 1, unitAmountCents: 100, discountCents: 50 } as never],
+        },
+      }),
+    );
+    expect(error.issues).toEqual([{ path: "items.0", code: "unrecognized_keys", message: "has 1 unrecognized key(s)" }]);
   });
 });
 
@@ -168,9 +400,7 @@ describe("card shipped", () => {
     "not a url",
     "",
   ])("rejects the tracking URL %j", (trackingUrl) => {
-    expect(() => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl } })).toThrow(
-      EmailValidationError,
-    );
+    validationError(() => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl } }));
   });
 
   it("escapes a tracking URL that contains HTML metacharacters", () => {
@@ -181,10 +411,60 @@ describe("card shipped", () => {
     expect(email.html).not.toContain("<script>");
     expect(email.html).toContain("a=1&amp;b=");
   });
+
+  it("refuses a delivery window that ends before it starts", () => {
+    const error = validationError(() =>
+      renderEmail({
+        template: "card_shipped",
+        data: {
+          ...cardShippedFixture,
+          estimatedDelivery: { earliest: "2027-01-18T00:00:00Z", latest: "2027-01-15T00:00:00Z" },
+        },
+      }),
+    );
+    expect(error.issues[0]?.path).toBe("estimatedDelivery.latest");
+  });
+
+  it("accepts a one-day window and a window with no end", () => {
+    const sameDay = renderEmail({
+      template: "card_shipped",
+      data: {
+        ...cardShippedFixture,
+        estimatedDelivery: { earliest: "2027-01-15T00:00:00Z", latest: "2027-01-15T00:00:00Z" },
+      },
+    });
+    expect(sameDay.text).toContain("Estimated delivery: January 15, 2027\n");
+    const open = renderEmail({
+      template: "card_shipped",
+      data: { ...cardShippedFixture, estimatedDelivery: { earliest: "2027-01-15T00:00:00Z" } },
+    });
+    expect(open.text).toContain("Estimated delivery: January 15, 2027\n");
+  });
+
+  it.each([
+    "2027-01-12T09:30:00+24:00",
+    "2027-01-12T09:30:00-24:00",
+    "2027-02-30T09:30:00Z",
+    "2027-13-01T00:00:00Z",
+    "2027-01-12T25:00:00Z",
+    "2027-01-12",
+    "2027-01-12T09:30:00",
+    "yesterday",
+  ])("refuses the timestamp %s with a validation error, not a RangeError", (shippedAt) => {
+    validationError(() => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, shippedAt } }));
+  });
+
+  it("accepts a real offset timestamp", () => {
+    const email = renderEmail({
+      template: "card_shipped",
+      data: { ...cardShippedFixture, shippedAt: "2027-01-12T23:30:00-08:00" },
+    });
+    expect(email.text).toContain("Shipped on: January 13, 2027");
+  });
 });
 
 describe("gift received", () => {
-  const email = renderEmail({ template: "gift_received", data: giftReceivedFixture });
+  const email = renderEmail({ template: "gift_received", data: giftReceivedFixture }, TEST_BRAND);
 
   it("gives numbered scan steps", () => {
     expect(email.subject).toBe("Sample Buyer sent you a Rapt Cards card");
@@ -194,27 +474,35 @@ describe("gift received", () => {
     expect(email.html.match(/<li /g)).toHaveLength(5);
   });
 
-  it("never contains a card code, a scan link or a QR image", () => {
+  it("links only to the fixed help page from brand config", () => {
     expect(hrefs(email.html)).toEqual(["https://raptcards.com/help/scan"]);
-    expect(email.html + email.text).not.toMatch(/raptcards\.com\/(c|e)\//);
+    expect(hrefs(renderEmail({ template: "gift_received", data: giftReceivedFixture }).html)).toEqual([]);
     expect(email.html).not.toMatch(/<img/i);
   });
 
-  it("has no schema field that could carry a card code", () => {
-    expect(() =>
-      renderEmail({
-        template: "gift_received",
-        data: { ...giftReceivedFixture, scanUrl: "https://raptcards.com/c/abc" } as never,
-      }),
-    ).toThrow(EmailValidationError);
+  it("speaks to the recipient, not to a buyer, in the footer", () => {
+    expect(email.text).toContain("You are receiving this email because a Rapt Cards card was sent to you.");
+    expect(email.text).toContain("This is a one-time message about that card, not marketing.");
+    expect(email.text).not.toMatch(/your order/i);
+    expect(email.html).not.toMatch(/your order/i);
   });
 
-  it("works with no names and has no idempotency key without an order id", () => {
-    const bare = renderEmail({ template: "gift_received", data: {} });
+  it("requires a notification id and keys idempotency on it", () => {
+    const error = validationError(() => renderEmail({ template: "gift_received", data: {} as never }));
+    expect(error.issues).toEqual([{ path: "notificationId", code: "invalid_type", message: "is required" }]);
+
+    const first = renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, notificationId: "gift_a" } });
+    const second = renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, notificationId: "gift_b" } });
+    expect(first.idempotencyKey).toBe("gift_received/gift_a");
+    expect(second.idempotencyKey).toBe("gift_received/gift_b");
+    expect(first.tags).toEqual(second.tags);
+  });
+
+  it("works with no names and no order id", () => {
+    const bare = renderEmail({ template: "gift_received", data: { notificationId: "gift_bare" } });
     expect(bare.subject).toBe("How to bring your Rapt Cards card to life");
-    expect(bare.idempotencyKey).toBeNull();
     expect(bare.tags).toEqual([{ name: "template", value: "gift_received" }]);
-    expect(toResendRequest(bare, TEST_RECIPIENT).headers).not.toHaveProperty("Idempotency-Key");
+    expect(toResendRequest(bare, TEST_RECIPIENT).headers["Idempotency-Key"]).toBe("gift_received/gift_bare");
   });
 });
 
@@ -222,25 +510,63 @@ describe("refund and deletion receipt", () => {
   const provisional = renderEmail({ template: "deletion_receipt", data: provisionalReceiptFixture });
   const final = renderEmail({ template: "deletion_receipt", data: finalReceiptFixture });
 
-  it("says provisional when an outside copy is still outstanding", () => {
+  it("says provisional when a copy is still outstanding", () => {
     expect(provisional.subject).toBe("Refund and deletion receipt for order ord_test_1001 (provisional)");
     expect(provisional.text).toContain("Receipt status: Provisional");
     expect(provisional.text).toContain("Print partner: Deletion requested, awaiting confirmation");
     expect(provisional.text).toContain("AI image provider: Deleted and confirmed");
     expect(provisional.text).toContain("Downloaded print file: No copy was held");
+    expect(provisional.text).toContain("Deletion is not yet confirmed for: Print partner.");
     expect(provisional.text).toContain("We will send a final receipt");
     expect(provisional.text).toContain("We refunded $31.14 to the card you paid with.");
     expect(provisional.text).not.toContain("Finalized");
-    expect(provisional.text).not.toMatch(/deletion is complete|final receipt\./i);
+    expect(provisional.text).not.toMatch(/files are deleted|This is your final receipt/i);
   });
 
-  it("says final only when every copy is accounted for", () => {
+  it("says final only when every digital copy is accounted for", () => {
     expect(final.subject).toBe("Deletion receipt for order ord_test_1001 (final)");
     expect(final.text).toContain("Receipt status: Final");
+    expect(final.text).toContain("every digital copy listed below is accounted for");
     expect(final.text).toContain("Finalized: January 22, 2027 at 08:10 UTC");
     expect(final.text).toContain("Our storage verified empty: January 20, 2027 at 16:45 UTC");
     expect(final.text).not.toContain("awaiting confirmation");
     expect(final.text).not.toContain("refunded");
+  });
+
+  it.each([
+    ["provisional", provisional],
+    ["final", final],
+  ])("%s scopes every claim to digital files and excludes printed cards", (_name, email) => {
+    for (const body of [email.text, email.html]) {
+      expect(body).toContain(
+        "This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.",
+      );
+      expect(body).toContain("We keep no backup of personalized media, so we cannot restore it.");
+      expect(body).not.toMatch(/cannot be recovered|all copies|every outside copy|every copy|outside partner/i);
+    }
+  });
+
+  it("names outstanding copies from the table without calling them partners", () => {
+    const onlyDownload = renderEmail({
+      template: "deletion_receipt",
+      data: {
+        ...provisionalReceiptFixture,
+        externalCopies: { ai_vendor: "confirmed", downloaded_print_composite: "outstanding", print_vendor: "confirmed" },
+      },
+    });
+    expect(onlyDownload.text).toContain("Deletion is not yet confirmed for: Downloaded print file.");
+    expect(onlyDownload.text).not.toMatch(/partner to confirm|waiting for/i);
+
+    const all = renderEmail({
+      template: "deletion_receipt",
+      data: {
+        ...provisionalReceiptFixture,
+        externalCopies: { ai_vendor: "outstanding", downloaded_print_composite: "outstanding", print_vendor: "outstanding" },
+      },
+    });
+    expect(all.text).toContain(
+      "Deletion is not yet confirmed for: AI image provider, Downloaded print file and Print partner.",
+    );
   });
 
   it("uses a different idempotency key for the provisional and the final receipt", () => {
@@ -249,27 +575,142 @@ describe("refund and deletion receipt", () => {
   });
 
   it("refuses a FINAL receipt that still has an outstanding copy", () => {
-    expect(() =>
+    const error = validationError(() =>
       renderEmail({
         template: "deletion_receipt",
         data: { ...finalReceiptFixture, externalCopies: { ...finalReceiptFixture.externalCopies, ai_vendor: "outstanding" } },
       }),
-    ).toThrow(/FINAL receipt cannot have an outstanding/);
+    );
+    expect(error.message).toContain("a FINAL receipt cannot have an outstanding external copy");
   });
 
-  it("refuses a FINAL receipt without a finalized time", () => {
-    expect(() =>
+  it("refuses a FINAL receipt without a finalized time, and a PROVISIONAL one with it", () => {
+    validationError(() =>
       renderEmail({ template: "deletion_receipt", data: { ...finalReceiptFixture, finalizedAt: undefined } }),
-    ).toThrow(EmailValidationError);
+    );
+    validationError(() =>
+      renderEmail({
+        template: "deletion_receipt",
+        data: { ...provisionalReceiptFixture, finalizedAt: "2027-01-22T08:10:00.000Z" },
+      }),
+    );
   });
 
   it("refuses a PROVISIONAL receipt with nothing outstanding", () => {
-    expect(() =>
+    const error = validationError(() =>
       renderEmail({
         template: "deletion_receipt",
         data: { ...provisionalReceiptFixture, externalCopies: finalReceiptFixture.externalCopies },
       }),
-    ).toThrow(/PROVISIONAL receipt must have/);
+    );
+    expect(error.message).toContain("a PROVISIONAL receipt must have at least one outstanding external copy");
+  });
+
+  it("refuses a receipt finalized or issued before storage was verified empty", () => {
+    const early = validationError(() =>
+      renderEmail({
+        template: "deletion_receipt",
+        data: { ...finalReceiptFixture, finalizedAt: "2027-01-20T16:44:59.000Z" },
+      }),
+    );
+    expect(early.issues).toEqual([
+      { path: "finalizedAt", code: "custom", message: "must not be earlier than internalPrefixEmptyVerifiedAt" },
+    ]);
+    validationError(() =>
+      renderEmail({
+        template: "deletion_receipt",
+        data: { ...provisionalReceiptFixture, issuedAt: "2027-01-20T16:44:59.000Z" },
+      }),
+    );
+  });
+
+  it("refuses a receipt whose upload horizon is not satisfied or whose generation is missing", () => {
+    const horizon = validationError(() =>
+      renderEmail({
+        template: "deletion_receipt",
+        data: { ...provisionalReceiptFixture, horizonSatisfied: false as never },
+      }),
+    );
+    expect(horizon.issues[0]?.path).toBe("horizonSatisfied");
+    for (const orderGeneration of [undefined, 0, -1, 1.5]) {
+      validationError(() =>
+        renderEmail({
+          template: "deletion_receipt",
+          data: { ...provisionalReceiptFixture, orderGeneration: orderGeneration as never },
+        }),
+      );
+    }
+  });
+});
+
+describe("receipts produced by the real deletion fence", () => {
+  async function runFence() {
+    let nowMs = Date.parse("2027-01-20T16:00:00.000Z");
+    const now = () => new Date(nowMs);
+    const bucket = new InMemoryMediaBucket(now);
+    const store = new InMemoryDurableDeletionStore();
+    const fence = new RaceFreeDeletionFence(bucket, store, { now, maxGrantHorizonMs: 5 * 60 * 1000 });
+    const orderId = "ord_fence_1";
+
+    await fence.registerActiveOrder(orderId);
+    const grant = await fence.issueSingleKeyStagingGrant(orderId, 1);
+    await bucket.putObject(grant.key, "synthetic-bytes", grant.expiresAtMs);
+    await fence.promoteStagingToFinal({
+      orderId,
+      jobGeneration: grant.generation,
+      stagingKey: grant.key,
+      finalFilename: "composite.png",
+    });
+
+    await fence.initiateDeletion(orderId);
+    nowMs += 6 * 60 * 1000;
+    const provisional = await fence.finalizeSweepAndIssueReceipt({
+      orderId,
+      externalCopies: { ai_vendor: "confirmed", downloaded_print_composite: "outstanding", print_vendor: "outstanding" },
+    });
+
+    nowMs += 60 * 60 * 1000;
+    const stillProvisional = await fence.confirmExternalDeletion(orderId, "downloaded_print_composite");
+    nowMs += 60 * 60 * 1000;
+    const final = await fence.confirmExternalDeletion(orderId, "print_vendor");
+    return { provisional, stillProvisional, final };
+  }
+
+  it("renders the PROVISIONAL receipt exactly as the fence returns it", async () => {
+    const { provisional, stillProvisional } = await runFence();
+    expect(provisional.status).toBe("PROVISIONAL");
+
+    const email = renderEmail({ template: "deletion_receipt", data: provisional });
+    expect(email.subject).toBe("Deletion receipt for order ord_fence_1 (provisional)");
+    expect(email.text).toContain("Receipt number: del-ord_fence_1-g2");
+    expect(email.text).toContain("Our storage verified empty: January 20, 2027 at 16:06 UTC");
+    expect(email.text).toContain("Deletion is not yet confirmed for: Downloaded print file and Print partner.");
+    expect(email.idempotencyKey).toBe("deletion_receipt/del-ord_fence_1-g2/provisional");
+
+    expect(stillProvisional.status).toBe("PROVISIONAL");
+    const second = renderEmail({ template: "deletion_receipt", data: stillProvisional });
+    expect(second.text).toContain("Deletion is not yet confirmed for: Print partner.");
+  });
+
+  it("renders the FINAL receipt exactly as the fence returns it", async () => {
+    const { final } = await runFence();
+    expect(final.status).toBe("FINAL");
+
+    const email = renderEmail({ template: "deletion_receipt", data: final });
+    expect(email.subject).toBe("Deletion receipt for order ord_fence_1 (final)");
+    expect(email.text).toContain("Receipt status: Final");
+    expect(email.text).toContain("Finalized: January 20, 2027 at 18:06 UTC");
+    expect(email.idempotencyKey).toBe("deletion_receipt/del-ord_fence_1-g2/final");
+  });
+
+  it("accepts the fence receipt with a customer name and a refund added by the caller", async () => {
+    const { final } = await runFence();
+    const email = renderEmail({
+      template: "deletion_receipt",
+      data: { ...final, customerName: "Sample Buyer", refund: { amountCents: 2400, currency: "USD" } },
+    });
+    expect(email.text).toContain("Hi Sample Buyer,");
+    expect(email.text).toContain("We refunded $24.00 to your original payment method.");
   });
 });
 
@@ -294,7 +735,7 @@ describe("hostile input", () => {
   it("cannot inject a header through a name used in the subject", () => {
     const email = renderEmail({
       template: "gift_received",
-      data: { senderName: "Eve\r\nBcc: someone@example.com" },
+      data: { notificationId: "gift_hostile", senderName: "Eve\r\nBcc: someone@example.com" },
     });
     expect(email.subject).not.toMatch(/[\r\n]/);
     expect(email.subject.startsWith("Eve Bcc:")).toBe(true);
@@ -302,9 +743,9 @@ describe("hostile input", () => {
 
   it("rejects an order id that is not a plain identifier", () => {
     for (const orderId of ["ord 1", "ord/1", "ord\n1", "<b>", "", "x".repeat(65)]) {
-      expect(() =>
+      validationError(() =>
         renderEmail({ template: "order_confirmation", data: { ...orderConfirmationFixture, orderId } }),
-      ).toThrow(EmailValidationError);
+      );
     }
   });
 
@@ -315,60 +756,47 @@ describe("hostile input", () => {
       { ...orderConfirmationFixture, totalCents: -1 },
       { ...orderConfirmationFixture, placedAt: "yesterday" },
       { ...orderConfirmationFixture, items: [] },
-      { ...orderConfirmationFixture, currency: "DOLLARS" },
     ];
     for (const data of bad) {
-      expect(() => renderEmail({ template: "order_confirmation", data: data as never })).toThrow(EmailValidationError);
+      validationError(() => renderEmail({ template: "order_confirmation", data: data as never }));
     }
-  });
-
-  it("does not echo rejected values in the error", () => {
-    try {
-      renderEmail({
-        template: "order_confirmation",
-        data: { ...orderConfirmationFixture, orderId: "secret value with spaces" },
-      });
-      expect.unreachable();
-    } catch (error) {
-      expect(error).toBeInstanceOf(EmailValidationError);
-      expect((error as Error).message).not.toContain("secret value");
-      expect((error as EmailValidationError).issues[0]?.path).toBe("orderId");
-    }
-  });
-
-  it("throws on a template name it does not know", () => {
-    expect(() => renderEmail({ template: "marketing_blast", data: {} } as never)).toThrow(/Unknown email template/);
   });
 });
 
 describe("brand config", () => {
   const request: EmailRequest = { template: "card_shipped", data: cardShippedFixture };
 
-  it("applies a custom brand, reply-to and footer line", () => {
+  it("applies a custom brand, reply-to, contact address and footer line", () => {
     const email = renderEmail(request, {
       brandName: "Rapt cARds",
       fromAddress: "hello@send.raptcards.com",
       replyTo: "help@example.com",
+      contactEmail: "help@example.com",
       siteUrl: "https://raptcards.com",
       footerLine: "1 Example Plaza, Springfield, EX 00000",
     });
     expect(email.from).toBe("Rapt cARds <hello@send.raptcards.com>");
     expect(email.replyTo).toBe("help@example.com");
     expect(email.text).toContain("1 Example Plaza");
+    expect(email.text).toContain("Questions? Email help@example.com.");
     expect(email.html).toContain("Rapt cARds");
   });
 
   it.each(["orders@raptcards.com", "orders@send.raptcards.com.example.com", "orders@example.com", "nope"])(
     "refuses to send from %s",
     (fromAddress) => {
-      expect(() => renderEmail(request, { ...DEFAULT_BRAND, fromAddress })).toThrow(EmailValidationError);
+      validationError(() => renderEmail(request, { ...DEFAULT_BRAND, fromAddress }));
     },
   );
 
-  it("refuses a non-https site URL", () => {
-    expect(() => renderEmail(request, { ...DEFAULT_BRAND, siteUrl: "http://raptcards.com" })).toThrow(
-      EmailValidationError,
-    );
+  it("refuses a site URL that is not https on a Rapt host", () => {
+    for (const siteUrl of ["http://raptcards.com", "https://example.com"]) {
+      validationError(() => renderEmail(request, { ...DEFAULT_BRAND, siteUrl }));
+    }
+  });
+
+  it("refuses a contact address that is not an address", () => {
+    validationError(() => renderEmail(request, { ...DEFAULT_BRAND, contactEmail: "help" }));
   });
 
   it("keeps header-breaking characters out of the From display name", () => {
@@ -400,6 +828,15 @@ describe("Resend request", () => {
     expect(Object.keys(headers).map((h) => h.toLowerCase())).not.toContain("authorization");
   });
 
+  it("gives the dispatcher the fields it passes on", () => {
+    const { template, subject, html, text, idempotencyKey } = email;
+    expect({ template, idempotencyKey }).toEqual({
+      template: "order_confirmation",
+      idempotencyKey: "order_confirmation/ord_test_1001",
+    });
+    for (const value of [subject, html, text]) expect(typeof value).toBe("string");
+  });
+
   it("includes reply_to only when configured", () => {
     const withReply = renderEmail(
       { template: "order_confirmation", data: orderConfirmationFixture },
@@ -412,7 +849,7 @@ describe("Resend request", () => {
   it.each(["not-an-address", "a@b", "buyer@example.com\r\nBcc: x@example.com", ""])(
     "rejects the recipient %j",
     (to) => {
-      expect(() => toResendRequest(email, to)).toThrow(EmailValidationError);
+      validationError(() => toResendRequest(email, to));
     },
   );
 });

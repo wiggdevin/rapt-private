@@ -25,4 +25,5 @@ Keep your order number handy if you need to contact us about this order.
 --
 You are receiving this email because you placed order ord_test_1001.
 This is a service message about your order, not marketing.
+Questions? Email help@example.com.
 Rapt Cards · https://raptcards.com/

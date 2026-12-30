@@ -2,7 +2,7 @@ import { button, details, heading, note, paragraph } from "../blocks.js";
 import type { EmailBlock } from "../blocks.js";
 import { formatDate, formatMoney } from "../format.js";
 import type { OrderConfirmationData } from "../schemas.js";
-import { greeting } from "./types.js";
+import { ORDER_MESSAGE_KIND, greeting } from "./types.js";
 import type { TemplateContent, TemplateContext } from "./types.js";
 
 export function orderConfirmation(data: OrderConfirmationData, ctx: TemplateContext): TemplateContent {
@@ -35,6 +35,8 @@ export function orderConfirmation(data: OrderConfirmationData, ctx: TemplateCont
 
   return {
     subject: `Your ${ctx.brandName} order ${data.orderId} is confirmed`,
+    fallbackSubject: "Your order is confirmed",
+    kind: ORDER_MESSAGE_KIND,
     preheader: `We received your payment of ${money(data.totalCents)} and are preparing your card.`,
     blocks,
     reason: `You are receiving this email because you placed order ${data.orderId}.`,

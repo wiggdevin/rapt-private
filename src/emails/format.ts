@@ -19,7 +19,7 @@ const MONTHS = [
  */
 export function formatMoney(amountMinor: number, currency: string): string {
   if (!Number.isSafeInteger(amountMinor)) {
-    throw new RangeError(`Amount must be a whole number of minor units, got ${amountMinor}`);
+    throw new RangeError("Amount must be a whole number of minor units");
   }
   const formatter = new Intl.NumberFormat("en-US", { style: "currency", currency: currency.toUpperCase() });
   const digits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
@@ -28,7 +28,7 @@ export function formatMoney(amountMinor: number, currency: string): string {
 
 function parseIso(iso: string): Date {
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) throw new RangeError(`Invalid ISO timestamp: ${iso}`);
+  if (Number.isNaN(date.getTime())) throw new RangeError("Invalid ISO timestamp");
   return date;
 }
 
