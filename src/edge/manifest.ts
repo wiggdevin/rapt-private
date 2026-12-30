@@ -15,7 +15,7 @@ export const EdgeEditionEntrySchema = z.object({
 });
 export type EdgeEditionEntry = z.infer<typeof EdgeEditionEntrySchema>;
 
-export const SignedEdgeManifestSchema = z.object({
+export const UnsignedEdgeManifestSchema = z.object({
   manifest_version: z.literal(1),
   ledger_seq: z.number().int().nonnegative(),
   release_epoch: z.number().int().nonnegative(),
@@ -24,6 +24,10 @@ export const SignedEdgeManifestSchema = z.object({
   tombstoned_editions: z.array(z.string().min(1)),
   tombstoned_bundles: z.array(z.string().regex(/^[a-f0-9]{64}$/i)),
   signature_kid: z.string().min(1),
+});
+export type UnsignedEdgeManifest = z.infer<typeof UnsignedEdgeManifestSchema>;
+
+export const SignedEdgeManifestSchema = UnsignedEdgeManifestSchema.extend({
   signature_hex: z.string().min(64),
 });
 export type SignedEdgeManifest = z.infer<typeof SignedEdgeManifestSchema>;
@@ -39,35 +43,60 @@ function canonicalStringify(value: unknown): string {
 }
 
 /**
- * Publishes an HMAC-signed static entitlement & tombstone manifest for R2/CDN edge serving.
- * Keeps Plane C Supabase DB completely off the 100k+/day public Valentine's scan hot path.
+ * Normalizes via UnsignedEdgeManifestSchema BEFORE signing so extra DB fields stripped during verification
+ * can NEVER break sign/verify round-trips.
  */
-export function signEdgeManifest(
-  unsigned: Omit<SignedEdgeManifest, "signature_hex">,
-  signingKey: string,
-): SignedEdgeManifest {
-  const payload = canonicalStringify(unsigned);
-  const signature_hex = createHmac("sha256", signingKey).update(payload, "utf8").digest("hex");
-  return SignedEdgeManifestSchema.parse({ ...unsigned, signature_hex });
+export function signEdgeManifest(unsigned: UnsignedEdgeManifest, signingKey: string): SignedEdgeManifest {
+  const normalized = UnsignedEdgeManifestSchema.parse(unsigned);
+  const signature_hex = createHmac("sha256", signingKey)
+    .update(canonicalStringify(normalized), "utf8")
+    .digest("hex");
+  return SignedEdgeManifestSchema.parse({ ...normalized, signature_hex });
 }
 
 export function verifyEdgeManifest(manifest: SignedEdgeManifest, signingKey: string): boolean {
   const parsed = SignedEdgeManifestSchema.parse(manifest);
   const { signature_hex, ...unsigned } = parsed;
-  const expected = createHmac("sha256", signingKey).update(canonicalStringify(unsigned), "utf8").digest("hex");
+  const expected = createHmac("sha256", signingKey)
+    .update(canonicalStringify(unsigned), "utf8")
+    .digest("hex");
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(signature_hex, "utf8");
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** Evaluates a public generic scan purely from the verified CDN manifest (zero Plane C DB hit!). */
+/**
+ * Evaluates a public generic scan from the verified CDN manifest WITH currency enforcement:
+ * - Rejects stale manifests older than `maxAgeSeconds` (default 300s).
+ * - Rejects manifests lagging behind a known `minRequiredLedgerSeq` (fail-closed against stale cache).
+ */
 export function evaluateGenericScan(
   manifest: SignedEdgeManifest,
   editionId: string,
   signingKey: string,
-): { allowed: boolean; reason: "active" | "withdrawn_edition" | "requires_copy_check" | "invalid_signature" | "unknown_edition"; bundleUrl?: string } {
+  options: { now?: Date; maxAgeSeconds?: number; minRequiredLedgerSeq?: number } = {},
+): {
+  allowed: boolean;
+  reason:
+    | "active"
+    | "withdrawn_edition"
+    | "requires_copy_check"
+    | "invalid_signature"
+    | "stale_manifest"
+    | "unknown_edition";
+  bundleUrl?: string;
+} {
   if (!verifyEdgeManifest(manifest, signingKey)) {
     return { allowed: false, reason: "invalid_signature" };
+  }
+  const nowMs = (options.now ?? new Date()).getTime();
+  const maxAgeMs = (options.maxAgeSeconds ?? 300) * 1000;
+  const generatedMs = Date.parse(manifest.generated_at);
+  if (nowMs - generatedMs > maxAgeMs) {
+    return { allowed: false, reason: "stale_manifest" };
+  }
+  if (options.minRequiredLedgerSeq !== undefined && manifest.ledger_seq < options.minRequiredLedgerSeq) {
+    return { allowed: false, reason: "stale_manifest" };
   }
   if (manifest.tombstoned_editions.includes(editionId)) {
     return { allowed: false, reason: "withdrawn_edition" };

@@ -53,5 +53,8 @@ export function evaluateAutomatedQaGate(input: VisionQaInput): VisionQaDecision 
   if (reasons.length === 0 && compositeScore >= 90) {
     return { decision: "auto_approved", compositeScore, reasons: [] };
   }
+  if (reasons.length === 0) {
+    reasons.push(`composite_score_below_90:${compositeScore}`);
+  }
   return { decision: "escalate_human_exception", compositeScore, reasons };
 }
