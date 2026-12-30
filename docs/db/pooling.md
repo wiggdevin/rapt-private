@@ -28,9 +28,20 @@ Keep `instances x DATABASE_POOL_MAX` below the pooler's client limit.
   printers and mail after it returns.
 - `CommitOutcomeUnknownError` means the connection died during COMMIT. It is never retried: read the
   row to find out what happened.
+- Await every statement inside the callback. One that runs after the transaction has ended is refused.
+- Keep the default isolation level unless the transaction only reads or touches none of the tables
+  listed under "Isolation" in [schema.md](schema.md).
 - Do not use `database.db` or start another transaction inside a transaction. Both are refused,
   because taking a second connection while holding one can deadlock the pool.
-- Call `database.close()` on SIGTERM. It stops new work and waits up to 10 seconds for the rest.
+- Call `database.close()` on SIGTERM. It stops new work, waits up to 10 seconds for the rest and
+  then cuts it off.
+
+## Errors
+
+Every failed statement throws `PlaneCDatabaseError` with the SQLSTATE and constraint name, and never
+the SQL or its values, so it is safe to log. `sqlState` is null when Postgres gave no answer.
+`DatabaseUsageError` means the calling code is wrong: nested transactions, a late statement, or a
+timeout of 0, which Postgres would read as no limit.
 
 Remote hosts always use TLS with the certificate and host name checked. For a private CA, add
 `?sslrootcert=/path/to/ca.crt` to the URL or set `NODE_EXTRA_CA_CERTS`.

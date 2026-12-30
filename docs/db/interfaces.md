@@ -11,7 +11,7 @@ Import from `src/db/index.ts` and `src/auth/index.ts`. Do not edit the schema.
 | Print | Unique `idempotency_key` per submission | `print_jobs`, `print_job_items`, `print_events` |
 | Email | Insert into the outbox in the transaction that causes the email | `email_outbox`, `email_events`, `email_suppressions` |
 | CRM, inventory, content | `guard.protect(roles, handler)` | `crm_*`, `print_inventory`, `inventory_*`, `content_*` |
-| Publisher | `proposePublication`, `consumeApproval(tx, ...)` | `edition_pointers`, `publication_approvals`, `consumed_approvals` |
+| Publisher | `proposePublication`, `withdrawApproval`, `consumeApproval(tx, ...)` | `edition_pointers`, `publication_approvals`, `consumed_approvals` |
 
 Shared types and helpers:
 
@@ -20,7 +20,7 @@ Shared types and helpers:
   `PlaneCQueryable` when either will do.
 - `writeAudit(tx, entry)`: in the same transaction as the change it describes.
 - `Guard`, `HumanPrincipal`, `Handler` (`(request: Request) => Promise<Response>`).
-- `violatesConstraint(error, name)`, `safeDbError(error)`, `newId(prefix)`.
+- `violatesConstraint(error, name)`, `PlaneCDatabaseError`, `safeDbError(error)`, `newId(prefix)`.
 
 ## Notes for the deletion store
 
@@ -29,6 +29,21 @@ Shared types and helpers:
 - `patchOrder` must never write `in_flight_promotions`.
 - `saveReceipt` must write the receipt and its three copy rows in one `withTransaction`.
 - Mark internal copies with `deleted_at` before moving to DELETED, or the database refuses.
+- Register every external copy in `registered_media_copies`, even one found after the receipt was
+  issued. That reopens the receipt; confirm the line and set FINAL again in one transaction.
+- Insert the deletion receipt email after DELETED, because that step cancels unsent email.
+
+## Notes for uploads and cards
+
+- A `staging_upload_grants` row needs the `order_item_id` it is for, and cannot be changed later. For
+  a longer window, insert a new grant with the next attempt number.
+- A Mode B job finds its order line through its grant. Set `order_item_id` on media copies and cards
+  when they belong to one line, and give each line its own prefix, `orders/<order_id>/<item_id>/`.
+
+## Notes for print
+
+Insert the job as `queued`, add its lines, then set `submitting` and raise `attempts` before calling
+the vendor. If that update fails with `order_must_be_active`, cancel the job.
 
 ## Notes for workers
 
