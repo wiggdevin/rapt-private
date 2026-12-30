@@ -5,6 +5,7 @@ exports[`transactional email snapshots > card-shipped renders stable HTML and te
   "from": "Rapt Cards <orders@send.raptcards.com>",
   "html": undefined,
   "idempotencyKey": "card_shipped/ord_test_1001",
+  "replyTo": "help@example.com",
   "subject": "Your card has shipped (order ord_test_1001)",
   "tags": [
     {
@@ -26,6 +27,7 @@ exports[`transactional email snapshots > deletion-receipt-final renders stable H
   "from": "Rapt Cards <orders@send.raptcards.com>",
   "html": undefined,
   "idempotencyKey": "deletion_receipt/del-ord_test_1001-g2/final",
+  "replyTo": "help@example.com",
   "subject": "Deletion receipt for order ord_test_1001 (final)",
   "tags": [
     {
@@ -47,6 +49,7 @@ exports[`transactional email snapshots > deletion-receipt-provisional renders st
   "from": "Rapt Cards <orders@send.raptcards.com>",
   "html": undefined,
   "idempotencyKey": "deletion_receipt/del-ord_test_1001-g2/provisional",
+  "replyTo": "help@example.com",
   "subject": "Refund and deletion receipt for order ord_test_1001 (provisional)",
   "tags": [
     {
@@ -68,6 +71,7 @@ exports[`transactional email snapshots > gift-received renders stable HTML and t
   "from": "Rapt Cards <orders@send.raptcards.com>",
   "html": undefined,
   "idempotencyKey": "gift_received/gift_test_0001",
+  "replyTo": "help@example.com",
   "subject": "Sample Buyer sent you a Rapt Cards card",
   "tags": [
     {
@@ -89,6 +93,7 @@ exports[`transactional email snapshots > order-confirmation renders stable HTML 
   "from": "Rapt Cards <orders@send.raptcards.com>",
   "html": undefined,
   "idempotencyKey": "order_confirmation/ord_test_1001",
+  "replyTo": "help@example.com",
   "subject": "Your Rapt Cards order ord_test_1001 is confirmed",
   "tags": [
     {

@@ -25,8 +25,8 @@ export interface TemplateContent {
 
 export interface TemplateContext {
   brandName: string;
-  /** Fixed help page from brand config, already validated. */
-  helpUrl?: string;
+  /** Scan help page from the send config, already validated. */
+  helpUrl: string;
 }
 
 export const ORDER_MESSAGE_KIND = "This is a service message about your order, not marketing.";

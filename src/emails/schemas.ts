@@ -6,8 +6,8 @@ const text = (max: number) => z.string().trim().min(1).max(max);
 /** Hosts that count as "ours" for links back to the site. */
 export const RAPT_HOSTS: readonly string[] = ["raptcards.com", "www.raptcards.com"];
 
-/** Currencies the store charges in. Anything else is refused rather than guessed at. */
-export const SUPPORTED_CURRENCIES = ["USD", "CAD", "GBP", "EUR", "AUD"] as const;
+/** Currencies the store charges in. USD only at launch; anything else is refused. */
+export const SUPPORTED_CURRENCIES = ["USD"] as const;
 
 const SCAN_PATH = /^\/+(c|e)(\/|$)/i;
 const SCAN_LINK_ANYWHERE = /raptcards\.com(:\d+)?\/+(c|e)(\/|\?|#|$)/i;

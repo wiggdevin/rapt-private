@@ -1,5 +1,4 @@
 export {
-  DEFAULT_BRAND,
   EMAIL_TEMPLATE_NAMES,
   EmailValidationError,
   MAX_SUBJECT_LENGTH,
@@ -8,8 +7,8 @@ export {
   toResendRequest,
 } from "./render.js";
 export type {
-  EmailBrandConfig,
   EmailRequest,
+  EmailSendConfig,
   EmailTemplateName,
   EmailValidationIssue,
   RenderedEmail,

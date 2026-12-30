@@ -27,31 +27,30 @@ export const SENDING_DOMAIN = "send.raptcards.com";
 /** Longest subject we send. Longer ones fall back to the template's fixed short subject. */
 export const MAX_SUBJECT_LENGTH = 78;
 
-export interface EmailBrandConfig {
-  /** Shown in the header, the subject and the From display name. */
-  brandName: string;
+/**
+ * The send configuration, supplied by the caller at deploy time.
+ * No address or help page is written into the templates.
+ */
+export interface EmailSendConfig {
   /** Mailbox on the verified sending domain. */
   fromAddress: string;
-  /** Where replies go. Omit to let replies go to the From address. */
-  replyTo?: string;
-  /** Linked in the footer. Must be on a Rapt host. */
-  siteUrl: string;
   /**
-   * The one help page the gift email links to. Fixed here, on a Rapt host,
-   * so no per-email input can put a different link (or a scan link) in its place.
+   * A monitored mailbox that receives replies. The sending domain cannot receive
+   * mail, so an address on it is refused. Also printed in the footer.
    */
-  helpUrl?: string;
-  /** A monitored address printed in the footer as the way to reach a person. */
-  contactEmail?: string;
+  replyTo: string;
+  /** The scan help page the gift email links to. https, on a Rapt host. */
+  helpUrl: string;
+  /** Shown in the header, the subject and the From display name. */
+  brandName?: string;
+  /** Linked in the footer. Must be on a Rapt host. */
+  siteUrl?: string;
   /** Optional extra footer line, for example a postal address. */
   footerLine?: string;
 }
 
-export const DEFAULT_BRAND: Readonly<EmailBrandConfig> = Object.freeze({
-  brandName: "Rapt Cards",
-  fromAddress: `orders@${SENDING_DOMAIN}`,
-  siteUrl: "https://raptcards.com",
-});
+const DEFAULT_BRAND_NAME = "Rapt Cards";
+const DEFAULT_SITE_URL = "https://raptcards.com";
 
 /** One entry per template: the request a caller passes to `renderEmail`. */
 export type EmailRequest =
@@ -73,7 +72,7 @@ export interface RenderedEmail {
   template: EmailTemplateName;
   /** `Brand <mailbox@send.raptcards.com>` */
   from: string;
-  replyTo?: string;
+  replyTo: string;
   subject: string;
   html: string;
   text: string;
@@ -120,7 +119,7 @@ function describeIssue(issue: z.ZodIssue): string {
 }
 
 /**
- * Thrown when template data, brand config or a recipient fails validation.
+ * Thrown when template data, send config or a recipient fails validation.
  * Neither `message` nor `issues` ever contains a rejected value or an unknown key name.
  */
 export class EmailValidationError extends Error {
@@ -139,16 +138,23 @@ export class EmailValidationError extends Error {
 
 const mailbox = z.string().max(254).email();
 
-const brandSchema = z
+/** True for the sending domain and anything under it. */
+const onSendingDomain = (address: string): boolean => {
+  const domain = address.slice(address.lastIndexOf("@") + 1).toLowerCase();
+  return domain === SENDING_DOMAIN || domain.endsWith(`.${SENDING_DOMAIN}`);
+};
+
+const configSchema = z
   .object({
-    brandName: z.string().trim().min(1).max(60),
     fromAddress: mailbox.refine((value) => value.toLowerCase().endsWith(`@${SENDING_DOMAIN}`), {
       message: `must be a mailbox on ${SENDING_DOMAIN}`,
     }),
-    replyTo: mailbox.optional(),
-    siteUrl: raptSiteUrl,
-    helpUrl: raptSiteUrl.optional(),
-    contactEmail: mailbox.optional(),
+    replyTo: mailbox.refine((value) => !onSendingDomain(value), {
+      message: `must not be on ${SENDING_DOMAIN}, which cannot receive mail`,
+    }),
+    helpUrl: raptSiteUrl,
+    brandName: z.string().trim().min(1).max(60).default(DEFAULT_BRAND_NAME),
+    siteUrl: raptSiteUrl.default(DEFAULT_SITE_URL),
     footerLine: z.string().trim().min(1).max(200).optional(),
   })
   .strict();
@@ -185,8 +191,8 @@ function buildContent(request: EmailRequest, ctx: TemplateContext): TemplateCont
  * access. The same input always gives byte-identical output, so it is safe to
  * call from a queue worker and to snapshot in tests.
  */
-export function renderEmail(request: EmailRequest, brand: EmailBrandConfig = DEFAULT_BRAND): RenderedEmail {
-  const config = parse(brandSchema, brand, "brand config");
+export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig): RenderedEmail {
+  const config = parse(configSchema, sendConfig, "send config");
   const brandName = singleLine(config.brandName);
   const content = buildContent(request, { brandName, helpUrl: config.helpUrl });
 
@@ -194,7 +200,7 @@ export function renderEmail(request: EmailRequest, brand: EmailBrandConfig = DEF
   const subject = fullSubject.length <= MAX_SUBJECT_LENGTH ? fullSubject : content.fallbackSubject;
 
   const footerLines = [content.reason, content.kind];
-  if (config.contactEmail) footerLines.push(`Questions? Email ${config.contactEmail}.`);
+  footerLines.push(`Questions? Email ${config.replyTo}.`);
   if (config.footerLine) footerLines.push(config.footerLine);
   footerLines.push(`${brandName} · ${config.siteUrl}`);
 
@@ -212,7 +218,7 @@ export function renderEmail(request: EmailRequest, brand: EmailBrandConfig = DEF
   return {
     template: request.template,
     from: `${brandName.replace(/[<>"\\,;:@]/g, "").trim()} <${config.fromAddress}>`,
-    ...(config.replyTo ? { replyTo: config.replyTo } : {}),
+    replyTo: config.replyTo,
     subject,
     html: renderLayoutHtml(layout),
     text: renderLayoutText(layout),
@@ -228,7 +234,7 @@ export interface ResendEmailPayload {
   subject: string;
   html: string;
   text: string;
-  reply_to?: string;
+  reply_to: string;
   tags: Array<{ name: string; value: string }>;
 }
 
@@ -248,7 +254,7 @@ export function toResendRequest(
     subject: email.subject,
     html: email.html,
     text: email.text,
-    ...(email.replyTo ? { reply_to: email.replyTo } : {}),
+    reply_to: email.replyTo,
     tags: email.tags,
   };
   return {

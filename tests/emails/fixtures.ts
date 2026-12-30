@@ -1,8 +1,7 @@
-import { DEFAULT_BRAND } from "../../src/emails/index.js";
 import type {
   CardShippedInput,
   DeletionReceiptInput,
-  EmailBrandConfig,
+  EmailSendConfig,
   GiftReceivedInput,
   OrderConfirmationInput,
 } from "../../src/emails/index.js";
@@ -11,10 +10,10 @@ import type {
  * Synthetic fixtures only. Names are placeholders, addresses use the reserved
  * example.com domain, and no value here belongs to a real customer or order.
  */
-export const TEST_BRAND: EmailBrandConfig = {
-  ...DEFAULT_BRAND,
-  helpUrl: "https://raptcards.com/help/scan",
-  contactEmail: "help@example.com",
+export const TEST_CONFIG: EmailSendConfig = {
+  fromAddress: "orders@send.raptcards.com",
+  replyTo: "help@example.com",
+  helpUrl: "https://raptcards.com/help",
 };
 
 export const orderConfirmationFixture: OrderConfirmationInput = {

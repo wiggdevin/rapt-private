@@ -77,13 +77,9 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
       "This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.",
     ),
   );
-  blocks.push(
-    note(
-      isFinal
-        ? "Keep this email as your record. We keep no backup of personalized media, so we cannot restore it."
-        : "Keep this email as your record. We keep no backup of personalized media, so we cannot restore it. No action is needed from you.",
-    ),
-  );
+  const verifiedAt = formatDateTime(data.internalPrefixEmptyVerifiedAt);
+  const record = `Keep this email as your record. Our storage was verified empty on ${verifiedAt}, and we cannot restore the media.`;
+  blocks.push(note(isFinal ? record : `${record} No action is needed from you.`));
 
   const subjectLead = data.refund ? "Refund and deletion receipt" : "Deletion receipt";
   const suffix = isFinal ? "final" : "provisional";

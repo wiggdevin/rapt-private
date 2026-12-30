@@ -19,7 +19,7 @@ Receipt issued: January 20, 2027 at 16:45 UTC
 
 This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.
 
-Keep this email as your record. We keep no backup of personalized media, so we cannot restore it. No action is needed from you.
+Keep this email as your record. Our storage was verified empty on January 20, 2027 at 16:45 UTC, and we cannot restore the media. No action is needed from you.
 
 --
 You are receiving this email because a deletion was requested for Rapt Cards order ord_test_1001.
