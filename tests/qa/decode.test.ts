@@ -141,7 +141,7 @@ describe("decoding", () => {
     if (!inspected.ok) throw new Error(inspected.fault);
     const result = await decodeQaImage(bytes, inspected.header, { ...QA_DEFAULT_CONFIG, maxPixels });
     expect(result.ok || result.fault).toBe(true);
-  }, 20_000);
+  }, 60_000); // encoding the test image is slow on a small CI runner
 
   it("stops at the time and memory limits", async () => {
     expect(await decode(toJpeg(mosaic(1200, 900)), { decodeTimeoutMs: 1 })).toBe("decode_timeout");

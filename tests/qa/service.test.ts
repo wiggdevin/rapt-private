@@ -18,9 +18,9 @@ const SMALL: QaConfig = QaConfigSchema.parse({
     print_composite: { ...QA_DEFAULT_CONFIG.thresholds.print_composite, minDpi: 40, rejectBelowDpi: 20 },
     customer_image: { ...QA_DEFAULT_CONFIG.thresholds.customer_image, minShortSidePx: 200, rejectBelowShortSidePx: 100 },
   },
-  visionTimeoutMs: 40,
-  mediaReadTimeoutMs: 100,
 });
+/** Only for tests that hang on purpose, so a slow machine cannot time out the others. */
+const IMPATIENT: QaConfig = { ...SMALL, visionTimeoutMs: 40, mediaReadTimeoutMs: 40 };
 const good = toPng(mosaic(290, 210));
 const FACE = { x: 0.35, y: 0.3, width: 0.25, height: 0.35 };
 
@@ -206,7 +206,8 @@ describe("vision model failures always reach a human", () => {
     ["is unsure about tracking", new FakeVisionModel(low({ trackability: { score: 1, confidence: 0.2 } })), "model_low_confidence"],
   ];
   it.each(cases)("%s", async (_name, vision, code) => {
-    const { service, exceptions } = setup(good, { vision });
+    const config = code === "model_timeout" ? IMPATIENT : SMALL;
+    const { service, exceptions } = setup(good, { vision, config });
     const decision = await service.evaluate(composite(good));
     expect(decision).toMatchObject({ outcome: "exception", reasonCodes: [code] });
     const [row] = await exceptions.list();
@@ -219,7 +220,7 @@ describe("vision model failures always reach a human", () => {
       signal.addEventListener("abort", () => (aborted = true));
       return never();
     });
-    await setup(good, { vision }).service.evaluate(composite(good));
+    await setup(good, { vision, config: IMPATIENT }).service.evaluate(composite(good));
     expect(aborted).toBe(true);
   });
 });
@@ -288,7 +289,7 @@ describe("media reads", () => {
     expect(await exceptions.list()).toEqual([]);
     healthy = true;
     expect((await service.evaluate(composite(good))).outcome).toBe("auto_approve");
-    await expect(setup(good, { media: new FakeMedia(never) }).service.evaluate(composite(good))).rejects.toEqual(gateError("media_unavailable"));
+    await expect(setup(good, { media: new FakeMedia(never), config: IMPATIENT }).service.evaluate(composite(good))).rejects.toEqual(gateError("media_unavailable"));
   });
 
   it("reads through a signed URL, https only and without redirects", async () => {

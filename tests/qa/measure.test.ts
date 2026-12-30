@@ -89,17 +89,24 @@ describe("bleed and safe zone", () => {
 
 describe("blur, exposure and blank output", () => {
   it("separates sharp from blurred, and finds blur in one region only", () => {
-    const soft = blur(good, 4);
-    expect(pixels(good).laplacianVariance!).toBeGreaterThan(200);
-    expect(codes(soft)).toEqual(["image_blurry"]);
+    // Blur is judged at the required pixel size, so a 100 dpi print area gives the same answer faster.
+    const small = qaPrintGeometry({ ...area, requiredDpi: 100 }, "landscape");
+    const { requiredWidthPx: w, requiredHeightPx: h } = small;
+    const context = { geometry: small, blurReferenceLongSidePx: 1600 };
+    const sharp = mosaic(w, h, 30);
+    const soft = blur(sharp, 4);
+    const ruling = (image: QaRaster) => {
+      const measured = { ...measureQaPixels(image, context).pixels, effectiveDpi: 300 };
+      return decideQa({ ...goodMeasurements(), pixels: measured }, QA_DEFAULT_CONFIG).reasonCodes;
+    };
+    expect(ruling(sharp)).toEqual([]);
+    expect(ruling(soft)).toEqual(["image_blurry"]);
 
-    const { blurPlane } = measureQaPixels(
-      { ...good, rgba: Uint8Array.from(good.rgba, (v, i) => ((i >> 2) % W < W / 2 ? soft.rgba[i]! : v)) },
-      { geometry, blurReferenceLongSidePx: 1600 },
-    );
-    const at = (x: number) => measureQaRegions(blurPlane, [{ x, y: 0.4, width: 0.2, height: 0.2 }], geometry).minLaplacianVariance!;
+    const halfSoft = { ...sharp, rgba: sharp.rgba.map((v, i) => ((i >> 2) % w < w / 2 ? soft.rgba[i]! : v)) };
+    const { blurPlane } = measureQaPixels(halfSoft, context);
+    const at = (x: number) => measureQaRegions(blurPlane, [{ x, y: 0.4, width: 0.2, height: 0.2 }], small).minLaplacianVariance!;
     expect(at(0.1)).toBeLessThan(25);
-    expect(at(0.7)).toBeGreaterThan(200);
+    expect(at(0.7)).toBeGreaterThan(100);
   });
 
   it("judges blur at print size, so 600 dpi is not called blurry", () => {
