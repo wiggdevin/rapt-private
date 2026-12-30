@@ -1,0 +1,21 @@
+{
+  "name": "@rapt/private",
+  "version": "0.1.0",
+  "description": "Rapt AR Cards — Isolated Plane C Customer, Orders/CRM/Inventory, Signed Edge Manifest, Race-Free Deletion Fence, Stripe Webhooks & 1,000/day Automated QA Gate",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "drizzle-orm": "^0.38.3",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.4"
+  }
+}
