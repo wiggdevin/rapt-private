@@ -1,7 +1,8 @@
-import { sql } from "drizzle-orm";
+import { inspect } from "node:util";
+import { eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { connectionConfigFromEnv, poolMaxFromEnv } from "../../src/db/config.js";
-import { CommitOutcomeUnknownError, DatabaseBusyError, PlaneCDatabaseError } from "../../src/db/errors.js";
+import { CommitOutcomeUnknownError, DatabaseBusyError, DatabaseUsageError, PlaneCDatabaseError, violatesConstraint } from "../../src/db/errors.js";
 import { customers } from "../../src/db/schema.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
 
@@ -200,6 +201,71 @@ describeWithDatabase("pooled client", (t) => {
     expect(await stuck.close(50)).toEqual({ drained: false });
     expect(Date.now() - started).toBeLessThan(3_000);
     expect(await cut).toBeInstanceOf(Error);
+
+    const single = t.open({ max: 1 });
+    const cutToo = single.db.execute(sql`select pg_sleep(8)`).then(() => null, (e: unknown) => e);
+    await sleep(100);
+    const again = Date.now();
+    expect(await single.close(50)).toEqual({ drained: false });
+    expect(Date.now() - again).toBeLessThan(3_000);
+    expect(await cutToo).toBeInstanceOf(Error);
+  });
+
+  it("keeps bound values out of errors from single statements too", async () => {
+    const { db } = t.database;
+    const row = { id: "c-single", email: "single@example.test" };
+    await db.insert(customers).values(row);
+    const failures = [
+      await db.insert(customers).values({ ...row, id: "c-single2" }).catch((e: unknown) => e),
+      await db.update(customers).set({ email: "LOUD@example.test" }).where(eq(customers.id, row.id)).catch((e: unknown) => e),
+      await db.select({ bad: sql`${"single@example.test"}::integer` }).from(customers).catch((e: unknown) => e),
+      await db.$count(customers, sql`${"single@example.test"}::boolean`).then(() => null, (e: unknown) => e),
+      await db.query.customers.findFirst({ where: sql`${"single@example.test"}::boolean` }).catch((e: unknown) => e),
+      await db.execute(sql`select ${"single@example.test"}::integer`).then(() => null, (e: unknown) => e),
+    ];
+    for (const failure of failures) {
+      expect(failure).toBeInstanceOf(PlaneCDatabaseError);
+      expect(inspect(failure, { depth: 10, showHidden: true })).not.toMatch(/@example/);
+    }
+    expect(violatesConstraint(failures[0], "customers_email_idx")).toBe(true);
+    expect(violatesConstraint(failures[1], "customers_email_lowercase_check")).toBe(true);
+  });
+
+  it("says nothing about the statement when the connection drops under it", async () => {
+    const pooled = t.open({ max: 1, applicationName: "drop-test" });
+    const outcome = pooled.db.execute(sql`select pg_sleep(5), ${"single@example.test"}::text`).then(() => null, (e: unknown) => e);
+    await sleep(100);
+    await t.sql.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'drop-test'");
+    const failure = await outcome;
+    expect(failure).toBeInstanceOf(PlaneCDatabaseError);
+    expect(inspect(failure, { depth: 10, showHidden: true })).not.toMatch(/@example/);
+    expect((await pooled.health()).ok).toBe(true);
+    await pooled.close();
+  });
+
+  it("never runs a late statement on a connection that has moved on", async () => {
+    const pooled = t.open({ max: 1 });
+    await t.sql.query("create table late (n integer); grant all on late to rapt_app");
+    let late: Promise<unknown> | undefined;
+    await pooled.withTransaction(async (tx) => {
+      late = sleep(50).then(() => tx.execute(sql`insert into late values (1)`));
+      late.catch(() => {});
+    });
+    await expect(late).rejects.toBeInstanceOf(DatabaseUsageError);
+    // Work started inside may use the pool normally once the transaction is over.
+    let after: Promise<unknown> | undefined;
+    await pooled.withTransaction(async () => {
+      after = sleep(50).then(() => pooled.db.execute(sql`select 1`));
+    });
+    await after;
+    expect((await t.sql.query("select 1 from late")).rowCount).toBe(0);
+    await pooled.close();
+  });
+
+  it("refuses a timeout of 0, which would switch the limit off", async () => {
+    expect(() => t.open({ statementTimeoutMs: 0 })).toThrow(/statementTimeoutMs/);
+    expect(() => t.open({ lockTimeoutMs: 0 })).toThrow(/lockTimeoutMs/);
+    await expect(t.database.withTransaction(async () => 1, { statementTimeoutMs: 0 })).rejects.toThrow(/statementTimeoutMs/);
   });
 
   it("reports an unreachable server as unhealthy rather than throwing", async () => {

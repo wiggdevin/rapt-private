@@ -5,7 +5,8 @@ import { orders } from "./orders.js";
 
 /**
  * Proof given to the customer. A deferred trigger checks, at COMMIT, that a receipt has all three
- * copy rows, is PROVISIONAL while any is outstanding and FINAL only when none is.
+ * copy rows, is PROVISIONAL while any is outstanding and FINAL only when none is. A copy found
+ * later puts a FINAL receipt back to PROVISIONAL: it is no longer true that every copy is gone.
  */
 export const deletionReceipts = pgTable(
   "deletion_receipts",
@@ -28,7 +29,7 @@ export const deletionReceipts = pgTable(
   ],
 );
 
-/** One row per place a copy can exist outside Plane C. `confirmed` is terminal (trigger). */
+/** One row per place a copy can exist outside Plane C. A line reopens only when a copy is registered (trigger). */
 export const deletionExternalCopies = pgTable(
   "deletion_external_copies",
   {

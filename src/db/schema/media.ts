@@ -1,9 +1,12 @@
 import { sql } from "drizzle-orm";
 import { bigint, check, foreignKey, index, integer, pgTable, text, unique, uniqueIndex } from "drizzle-orm/pg-core";
 import { createdAtColumn, hex64, oneOf, reasonCode, tstz, updatedAtColumn } from "./columns.js";
-import { orders } from "./orders.js";
+import { orderItems, orders } from "./orders.js";
 
-/** Permission to upload exactly one staging key until `expires_at`. Refused unless ACTIVE (trigger). */
+/**
+ * Permission to upload exactly one staging key, for one order line, until `expires_at`. Refused
+ * unless ACTIVE (trigger). Append-only: the deletion horizon is computed from `expires_at`.
+ */
 export const stagingUploadGrants = pgTable(
   "staging_upload_grants",
   {
@@ -11,6 +14,8 @@ export const stagingUploadGrants = pgTable(
     orderId: text("order_id")
       .notNull()
       .references(() => orders.id),
+    /** The personalised line this photo is for. */
+    orderItemId: text("order_item_id").notNull(),
     orderGeneration: integer("order_generation").notNull(),
     attempt: integer("attempt").notNull(),
     objectKey: text("object_key").notNull(),
@@ -21,6 +26,12 @@ export const stagingUploadGrants = pgTable(
   (t) => [
     uniqueIndex("staging_upload_grants_key_idx").on(t.objectKey),
     unique("staging_upload_grants_attempt_key").on(t.orderId, t.orderGeneration, t.attempt),
+    index("staging_upload_grants_item_idx").on(t.orderItemId),
+    foreignKey({
+      name: "staging_upload_grants_item_fk",
+      columns: [t.orderItemId, t.orderId],
+      foreignColumns: [orderItems.id, orderItems.orderId],
+    }),
     check(
       "staging_upload_grants_key_check",
       sql`object_key = 'staging/' || order_id || '/' || order_generation || '/' || attempt`,
@@ -35,7 +46,8 @@ export const stagingUploadGrants = pgTable(
 
 /**
  * Every known copy of a customer's media. Internal copies must have `deleted_at` set before the
- * order can become DELETED; copies elsewhere decide which receipt lines may be `not_applicable`.
+ * order can become DELETED. Registering a copy elsewhere after a receipt was issued reopens that
+ * receipt line and the receipt (trigger); confirming the line marks its copies deleted.
  */
 export const registeredMediaCopies = pgTable(
   "registered_media_copies",
@@ -44,6 +56,8 @@ export const registeredMediaCopies = pgTable(
     orderId: text("order_id")
       .notNull()
       .references(() => orders.id),
+    /** The order line this copy belongs to, when it belongs to one. */
+    orderItemId: text("order_item_id"),
     orderGeneration: integer("order_generation").notNull(),
     location: text("location").notNull(), // internal | ai_vendor | downloaded_print_composite | print_vendor
     /** Object key for internal copies, vendor asset id or device label otherwise. */
@@ -55,6 +69,12 @@ export const registeredMediaCopies = pgTable(
   },
   (t) => [
     uniqueIndex("registered_media_copies_reference_idx").on(t.orderId, t.location, t.reference),
+    index("registered_media_copies_item_idx").on(t.orderItemId),
+    foreignKey({
+      name: "registered_media_copies_item_fk",
+      columns: [t.orderItemId, t.orderId],
+      foreignColumns: [orderItems.id, orderItems.orderId],
+    }),
     index("registered_media_copies_live_idx").on(t.orderId).where(sql`deleted_at is null`),
     check(
       "registered_media_copies_location_check",
@@ -68,7 +88,7 @@ export const registeredMediaCopies = pgTable(
   ],
 );
 
-/** Photo-to-artwork job queue. Bound to one upload grant, so a stale generation has no job. */
+/** Photo-to-artwork job queue. Bound to one upload grant, which names the order line. */
 export const modeBJobs = pgTable(
   "mode_b_jobs",
   {

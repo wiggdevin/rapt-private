@@ -48,7 +48,7 @@ export const inventoryReservations = pgTable(
     sku: text("sku")
       .notNull()
       .references(() => printInventory.sku),
-    /** Order id or checkout reference this hold belongs to. One hold per (reference, sku). */
+    /** Order id or checkout reference this hold belongs to. One unreleased hold per (reference, sku). */
     reference: text("reference").notNull(),
     quantity: integer("quantity").notNull(),
     status: text("status").notNull().default("held"), // held | committed | released
@@ -57,7 +57,7 @@ export const inventoryReservations = pgTable(
     settledAt: tstz("settled_at"),
   },
   (t) => [
-    uniqueIndex("inventory_reservations_reference_idx").on(t.reference, t.sku),
+    uniqueIndex("inventory_reservations_reference_idx").on(t.reference, t.sku).where(sql`status <> 'released'`),
     index("inventory_reservations_sku_idx").on(t.sku),
     index("inventory_reservations_expiry_idx").on(t.expiresAt).where(sql`status = 'held'`),
     check("inventory_reservations_status_check", oneOf("status", ["held", "committed", "released"])),

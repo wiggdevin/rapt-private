@@ -5,7 +5,7 @@ import { orderItems, orders } from "./orders.js";
 
 const VENDORS = ["prodigi", "truesense", "cardly", "local_la"] as const;
 
-/** One submission to one vendor. The address is read from `order_recipients`, never copied here. */
+/** One submission to one vendor. Leaves `queued` only while the order is ACTIVE (trigger). The address is read from `order_recipients`, never copied here. */
 export const printJobs = pgTable(
   "print_jobs",
   {
@@ -18,7 +18,6 @@ export const printJobs = pgTable(
     idempotencyKey: text("idempotency_key").notNull(),
     fulfillmentMode: text("fulfillment_mode").notNull(),
     status: text("status").notNull().default("queued"),
-    artworkSha256: text("artwork_sha256"),
     costCents: integer("cost_cents"),
     attempts: integer("attempts").notNull().default(0),
     nextAttemptAt: tstz("next_attempt_at").notNull().defaultNow(),
@@ -36,10 +35,6 @@ export const printJobs = pgTable(
     uniqueIndex("print_jobs_vendor_order_idx").on(t.vendor, t.vendorOrderId),
     unique("print_jobs_id_vendor_key").on(t.id, t.vendor),
     unique("print_jobs_id_order_key").on(t.id, t.orderId),
-    /** At most one open job per order and vendor, so a retry cannot print twice. */
-    uniqueIndex("print_jobs_one_open_idx")
-      .on(t.orderId, t.vendor)
-      .where(sql`status in ('queued', 'submitting', 'accepted', 'in_production')`),
     index("print_jobs_order_idx").on(t.orderId),
     index("print_jobs_queue_idx").on(t.nextAttemptAt).where(sql`status in ('queued', 'submitting')`),
     index("print_jobs_status_idx").on(t.status, t.updatedAt),
@@ -65,13 +60,15 @@ export const printJobs = pgTable(
       "print_jobs_vendor_order_check",
       sql`status not in ('accepted', 'in_production', 'shipped', 'delivered') or vendor_order_id is not null`,
     ),
-    check("print_jobs_artwork_check", sql`artwork_sha256 is null or ${hex64("artwork_sha256")}`),
     check("print_jobs_counts_check", sql`attempts >= 0 and (cost_cents is null or cost_cents >= 0)`),
     check("print_jobs_error_code_check", reasonCode("last_error_code")),
   ],
 );
 
-/** Which order lines a job prints. An item can be in only one open job across vendors (trigger). */
+/**
+ * Which order lines a job prints. An item can be in only one open job across vendors, and the
+ * lines are frozen once the job leaves `queued` (triggers).
+ */
 export const printJobItems = pgTable(
   "print_job_items",
   {
@@ -79,6 +76,8 @@ export const printJobItems = pgTable(
     orderItemId: text("order_item_id").notNull(),
     orderId: text("order_id").notNull(),
     copies: integer("copies").notNull(),
+    /** Digest of the artwork printed for this line. */
+    artworkSha256: text("artwork_sha256"),
   },
   (t) => [
     primaryKey({ columns: [t.printJobId, t.orderItemId] }),
@@ -94,6 +93,7 @@ export const printJobItems = pgTable(
       foreignColumns: [orderItems.id, orderItems.orderId],
     }),
     check("print_job_items_copies_check", sql`copies between 1 and 100`),
+    check("print_job_items_artwork_check", sql`artwork_sha256 is null or ${hex64("artwork_sha256")}`),
   ],
 );
 

@@ -68,11 +68,21 @@ export async function finishDeletion(client: Client, orderId: string): Promise<v
   await client.query("update orders set deletion_state = 'DELETED' where id = $1", [orderId]);
 }
 
+export async function seedItem(client: Client, orderId: string, lineNumber = 1): Promise<string> {
+  const { sku, editionId } = await seedSku(client);
+  const id = uid("item");
+  await insert(client, "order_items", { id, order_id: orderId, line_number: lineNumber, sku, edition_id: editionId, quantity: 1, unit_price_cents: 900 });
+  return id;
+}
+
 export async function seedGrant(client: Client, orderId: string, attempt = 1, generation = 1): Promise<string> {
   const key = `staging/${orderId}/${generation}/${attempt}`;
+  const line = await client.query("select id from order_items where order_id = $1 order by line_number limit 1", [orderId]);
+  const itemId: string = line.rows[0]?.id ?? (await seedItem(client, orderId));
   await insert(client, "staging_upload_grants", {
     id: uid("grant"),
     order_id: orderId,
+    order_item_id: itemId,
     order_generation: generation,
     attempt,
     object_key: key,
@@ -86,6 +96,12 @@ export async function seedUser(client: Client, role: "owner" | "operator" | "age
   const id = uid("usr");
   await insert(client, "auth_users", { id, name: role, email: `${id}@example.test`, role });
   return id;
+}
+
+export async function seedPasskey(client: Client, userId: string): Promise<{ id: string; credentialId: string }> {
+  const [id, credentialId] = [uid("pk"), uid("cred")];
+  await insert(client, "auth_passkeys", { id, user_id: userId, public_key: "x", credential_id: credentialId, counter: 0, device_type: "singleDevice", backed_up: false });
+  return { id, credentialId };
 }
 
 export const envelope = (): Row => ({

@@ -3,7 +3,10 @@ import { boolean, check, index, integer, pgTable, text, uniqueIndex } from "driz
 import { createdAtColumn, currencyCode, oneOf, reasonCode, tstz, updatedAtColumn } from "./columns.js";
 import { orders } from "./orders.js";
 
-/** Stripe ids and amounts only. No card numbers, names or billing addresses. */
+/**
+ * Stripe ids and amounts only. No card numbers, names or billing addresses. An order can have two
+ * succeeded payments, because a customer can be charged twice and that charge must be refundable.
+ */
 export const payments = pgTable(
   "payments",
   {
@@ -24,8 +27,6 @@ export const payments = pgTable(
     uniqueIndex("payments_intent_idx").on(t.stripePaymentIntentId),
     uniqueIndex("payments_charge_idx").on(t.stripeChargeId),
     index("payments_order_idx").on(t.orderId),
-    /** An order is paid at most once. */
-    uniqueIndex("payments_one_success_per_order_idx").on(t.orderId).where(sql`status = 'succeeded'`),
     check("payments_status_check", oneOf("status", ["pending", "succeeded", "failed", "canceled"])),
     check("payments_amount_check", sql`amount_cents >= 0`),
     check("payments_currency_check", currencyCode("currency")),

@@ -43,6 +43,35 @@ export const authUsers = pgTable(
   ],
 );
 
+export const authPasskeys = pgTable(
+  "auth_passkeys",
+  {
+    id: text("id").primaryKey(),
+    name: text("name"),
+    publicKey: text("public_key").notNull(),
+    userId: text("user_id").notNull(),
+    userKind: text("user_kind").notNull().default("human"),
+    credentialID: text("credential_id").notNull(),
+    counter: bigint("counter", { mode: "number" }).notNull(),
+    deviceType: text("device_type").notNull(),
+    backedUp: boolean("backed_up").notNull(),
+    transports: text("transports"),
+    aaguid: text("aaguid"),
+    createdAt: createdAtColumn(),
+  },
+  (t) => [
+    uniqueIndex("auth_passkeys_credential_idx").on(t.credentialID),
+    index("auth_passkeys_user_idx").on(t.userId),
+    unique("auth_passkeys_id_user_key").on(t.id, t.userId),
+    check("auth_passkeys_human_only_check", sql`user_kind = 'human'`),
+    foreignKey({
+      name: "auth_passkeys_human_user_fk",
+      columns: [t.userId, t.userKind],
+      foreignColumns: [authUsers.id, authUsers.principalKind],
+    }).onDelete("cascade"),
+  ],
+);
+
 export const authSessions = pgTable(
   "auth_sessions",
   {
@@ -50,6 +79,8 @@ export const authSessions = pgTable(
     token: text("token").notNull(),
     userId: text("user_id").notNull(),
     userKind: text("user_kind").notNull().default("human"),
+    /** The passkey that signed in. Removing it removes the session, even one being created now. */
+    passkeyId: text("passkey_id").notNull(),
     expiresAt: tstz("expires_at").notNull(),
     ipAddress: text("ip_address"),
     userAgent: text("user_agent"),
@@ -59,6 +90,12 @@ export const authSessions = pgTable(
   (t) => [
     uniqueIndex("auth_sessions_token_idx").on(t.token),
     index("auth_sessions_user_idx").on(t.userId),
+    index("auth_sessions_passkey_idx").on(t.passkeyId),
+    foreignKey({
+      name: "auth_sessions_passkey_fk",
+      columns: [t.passkeyId, t.userId],
+      foreignColumns: [authPasskeys.id, authPasskeys.userId],
+    }).onDelete("cascade"),
     index("auth_sessions_expires_idx").on(t.expiresAt),
     check("auth_sessions_human_only_check", sql`user_kind = 'human'`),
     foreignKey({
@@ -110,34 +147,6 @@ export const authVerifications = pgTable(
   (t) => [
     index("auth_verifications_identifier_idx").on(t.identifier),
     index("auth_verifications_expires_idx").on(t.expiresAt),
-  ],
-);
-
-export const authPasskeys = pgTable(
-  "auth_passkeys",
-  {
-    id: text("id").primaryKey(),
-    name: text("name"),
-    publicKey: text("public_key").notNull(),
-    userId: text("user_id").notNull(),
-    userKind: text("user_kind").notNull().default("human"),
-    credentialID: text("credential_id").notNull(),
-    counter: bigint("counter", { mode: "number" }).notNull(),
-    deviceType: text("device_type").notNull(),
-    backedUp: boolean("backed_up").notNull(),
-    transports: text("transports"),
-    aaguid: text("aaguid"),
-    createdAt: createdAtColumn(),
-  },
-  (t) => [
-    uniqueIndex("auth_passkeys_credential_idx").on(t.credentialID),
-    index("auth_passkeys_user_idx").on(t.userId),
-    check("auth_passkeys_human_only_check", sql`user_kind = 'human'`),
-    foreignKey({
-      name: "auth_passkeys_human_user_fk",
-      columns: [t.userId, t.userKind],
-      foreignColumns: [authUsers.id, authUsers.principalKind],
-    }).onDelete("cascade"),
   ],
 );
 

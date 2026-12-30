@@ -32,7 +32,7 @@ export function safeDbError(error: unknown): SafeDbError {
   return { sqlState: null, constraint: null, table: null };
 }
 
-/** A statement Postgres refused. The message is safe to log. */
+/** A statement that failed. The message is safe to log. `sqlState` is null when the connection failed. */
 export class PlaneCDatabaseError extends Error implements SafeDbError {
   override readonly name = "PlaneCDatabaseError";
   readonly sqlState: string | null;
@@ -40,7 +40,9 @@ export class PlaneCDatabaseError extends Error implements SafeDbError {
   readonly table: string | null;
   constructor(info: SafeDbError) {
     super(
-      `Postgres refused the statement (SQLSTATE ${info.sqlState ?? "unknown"}${info.constraint ? `, ${info.constraint}` : ""})`,
+      info.sqlState === null
+        ? "The statement got no answer from Postgres: the connection failed or timed out"
+        : `Postgres refused the statement (SQLSTATE ${info.sqlState}${info.constraint ? `, ${info.constraint}` : ""})`,
     );
     this.sqlState = info.sqlState;
     this.constraint = info.constraint;
@@ -67,6 +69,23 @@ export class DatabaseBusyError extends Error {
 /** Missing or invalid configuration. Names the variable, never its value. */
 export class DatabaseConfigError extends Error {
   override readonly name = "DatabaseConfigError";
+}
+
+/** The database handle was used in a way that cannot work. A bug in the caller, never retried. */
+export class DatabaseUsageError extends Error {
+  override readonly name = "DatabaseUsageError";
+}
+
+/**
+ * Drizzle's own error puts the SQL and every bound value in its message. This is what callers get
+ * instead, for every statement: our own errors unchanged, anything else as safe facts.
+ */
+export function sanitizeQueryError(error: unknown): Error {
+  const cause = error instanceof Error ? error.cause : undefined;
+  for (const e of [error, cause]) {
+    if (e instanceof DatabaseBusyError || e instanceof DatabaseUsageError || e instanceof PlaneCDatabaseError) return e;
+  }
+  return new PlaneCDatabaseError(safeDbError(error));
 }
 
 export const isRetryableTransactionError = (error: unknown): boolean => {

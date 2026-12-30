@@ -14,7 +14,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { authUsers } from "./auth.js";
 import { createdAtColumn, hex64, oneOf, reasonCode, tstz, updatedAtColumn } from "./columns.js";
-import { orders } from "./orders.js";
+import { orderItems, orders } from "./orders.js";
 
 /** Live pointer per edition. Revisions and the epoch only move forward (trigger). */
 export const editionPointers = pgTable(
@@ -65,6 +65,8 @@ export const cardEntitlements = pgTable(
   {
     copyId: text("copy_id").primaryKey(),
     orderId: text("order_id").references(() => orders.id),
+    /** The order line this card fulfils. */
+    orderItemId: text("order_item_id"),
     editionId: text("edition_id")
       .notNull()
       .references(() => editionPointers.editionId),
@@ -79,6 +81,13 @@ export const cardEntitlements = pgTable(
   (t) => [
     uniqueIndex("card_entitlements_hmac_idx").on(t.keyId, t.secretHmacHex),
     index("card_entitlements_order_idx").on(t.orderId),
+    index("card_entitlements_item_idx").on(t.orderItemId),
+    foreignKey({
+      name: "card_entitlements_item_fk",
+      columns: [t.orderItemId, t.orderId],
+      foreignColumns: [orderItems.id, orderItems.orderId],
+    }),
+    check("card_entitlements_item_check", sql`order_item_id is null or order_id is not null`),
     index("card_entitlements_edition_idx").on(t.editionId),
     index("card_entitlements_batch_idx").on(t.batchId),
     foreignKey({
@@ -88,9 +97,10 @@ export const cardEntitlements = pgTable(
     }),
     check("card_entitlements_status_check", oneOf("status", ["active", "pending_durable", "withdrawn"])),
     check("card_entitlements_hmac_check", hex64("secret_hmac_hex")),
+    /** The order's own folder, or one below it, so each line can have its own media. */
     check(
       "card_entitlements_media_prefix_check",
-      sql`personalized_media_prefix is null or (order_id is not null and personalized_media_prefix = 'orders/' || order_id || '/')`,
+      sql`personalized_media_prefix is null or (order_id is not null and starts_with(personalized_media_prefix, 'orders/' || order_id || '/') and personalized_media_prefix ~ '^([A-Za-z0-9_-]+/)+$')`,
     ),
   ],
 );
@@ -158,7 +168,7 @@ export const publicationApprovals = pgTable(
     ...nineFields(),
     preSignedRollbackTargets: jsonb("pre_signed_rollback_targets").$type<string[]>().notNull(),
     nonce: text("nonce").notNull(),
-    status: text("status").notNull().default("proposed"), // proposed | approved | denied
+    status: text("status").notNull().default("proposed"), // proposed | approved | denied | revoked
     proposerId: text("proposer_id")
       .notNull()
       .references(() => authUsers.id),
@@ -171,10 +181,14 @@ export const publicationApprovals = pgTable(
     proposedAt: tstz("proposed_at").notNull().defaultNow(),
     decidedAt: tstz("decided_at"),
     expiresAt: tstz("expires_at"),
+    /** Set when an approval is withdrawn before use, or its approver or passkey is removed. */
+    revokedAt: tstz("revoked_at"),
+    revokedBy: text("revoked_by").references(() => authUsers.id),
   },
   (t) => [
     uniqueIndex("publication_approvals_nonce_idx").on(t.nonce),
     index("publication_approvals_edition_idx").on(t.editionId, t.proposedAt),
+    index("publication_approvals_approver_idx").on(t.approverId).where(sql`status = 'approved'`),
     index("publication_approvals_open_idx").on(t.proposedAt).where(sql`status = 'proposed'`),
     unique("publication_approvals_envelope_key").on(
       t.approvalId,
@@ -194,7 +208,7 @@ export const publicationApprovals = pgTable(
       columns: [t.approverId, t.approverKind],
       foreignColumns: [authUsers.id, authUsers.principalKind],
     }),
-    check("publication_approvals_status_check", oneOf("status", ["proposed", "approved", "denied"])),
+    check("publication_approvals_status_check", oneOf("status", ["proposed", "approved", "denied", "revoked"])),
     check("publication_approvals_approver_kind_check", sql`approver_kind = 'human'`),
     check("publication_approvals_separation_check", sql`approver_id is null or approver_id <> proposer_id`),
     check(
@@ -204,6 +218,10 @@ export const publicationApprovals = pgTable(
         when 'denied' then approver_id is not null and decided_at is not null and signature is null and expires_at is null
         else approver_id is not null and decided_at is not null and signature is not null and envelope_digest is not null and expires_at is not null
       end`,
+    ),
+    check(
+      "publication_approvals_revoked_check",
+      sql`(status = 'revoked') = (revoked_at is not null) and (status = 'revoked') = (revoked_by is not null)`,
     ),
     check(
       "publication_approvals_expiry_check",

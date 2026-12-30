@@ -15,6 +15,7 @@ export {
   CommitOutcomeUnknownError,
   DatabaseBusyError,
   DatabaseConfigError,
+  DatabaseUsageError,
   PlaneCDatabaseError,
   safeDbError,
   violatesConstraint,
