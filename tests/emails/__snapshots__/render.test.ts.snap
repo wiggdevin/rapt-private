@@ -1,0 +1,106 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`transactional email snapshots > card-shipped renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "card_shipped/ord_test_1001",
+  "subject": "Your card has shipped (order ord_test_1001)",
+  "tags": [
+    {
+      "name": "template",
+      "value": "card_shipped",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "card_shipped",
+  "text": undefined,
+}
+`;
+
+exports[`transactional email snapshots > deletion-receipt-final renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "deletion_receipt/del-ord_test_1001-g2/final",
+  "subject": "Deletion receipt for order ord_test_1001 (final)",
+  "tags": [
+    {
+      "name": "template",
+      "value": "deletion_receipt",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "deletion_receipt",
+  "text": undefined,
+}
+`;
+
+exports[`transactional email snapshots > deletion-receipt-provisional renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "deletion_receipt/del-ord_test_1001-g2/provisional",
+  "subject": "Refund and deletion receipt for order ord_test_1001 (provisional)",
+  "tags": [
+    {
+      "name": "template",
+      "value": "deletion_receipt",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "deletion_receipt",
+  "text": undefined,
+}
+`;
+
+exports[`transactional email snapshots > gift-received renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "gift_received/ord_test_1001",
+  "subject": "Sample Buyer sent you a Rapt Cards card",
+  "tags": [
+    {
+      "name": "template",
+      "value": "gift_received",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "gift_received",
+  "text": undefined,
+}
+`;
+
+exports[`transactional email snapshots > order-confirmation renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "order_confirmation/ord_test_1001",
+  "subject": "Your Rapt Cards order ord_test_1001 is confirmed",
+  "tags": [
+    {
+      "name": "template",
+      "value": "order_confirmation",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "order_confirmation",
+  "text": undefined,
+}
+`;

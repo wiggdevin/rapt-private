@@ -1,0 +1,74 @@
+import type {
+  CardShippedInput,
+  DeletionReceiptInput,
+  GiftReceivedInput,
+  OrderConfirmationInput,
+} from "../../src/emails/index.js";
+
+/**
+ * Synthetic fixtures only. Names are placeholders, addresses use the reserved
+ * example.com domain, and no value here belongs to a real customer or order.
+ */
+export const orderConfirmationFixture: OrderConfirmationInput = {
+  orderId: "ord_test_1001",
+  customerName: "Sample Buyer",
+  placedAt: "2027-01-10T12:05:00.000Z",
+  items: [
+    { description: "Our Date Book card", quantity: 2, unitAmountCents: 1200 },
+    { description: "Blank envelope", quantity: 1, unitAmountCents: 0 },
+  ],
+  shippingCents: 499,
+  taxCents: 215,
+  totalCents: 3114,
+  currency: "USD",
+  shipTo: ["Sample Buyer", "123 Example Street", "Springfield, EX 00000"],
+  orderUrl: "https://raptcards.com/orders/ord_test_1001",
+};
+
+export const cardShippedFixture: CardShippedInput = {
+  orderId: "ord_test_1001",
+  customerName: "Sample Buyer",
+  shippedAt: "2027-01-12T09:30:00.000Z",
+  carrier: "Example Post",
+  trackingNumber: "TEST0000000001",
+  trackingUrl: "https://tracking.example.com/t/TEST0000000001",
+  estimatedDelivery: { earliest: "2027-01-15T00:00:00.000Z", latest: "2027-01-18T00:00:00.000Z" },
+  shipTo: ["Sample Buyer", "123 Example Street", "Springfield, EX 00000"],
+};
+
+export const giftReceivedFixture: GiftReceivedInput = {
+  orderId: "ord_test_1001",
+  recipientName: "Sample Recipient",
+  senderName: "Sample Buyer",
+  cardName: "Our Date Book",
+  helpUrl: "https://raptcards.com/help/scan",
+};
+
+export const provisionalReceiptFixture: DeletionReceiptInput = {
+  orderId: "ord_test_1001",
+  customerName: "Sample Buyer",
+  receiptId: "del-ord_test_1001-g2",
+  status: "PROVISIONAL",
+  issuedAt: "2027-01-20T16:45:00.000Z",
+  internalPrefixEmptyVerifiedAt: "2027-01-20T16:45:00.000Z",
+  externalCopies: {
+    ai_vendor: "confirmed",
+    downloaded_print_composite: "not_applicable",
+    print_vendor: "outstanding",
+  },
+  refund: { amountCents: 3114, currency: "USD", destination: "the card you paid with" },
+};
+
+export const finalReceiptFixture: DeletionReceiptInput = {
+  ...provisionalReceiptFixture,
+  status: "FINAL",
+  finalizedAt: "2027-01-22T08:10:00.000Z",
+  externalCopies: {
+    ai_vendor: "confirmed",
+    downloaded_print_composite: "not_applicable",
+    print_vendor: "confirmed",
+  },
+  refund: undefined,
+};
+
+export const TEST_RECIPIENT = "buyer@example.com";
