@@ -1,0 +1,136 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { InMemoryDurableDeletionStore, RaceFreeDeletionFence, InMemoryMediaBucket } from "../../src/deletion/fence.js";
+import { MediaUrlMinter } from "../../src/edge/presign.js";
+import { ACCOUNT, Clock, CREDENTIALS, FakeR2 } from "./support.js";
+
+const BUCKET = "media-test";
+const BODY = new Uint8Array(1000).fill(7);
+
+describe("signed media URLs", () => {
+  let clock: Clock;
+  let r2: FakeR2;
+  let orders: InMemoryDurableDeletionStore;
+  let fence: RaceFreeDeletionFence;
+  let minter: MediaUrlMinter;
+
+  beforeEach(async () => {
+    clock = new Clock();
+    r2 = new FakeR2(clock);
+    orders = new InMemoryDurableDeletionStore();
+    const now = () => new Date(clock.ms);
+    fence = new RaceFreeDeletionFence(new InMemoryMediaBucket(now), orders, { now });
+    await fence.registerActiveOrder("ord-1");
+    minter = new MediaUrlMinter({
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      credentials: CREDENTIALS,
+      orders,
+      maxUploadBytes: { "image/jpeg": 5000 },
+      now: clock.now,
+    });
+  });
+
+  const request = { orderId: "ord-1", generation: 1, attempt: 1, contentType: "image/jpeg", contentLength: 1000 };
+  const put = (url: string, headers: Record<string, string>, body = BODY, method = "PUT") =>
+    r2.fetch(url, { method, headers, body });
+
+  it("uploads to exactly the staging key the deletion fence sweeps, once", async () => {
+    const grant = await minter.mintUpload(request);
+    expect(grant.key).toBe((await fence.issueSingleKeyStagingGrant("ord-1", 1)).key);
+    expect(grant.expiresAtMs).toBe(clock.ms + 120_000);
+    expect((await put(grant.url, grant.headers)).status).toBe(200);
+    expect([...r2.objects.keys()]).toEqual([`/${BUCKET}/staging/ord-1/1/1`]);
+    expect((await put(grant.url, grant.headers)).status).toBe(412);
+  });
+
+  it("is useless for any other key, method, query, type, length or time", async () => {
+    const { url, headers } = await minter.mintUpload(request);
+    const status = async (...args: Parameters<typeof put>) => (await put(...args)).status;
+    expect(await status(url.replace("/ord-1/1/1?", "/ord-1/1/2?"), headers)).toBe(403);
+    expect(await status(url.replace("/ord-1/", "/ord-2/"), headers)).toBe(403);
+    expect(await status(url.replace("staging/", "orders/"), headers)).toBe(403);
+    expect(await status(url.replace(`/${BUCKET}/`, "/other-bucket/"), headers)).toBe(403);
+    expect(await status(url, headers, BODY, "DELETE")).toBe(403);
+    expect((await r2.fetch(url, { headers })).status).toBe(403);
+    expect(await status(`${url}&uploadId=x&partNumber=1`, headers)).toBe(403);
+    expect(await status(url.replace("Expires=120", "Expires=9999"), headers)).toBe(403);
+    expect(await status(url, { ...headers, "content-type": "text/html" })).toBe(403);
+    expect(await status(url, { "content-type": "image/jpeg" })).toBe(403);
+    expect(await status(url, headers, new Uint8Array(1001))).toBe(403);
+    expect(r2.objects.size).toBe(0);
+    clock.ms += 120_000;
+    expect(await status(url, headers)).toBe(403);
+    clock.ms -= 1;
+    expect(await status(url, headers)).toBe(200);
+  });
+
+  it("refuses a grant for a wrong generation, a missing order and an order being deleted", async () => {
+    await expect(minter.mintUpload({ ...request, generation: 2 })).rejects.toMatchObject({ code: "stale_generation" });
+    await expect(minter.mintUpload({ ...request, orderId: "ord-9" })).rejects.toMatchObject({ code: "order_not_found" });
+    await fence.initiateDeletion("ord-1");
+    for (const generation of [1, 2]) {
+      await expect(minter.mintUpload({ ...request, generation })).rejects.toMatchObject({ code: "order_not_active" });
+    }
+    await expect(minter.mintRead({ orderId: "ord-1", filename: "final.mp4" })).rejects.toMatchObject({
+      code: "order_not_active",
+    });
+  });
+
+  it("counts the lifetime from before the order was read", async () => {
+    const start = clock.ms;
+    const slow = new MediaUrlMinter({
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      credentials: CREDENTIALS,
+      maxUploadBytes: { "image/jpeg": 5000 },
+      now: clock.now,
+      orders: {
+        getOrder: async (id) => {
+          const order = await orders.getOrder(id);
+          clock.ms += 30_000;
+          return order;
+        },
+      },
+    });
+    expect((await slow.mintUpload(request)).expiresAtMs).toBe(start + 120_000);
+  });
+
+  it.each([
+    [{ orderId: "../ord-1" }, "invalid_order_id"],
+    [{ orderId: "" }, "invalid_order_id"],
+    [{ generation: 1.5 }, "invalid_generation"],
+    [{ attempt: 0 }, "invalid_attempt"],
+    [{ contentType: "text/html" }, "content_type_not_allowed"],
+    [{ contentType: "constructor" }, "content_type_not_allowed"],
+    [{ contentLength: 5001 }, "invalid_content_length"],
+    [{ contentLength: 0 }, "invalid_content_length"],
+    [{ expiresInSeconds: 121 }, "invalid_expiry"],
+    [{ expiresInSeconds: 0 }, "invalid_expiry"],
+  ])("refuses an upload with %o", async (over, code) => {
+    await expect(minter.mintUpload({ ...request, ...over })).rejects.toMatchObject({ code });
+  });
+
+  it("reads one finished file for a short time, never staging or a path trick", async () => {
+    r2.objects.set(`/${BUCKET}/orders/ord-1/final.mp4`, { body: BODY, etag: '"x"', headers: {} });
+    r2.objects.set(`/${BUCKET}/orders/ord-1/other.mp4`, { body: BODY, etag: '"y"', headers: {} });
+    const { url, expiresAtMs } = await minter.mintRead({ orderId: "ord-1", filename: "final.mp4" });
+    expect((await r2.fetch(url)).status).toBe(200);
+    expect((await r2.fetch(url.replace("final.mp4", "other.mp4"))).status).toBe(403);
+    expect((await put(url, {})).status).toBe(403);
+    clock.ms = expiresAtMs;
+    expect((await r2.fetch(url)).status).toBe(403);
+    for (const filename of ["../x", "a/b", "", ".hidden"]) {
+      await expect(minter.mintRead({ orderId: "ord-1", filename })).rejects.toMatchObject({ code: "invalid_filename" });
+    }
+    await expect(
+      minter.mintRead({ orderId: "ord-1", filename: "final.mp4", expiresInSeconds: 301 }),
+    ).rejects.toMatchObject({ code: "invalid_expiry" });
+  });
+
+  it("never puts the secret in a URL or an error", async () => {
+    const { url } = await minter.mintUpload(request);
+    expect(url).not.toContain(CREDENTIALS.secretAccessKey);
+    const error = await minter.mintUpload({ ...request, orderId: "ord-secret" }).catch((e: Error) => e.message);
+    expect(error).toBe("Media grant refused: order_not_found");
+  });
+});
