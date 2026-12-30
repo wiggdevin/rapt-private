@@ -2,7 +2,7 @@ import { passkey } from "@better-auth/passkey";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { APIError } from "better-auth/api";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { PlaneCDatabase } from "../db/client.js";
 import { newId } from "../db/ids.js";
 import { authAccounts, authPasskeys, authSessions, authUsers, authVerifications } from "../db/schema.js";
@@ -38,7 +38,12 @@ export function createBetterAuth(database: PlaneCDatabase, config: AuthConfig) {
     }),
     emailAndPassword: { enabled: false },
     user: { additionalFields: { role: { type: "string", required: true, input: false } } },
-    session: { expiresIn: SESSION_HOURS * 3600, disableSessionRefresh: true, cookieCache: { enabled: false } },
+    session: {
+      expiresIn: SESSION_HOURS * 3600,
+      disableSessionRefresh: true,
+      cookieCache: { enabled: false },
+      additionalFields: { passkeyId: { type: "string", required: false, input: false, returned: false } },
+    },
     // rate-limit.ts covers every route, including the ones better-auth does not know about.
     rateLimit: { enabled: false },
     advanced: {
@@ -54,13 +59,17 @@ export function createBetterAuth(database: PlaneCDatabase, config: AuthConfig) {
     databaseHooks: {
       session: {
         create: {
-          // Every way of getting a session passes here, whichever route asked for it.
-          before: async (session) => {
-            const [user] = await database.db
-              .select({ kind: authUsers.principalKind, disabledAt: authUsers.disabledAt })
-              .from(authUsers)
-              .where(eq(authUsers.id, session.userId));
-            if (user?.kind !== "human" || user.disabledAt !== null) throw new APIError("FORBIDDEN", { message: "account_not_allowed" });
+          // Every way of getting a session passes here, whichever route asked for it. The session
+          // is tied to the passkey that signed in, so removing the passkey a moment later still ends it.
+          before: async (session, context) => {
+            const credentialId = (context?.body as { response?: { id?: unknown } } | undefined)?.response?.id;
+            const [found] = await database.db
+              .select({ passkeyId: authPasskeys.id, kind: authUsers.principalKind, disabledAt: authUsers.disabledAt })
+              .from(authPasskeys)
+              .innerJoin(authUsers, eq(authUsers.id, authPasskeys.userId))
+              .where(and(eq(authPasskeys.credentialID, String(credentialId)), eq(authUsers.id, session.userId)));
+            if (found?.kind !== "human" || found.disabledAt !== null) throw new APIError("FORBIDDEN", { message: "account_not_allowed" });
+            return { data: { passkeyId: found.passkeyId } };
           },
         },
       },

@@ -3,7 +3,7 @@ import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "../db/client.js";
 import { newId } from "../db/ids.js";
-import { authEnrollmentInvites, authPasskeys, authSessions, authUsers } from "../db/schema.js";
+import { authEnrollmentInvites, authPasskeys, authSessions, authUsers, consumedApprovals, publicationApprovals } from "../db/schema.js";
 import type { ConsoleRole, HumanPrincipal } from "./principal.js";
 
 const INVITE_MINUTES = 30;
@@ -132,7 +132,27 @@ export function createEnrollmentInvite(database: PlaneCDatabase, actor: HumanPri
   });
 }
 
-/** Ends every session and removes every passkey and open invite. Takes effect on the next request. */
+/** Withdraws a person's approvals that nobody has spent yet. `credentialId` limits it to one passkey. */
+async function withdrawUnspentApprovals(tx: PlaneCTransaction, actor: HumanPrincipal, approverId: string, credentialId?: string): Promise<number> {
+  const withdrawn = await tx
+    .update(publicationApprovals)
+    .set({ status: "revoked", revokedAt: sql`clock_timestamp()`, revokedBy: actor.userId })
+    .where(
+      and(
+        eq(publicationApprovals.approverId, approverId),
+        eq(publicationApprovals.status, "approved"),
+        sql`not exists (select 1 from ${consumedApprovals} where ${consumedApprovals.approvalId} = ${publicationApprovals.approvalId})`,
+        ...(credentialId === undefined ? [] : [sql`${publicationApprovals.signature} ->> 'credentialId' = ${credentialId}`]),
+      ),
+    )
+    .returning({ id: publicationApprovals.approvalId });
+  return withdrawn.length;
+}
+
+/**
+ * Ends every session, removes every passkey and open invite, and withdraws the person's unspent
+ * approvals. Takes effect on the next request.
+ */
 export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, userId: string): Promise<void> {
   assertOwner(actor);
   if (actor.userId === userId) throw new Error("An owner cannot disable their own account");
@@ -141,19 +161,27 @@ export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, use
     await tx.delete(authSessions).where(eq(authSessions.userId, userId));
     await tx.delete(authPasskeys).where(eq(authPasskeys.userId, userId));
     await tx.delete(authEnrollmentInvites).where(eq(authEnrollmentInvites.userId, userId));
-    await writeAudit(tx, { actor: auditActor(actor), action: "auth.disable_user", outcome: "allowed", target: { type: "user", id: userId } });
+    const withdrawn = await withdrawUnspentApprovals(tx, actor, userId);
+    await writeAudit(tx, {
+      actor: auditActor(actor),
+      action: "auth.disable_user",
+      outcome: "allowed",
+      target: { type: "user", id: userId },
+      details: { withdrawn_approvals: withdrawn },
+    });
   });
 }
 
 /**
- * Removes a lost or stolen passkey and ends its owner's sessions. Refuses to remove the last owner
+ * Removes a lost or stolen passkey, ends its owner's sessions and withdraws the unspent approvals
+ * it signed. Refuses to remove the last owner
  * passkey, which would lock everyone out.
  */
 export function revokePasskey(database: PlaneCDatabase, actor: HumanPrincipal, passkeyId: string): Promise<void> {
   assertOwner(actor);
   return database.withTransaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext('rapt.auth.bootstrap'))`);
-    const [removed] = await tx.delete(authPasskeys).where(eq(authPasskeys.id, passkeyId)).returning({ userId: authPasskeys.userId });
+    const [removed] = await tx.delete(authPasskeys).where(eq(authPasskeys.id, passkeyId)).returning({ userId: authPasskeys.userId, credentialId: authPasskeys.credentialID });
     if (!removed) throw new Error("No such passkey");
     const [left] = await tx
       .select({ id: authPasskeys.id })
@@ -163,12 +191,13 @@ export function revokePasskey(database: PlaneCDatabase, actor: HumanPrincipal, p
       .limit(1);
     if (!left) throw new Error("This is the last owner passkey; enrol another one first");
     await tx.delete(authSessions).where(eq(authSessions.userId, removed.userId));
+    const withdrawn = await withdrawUnspentApprovals(tx, actor, removed.userId, removed.credentialId);
     await writeAudit(tx, {
       actor: auditActor(actor),
       action: "auth.revoke_passkey",
       outcome: "allowed",
       target: { type: "user", id: removed.userId },
-      details: { passkey_id: passkeyId },
+      details: { passkey_id: passkeyId, withdrawn_approvals: withdrawn },
     });
   });
 }

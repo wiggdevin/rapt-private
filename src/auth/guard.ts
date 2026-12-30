@@ -28,8 +28,8 @@ export interface Guard {
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const MACHINE_HEADERS = ["authorization", "proxy-authorization", "x-api-key"];
-/** The audit log cannot be pruned, so strangers may only add this many denials per minute. */
-const ANONYMOUS_AUDIT_LIMIT = { max: 60, windowSeconds: 60 };
+/** The audit log cannot be pruned, so one person, or all strangers together, may add this many a minute. */
+const DENIAL_AUDIT_LIMIT = { max: 60, windowSeconds: 60 };
 
 /** People use a browser with cookies on the console's own origin. Anything else is refused. */
 export function assertConsoleBrowser(request: Request, origin: string): void {
@@ -104,6 +104,6 @@ export async function auditDenial(
   error: AccessDeniedError,
   entry: { action: string; actor?: { id: string; kind: "human" | "agent"; role: string } },
 ): Promise<void> {
-  if (!entry.actor && !(await withinRateLimit(database.db, "audit:anonymous-denials", ANONYMOUS_AUDIT_LIMIT))) return;
+  if (!(await withinRateLimit(database.db, `audit:denials:${entry.actor?.id ?? "anonymous"}`, DENIAL_AUDIT_LIMIT))) return;
   await writeAudit(database.db, { actor: entry.actor ?? null, action: entry.action, outcome: "denied", reasonCode: error.reason });
 }

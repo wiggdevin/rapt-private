@@ -1,28 +1,38 @@
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase } from "../db/client.js";
-import { ApprovalError, beginApproval, denyPublication, finishApproval, type ApprovalErrorCode } from "./approvals.js";
+import { ApprovalError, beginApproval, denyPublication, finishApproval, withdrawApproval, type ApprovalErrorCode } from "./approvals.js";
 import { AUTH_BASE_PATH, ENROLLMENT_HEADER, type BetterAuthInstance } from "./better-auth.js";
 import type { AuthConfig } from "./config.js";
 import { findInviteUser } from "./enrollment.js";
 import { assertConsoleBrowser, auditDenial, type Guard } from "./guard.js";
-import { AccessDeniedError, deniedResponse, json, type Handler } from "./principal.js";
-import { clientKey, withinRateLimit } from "./rate-limit.js";
+import { AccessDeniedError, deniedResponse, json, type Handler, type HumanPrincipal } from "./principal.js";
+import { clientKey, withinRateLimit, type RateLimit } from "./rate-limit.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
-/** Per route and minute. The shared limit also bounds how many challenge rows strangers can create. */
-export const CEREMONY_LIMITS = { client: { max: 20, windowSeconds: 60 }, shared: { max: 120, windowSeconds: 60 } };
+/** Per route and minute. */
+export const CEREMONY_LIMITS = {
+  /** One client address, one valid invite, or one signed-in person. */
+  client: { max: 20, windowSeconds: 60 },
+  /** All strangers together, when the host cannot tell their addresses apart. */
+  shared: { max: 120, windowSeconds: 60 },
+  /**
+   * All strangers together, when it can. High, so that a few addresses cannot lock everybody out;
+   * it only bounds how many challenge rows can be stored.
+   */
+  backstop: { max: 6_000, windowSeconds: 60 },
+};
 
 class BadRequestError extends Error {}
 
-const APPROVAL_STATUS: Partial<Record<ApprovalErrorCode, number>> = { not_found: 404, already_decided: 409, step_up_failed: 401 };
+const APPROVAL_STATUS: Partial<Record<ApprovalErrorCode, number>> = { not_found: 404, already_decided: 409, already_consumed: 409, not_approved: 409, step_up_failed: 401 };
 
 export interface AuthHandlerDeps {
   database: PlaneCDatabase;
   config: AuthConfig;
   auth: BetterAuthInstance;
   guard: Guard;
-  /** Client address from a proxy the host trusts. Without it only the shared limit applies. */
+  /** Client address from a proxy the host trusts. Without it strangers share one limit. */
   clientAddress?: (request: Request) => string | null;
 }
 
@@ -89,25 +99,37 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     return response;
   }
 
-  async function limit(request: Request, route: string): Promise<void> {
+  const count = async (key: string, limit: RateLimit, actor?: AccessDeniedError["actor"]) => {
+    if (!(await withinRateLimit(database.db, key, limit))) throw new AccessDeniedError("rate_limited", actor);
+  };
+  async function limitStranger(request: Request, route: string): Promise<void> {
     const address = deps.clientAddress?.(request);
-    if (address && !(await withinRateLimit(database.db, `${route}:${clientKey(config.secret, address)}`, CEREMONY_LIMITS.client))) {
-      throw new AccessDeniedError("rate_limited");
+    if (address) {
+      await count(`${route}:client:${clientKey(config.secret, address)}`, CEREMONY_LIMITS.client);
+      await count(`${route}:backstop`, CEREMONY_LIMITS.backstop);
+    } else {
+      await count(`${route}:shared`, CEREMONY_LIMITS.shared);
     }
-    if (!(await withinRateLimit(database.db, `${route}:shared`, CEREMONY_LIMITS.shared))) throw new AccessDeniedError("rate_limited");
   }
+  const limitPerson = (principal: HumanPrincipal, route: string) =>
+    count(`${route}:person:${principal.userId}`, CEREMONY_LIMITS.client, { id: principal.userId, kind: "human", role: principal.role });
 
-  const checkInvite = async (request: Request) => {
+  /** A valid invite has its own limit, so strangers cannot use up the one its holder needs. */
+  const checkInvite = async (request: Request, route: string) => {
     const user = await findInviteUser(database.db, request.headers.get(ENROLLMENT_HEADER) ?? "");
-    if (!user) throw new AccessDeniedError("invite_invalid");
-    return user;
+    if (user) {
+      await count(`${route}:invite:${user.id}`, CEREMONY_LIMITS.client);
+      return user;
+    }
+    await limitStranger(request, route);
+    throw new AccessDeniedError("invite_invalid");
   };
 
   const routes: Record<string, { action: string; run: Handler }> = {
     "GET /passkey/generate-authenticate-options": {
       action: "auth.sign_in",
       run: async (request) => {
-        await limit(request, "sign-in-options");
+        await limitStranger(request, "sign-in-options");
         // Without the session, so the answer never lists anyone's passkeys.
         const upstream = await forward(request, "/passkey/generate-authenticate-options", { dropSession: true });
         if (!upstream.ok) throw new AccessDeniedError("ceremony_failed");
@@ -117,7 +139,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     "POST /passkey/verify-authentication": {
       action: "auth.sign_in",
       run: async (request) => {
-        await limit(request, "sign-in");
+        await limitStranger(request, "sign-in");
         const { response } = await readJson(request);
         const upstream = await forward(request, "/passkey/verify-authentication", { body: { response }, dropSession: true });
         if (!upstream.ok) throw new AccessDeniedError("ceremony_failed");
@@ -130,8 +152,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     "GET /passkey/generate-register-options": {
       action: "auth.enroll_passkey",
       run: async (request) => {
-        await limit(request, "enroll-options");
-        await checkInvite(request);
+        await checkInvite(request, "enroll-options");
         const upstream = await forward(request, "/passkey/generate-register-options", { dropSession: true });
         if (!upstream.ok) throw new AccessDeniedError("ceremony_failed");
         return reply(upstream, await upstream.json());
@@ -140,8 +161,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     "POST /passkey/verify-registration": {
       action: "auth.enroll_passkey",
       run: async (request) => {
-        await limit(request, "enroll");
-        const user = await checkInvite(request);
+        const user = await checkInvite(request, "enroll");
         // Only these two fields: better-auth would also accept `createSession`.
         const { response, name } = await readJson(request);
         const body = { response, ...(typeof name === "string" ? { name: name.slice(0, 80) } : {}) };
@@ -169,14 +189,14 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     "POST /approvals/options": {
       action: "publication.approve",
       run: guard.protect(["owner"], async (request, principal) => {
-        await limit(request, "approval-options");
+        await limitPerson(principal, "approval-options");
         return json(await beginApproval(database, config, principal, approvalIdFrom(await readJson(request))));
       }),
     },
     "POST /approvals/approve": {
       action: "publication.approve",
       run: guard.protect(["owner"], async (request, principal) => {
-        await limit(request, "approval");
+        await limitPerson(principal, "approval");
         const body = await readJson(request);
         const response = body["response"] as AuthenticationResponseJSON;
         return json(await finishApproval(database, config, principal, approvalIdFrom(body), response));
@@ -185,9 +205,19 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     "POST /approvals/deny": {
       action: "publication.deny",
       run: guard.protect(["owner", "operator"], async (request, principal) => {
+        await limitPerson(principal, "approval-deny");
         const approvalId = approvalIdFrom(await readJson(request));
         await denyPublication(database, principal, approvalId);
         return json({ approvalId, status: "denied" });
+      }),
+    },
+    "POST /approvals/withdraw": {
+      action: "publication.withdraw",
+      run: guard.protect(["owner"], async (request, principal) => {
+        await limitPerson(principal, "approval-withdraw");
+        const approvalId = approvalIdFrom(await readJson(request));
+        await withdrawApproval(database, principal, approvalId);
+        return json({ approvalId, status: "revoked" });
       }),
     },
   };
@@ -202,7 +232,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
       return await match.run(request);
     } catch (error) {
       if (error instanceof AccessDeniedError) {
-        await auditDenial(database, error, { action: match.action });
+        await auditDenial(database, error, { action: match.action, ...(error.actor ? { actor: error.actor } : {}) });
         return deniedResponse(error);
       }
       if (error instanceof ApprovalError) return json({ error: error.code }, APPROVAL_STATUS[error.code] ?? 403);

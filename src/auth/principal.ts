@@ -39,7 +39,11 @@ const STATUS: Record<DenialReason, number> = {
 export class AccessDeniedError extends Error {
   override readonly name = "AccessDeniedError";
   readonly status: number;
-  constructor(readonly reason: DenialReason) {
+  constructor(
+    readonly reason: DenialReason,
+    /** Who was refused, when that is known. */
+    readonly actor?: { id: string; kind: "human" | "agent"; role: string },
+  ) {
     super(`access denied: ${reason}`);
     this.status = STATUS[reason];
   }

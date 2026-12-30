@@ -6,6 +6,7 @@ export {
   finishApproval,
   proposePublication,
   publicationEnvelopeSchema,
+  withdrawApproval,
   type ApprovalErrorCode,
   type PublicationEnvelope,
 } from "./approvals.js";

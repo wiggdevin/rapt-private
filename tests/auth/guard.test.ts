@@ -27,10 +27,16 @@ describeWithDatabase("console guard", (test) => {
     expect(rows).toEqual([{ actor_kind: "agent", outcome: "denied", reason_code: "not_human" }]);
   });
 
-  it("caps audit rows from strangers", async () => {
+  it("caps denial rows for all strangers together and for each person", async () => {
     await Promise.all(Array.from({ length: 80 }, () => guardFor(null).requireHuman(get()).catch(() => null)));
     const { rows } = await test.sql.query("select count(*)::int as n from audit_log where actor_kind = 'anonymous'");
     expect(rows[0].n).toBe(60);
+    // The cap is per person, so a noisy one hides nobody else.
+    const [noisy, other] = [await seedUser(test.sql, "agent"), await seedUser(test.sql, "agent")];
+    await Promise.all(Array.from({ length: 80 }, () => guardFor(noisy).requireHuman(get()).catch(() => null)));
+    await guardFor(other).requireHuman(get()).catch(() => null);
+    const counts = await test.sql.query("select actor_id as id, count(*)::int as n from audit_log where actor_id = any($1) group by 1", [[noisy, other]]);
+    expect(Object.fromEntries(counts.rows.map((r) => [r.id, r.n]))).toEqual({ [noisy]: 60, [other]: 1 });
   });
 
   it("can ask for a recent sign-in", async () => {

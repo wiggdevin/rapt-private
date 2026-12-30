@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { isIPv6 } from "node:net";
 import { sql } from "drizzle-orm";
 import type { PlaneCQueryable } from "../db/client.js";
 import { authRateLimits } from "../db/schema.js";
@@ -25,6 +26,22 @@ export async function withinRateLimit(db: PlaneCQueryable, key: string, limit: R
   return row !== undefined && row.count <= limit.max;
 }
 
+/** One customer connection usually gets a whole IPv6 /64, so that is what counts as one client. */
+export function clientNetwork(address: string): string {
+  const plain = address.trim().replace(/%.*$/, "").toLowerCase();
+  if (!isIPv6(plain)) return plain;
+  const canonical = new URL(`http://[${plain}]`).hostname.slice(1, -1); // hex groups, "::" at most once
+  const [head = "", tail] = canonical.split("::");
+  const left = head === "" ? [] : head.split(":");
+  const right = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? left : [...left, ...Array<string>(8 - left.length - right.length).fill("0"), ...right];
+  if (groups.slice(0, 5).every((g) => g === "0") && groups[5] === "ffff") {
+    // An IPv4 client seen through an IPv6 socket.
+    return groups.slice(6).flatMap((g) => [parseInt(g, 16) >> 8, parseInt(g, 16) & 255]).join(".");
+  }
+  return `${groups.slice(0, 4).join(":")}::/64`;
+}
+
 /** Stable per-client key that does not store the address. */
 export const clientKey = (secret: string, address: string): string =>
-  createHmac("sha256", secret).update(`rate-limit:${address}`).digest("hex").slice(0, 32);
+  createHmac("sha256", secret).update(`rate-limit:${clientNetwork(address)}`).digest("hex").slice(0, 32);

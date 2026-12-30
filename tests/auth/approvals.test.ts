@@ -7,11 +7,14 @@ import {
   createConsoleUser,
   createEnrollmentInvite,
   createPlaneCAuth,
+  disableUser,
   proposePublication,
+  revokePasskey,
   type HumanPrincipal,
   type PlaneCAuth,
   type PublicationEnvelope,
 } from "../../src/auth/index.js";
+import { CEREMONY_LIMITS } from "../../src/auth/handler.js";
 import { sha256, uid } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
 import { Browser, ORIGIN, RP_ID, testConfig } from "./support.js";
@@ -124,6 +127,52 @@ describeWithDatabase("publication approvals", (test) => {
     expect((await operator.send("POST", "/approvals/deny", { approvalId })).body).toEqual({ approvalId, status: "denied" });
     expect((await owner.send("POST", "/approvals/options", { approvalId })).body).toEqual({ error: "already_decided" });
     await expect(consume(approvalId)).rejects.toMatchObject({ code: "not_approved" });
+  });
+
+  it("can be withdrawn by an owner until it is spent", async () => {
+    const approvalId = await propose();
+    expect((await owner.send("POST", "/approvals/withdraw", { approvalId })).body).toEqual({ error: "not_approved" });
+    await approve(approvalId);
+    expect((await operator.send("POST", "/approvals/withdraw", { approvalId })).status).toBe(403);
+    expect((await owner.send("POST", "/approvals/withdraw", { approvalId })).body).toEqual({ approvalId, status: "revoked" });
+    await expect(consume(approvalId)).rejects.toMatchObject({ code: "not_approved" });
+    const audit = await test.sql.query("select action, outcome from audit_log where target_id = $1 order by id desc limit 1", [approvalId]);
+    expect(audit.rows).toEqual([{ action: "publication.withdraw", outcome: "allowed" }]);
+
+    const spent = await propose();
+    await approve(spent);
+    await consume(spent);
+    expect(await owner.send("POST", "/approvals/withdraw", { approvalId: spent })).toMatchObject({ status: 409, body: { error: "already_consumed" } });
+  });
+
+  it("takes an approval back with the approver's access", async () => {
+    const second = async () => {
+      const userId = await createConsoleUser(test.database, ownerPrincipal, { name: "Second", email: `${uid("o")}@example.test`, role: "owner" });
+      const browser = new Browser(auth.handler);
+      await browser.enroll(await createEnrollmentInvite(test.database, ownerPrincipal, userId));
+      await browser.signIn();
+      const approvalId = await propose();
+      const { options } = (await browser.send("POST", "/approvals/options", { approvalId })).body;
+      const response = browser.authenticator.authenticate({ challenge: options.challenge, origin: ORIGIN, rpId: RP_ID });
+      expect((await browser.send("POST", "/approvals/approve", { approvalId, response })).status).toBe(200);
+      return { userId, approvalId };
+    };
+    const status = async (approvalId: string) => (await test.sql.query("select status from publication_approvals where approval_id = $1", [approvalId])).rows[0].status;
+    const disabled = await second();
+    await disableUser(test.database, ownerPrincipal, disabled.userId);
+    const lost = await second();
+    const key = await test.sql.query("select id from auth_passkeys where user_id = $1", [lost.userId]);
+    await revokePasskey(test.database, ownerPrincipal, key.rows[0].id);
+    for (const { approvalId } of [disabled, lost]) {
+      expect(await status(approvalId)).toBe("revoked");
+      await expect(consume(approvalId)).rejects.toMatchObject({ code: "not_approved" });
+    }
+  });
+
+  it("limits each person's requests, so the audit log cannot be flooded", async () => {
+    for (let i = 0; i < CEREMONY_LIMITS.client.max; i++) expect((await operator.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(404);
+    expect((await operator.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(429);
+    expect((await owner.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(404);
   });
 
   it("is consumed exactly once by 25 concurrent publishers", async () => {

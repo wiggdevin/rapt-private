@@ -13,6 +13,7 @@ import {
   type PlaneCAuth,
 } from "../../src/auth/index.js";
 import { CEREMONY_LIMITS } from "../../src/auth/handler.js";
+import { clientNetwork } from "../../src/auth/rate-limit.js";
 import { describeWithDatabase, expectRefused } from "../db/support.js";
 import { uid } from "../db/fixtures.js";
 import { Browser, ORIGIN, RP_ID, testConfig } from "./support.js";
@@ -59,7 +60,8 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
     const cookie = browser.lastSetCookie.find((c) => c.includes("session_token"))!;
     expect(cookie).toMatch(/^__Secure-rapt\./);
     for (const attribute of ["HttpOnly", "Secure", "SameSite=Strict", "Path=/"]) expect(cookie).toContain(attribute);
-    const { rows } = await test.sql.query("select token, ip_address, user_agent from auth_sessions where user_id = $1", [userId]);
+    const { rows } = await test.sql.query("select s.token, s.ip_address, p.user_id as passkey_owner from auth_sessions s join auth_passkeys p on p.id = s.passkey_id where s.user_id = $1", [userId]);
+    expect(rows[0].passkey_owner).toBe(userId);
     expect(signedIn.text).not.toContain(rows[0].token);
     expect(rows[0].ip_address || null).toBeNull();
 
@@ -144,6 +146,20 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
     expect((await owner.send("GET", "/session")).status).toBe(200);
   });
 
+  it("leaves no session when the passkey is removed while it is signing in", async () => {
+    const { userId, invite, browser } = await person();
+    await browser.enroll(invite);
+    const options = await browser.send("GET", "/passkey/generate-authenticate-options");
+    const response = browser.authenticator.authenticate({ challenge: options.body.challenge, origin: ORIGIN, rpId: RP_ID });
+    await test.sql.query("begin");
+    await test.sql.query("delete from auth_passkeys where user_id = $1", [userId]);
+    const signingIn = browser.send("POST", "/passkey/verify-authentication", { response });
+    await new Promise((r) => setTimeout(r, 150));
+    await test.sql.query("commit");
+    expect((await signingIn).status).toBe(401);
+    expect((await test.sql.query("select 1 from auth_sessions where user_id = $1", [userId])).rowCount).toBe(0);
+  });
+
   it("gives an agent identity no way to enrol, and only owners manage people", async () => {
     const agentId = await createAgentIdentity(test.database, ownerPrincipal, { name: "Agent", email: `${uid("a")}@example.test` });
     await expectRefused(createEnrollmentInvite(test.database, ownerPrincipal, agentId), "auth_enrollment_invites_human_user_fk");
@@ -183,10 +199,26 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
     const { rows } = await test.sql.query("select key from auth_rate_limits");
     expect(JSON.stringify(rows)).not.toContain("203.0.113");
 
-    await test.sql.query("update auth_rate_limits set count = $1 where key = 'sign-in:shared'", [CEREMONY_LIMITS.shared.max]);
+    await test.sql.query("update auth_rate_limits set count = $1 where key = 'sign-in:backstop'", [CEREMONY_LIMITS.backstop.max]);
     expect(await attempt()).toBe(429);
     await test.sql.query("update auth_rate_limits set window_ends_at = now() - interval '1 second'");
     expect(await attempt()).toBe(401);
+  });
+
+  it("shares one limit between strangers without an address, which cannot block a valid invite", async () => {
+    const stranger = new Browser(auth.handler);
+    const { invite, browser } = await person();
+    for (let i = 0; i < CEREMONY_LIMITS.shared.max; i++) await stranger.enroll({ ...invite, token: "wrong" });
+    expect((await stranger.enroll({ ...invite, token: "wrong" })).status).toBe(429);
+    expect((await browser.enroll(invite)).status).toBe(200);
+    expect((await browser.signIn()).status).toBe(200); // another route, another limit
+  });
+
+  it("treats one IPv6 network as one client", () => {
+    expect(clientNetwork("2001:db8:1:2:aaaa::1")).toBe(clientNetwork("2001:DB8:1:2:bbbb:cccc::9"));
+    expect(clientNetwork("2001:db8:1:2::1")).not.toBe(clientNetwork("2001:db8:1:3::1"));
+    expect(clientNetwork("::ffff:203.0.113.7")).toBe("203.0.113.7");
+    expect(clientNetwork("fe80::1%en0")).toBe(clientNetwork("fe80::2"));
   });
 
   it("refuses oversized and malformed bodies", async () => {

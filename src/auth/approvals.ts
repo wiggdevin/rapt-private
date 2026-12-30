@@ -200,7 +200,7 @@ export function finishApproval(
     if (!verification?.verified) throw new ApprovalError("step_up_failed");
 
     const expiresAt = new Date(expiresAtMs);
-    await database.withTransaction(async (tx) => {
+    const record = database.withTransaction(async (tx) => {
       await tx.update(authPasskeys).set({ counter: verification.authenticationInfo.newCounter }).where(eq(authPasskeys.id, passkey.id));
       const decided = await tx
         .update(publicationApprovals)
@@ -224,6 +224,10 @@ export function finishApproval(
       if (decided.length === 0) throw new ApprovalError("already_decided");
       await writeAudit(tx, { ...auditEntry(principal, approvalId), action: "publication.approve", outcome: "allowed" });
     });
+    await record.catch((error: unknown) => {
+      // The person was disabled, or this passkey removed, while they were signing.
+      throw violatesConstraint(error, "publication_approvals_current_owner") ? new ApprovalError("step_up_failed") : error;
+    });
     return { approvalId, expiresAt };
   });
 }
@@ -243,6 +247,31 @@ export function denyPublication(database: PlaneCDatabase, principal: HumanPrinci
     });
   };
   return auditRefusal(database, principal, approvalId, deny, "publication.deny");
+}
+
+/** Takes back an approval nobody has spent yet. Any owner can; no step-up, because it only makes things safer. */
+export function withdrawApproval(database: PlaneCDatabase, principal: HumanPrincipal, approvalId: string): Promise<void> {
+  const withdraw = async () => {
+    if (principal.role !== "owner") throw new ApprovalError("owner_required");
+    const [row] = await database.db
+      .select({ status: publicationApprovals.status })
+      .from(publicationApprovals)
+      .where(eq(publicationApprovals.approvalId, approvalId));
+    if (!row) throw new ApprovalError("not_found");
+    const done = database.withTransaction(async (tx) => {
+      const withdrawn = await tx
+        .update(publicationApprovals)
+        .set({ status: "revoked", revokedAt: sql`clock_timestamp()`, revokedBy: principal.userId })
+        .where(and(eq(publicationApprovals.approvalId, approvalId), eq(publicationApprovals.status, "approved")))
+        .returning({ id: publicationApprovals.approvalId });
+      if (withdrawn.length === 0) throw new ApprovalError("not_approved");
+      await writeAudit(tx, { ...auditEntry(principal, approvalId), action: "publication.withdraw", outcome: "allowed" });
+    });
+    await done.catch((error: unknown) => {
+      throw violatesConstraint(error, "publication_approvals_consumed") ? new ApprovalError("already_consumed") : error;
+    });
+  };
+  return auditRefusal(database, principal, approvalId, withdraw, "publication.withdraw");
 }
 
 /**
@@ -265,7 +294,9 @@ export async function consumeApproval(
       .returning({ id: consumedApprovals.approvalId });
     if (spent.length === 0) throw new ApprovalError("already_consumed");
   } catch (error) {
-    if (violatesConstraint(error, "consumed_approvals_must_be_approved")) throw new ApprovalError("not_approved");
+    if (violatesConstraint(error, "consumed_approvals_must_be_approved") || violatesConstraint(error, "consumed_approvals_approver_current")) {
+      throw new ApprovalError("not_approved");
+    }
     if (violatesConstraint(error, "consumed_approvals_not_expired")) throw new ApprovalError("expired");
     throw error;
   }
