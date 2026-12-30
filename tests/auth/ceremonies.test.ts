@@ -1,0 +1,223 @@
+import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import {
+  bootstrapFirstOwner,
+  createAgentIdentity,
+  createConsoleUser,
+  createEnrollmentInvite,
+  createPlaneCAuth,
+  disableUser,
+  pruneExpiredAuthRows,
+  revokePasskey,
+  type AuthConfig,
+  type HumanPrincipal,
+  type PlaneCAuth,
+} from "../../src/auth/index.js";
+import { CEREMONY_LIMITS } from "../../src/auth/handler.js";
+import { describeWithDatabase, expectRefused } from "../db/support.js";
+import { uid } from "../db/fixtures.js";
+import { Browser, ORIGIN, RP_ID, testConfig } from "./support.js";
+
+describeWithDatabase("passkey enrolment and sign-in", (test) => {
+  let config: AuthConfig;
+  let auth: PlaneCAuth;
+  let owner: Browser;
+  let ownerPrincipal: HumanPrincipal;
+
+  const person = async (role: "owner" | "operator" = "operator") => {
+    const userId = await createConsoleUser(test.database, ownerPrincipal, { name: "Person", email: `${uid("p")}@example.test`, role });
+    const invite = await createEnrollmentInvite(test.database, ownerPrincipal, userId);
+    return { userId, invite, browser: new Browser(auth.handler) };
+  };
+  const audit = async (action: string, actorId: string | null) =>
+    (await test.sql.query("select outcome, reason_code from audit_log where action = $1 and actor_id is not distinct from $2 order by id", [action, actorId])).rows;
+
+  beforeAll(async () => {
+    config = testConfig();
+    auth = createPlaneCAuth(test.database, config);
+    owner = new Browser(auth.handler);
+    const first = await bootstrapFirstOwner(test.database, { name: "Owner", email: "Owner@Example.test" });
+    const second = await bootstrapFirstOwner(test.database, { name: "Owner", email: "owner@example.test" });
+    expect(second.userId).toBe(first.userId);
+    expect((await owner.enroll(first)).status).toBe(403); // replaced by the second invite
+    expect((await owner.enroll(second)).body).toEqual({ enrolled: true });
+    expect((await owner.signIn()).status).toBe(200);
+    ownerPrincipal = await owner.principal(auth);
+  });
+  beforeEach(() => test.sql.query("delete from auth_rate_limits"));
+
+  it("cannot bootstrap a second time", async () => {
+    await expect(bootstrapFirstOwner(test.database, { name: "Intruder", email: "intruder@example.test" })).rejects.toThrow(/already enrolled/);
+  });
+
+  it("signs in with a secure cookie, no token in the body and an audit row", async () => {
+    const { userId, invite, browser } = await person();
+    expect((await browser.enroll(invite)).status).toBe(200);
+    expect((await browser.send("GET", "/session")).status).toBe(401); // enrolling is not signing in
+    const signedIn = await browser.signIn();
+    expect(signedIn.body).toEqual({ user: { id: userId, role: "operator" } });
+
+    const cookie = browser.lastSetCookie.find((c) => c.includes("session_token"))!;
+    expect(cookie).toMatch(/^__Secure-rapt\./);
+    for (const attribute of ["HttpOnly", "Secure", "SameSite=Strict", "Path=/"]) expect(cookie).toContain(attribute);
+    const { rows } = await test.sql.query("select token, ip_address, user_agent from auth_sessions where user_id = $1", [userId]);
+    expect(signedIn.text).not.toContain(rows[0].token);
+    expect(rows[0].ip_address || null).toBeNull();
+
+    expect((await browser.send("GET", "/session")).body.user).toEqual({ id: userId, role: "operator" });
+    expect(await audit("auth.sign_in", userId)).toEqual([{ outcome: "allowed", reason_code: null }]);
+    expect(await audit("auth.enroll_passkey", userId)).toEqual([{ outcome: "allowed", reason_code: null }]);
+  });
+
+  it("ends the session on sign-out", async () => {
+    const { invite, browser } = await person();
+    await browser.enroll(invite);
+    await browser.signIn();
+    const stolen = new Map(browser.cookies);
+    expect((await browser.send("POST", "/sign-out", {})).status).toBe(200);
+    for (const [name, value] of stolen) browser.cookies.set(name, value);
+    expect((await browser.send("GET", "/session")).status).toBe(401);
+  });
+
+  it("uses an invite once, even when two devices race", async () => {
+    const { userId, invite } = await person();
+    const results = await Promise.all(Array.from({ length: 6 }, () => new Browser(auth.handler).enroll(invite)));
+    expect(results.filter((r) => r.status === 200)).toHaveLength(1);
+    expect((await test.sql.query("select 1 from auth_passkeys where user_id = $1", [userId])).rowCount).toBe(1);
+  });
+
+  it("does not let a session add a passkey without an invite", async () => {
+    const before = (await test.sql.query("select 1 from auth_passkeys")).rowCount;
+    expect((await owner.send("GET", "/passkey/generate-register-options")).status).toBe(403);
+    expect((await owner.send("POST", "/passkey/verify-registration", { response: {}, createSession: true })).status).toBe(403);
+    expect((await test.sql.query("select 1 from auth_passkeys")).rowCount).toBe(before);
+  });
+
+  it("does not let one person's invite finish another person's registration", async () => {
+    const a = await person();
+    const b = await person();
+    const options = await a.browser.send("GET", "/passkey/generate-register-options", undefined, { "x-enrollment-token": a.invite.token });
+    const response = a.browser.authenticator.register({ challenge: options.body.challenge, origin: ORIGIN, rpId: RP_ID });
+    const result = await a.browser.send("POST", "/passkey/verify-registration", { response }, { "x-enrollment-token": b.invite.token });
+    expect(result.status).toBe(401);
+    expect((await test.sql.query("select 1 from auth_passkeys where user_id = any($1)", [[a.userId, b.userId]])).rowCount).toBe(0);
+  });
+
+  it("refuses an expired invite", async () => {
+    const { userId, invite, browser } = await person();
+    await test.sql.query("update auth_enrollment_invites set created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour' where user_id = $1", [userId]);
+    expect((await browser.enroll(invite)).body).toEqual({ error: "invite_invalid" });
+  });
+
+  it("refuses an unknown passkey, another site's signature, no user verification and a replay", async () => {
+    const { invite, browser } = await person();
+    expect((await browser.signIn()).status).toBe(401); // not enrolled
+    await browser.enroll(invite);
+    expect((await browser.signIn({ origin: "https://phish.example.test" })).status).toBe(401);
+    expect((await browser.signIn({ userVerified: false })).status).toBe(401);
+
+    const options = await browser.send("GET", "/passkey/generate-authenticate-options");
+    const response = browser.authenticator.authenticate({ challenge: options.body.challenge, origin: ORIGIN, rpId: RP_ID });
+    const challengeCookies = new Map(browser.cookies);
+    expect((await browser.send("POST", "/passkey/verify-authentication", { response })).status).toBe(200);
+    const replayer = new Browser(auth.handler);
+    for (const [name, value] of challengeCookies) replayer.cookies.set(name, value);
+    expect((await replayer.send("POST", "/passkey/verify-authentication", { response })).status).toBe(401);
+    expect((await audit("auth.sign_in", null)).some((r) => r.outcome === "denied" && r.reason_code === "ceremony_failed")).toBe(true);
+  });
+
+  it("applies a disabled account and a revoked passkey to the very next request", async () => {
+    const disabled = await person();
+    await disabled.browser.enroll(disabled.invite);
+    await disabled.browser.signIn();
+    await disableUser(test.database, ownerPrincipal, disabled.userId);
+    expect((await disabled.browser.send("GET", "/session")).status).toBe(401);
+    expect((await disabled.browser.signIn()).status).toBe(401);
+
+    const lost = await person();
+    await lost.browser.enroll(lost.invite);
+    await lost.browser.signIn();
+    const key = async (userId: string) => (await test.sql.query("select id from auth_passkeys where user_id = $1", [userId])).rows[0].id as string;
+    await revokePasskey(test.database, ownerPrincipal, await key(lost.userId));
+    expect((await lost.browser.send("GET", "/session")).status).toBe(401);
+    expect((await lost.browser.signIn()).status).toBe(401);
+    await expect(revokePasskey(test.database, ownerPrincipal, await key(ownerPrincipal.userId))).rejects.toThrow(/last owner passkey/);
+    expect((await owner.send("GET", "/session")).status).toBe(200);
+  });
+
+  it("gives an agent identity no way to enrol, and only owners manage people", async () => {
+    const agentId = await createAgentIdentity(test.database, ownerPrincipal, { name: "Agent", email: `${uid("a")}@example.test` });
+    await expectRefused(createEnrollmentInvite(test.database, ownerPrincipal, agentId), "auth_enrollment_invites_human_user_fk");
+    const operator: HumanPrincipal = { ...ownerPrincipal, role: "operator" };
+    expect(() => createEnrollmentInvite(test.database, operator, agentId)).toThrow(/Only an owner/);
+    expect(() => createConsoleUser(test.database, operator, { name: "x", email: "x@example.test", role: "owner" })).toThrow(/Only an owner/);
+  });
+
+  it("refuses cross-site and machine requests on every route", async () => {
+    const browser = new Browser(auth.handler);
+    const headers: Record<string, string>[] = [{ origin: "https://evil.example" }, { "sec-fetch-site": "cross-site" }, { "sec-fetch-site": "same-site" }, { authorization: "Bearer x" }, { "x-api-key": "x" }];
+    for (const path of ["/passkey/verify-authentication", "/passkey/verify-registration", "/sign-out", "/approvals/approve"]) {
+      for (const header of headers) expect((await browser.send("POST", path, {}, header)).status, path).toBe(403);
+      const request = browser.request("POST", path, {});
+      request.headers.delete("origin");
+      expect((await auth.handler(request)).status).toBe(403);
+    }
+  });
+
+  it("does not expose the rest of better-auth", async () => {
+    for (const path of ["/sign-in/email", "/sign-up/email", "/sign-in/social", "/request-password-reset", "/update-user", "/change-email", "/delete-user", "/passkey/delete-passkey", "/passkey/update-passkey", "/revoke-sessions", "/__proto__"]) {
+      expect((await owner.send("POST", path, { email: "x@example.test", password: "x" })).status, path).toBe(404);
+    }
+    for (const path of ["/get-session", "/list-sessions", "/ok", "/error", "/passkey/list-user-passkeys", "/passkey/../get-session", "//get-session"]) {
+      expect((await owner.send("GET", path)).status, path).toBe(404);
+    }
+  });
+
+  it("limits sign-in attempts per client and overall, and stores no address", async () => {
+    let address = "203.0.113.7";
+    const limited = new Browser(createPlaneCAuth(test.database, config, { clientAddress: () => address }).handler);
+    const attempt = async () => (await limited.send("POST", "/passkey/verify-authentication", { response: {} })).status;
+    for (let i = 0; i < CEREMONY_LIMITS.client.max; i++) expect(await attempt()).toBe(401);
+    expect(await attempt()).toBe(429);
+    address = "203.0.113.8";
+    expect(await attempt()).toBe(401);
+    const { rows } = await test.sql.query("select key from auth_rate_limits");
+    expect(JSON.stringify(rows)).not.toContain("203.0.113");
+
+    await test.sql.query("update auth_rate_limits set count = $1 where key = 'sign-in:shared'", [CEREMONY_LIMITS.shared.max]);
+    expect(await attempt()).toBe(429);
+    await test.sql.query("update auth_rate_limits set window_ends_at = now() - interval '1 second'");
+    expect(await attempt()).toBe(401);
+  });
+
+  it("refuses oversized and malformed bodies", async () => {
+    const browser = new Browser(auth.handler);
+    expect((await browser.send("POST", "/passkey/verify-authentication", { response: "x".repeat(70_000) })).status).toBe(400);
+    expect((await browser.send("POST", "/passkey/verify-authentication", [])).status).toBe(400);
+  });
+
+  it("sends no session when the audit row cannot be written, and logs no detail", async () => {
+    const { userId, invite, browser } = await person();
+    await browser.enroll(invite);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    await test.sql.query("alter table audit_log add constraint test_block check (action <> 'auth.sign_in') not valid");
+    try {
+      const result = await browser.signIn();
+      expect(result).toMatchObject({ status: 500, body: { error: "internal" } });
+      expect(browser.lastSetCookie).toEqual([]);
+      expect(JSON.stringify(log.mock.calls)).not.toContain(userId);
+    } finally {
+      await test.sql.query("alter table audit_log drop constraint test_block");
+      log.mockRestore();
+    }
+  });
+
+  it("prunes only expired rows", async () => {
+    const { userId, invite, browser } = await person();
+    await browser.enroll(invite);
+    await browser.signIn();
+    await test.sql.query("update auth_sessions set expires_at = now() - interval '1 second' where user_id = $1", [userId]);
+    await pruneExpiredAuthRows(test.database);
+    expect((await test.sql.query("select 1 from auth_sessions where user_id = $1", [userId])).rowCount).toBe(0);
+    expect((await owner.send("GET", "/session")).status).toBe(200);
+  });
+});

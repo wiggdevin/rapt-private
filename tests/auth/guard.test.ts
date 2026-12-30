@@ -1,0 +1,51 @@
+import { expect, it } from "vitest";
+import { createGuard } from "../../src/auth/guard.js";
+import { runAgentDenialDrill } from "../../src/auth/testing.js";
+import { json } from "../../src/auth/principal.js";
+import { seedUser } from "../db/fixtures.js";
+import { describeWithDatabase } from "../db/support.js";
+import { ORIGIN } from "./support.js";
+
+describeWithDatabase("console guard", (test) => {
+  const guardFor = (userId: string | null, createdAt = new Date()) =>
+    createGuard({ database: test.database, origin: ORIGIN, sessions: { read: async () => (userId ? { sessionId: "s", userId, createdAt } : null) } });
+  const get = () => new Request(`${ORIGIN}/orders`);
+
+  it("returns the person and their current role", async () => {
+    const userId = await seedUser(test.sql, "operator");
+    const guard = guardFor(userId);
+    expect(await guard.requireHuman(get())).toMatchObject({ kind: "human", userId, role: "operator" });
+    await expect(guard.requireRole(get(), ["owner"])).rejects.toMatchObject({ reason: "role_not_allowed", status: 403 });
+    await test.sql.query("update auth_users set role = 'owner' where id = $1", [userId]);
+    expect((await guard.requireRole(get(), ["owner"])).role).toBe("owner");
+  });
+
+  it("records who was refused and why", async () => {
+    const userId = await seedUser(test.sql, "agent");
+    await expect(guardFor(userId).requireHuman(get())).rejects.toMatchObject({ reason: "not_human" });
+    const { rows } = await test.sql.query("select actor_kind, outcome, reason_code from audit_log where actor_id = $1", [userId]);
+    expect(rows).toEqual([{ actor_kind: "agent", outcome: "denied", reason_code: "not_human" }]);
+  });
+
+  it("caps audit rows from strangers", async () => {
+    await Promise.all(Array.from({ length: 80 }, () => guardFor(null).requireHuman(get()).catch(() => null)));
+    const { rows } = await test.sql.query("select count(*)::int as n from audit_log where actor_kind = 'anonymous'");
+    expect(rows[0].n).toBe(60);
+  });
+
+  it("can ask for a recent sign-in", async () => {
+    const userId = await seedUser(test.sql, "owner");
+    const old = guardFor(userId, new Date(Date.now() - 3_600_000));
+    await expect(old.requireHuman(get(), { maxSessionAgeSeconds: 600 })).rejects.toMatchObject({ reason: "reauthentication_required" });
+    expect((await old.requireHuman(get())).userId).toBe(userId);
+  });
+
+  it("agent denial drill passes a guarded handler and catches an unguarded or closed one", async () => {
+    const createRequest = () => new Request(`${ORIGIN}/orders`, { method: "POST", headers: { origin: ORIGIN } });
+    const database = test.database;
+    const guarded = await runAgentDenialDrill({ database, createRequest, createHandler: (guard) => guard.protect(["owner"], async () => json({})) });
+    expect(guarded.denied).toContain("agent with a session");
+    await expect(runAgentDenialDrill({ database, createRequest, createHandler: () => async () => json({}) })).rejects.toThrow(/got HTTP 200/);
+    await expect(runAgentDenialDrill({ database, createRequest, createHandler: () => async () => json({}, 403) })).rejects.toThrow(/proves nothing/);
+  });
+});
