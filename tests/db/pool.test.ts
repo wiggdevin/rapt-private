@@ -1,0 +1,215 @@
+import { sql } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
+import { connectionConfigFromEnv, poolMaxFromEnv } from "../../src/db/config.js";
+import { CommitOutcomeUnknownError, DatabaseBusyError, PlaneCDatabaseError } from "../../src/db/errors.js";
+import { customers } from "../../src/db/schema.js";
+import { describeWithDatabase, expectRefused } from "./support.js";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// Assembled at runtime so no credential-shaped literal is committed.
+const url = (host: string, query = "") => `postgres://user:${"pw".repeat(4)}@${host}/db${query}`;
+
+describe("connection configuration", () => {
+  it("requires verified TLS for a remote host and none for a local one", () => {
+    expect(connectionConfigFromEnv("DATABASE_URL", { DATABASE_URL: url("db.example.test:6543") })).toMatchObject({
+      port: 6543,
+      ssl: { rejectUnauthorized: true },
+    });
+    expect(connectionConfigFromEnv("DATABASE_URL", { DATABASE_URL: url("127.0.0.1:5432") }).ssl).toBe(false);
+  });
+
+  it.each(["disable", "no-verify", "prefer", "allow"])("refuses sslmode=%s for a remote host", (mode) => {
+    expect(() => connectionConfigFromEnv("DATABASE_URL", { DATABASE_URL: url("db.example.test", `?sslmode=${mode}`) })).toThrow(
+      /sslmode/,
+    );
+  });
+
+  it("never quotes the connection string in an error", () => {
+    for (const bad of ["not a url with-secret", "mysql://u:with-secret@h/db", url("h", "?with-secret=1"), "postgres://:with-secret@h/db"]) {
+      try {
+        connectionConfigFromEnv("DATABASE_URL", { DATABASE_URL: bad });
+        expect.unreachable();
+      } catch (error) {
+        expect((error as Error).message).toContain("DATABASE_URL");
+        expect((error as Error).message).not.toContain("with-secret");
+      }
+    }
+    expect(() => connectionConfigFromEnv("DATABASE_DIRECT_URL", {})).toThrow("DATABASE_DIRECT_URL is not set");
+  });
+
+  it("validates DATABASE_POOL_MAX", () => {
+    expect(poolMaxFromEnv({ DATABASE_POOL_MAX: "12" })).toBe(12);
+    for (const bad of ["0", "51", "-1", "1.5", "ten"]) {
+      expect(() => poolMaxFromEnv({ DATABASE_POOL_MAX: bad })).toThrow(/DATABASE_POOL_MAX/);
+    }
+  });
+});
+
+describeWithDatabase("pooled client", (t) => {
+  it("runs 600 concurrent units through 4 connections without dropping one", async () => {
+    const applicationName = "pool-bound-test";
+    const pooled = t.open({ max: 4, applicationName, connectTimeoutMs: 1_000 });
+    await t.sql.query("create table units (n integer primary key); grant all on units to rapt_app");
+    let peak = 0;
+    let polling = true;
+    const poll = (async () => {
+      while (polling) {
+        const { rows } = await t.sql.query<{ n: number }>(
+          "select count(*)::int as n from pg_stat_activity where application_name = $1",
+          [applicationName],
+        );
+        peak = Math.max(peak, rows[0]?.n ?? 0);
+        await sleep(5);
+      }
+    })();
+    const units = Array.from({ length: 600 }, (_, n) =>
+      n % 2 === 0
+        ? pooled.withTransaction(async (tx) => {
+            await tx.execute(sql`select pg_sleep(0.01)`);
+            await tx.execute(sql`insert into units values (${n})`);
+          })
+        : pooled.db.execute(sql`insert into units select ${n}::int from pg_sleep(0.01)`),
+    );
+    const settled = await Promise.allSettled(units);
+    polling = false;
+    await poll;
+    expect(settled.filter((s) => s.status === "rejected")).toEqual([]);
+    const { rows } = await t.sql.query("select count(*)::int as n from units");
+    expect(rows[0]).toEqual({ n: 600 });
+    // Measured by Postgres, not by the pool's own counters.
+    expect(peak).toBe(4);
+    expect(pooled.stats()).toMatchObject({ active: 0, waiting: 0 });
+    await pooled.close();
+  });
+
+  it("refuses work beyond the wait queue instead of piling up", async () => {
+    const pooled = t.open({ max: 1, maxWaiting: 2, waitTimeoutMs: 5_000 });
+    const results = await Promise.allSettled(Array.from({ length: 5 }, () => pooled.db.execute(sql`select pg_sleep(0.05)`)));
+    const refused = results.filter((r) => r.status === "rejected");
+    expect(refused).toHaveLength(2);
+    await pooled.close();
+  });
+
+  it("applies timeouts per transaction and leaves no session state behind", async () => {
+    const pooled = t.open({ max: 1, statementTimeoutMs: 1_234 });
+    const inside = await pooled.withTransaction((tx) => tx.execute(sql`select current_setting('statement_timeout') as v`));
+    expect(inside.rows).toEqual([{ v: "1234ms" }]);
+    const after = await pooled.db.execute(sql`select current_setting('statement_timeout') as v`);
+    expect(after.rows).toEqual([{ v: "0" }]);
+    await expect(
+      pooled.withTransaction((tx) => tx.execute(sql`select pg_sleep(5)`), { statementTimeoutMs: 50 }),
+    ).rejects.toMatchObject({ sqlState: "57014" });
+    expect((await pooled.health()).ok).toBe(true);
+    await pooled.close();
+  });
+
+  it("retries serialization failures until every increment lands", async () => {
+    await t.sql.query("create table tally (id integer primary key, n integer not null); insert into tally values (1, 0); grant all on tally to rapt_app");
+    let runs = 0;
+    await Promise.all(
+      Array.from({ length: 4 }, () =>
+        t.database.withTransaction(
+          async (tx) => {
+            runs++;
+            const { rows } = await tx.execute<{ n: number }>(sql`select n from tally where id = 1`);
+            await sleep(10);
+            await tx.execute(sql`update tally set n = ${(rows[0]?.n ?? 0) + 1} where id = 1`);
+          },
+          { isolation: "serializable", maxAttempts: 20 },
+        ),
+      ),
+    );
+    expect((await t.sql.query("select n from tally")).rows).toEqual([{ n: 4 }]);
+    expect(runs).toBeGreaterThan(4);
+  });
+
+  it("stops retrying at the bound", async () => {
+    let runs = 0;
+    await expect(
+      t.database.withTransaction(
+        async (tx) => {
+          runs++;
+          await tx.execute(sql`do $$ begin raise exception using errcode = '40001'; end $$`);
+        },
+        { maxAttempts: 3 },
+      ),
+    ).rejects.toMatchObject({ sqlState: "40001" });
+    expect(runs).toBe(3);
+  });
+
+  it("rolls back on error and keeps bound values out of the message", async () => {
+    const failure = await t.database
+      .withTransaction(async (tx) => {
+        await tx.insert(customers).values({ id: "c-leak", email: "person@example.test" });
+        await tx.insert(customers).values({ id: "c-leak2", email: "person@example.test" });
+      })
+      .catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(PlaneCDatabaseError);
+    expect(failure).toMatchObject({ sqlState: "23505", constraint: "customers_email_idx" });
+    expect(JSON.stringify(failure) + String(failure) + String((failure as Error).stack)).not.toContain("person@");
+    expect((await t.sql.query("select 1 from customers where id = 'c-leak'")).rowCount).toBe(0);
+  });
+
+  it("reports a swallowed statement error instead of pretending to commit", async () => {
+    await expect(
+      t.database.withTransaction(async (tx) => {
+        await tx.execute(sql`select 1/0`).catch(() => {});
+      }),
+    ).rejects.toThrow(/rolled back/);
+  });
+
+  it("refuses nesting and use of the pool inside a transaction", async () => {
+    await expect(t.database.withTransaction(() => t.database.withTransaction(async () => 1))).rejects.toThrow(/nested/);
+    await expect(t.database.withTransaction(async () => t.database.db.execute(sql`select 1`))).rejects.toThrow();
+    expect(() => (t.database.db as unknown as { transaction: () => void }).transaction()).toThrow(/withTransaction/);
+  });
+
+  it("does not retry when the connection dies during COMMIT", async () => {
+    await t.sql.query(`create table slow_commit (id integer);
+      create function slow_commit() returns trigger language plpgsql as $$ begin perform pg_sleep(5); return null; end $$;
+      create constraint trigger slow after insert on slow_commit deferrable initially deferred for each row execute function slow_commit();`);
+    const pooled = t.open({ max: 1, applicationName: "commit-test" });
+    let runs = 0;
+    const work = pooled.withTransaction(async (tx) => {
+      runs++;
+      await tx.execute(sql`insert into slow_commit values (1)`);
+    });
+    const outcome = work.catch((e: unknown) => e);
+    await sleep(200);
+    await t.sql.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'commit-test'");
+    expect(await outcome).toBeInstanceOf(CommitOutcomeUnknownError);
+    expect(runs).toBe(1);
+    expect((await pooled.health()).ok).toBe(true); // the broken connection was replaced
+    await pooled.close();
+  });
+
+  it("drains on shutdown, refuses new work, and cuts off work past the grace period", async () => {
+    const pooled = t.open({ max: 1 });
+    // Drizzle queries start on `then`, so start them now.
+    const running = pooled.db.execute(sql`select pg_sleep(0.05)`).then((r) => r);
+    const queued = pooled.db.execute(sql`select 1`).then((r) => r);
+    const closing = pooled.close();
+    await expect(pooled.withTransaction(async () => 1)).rejects.toBeInstanceOf(DatabaseBusyError);
+    expect(await closing).toEqual({ drained: true });
+    await Promise.all([running, queued]);
+
+    const stuck = t.open({ max: 1 });
+    const cut = stuck.withTransaction((tx) => tx.execute(sql`select pg_sleep(8)`)).catch((e: unknown) => e);
+    await sleep(100);
+    const started = Date.now();
+    expect(await stuck.close(50)).toEqual({ drained: false });
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(await cut).toBeInstanceOf(Error);
+  });
+
+  it("reports an unreachable server as unhealthy rather than throwing", async () => {
+    const { PlaneCDatabase } = await import("../../src/db/client.js");
+    const dead = new PlaneCDatabase({ host: "127.0.0.1", port: 1, user: "u", database: "d" }, { max: 1 });
+    expect((await dead.health()).ok).toBe(false);
+    await dead.close();
+  });
+
+  it("names the refusing constraint through Drizzle's error wrapper", async () => {
+    await expectRefused(t.database.db.insert(customers).values({ id: "c-up", email: "UPPER@example.test" }), "customers_email_lowercase_check");
+  });
+});

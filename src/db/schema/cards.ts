@@ -1,0 +1,265 @@
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  boolean,
+  check,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
+import { authUsers } from "./auth.js";
+import { createdAtColumn, hex64, oneOf, reasonCode, tstz, updatedAtColumn } from "./columns.js";
+import { orders } from "./orders.js";
+
+/** Live pointer per edition. Revisions and the epoch only move forward (trigger). */
+export const editionPointers = pgTable(
+  "edition_pointers",
+  {
+    editionId: text("edition_id").primaryKey(),
+    designId: text("design_id").notNull(),
+    bundleSha256: text("bundle_sha256").notNull(),
+    bundleUrl: text("bundle_url").notNull(),
+    minShellVersion: text("min_shell_version").notNull(),
+    genericPublic: boolean("generic_public").notNull().default(true),
+    status: text("status").notNull().default("active"), // active | pending_durable | withdrawn
+    publicationRev: integer("publication_rev").notNull().default(1),
+    rightsRev: integer("rights_rev").notNull().default(1),
+    releaseEpoch: integer("release_epoch").notNull().default(1),
+    updatedAt: updatedAtColumn(),
+  },
+  () => [
+    check("edition_pointers_status_check", oneOf("status", ["active", "pending_durable", "withdrawn"])),
+    check("edition_pointers_bundle_sha256_check", hex64("bundle_sha256")),
+    check("edition_pointers_revisions_check", sql`publication_rev >= 0 and rights_rev >= 0 and release_epoch >= 0`),
+  ],
+);
+
+/** One print run of credentials for one edition. */
+export const cardBatches = pgTable(
+  "card_batches",
+  {
+    id: text("id").primaryKey(),
+    editionId: text("edition_id")
+      .notNull()
+      .references(() => editionPointers.editionId),
+    /** Which HMAC key hashed this batch's codes. Names a key, never holds one. */
+    keyId: text("key_id").notNull(),
+    quantity: integer("quantity").notNull(),
+    mintedAt: tstz("minted_at").notNull().defaultNow(),
+  },
+  (t) => [
+    unique("card_batches_id_edition_key").on(t.id, t.editionId, t.keyId),
+    index("card_batches_edition_idx").on(t.editionId),
+    check("card_batches_quantity_check", sql`quantity > 0`),
+  ],
+);
+
+/** One physical card. The printed code is never stored, only a keyed HMAC of it. */
+export const cardEntitlements = pgTable(
+  "card_entitlements",
+  {
+    copyId: text("copy_id").primaryKey(),
+    orderId: text("order_id").references(() => orders.id),
+    editionId: text("edition_id")
+      .notNull()
+      .references(() => editionPointers.editionId),
+    batchId: text("batch_id").notNull(),
+    keyId: text("key_id").notNull(),
+    secretHmacHex: text("secret_hmac_hex").notNull(),
+    status: text("status").notNull().default("active"), // active | pending_durable | withdrawn
+    personalizedMediaPrefix: text("personalized_media_prefix"),
+    createdAt: createdAtColumn(),
+    updatedAt: updatedAtColumn(),
+  },
+  (t) => [
+    uniqueIndex("card_entitlements_hmac_idx").on(t.keyId, t.secretHmacHex),
+    index("card_entitlements_order_idx").on(t.orderId),
+    index("card_entitlements_edition_idx").on(t.editionId),
+    index("card_entitlements_batch_idx").on(t.batchId),
+    foreignKey({
+      name: "card_entitlements_batch_fk",
+      columns: [t.batchId, t.editionId, t.keyId],
+      foreignColumns: [cardBatches.id, cardBatches.editionId, cardBatches.keyId],
+    }),
+    check("card_entitlements_status_check", oneOf("status", ["active", "pending_durable", "withdrawn"])),
+    check("card_entitlements_hmac_check", hex64("secret_hmac_hex")),
+    check(
+      "card_entitlements_media_prefix_check",
+      sql`personalized_media_prefix is null or (order_id is not null and personalized_media_prefix = 'orders/' || order_id || '/')`,
+    ),
+  ],
+);
+
+/**
+ * Append-only record of entitlement changes already made durable in the coordinator's log.
+ * `seq` is what the signed edge manifest publishes as `ledger_seq`.
+ */
+export const ledgerEntries = pgTable(
+  "ledger_entries",
+  {
+    seq: bigint("seq", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    opId: text("op_id").notNull(),
+    opType: text("op_type").notNull(),
+    subjectId: text("subject_id").notNull(),
+    releaseEpoch: integer("release_epoch").notNull(),
+    /** Position of the same operation in the coordinator's durable log. */
+    durableLogRef: text("durable_log_ref").notNull(),
+    reasonCode: text("reason_code"),
+    actorId: text("actor_id"),
+    createdAt: createdAtColumn(),
+  },
+  (t) => [
+    uniqueIndex("ledger_entries_op_idx").on(t.opId),
+    index("ledger_entries_subject_idx").on(t.subjectId, t.seq),
+    check(
+      "ledger_entries_op_type_check",
+      oneOf("op_type", [
+        "WITHDRAW_EDITION",
+        "WITHDRAW_COPY",
+        "DELETE_ORDER",
+        "EPOCH_INCREMENT",
+        "EDITION_POINTER_SET",
+        "BATCH_MINTED",
+        "CREDENTIAL_MAPPED",
+        "REINSTATE_EDITION",
+        "REINSTATE_COPY",
+        "BASELINE_CHECKPOINT",
+      ]),
+    ),
+    check("ledger_entries_reason_check", reasonCode("reason_code")),
+  ],
+);
+
+const nineFields = () => ({
+  editionId: text("edition_id").notNull(),
+  releaseEpoch: integer("release_epoch").notNull(),
+  gitSha: text("git_sha").notNull(),
+  deploymentId: text("deployment_id").notNull(),
+  envConfigDigest: text("env_config_digest").notNull(),
+  bundleSha256: text("bundle_sha256").notNull(),
+  releaseRev: integer("release_rev").notNull(),
+  rightsRev: integer("rights_rev").notNull(),
+  receiptId: text("receipt_id").notNull(),
+});
+
+/**
+ * Publication approval envelope. The nine bound fields and the nonce are frozen at proposal
+ * (trigger). `expires_at` and the approver's WebAuthn assertion are written once, on approval.
+ */
+export const publicationApprovals = pgTable(
+  "publication_approvals",
+  {
+    approvalId: text("approval_id").primaryKey(),
+    ...nineFields(),
+    preSignedRollbackTargets: jsonb("pre_signed_rollback_targets").$type<string[]>().notNull(),
+    nonce: text("nonce").notNull(),
+    status: text("status").notNull().default("proposed"), // proposed | approved | denied
+    proposerId: text("proposer_id")
+      .notNull()
+      .references(() => authUsers.id),
+    approverId: text("approver_id"),
+    approverKind: text("approver_kind").notNull().default("human"),
+    /** Digest the approver's authenticator signed. */
+    envelopeDigest: text("envelope_digest"),
+    /** WebAuthn assertion (credential id, authenticator data, client data, signature). */
+    signature: jsonb("signature").$type<Record<string, string>>(),
+    proposedAt: tstz("proposed_at").notNull().defaultNow(),
+    decidedAt: tstz("decided_at"),
+    expiresAt: tstz("expires_at"),
+  },
+  (t) => [
+    uniqueIndex("publication_approvals_nonce_idx").on(t.nonce),
+    index("publication_approvals_edition_idx").on(t.editionId, t.proposedAt),
+    index("publication_approvals_open_idx").on(t.proposedAt).where(sql`status = 'proposed'`),
+    unique("publication_approvals_envelope_key").on(
+      t.approvalId,
+      t.editionId,
+      t.releaseEpoch,
+      t.gitSha,
+      t.deploymentId,
+      t.envConfigDigest,
+      t.bundleSha256,
+      t.releaseRev,
+      t.rightsRev,
+      t.receiptId,
+      t.nonce,
+    ),
+    foreignKey({
+      name: "publication_approvals_human_approver_fk",
+      columns: [t.approverId, t.approverKind],
+      foreignColumns: [authUsers.id, authUsers.principalKind],
+    }),
+    check("publication_approvals_status_check", oneOf("status", ["proposed", "approved", "denied"])),
+    check("publication_approvals_approver_kind_check", sql`approver_kind = 'human'`),
+    check("publication_approvals_separation_check", sql`approver_id is null or approver_id <> proposer_id`),
+    check(
+      "publication_approvals_shape_check",
+      sql`case status
+        when 'proposed' then approver_id is null and decided_at is null and expires_at is null and signature is null and envelope_digest is null
+        when 'denied' then approver_id is not null and decided_at is not null and signature is null and expires_at is null
+        else approver_id is not null and decided_at is not null and signature is not null and envelope_digest is not null and expires_at is not null
+      end`,
+    ),
+    check(
+      "publication_approvals_expiry_check",
+      sql`expires_at is null or (expires_at > decided_at and expires_at <= decided_at + interval '4 hours')`,
+    ),
+    check("publication_approvals_git_sha_check", sql`git_sha ~ '^[0-9a-f]{7,64}$'`),
+    check("publication_approvals_env_digest_check", hex64("env_config_digest")),
+    check("publication_approvals_bundle_sha256_check", hex64("bundle_sha256")),
+    check("publication_approvals_revisions_check", sql`release_epoch >= 0 and release_rev >= 0 and rights_rev >= 0`),
+    check("publication_approvals_rollback_targets_check", sql`jsonb_typeof(pre_signed_rollback_targets) = 'array'`),
+  ],
+);
+
+/**
+ * One row per spent approval. The primary key makes a second use impossible, and the composite
+ * foreign key means the row can only repeat the exact envelope that was approved.
+ */
+export const consumedApprovals = pgTable(
+  "consumed_approvals",
+  {
+    approvalId: text("approval_id").primaryKey(),
+    ...nineFields(),
+    nonce: text("nonce").notNull(),
+    consumedBy: text("consumed_by").notNull(),
+    consumedAt: tstz("consumed_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("consumed_approvals_nonce_idx").on(t.nonce),
+    foreignKey({
+      name: "consumed_approvals_envelope_fk",
+      columns: [
+        t.approvalId,
+        t.editionId,
+        t.releaseEpoch,
+        t.gitSha,
+        t.deploymentId,
+        t.envConfigDigest,
+        t.bundleSha256,
+        t.releaseRev,
+        t.rightsRev,
+        t.receiptId,
+        t.nonce,
+      ],
+      foreignColumns: [
+        publicationApprovals.approvalId,
+        publicationApprovals.editionId,
+        publicationApprovals.releaseEpoch,
+        publicationApprovals.gitSha,
+        publicationApprovals.deploymentId,
+        publicationApprovals.envConfigDigest,
+        publicationApprovals.bundleSha256,
+        publicationApprovals.releaseRev,
+        publicationApprovals.rightsRev,
+        publicationApprovals.receiptId,
+        publicationApprovals.nonce,
+      ],
+    }),
+  ],
+);
