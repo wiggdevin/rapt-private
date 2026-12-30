@@ -6,6 +6,7 @@ export interface FencedOrderRecord {
   deletionState: OrderDeletionState;
   orderGeneration: number;
   inFlightPromotions: number;
+  durableDeleteRecorded: boolean;
   deletionStartedAtMs?: number;
   horizonExpiresAtMs?: number;
 }
@@ -40,6 +41,15 @@ export interface MediaBucketAdapter {
 export interface DurableDeletionStore {
   getOrder(orderId: string): Promise<FencedOrderRecord | null>;
   saveOrder(rec: FencedOrderRecord): Promise<void>;
+  /** Atomically patches deletion metadata WITHOUT ever clobbering concurrent inFlightPromotions counter. */
+  patchOrder(
+    orderId: string,
+    patch: Partial<Omit<FencedOrderRecord, "orderId" | "inFlightPromotions">>,
+  ): Promise<FencedOrderRecord>;
+  /** Atomically increments inFlightPromotions ONLY IF deletionState === 'ACTIVE' && generation matches (prevents reopening DELETING!). */
+  acquirePromotionSlot(orderId: string, expectedGeneration: number): Promise<{ acquired: boolean; reason?: string }>;
+  /** Atomically decrements inFlightPromotions without ever overwriting deletionState or generation! */
+  releasePromotionSlot(orderId: string): Promise<void>;
   getReceipt(orderId: string): Promise<DeletionReceiptRecord | null>;
   saveReceipt(receipt: DeletionReceiptRecord): Promise<void>;
   /** Records DELETE_ORDER durably through Log A + Witness B before sweeping. */
@@ -54,7 +64,7 @@ export class InMemoryMediaBucket implements MediaBucketAdapter {
   constructor(private readonly now: () => Date = () => new Date()) {}
 
   async putObject(key: string, bytes: string, grantExpiresAtMs?: number): Promise<void> {
-    if (grantExpiresAtMs !== undefined && this.now().getTime() > grantExpiresAtMs) {
+    if (grantExpiresAtMs !== undefined && this.now().getTime() >= grantExpiresAtMs) {
       throw new Error(`Storage-enforced upload grant expired for ${key}`);
     }
     this.objects.set(key, bytes);
@@ -107,6 +117,27 @@ export class InMemoryDurableDeletionStore implements DurableDeletionStore {
   }
   async saveOrder(rec: FencedOrderRecord): Promise<void> {
     this.orders.set(rec.orderId, { ...rec });
+  }
+  async patchOrder(
+    orderId: string,
+    patch: Partial<Omit<FencedOrderRecord, "orderId" | "inFlightPromotions">>,
+  ): Promise<FencedOrderRecord> {
+    const rec = this.orders.get(orderId);
+    if (!rec) throw new Error(`Unknown order ${orderId}`);
+    Object.assign(rec, patch);
+    return { ...rec };
+  }
+  async acquirePromotionSlot(orderId: string, expectedGeneration: number): Promise<{ acquired: boolean; reason?: string }> {
+    const rec = this.orders.get(orderId);
+    if (!rec) return { acquired: false, reason: "order_not_found" };
+    if (rec.deletionState !== "ACTIVE") return { acquired: false, reason: `order_state_${rec.deletionState}` };
+    if (rec.orderGeneration !== expectedGeneration) return { acquired: false, reason: "stale_generation" };
+    rec.inFlightPromotions += 1;
+    return { acquired: true };
+  }
+  async releasePromotionSlot(orderId: string): Promise<void> {
+    const rec = this.orders.get(orderId);
+    if (rec) rec.inFlightPromotions = Math.max(0, rec.inFlightPromotions - 1);
   }
   async getReceipt(orderId: string): Promise<DeletionReceiptRecord | null> {
     const r = this.receipts.get(orderId);
@@ -171,6 +202,7 @@ export class RaceFreeDeletionFence {
       deletionState: "ACTIVE",
       orderGeneration: 1,
       inFlightPromotions: 0,
+      durableDeleteRecorded: false,
     };
     await this.store.saveOrder(rec);
     return rec;
@@ -197,34 +229,32 @@ export class RaceFreeDeletionFence {
     stagingKey: string;
     finalFilename: string;
   }): Promise<{ promoted: boolean; reason?: string }> {
-    const rec = await this.store.getOrder(params.orderId);
-    if (!rec) return { promoted: false, reason: "order_not_found" };
-    if (rec.deletionState !== "ACTIVE") return { promoted: false, reason: `order_state_${rec.deletionState}` };
-    if (rec.orderGeneration !== params.jobGeneration) return { promoted: false, reason: "stale_generation" };
-
-    rec.inFlightPromotions += 1;
-    await this.store.saveOrder(rec);
+    const slot = await this.store.acquirePromotionSlot(params.orderId, params.jobGeneration);
+    if (!slot.acquired) return { promoted: false, reason: slot.reason };
     try {
       await this.bucket.copyObject(params.stagingKey, `${finalPrefixFor(params.orderId)}${params.finalFilename}`);
       return { promoted: true };
     } finally {
-      const latest = (await this.store.getOrder(params.orderId)) ?? rec;
-      latest.inFlightPromotions = Math.max(0, latest.inFlightPromotions - 1);
-      await this.store.saveOrder(latest);
+      await this.store.releasePromotionSlot(params.orderId);
     }
   }
 
-  /** Step 1: Idempotently transition order to terminal DELETING, commit durable DELETE_ORDER, and record horizon. */
+  /** Step 1: Idempotently transition order to terminal DELETING, commit durable DELETE_ORDER (retrying if prior crash), and record horizon. */
   async initiateDeletion(orderId: string): Promise<FencedOrderRecord> {
-    const rec = await this.store.getOrder(orderId);
+    let rec = await this.store.getOrder(orderId);
     if (!rec) throw new Error(`Unknown order ${orderId}`);
     if (rec.deletionState === "ACTIVE") {
-      rec.deletionState = "DELETING";
-      rec.orderGeneration += 1;
-      rec.deletionStartedAtMs = this.now().getTime();
-      rec.horizonExpiresAtMs = rec.deletionStartedAtMs + this.horizonMs();
-      await this.store.saveOrder(rec);
+      const startedAt = this.now().getTime();
+      rec = await this.store.patchOrder(orderId, {
+        deletionState: "DELETING",
+        orderGeneration: rec.orderGeneration + 1,
+        deletionStartedAtMs: startedAt,
+        horizonExpiresAtMs: startedAt + this.horizonMs(),
+      });
+    }
+    if (!rec.durableDeleteRecorded) {
       await this.store.recordDurableDeleteOrder(orderId, rec.orderGeneration);
+      rec = await this.store.patchOrder(orderId, { durableDeleteRecorded: true });
     }
     return rec;
   }
@@ -277,8 +307,7 @@ export class RaceFreeDeletionFence {
       throw new Error(`Deletion verification failed: ${leftovers.length} objects/versions/multiparts remain`);
     }
 
-    rec.deletionState = "DELETED";
-    await this.store.saveOrder(rec);
+    rec = await this.store.patchOrder(params.orderId, { deletionState: "DELETED" });
 
     const ts = this.now().toISOString();
     const allExternalCleared =
@@ -304,13 +333,17 @@ export class RaceFreeDeletionFence {
   async confirmExternalDeletion(orderId: string, which: keyof ExternalCopiesState): Promise<DeletionReceiptRecord> {
     const receipt = await this.store.getReceipt(orderId);
     if (!receipt) throw new Error(`No deletion receipt for ${orderId}`);
-    // Re-check internal bucket is STILL empty before promoting PROVISIONAL -> FINAL
+    // Re-check internal bucket (objects, versions AND multipart uploads) is STILL empty before promoting PROVISIONAL -> FINAL
     const stray = [
       ...(await this.bucket.listPrefix(finalPrefixFor(orderId))),
       ...(await this.bucket.listPrefix(stagingPrefixFor(orderId))),
+      ...(await this.bucket.listVersions(finalPrefixFor(orderId))),
+      ...(await this.bucket.listVersions(stagingPrefixFor(orderId))),
+      ...(await this.bucket.listMultipartUploads(finalPrefixFor(orderId))),
+      ...(await this.bucket.listMultipartUploads(stagingPrefixFor(orderId))),
     ];
     if (stray.length > 0) {
-      throw new Error(`Orphaned internal objects found for ${orderId}; refusing FINAL receipt`);
+      throw new Error(`Orphaned internal objects/versions/multiparts found for ${orderId}; refusing FINAL receipt`);
     }
     receipt.externalCopies[which] = "confirmed";
     const allCleared =

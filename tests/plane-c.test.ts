@@ -141,4 +141,83 @@ describe("rapt-private Hardened Plane C Core", () => {
     expect(esc.decision).toBe("escalate_human_exception");
     expect(esc.reasons.length).toBeGreaterThan(0);
   });
+
+  it("handles concurrent promote vs delete without reopening DELETING, retries failed durable log, enforces >= grant expiry, and blocks FINAL on stray multiparts", async () => {
+    let clockMs = Date.UTC(2027, 0, 10, 12, 0, 0);
+    const now = () => new Date(clockMs);
+    const bucket = new InMemoryMediaBucket(now);
+
+    let failDurableOnce = true;
+    class FaultyStore extends InMemoryDurableDeletionStore {
+      override async recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void> {
+        if (failDurableOnce) {
+          failDurableOnce = false;
+          throw new Error("Simulated transient Log A outage");
+        }
+        return super.recordDurableDeleteOrder(orderId, orderGeneration);
+      }
+    }
+    const store = new FaultyStore();
+    const fence = new RaceFreeDeletionFence(bucket, store, { now, maxGrantHorizonMs: 60_000 });
+
+    await fence.registerActiveOrder("ord-race");
+    const grant = await fence.issueSingleKeyStagingGrant("ord-race", 1);
+    await bucket.putObject(grant.key, "payload", grant.expiresAtMs);
+
+    // Exact boundary: now === grant.expiresAtMs MUST be rejected!
+    clockMs = grant.expiresAtMs;
+    await expect(bucket.putObject(grant.key, "exact-expiry", grant.expiresAtMs)).rejects.toThrow(/expired/);
+
+    // Reset clock before expiry and run concurrent promoteStagingToFinal while initiateDeletion fails on durable log
+    clockMs = Date.UTC(2027, 0, 10, 12, 0, 10);
+    let releaseCopy!: () => void;
+    const origCopy = bucket.copyObject.bind(bucket);
+    bucket.copyObject = async (s, d) => {
+      await new Promise<void>((r) => {
+        releaseCopy = r;
+      });
+      return origCopy(s, d);
+    };
+
+    const promotePromise = fence.promoteStagingToFinal({
+      orderId: "ord-race",
+      jobGeneration: grant.generation,
+      stagingKey: grant.key,
+      finalFilename: "final.mp4",
+    });
+
+    // Wait a tick so promote has acquired its slot and is paused inside copyObject
+    await new Promise((r) => setTimeout(r, 5));
+
+    // First initiateDeletion transitions ACTIVE -> DELETING, then fails durable log
+    await expect(fence.initiateDeletion("ord-race")).rejects.toThrow(/Simulated transient/);
+
+    // Unblock in-flight promotion so it finishes and calls releasePromotionSlot!
+    releaseCopy();
+    const promoRes = await promotePromise;
+    expect(promoRes.promoted).toBe(true);
+
+    // Order MUST STILL be DELETING (never clobbered back to ACTIVE!) and inFlightPromotions === 0
+    const afterRace = await store.getOrder("ord-race");
+    expect(afterRace?.deletionState).toBe("DELETING");
+    expect(afterRace?.inFlightPromotions).toBe(0);
+    expect(afterRace?.durableDeleteRecorded).toBe(false);
+
+    // Retrying initiateDeletion MUST now execute recordDurableDeleteOrder (never silently skipped!)
+    const retried = await fence.initiateDeletion("ord-race");
+    expect(retried.durableDeleteRecorded).toBe(true);
+    expect(store.durableDeleteLog).toEqual([{ orderId: "ord-race", orderGeneration: 2 }]);
+
+    // Advance past horizon and finalize sweep -> PROVISIONAL
+    clockMs += 65_000;
+    const prov = await fence.finalizeSweepAndIssueReceipt({
+      orderId: "ord-race",
+      externalCopies: { ai_vendor: "confirmed", downloaded_print_composite: "not_applicable", print_vendor: "outstanding" },
+    });
+    expect(prov.status).toBe("PROVISIONAL");
+
+    // Inject a stray multipart upload -> confirmExternalDeletion MUST refuse FINAL!
+    bucket.addMultipartUpload("staging/ord-race/2/stray-mp");
+    await expect(fence.confirmExternalDeletion("ord-race", "print_vendor")).rejects.toThrow(/Orphaned/);
+  });
 });
