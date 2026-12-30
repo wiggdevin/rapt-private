@@ -199,7 +199,8 @@ To calibrate on real cards:
   spread, and in which orientation, is also open. The print area is marked `vendorVerified: false`.
 - **Vision model.** No vendor, so no measured accuracy, latency or cost. The 0.9 confidence limit
   assumes a model whose confidence means something.
-- **QR codes.** The gate trusts the score the compositor reports. It does not scan the code, and does
+- **QR codes.** A QR the caller does not declare in `criticalRegions` is not checked. For a declared
+  one the gate trusts the score the compositor reports. It does not scan the code, and does
   not check that it is the right code for this order.
 - **Known blind spots.** Strong noise can hide blur. An upscaled photo passes the DPI check and is
   caught only if it looks blurry. A slightly rotated image with thin wedges at the edges, a soft-edged
