@@ -19,7 +19,8 @@ const HTTP_TIMEOUT_MS = 10_000;
 const MAX_IN_PROCESS_WAIT_MS = 8_000;
 /** Longer than the worst case of one delivery: 4 timeouts plus 3 waits is 64 s. */
 const LEASE_MS = 120_000;
-const MAX_DISPATCHES = 12;
+/** Long enough to outlast a wrong key or a used-up quota. Uncertain sends stop much earlier, see below. */
+const MAX_AGE_MS = 7 * 24 * 3_600_000;
 /** Resend forgets an idempotency key after 24 h. Past that, repeating an uncertain send could deliver it twice. */
 const UNCERTAIN_LIMIT_MS = 23 * 3_600_000;
 
@@ -56,7 +57,11 @@ export class ResendMailer {
   private readonly from: string;
   private readonly replyTo: string | null;
 
-  constructor(private readonly options: MailerOptions) {
+  /** `#`, not `private`: it holds the API key and must stay out of `console.log` and `JSON.stringify`. */
+  readonly #options: MailerOptions;
+
+  constructor(options: MailerOptions) {
+    this.#options = options;
     if (!options.apiKey) throw new Error("RESEND_API_KEY is empty");
     const domain = options.fromDomain.toLowerCase();
     const sender = normalizeMailAddress(`${options.fromLocalPart}@${domain}`);
@@ -74,7 +79,7 @@ export class ResendMailer {
   async send(message: MailMessage): Promise<MailResult> {
     const mail = validateMail(message);
     const key = mail.idempotencyKey;
-    const { outbox } = this.options;
+    const { outbox } = this.#options;
     const stored = await outbox.enqueue(mail, mailDigest(mail), this.now());
     if (stored === "conflict") {
       return this.report(mail.template, key, { status: "failed", code: "idempotency_key_reused" });
@@ -88,7 +93,7 @@ export class ResendMailer {
   async dispatchDue(limit = 50): Promise<MailResult[]> {
     const results: MailResult[] = [];
     while (results.length < limit) {
-      const claim = await this.options.outbox.claimNext(this.now(), LEASE_MS);
+      const claim = await this.#options.outbox.claimNext(this.now(), LEASE_MS);
       if (!claim) break;
       results.push(await this.deliver(claim));
     }
@@ -96,7 +101,7 @@ export class ResendMailer {
   }
 
   private async existing(key: string): Promise<MailResult> {
-    const state = await this.options.outbox.state(key, this.now());
+    const state = await this.#options.outbox.state(key, this.now());
     if (!state) return { status: "in_progress" };
     if (state.state === "sent") return { status: "already_sent", providerId: state.providerId };
     if (state.state === "suppressed") return { status: "suppressed" };
@@ -111,11 +116,13 @@ export class ResendMailer {
     if (claim.uncertainSinceMs !== null && startedMs - claim.uncertainSinceMs > UNCERTAIN_LIMIT_MS) {
       return this.settle(claim, { state: "failed", code: "outcome_unknown" });
     }
-    if (claim.attempt > MAX_DISPATCHES) return this.settle(claim, { state: "failed", code: "attempts_exhausted" });
+    if (startedMs - claim.enqueuedAtMs > MAX_AGE_MS) {
+      return this.settle(claim, { state: "failed", code: "expired_in_outbox" });
+    }
 
     let suppressed: boolean;
     try {
-      suppressed = await this.options.suppression.isSuppressed(mail.to);
+      suppressed = await this.#options.suppression.isSuppressed(mail.to);
     } catch {
       // Not knowing is treated as "do not send yet".
       return this.defer(claim, { kind: "transient", code: "suppression_unavailable", accepted: "no" }, null);
@@ -130,12 +137,12 @@ export class ResendMailer {
         return this.settle(claim, { state: "failed", code: delivery.code }, delivery.httpStatus);
       }
       if (delivery.accepted === "unknown") uncertainSinceMs ??= startedMs;
-      const waitMs = Math.max(delivery.retryAfterMs ?? 0, this.jitter(1000 * 2 ** (attempt - 1)));
+      const waitMs = (delivery.retryAfterMs ?? 0) + this.jitter(1000 * 2 ** (attempt - 1));
       if (!retryableNow(delivery) || attempt >= MAX_HTTP_TRIES || waitMs > MAX_IN_PROCESS_WAIT_MS) {
         return this.defer(claim, delivery, uncertainSinceMs);
       }
       this.log(mail.template, mail.idempotencyKey, "retrying", delivery.code, delivery.httpStatus);
-      await (this.options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(waitMs);
+      await (this.#options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(waitMs);
     }
   }
 
@@ -143,10 +150,10 @@ export class ResendMailer {
     let res: Response;
     let body: unknown;
     try {
-      res = await (this.options.fetch ?? fetch)(RESEND_EMAILS_URL, {
+      res = await (this.#options.fetch ?? fetch)(RESEND_EMAILS_URL, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${this.options.apiKey}`,
+          authorization: `Bearer ${this.#options.apiKey}`,
           "content-type": "application/json",
           "idempotency-key": mail.idempotencyKey,
           // Resend answers 403 to requests without one.
@@ -184,14 +191,14 @@ export class ResendMailer {
     const outcome: MailOutcome = {
       state: "pending",
       code: delivery.code,
-      retryAtMs: this.now() + Math.max(backoffMs, delivery.retryAfterMs ?? 0),
+      retryAtMs: this.now() + (delivery.retryAfterMs ?? 0) + backoffMs,
       uncertainSinceMs: claim.uncertainSinceMs ?? uncertainSinceMs,
     };
     return this.settle(claim, outcome, delivery.httpStatus);
   }
 
   private async settle(claim: MailClaim, outcome: MailOutcome, httpStatus?: number): Promise<MailResult> {
-    await this.options.outbox.settle(claim.mail.idempotencyKey, claim.leaseToken, outcome);
+    await this.#options.outbox.settle(claim.mail.idempotencyKey, claim.leaseToken, outcome);
     const result: MailResult =
       outcome.state === "sent"
         ? { status: "sent", providerId: outcome.providerId }
@@ -215,7 +222,7 @@ export class ResendMailer {
     code: string | undefined,
     httpStatus: number | undefined,
   ): void {
-    this.options.log?.({
+    this.#options.log?.({
       event: "mail",
       template,
       key: createHash("sha256").update(key).digest("hex").slice(0, 12),
@@ -226,12 +233,12 @@ export class ResendMailer {
   }
 
   private now(): number {
-    return (this.options.now ?? Date.now)();
+    return (this.#options.now ?? Date.now)();
   }
 
   /** Between half of the value and all of it. */
   private jitter(ms: number): number {
-    return Math.round(ms / 2 + ((this.options.random ?? Math.random)() * ms) / 2);
+    return Math.round(ms / 2 + ((this.#options.random ?? Math.random)() * ms) / 2);
   }
 }
 

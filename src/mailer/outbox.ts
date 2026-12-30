@@ -6,6 +6,7 @@ export interface MailClaim {
   leaseToken: string;
   /** Deliveries started, this one included. */
   attempt: number;
+  enqueuedAtMs: number;
   /**
    * When the first attempt whose outcome is still unknown began, before this claim; null if there is none. A claim
    * that was never settled counts, because the process may have died after the provider accepted the email.
@@ -31,7 +32,10 @@ export type MailOutboxState = Exclude<MailOutcome, { state: "pending" }> | {
  * (`FOR UPDATE SKIP LOCKED`). Rows hold an address and a body: encrypt or restrict them, and drop both at the end.
  */
 export interface MailOutboxPort {
-  /** Stores the mail unless the key exists. `conflict`: the key exists with another digest. */
+  /**
+   * Stores the mail unless the key exists. `conflict`: the key exists with another digest. The one exception is a
+   * `suppressed` row: another digest replaces it as a new row (`created`), so a corrected address can be used.
+   */
   enqueue(mail: QueuedMail, digest: string, nowMs: number): Promise<"created" | "exists" | "conflict">;
   /** Leases this row if it is pending, due and not leased. */
   claim(key: string, nowMs: number, leaseMs: number): Promise<MailClaim | null>;
@@ -44,6 +48,7 @@ export interface MailOutboxPort {
 
 interface Row {
   digest: string;
+  enqueuedAtMs: number;
   mail: QueuedMail | null;
   outcome: MailOutcome | { state: "pending"; code: null; retryAtMs: number; uncertainSinceMs: null };
   attempts: number;
@@ -56,9 +61,11 @@ export class InMemoryMailOutbox implements MailOutboxPort {
 
   async enqueue(mail: QueuedMail, digest: string, nowMs: number): Promise<"created" | "exists" | "conflict"> {
     const row = this.rows.get(mail.idempotencyKey);
-    if (row) return row.digest === digest ? "exists" : "conflict";
+    if (row?.digest === digest) return "exists";
+    if (row && row.outcome.state !== "suppressed") return "conflict";
     this.rows.set(mail.idempotencyKey, {
       digest,
+      enqueuedAtMs: nowMs,
       mail,
       outcome: { state: "pending", code: null, retryAtMs: nowMs, uncertainSinceMs: null },
       attempts: 0,
@@ -75,7 +82,13 @@ export class InMemoryMailOutbox implements MailOutboxPort {
     row.outcome = { ...row.outcome, uncertainSinceMs: uncertainSinceMs ?? nowMs } as Row["outcome"];
     row.lease = { token: randomUUID(), expiresAtMs: nowMs + leaseMs };
     row.attempts += 1;
-    return { mail: row.mail, leaseToken: row.lease.token, attempt: row.attempts, uncertainSinceMs };
+    return {
+      mail: row.mail,
+      leaseToken: row.lease.token,
+      attempt: row.attempts,
+      enqueuedAtMs: row.enqueuedAtMs,
+      uncertainSinceMs,
+    };
   }
 
   async claimNext(nowMs: number, leaseMs: number): Promise<MailClaim | null> {

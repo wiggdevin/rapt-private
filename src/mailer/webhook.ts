@@ -84,23 +84,30 @@ export class InMemoryMailReplay implements MailReplayPort {
 }
 
 export type MailWebhookResult =
-  /** `event` has no address. Match it to an outbox row by `providerId`. */
+  /**
+   * `event` has no address. Match it to an outbox row by `providerId`. Two copies that arrive at the same moment can
+   * both be `handled`, so whatever you do with it must be safe to repeat.
+   */
   | { status: "handled"; event: MailWebhookEvent }
   | { status: "duplicate" }
   /** Signed, but a type we do not act on. */
   | { status: "ignored" };
 
+export interface ResendWebhookOptions {
+  secret: string;
+  suppression: MailSuppressionPort;
+  replay: MailReplayPort;
+  now?: () => number;
+}
+
 export class ResendWebhookHandler {
   private readonly now: () => number;
 
-  constructor(
-    private readonly options: {
-      secret: string;
-      suppression: MailSuppressionPort;
-      replay: MailReplayPort;
-      now?: () => number;
-    },
-  ) {
+  /** `#`, not `private`: it holds the secret and must stay out of `console.log` and `JSON.stringify`. */
+  readonly #options: ResendWebhookOptions;
+
+  constructor(options: ResendWebhookOptions) {
+    this.#options = options;
     decodeSvixSecret(options.secret); // Fail at start-up, not on the first event.
     this.now = options.now ?? Date.now;
   }
@@ -111,19 +118,19 @@ export class ResendWebhookHandler {
    */
   async handle(rawBody: string, headers: SvixHeaders): Promise<MailWebhookResult> {
     const nowMs = this.now();
-    verifySvixSignature(rawBody, headers, this.options.secret, nowMs);
+    verifySvixSignature(rawBody, headers, this.#options.secret, nowMs);
     const eventId = headers.id ?? "";
-    if (await this.options.replay.wasHandled(eventId, nowMs)) return { status: "duplicate" };
+    if (await this.#options.replay.wasHandled(eventId, nowMs)) return { status: "duplicate" };
 
     const parsed = parseEvent(rawBody);
     if (parsed) {
       const reason = suppressionReason(parsed.event);
       if (reason) {
-        for (const address of parsed.recipients) await this.options.suppression.suppress(address, reason, nowMs);
+        for (const address of parsed.recipients) await this.#options.suppression.suppress(address, reason, nowMs);
       }
     }
     // Marked last: a crash before this line repeats an idempotent write instead of losing a suppression.
-    await this.options.replay.markHandled(eventId, nowMs + REPLAY_RETENTION_MS);
+    await this.#options.replay.markHandled(eventId, nowMs + REPLAY_RETENTION_MS);
     return parsed ? { status: "handled", event: parsed.event } : { status: "ignored" };
   }
 }

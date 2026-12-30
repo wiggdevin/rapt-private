@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
 import { createResendMailerFromEnv } from "../../src/mailer/config.js";
 import { ResendMailer, type MailerOptions } from "../../src/mailer/mailer.js";
@@ -110,12 +111,12 @@ describe("Resend mailer", () => {
     expect(low.waits).toEqual([500]);
     const told = setup([error(429, "rate_limit_exceeded", { "retry-after": "5" })]);
     await told.mailer.send(message);
-    expect(told.waits).toEqual([5000]);
+    expect(told.waits).toEqual([6000]); // Never earlier than asked, and spread out above it.
     const long = setup([error(429, "rate_limit_exceeded", { "retry-after": "600" })]);
     expect(await long.mailer.send(message)).toEqual({
       status: "deferred",
       code: "rate_limit_exceeded",
-      retryAtMs: T0 + 600_000,
+      retryAtMs: T0 + 660_000,
     });
     expect(long.waits).toEqual([]);
   });
@@ -164,16 +165,45 @@ describe("Resend mailer", () => {
     expect((await t.mailer.dispatchDue()).map((r) => r.status)).toEqual(["sent"]);
   });
 
-  it("gives up after twelve dispatches", async () => {
-    const t = setup(Array.from({ length: 20 }, () => error(403, "invalid_api_key")));
-    await t.mailer.send(message);
-    let last;
-    for (let i = 0; i < 12; i++) {
-      t.clock.ms += 6 * 3_600_000;
-      [last] = await t.mailer.dispatchDue();
+  it.each([
+    ["a wrong API key", error(401, "missing_api_key")],
+    ["a used-up quota", error(429, "monthly_quota_exceeded")],
+  ])("mail survives five days of %s with the job running, and goes out after the fix", async (_, refusal) => {
+    let broken = true;
+    const u = setup({ shift: () => (broken ? refusal : ok) } as unknown as Reply[]);
+    let result = await u.mailer.send(message);
+    while (u.clock.ms < T0 + 5 * 24 * 3_600_000) {
+      expect(result.status).toBe("deferred");
+      u.clock.ms = (result as { retryAtMs: number }).retryAtMs;
+      [result] = (await u.mailer.dispatchDue()) as [typeof result];
     }
-    expect(last).toEqual({ status: "failed", code: "attempts_exhausted" });
-    expect(t.requests).toHaveLength(12);
+    broken = false;
+    u.clock.ms += 6 * 3_600_000;
+    expect((await u.mailer.dispatchDue()).map((r) => r.status)).toEqual(["sent"]);
+  });
+
+  it("gives up on mail that has waited a week", async () => {
+    const t = setup(Array.from({ length: 5 }, () => error(403, "invalid_api_key")));
+    await t.mailer.send(message);
+    t.clock.ms += 7 * 24 * 3_600_000 + 1;
+    expect(await t.mailer.dispatchDue()).toEqual([{ status: "failed", code: "expired_in_outbox" }]);
+    expect(t.requests).toHaveLength(1);
+  });
+
+  it("sends the same event to a new address after a suppression, and still only once", async () => {
+    const t = setup();
+    await t.suppression.suppress(ADDRESS, "hard_bounce");
+    expect((await t.mailer.send(message)).status).toBe("suppressed");
+    const corrected = { ...message, to: "new@example.com" };
+    expect((await t.mailer.send(corrected)).status).toBe("sent");
+    expect((await t.mailer.send(corrected)).status).toBe("already_sent");
+    expect(await t.mailer.send(message)).toEqual({ status: "failed", code: "idempotency_key_reused" });
+    expect(t.requests).toHaveLength(1);
+  });
+
+  it("does not show the API key in a dump of the object", () => {
+    const { mailer } = setup();
+    expect(inspect(mailer, { depth: 9, showHidden: true }) + JSON.stringify(mailer)).not.toContain("test-api-key");
   });
 
   it("takes over from a worker that died, and ignores the dead worker's late result", async () => {
