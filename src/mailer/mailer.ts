@@ -1,0 +1,281 @@
+import { createHash } from "node:crypto";
+import type { MailClaim, MailOutboxPort, MailOutcome } from "./outbox.js";
+import type { MailSuppressionPort } from "./suppression.js";
+import {
+  mailDigest,
+  normalizeMailAddress,
+  validateMail,
+  type MailLogEvent,
+  type MailLogSink,
+  type MailMessage,
+  type MailResult,
+  type QueuedMail,
+} from "./types.js";
+
+export const RESEND_EMAILS_URL = "https://api.resend.com/emails";
+const MAX_HTTP_TRIES = 4;
+const HTTP_TIMEOUT_MS = 10_000;
+/** A longer Retry-After goes to the outbox instead of holding the caller. */
+const MAX_IN_PROCESS_WAIT_MS = 8_000;
+/** Longer than the worst case of one delivery: 4 timeouts plus 3 waits is 64 s. */
+const LEASE_MS = 120_000;
+const MAX_DISPATCHES = 12;
+/** Resend forgets an idempotency key after 24 h. Past that, repeating an uncertain send could deliver it twice. */
+const UNCERTAIN_LIMIT_MS = 23 * 3_600_000;
+
+export interface MailerOptions {
+  apiKey: string;
+  /** `RESEND_FROM_DOMAIN`, the verified sending domain. */
+  fromDomain: string;
+  /** Local part of the sender, for example `hello`. The domain cannot be changed per message. */
+  fromLocalPart: string;
+  fromName: string;
+  replyTo?: string;
+  outbox: MailOutboxPort;
+  suppression: MailSuppressionPort;
+  log?: MailLogSink;
+  fetch?: typeof fetch;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+}
+
+type Delivery =
+  | { kind: "sent"; providerId: string }
+  | { kind: "permanent"; code: string; httpStatus: number }
+  /** `accepted: "unknown"` means the provider may have taken the email although we did not see it. */
+  | { kind: "transient"; code: string; httpStatus?: number; accepted: "no" | "unknown"; retryAfterMs?: number };
+
+/**
+ * Sends transactional email through Resend, at most once per idempotency key.
+ *
+ * `send` stores the message first, then tries to deliver it. Whatever it could not finish stays in the outbox, so a
+ * job must call `dispatchDue` about once a minute.
+ */
+export class ResendMailer {
+  private readonly from: string;
+  private readonly replyTo: string | null;
+
+  constructor(private readonly options: MailerOptions) {
+    if (!options.apiKey) throw new Error("RESEND_API_KEY is empty");
+    const domain = options.fromDomain.toLowerCase();
+    const sender = normalizeMailAddress(`${options.fromLocalPart}@${domain}`);
+    if (!sender || sender.split("@")[1] !== domain) throw new Error("The configured sender address is not valid");
+    if (!/^[A-Za-z0-9][A-Za-z0-9 &'-]{0,63}$/.test(options.fromName)) throw new Error("fromName is not valid");
+    this.from = `${options.fromName} <${sender}>`;
+    this.replyTo = options.replyTo === undefined ? null : normalizeMailAddress(options.replyTo);
+    if (options.replyTo !== undefined && !this.replyTo) throw new Error("replyTo is not one plain address");
+  }
+
+  /**
+   * Throws `MailInvalidError` for a malformed message. Every delivery problem is a result, not an exception. An error
+   * from the outbox port does pass through; the message is then either not stored or still leased, never lost.
+   */
+  async send(message: MailMessage): Promise<MailResult> {
+    const mail = validateMail(message);
+    const key = mail.idempotencyKey;
+    const { outbox } = this.options;
+    const stored = await outbox.enqueue(mail, mailDigest(mail), this.now());
+    if (stored === "conflict") {
+      return this.report(mail.template, key, { status: "failed", code: "idempotency_key_reused" });
+    }
+    const claim = await outbox.claim(key, this.now(), LEASE_MS);
+    if (claim) return this.deliver(claim);
+    return this.report(mail.template, key, await this.existing(key));
+  }
+
+  /** Delivers up to `limit` messages that are due. Leases one at a time, so several workers can run together. */
+  async dispatchDue(limit = 50): Promise<MailResult[]> {
+    const results: MailResult[] = [];
+    while (results.length < limit) {
+      const claim = await this.options.outbox.claimNext(this.now(), LEASE_MS);
+      if (!claim) break;
+      results.push(await this.deliver(claim));
+    }
+    return results;
+  }
+
+  private async existing(key: string): Promise<MailResult> {
+    const state = await this.options.outbox.state(key, this.now());
+    if (!state) return { status: "in_progress" };
+    if (state.state === "sent") return { status: "already_sent", providerId: state.providerId };
+    if (state.state === "suppressed") return { status: "suppressed" };
+    if (state.state === "failed") return { status: "failed", code: state.code };
+    if (state.leased) return { status: "in_progress" };
+    return { status: "deferred", code: state.code ?? "queued", retryAtMs: state.retryAtMs };
+  }
+
+  private async deliver(claim: MailClaim): Promise<MailResult> {
+    const { mail } = claim;
+    const startedMs = this.now();
+    if (claim.uncertainSinceMs !== null && startedMs - claim.uncertainSinceMs > UNCERTAIN_LIMIT_MS) {
+      return this.settle(claim, { state: "failed", code: "outcome_unknown" });
+    }
+    if (claim.attempt > MAX_DISPATCHES) return this.settle(claim, { state: "failed", code: "attempts_exhausted" });
+
+    let suppressed: boolean;
+    try {
+      suppressed = await this.options.suppression.isSuppressed(mail.to);
+    } catch {
+      // Not knowing is treated as "do not send yet".
+      return this.defer(claim, { kind: "transient", code: "suppression_unavailable", accepted: "no" }, null);
+    }
+    if (suppressed) return this.settle(claim, { state: "suppressed" });
+
+    let uncertainSinceMs: number | null = null;
+    for (let attempt = 1; ; attempt++) {
+      const delivery = await this.post(mail);
+      if (delivery.kind === "sent") return this.settle(claim, { state: "sent", providerId: delivery.providerId }, 200);
+      if (delivery.kind === "permanent") {
+        return this.settle(claim, { state: "failed", code: delivery.code }, delivery.httpStatus);
+      }
+      if (delivery.accepted === "unknown") uncertainSinceMs ??= startedMs;
+      const waitMs = Math.max(delivery.retryAfterMs ?? 0, this.jitter(1000 * 2 ** (attempt - 1)));
+      if (!retryableNow(delivery) || attempt >= MAX_HTTP_TRIES || waitMs > MAX_IN_PROCESS_WAIT_MS) {
+        return this.defer(claim, delivery, uncertainSinceMs);
+      }
+      this.log(mail.template, mail.idempotencyKey, "retrying", delivery.code, delivery.httpStatus);
+      await (this.options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(waitMs);
+    }
+  }
+
+  private async post(mail: QueuedMail): Promise<Delivery> {
+    let res: Response;
+    let body: unknown;
+    try {
+      res = await (this.options.fetch ?? fetch)(RESEND_EMAILS_URL, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${this.options.apiKey}`,
+          "content-type": "application/json",
+          "idempotency-key": mail.idempotencyKey,
+          // Resend answers 403 to requests without one.
+          "user-agent": "rapt-mailer/1",
+        },
+        body: JSON.stringify({
+          from: this.from,
+          to: [mail.to],
+          subject: mail.subject,
+          html: mail.html,
+          text: mail.text,
+          ...(this.replyTo ? { reply_to: this.replyTo } : {}),
+          tags: mail.tags,
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      });
+    } catch {
+      return { kind: "transient", code: "network_error", accepted: "unknown" };
+    }
+    try {
+      body = await res.json();
+    } catch {
+      body = null;
+    }
+    return classifyResendResponse(res.status, body, res.headers.get("retry-after"), this.now());
+  }
+
+  private defer(
+    claim: MailClaim,
+    delivery: Extract<Delivery, { kind: "transient" }>,
+    uncertainSinceMs: number | null,
+  ): Promise<MailResult> {
+    const backoffMs = this.jitter(Math.min(60_000 * 2 ** (claim.attempt - 1), 6 * 3_600_000));
+    const outcome: MailOutcome = {
+      state: "pending",
+      code: delivery.code,
+      retryAtMs: this.now() + Math.max(backoffMs, delivery.retryAfterMs ?? 0),
+      uncertainSinceMs: claim.uncertainSinceMs ?? uncertainSinceMs,
+    };
+    return this.settle(claim, outcome, delivery.httpStatus);
+  }
+
+  private async settle(claim: MailClaim, outcome: MailOutcome, httpStatus?: number): Promise<MailResult> {
+    await this.options.outbox.settle(claim.mail.idempotencyKey, claim.leaseToken, outcome);
+    const result: MailResult =
+      outcome.state === "sent"
+        ? { status: "sent", providerId: outcome.providerId }
+        : outcome.state === "suppressed"
+          ? { status: "suppressed" }
+          : outcome.state === "failed"
+            ? { status: "failed", code: outcome.code }
+            : { status: "deferred", code: outcome.code, retryAtMs: outcome.retryAtMs };
+    return this.report(claim.mail.template, claim.mail.idempotencyKey, result, httpStatus);
+  }
+
+  private report(template: string, key: string, result: MailResult, httpStatus?: number): MailResult {
+    this.log(template, key, result.status, "code" in result ? result.code : undefined, httpStatus);
+    return result;
+  }
+
+  private log(
+    template: string,
+    key: string,
+    status: MailLogEvent["status"],
+    code: string | undefined,
+    httpStatus: number | undefined,
+  ): void {
+    this.options.log?.({
+      event: "mail",
+      template,
+      key: createHash("sha256").update(key).digest("hex").slice(0, 12),
+      status,
+      ...(code === undefined ? {} : { code }),
+      ...(httpStatus === undefined ? {} : { httpStatus }),
+    });
+  }
+
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
+  /** Between half of the value and all of it. */
+  private jitter(ms: number): number {
+    return Math.round(ms / 2 + ((this.options.random ?? Math.random)() * ms) / 2);
+  }
+}
+
+/** Only rate limiting and server errors are repeated while the caller waits. */
+function retryableNow(delivery: Extract<Delivery, { kind: "transient" }>): boolean {
+  if (delivery.httpStatus === undefined) return false;
+  return delivery.httpStatus >= 500 || (delivery.httpStatus === 429 && !delivery.code.endsWith("_quota_exceeded"));
+}
+
+/** Uses the status and Resend's error `name`. The provider's `message` can quote the address, so it is dropped. */
+function classifyResendResponse(
+  status: number,
+  body: unknown,
+  retryAfter: string | null,
+  nowMs: number,
+): Delivery {
+  const field = (name: string): string | undefined => {
+    const value = typeof body === "object" && body !== null ? (body as Record<string, unknown>)[name] : undefined;
+    return typeof value === "string" ? value : undefined;
+  };
+  if (status >= 200 && status < 300) {
+    const id = field("id");
+    return id && /^[A-Za-z0-9-]{1,64}$/.test(id)
+      ? { kind: "sent", providerId: id }
+      : // Accepted, but we cannot tell which email it became. The same key returns the id on the next try.
+        { kind: "transient", code: "unreadable_response", accepted: "unknown" };
+  }
+  const name = field("name") ?? "";
+  const code = /^[a-z_]{1,64}$/.test(name) ? name : `http_${status}`;
+  const retryAfterMs = parseRetryAfter(retryAfter, nowMs);
+  const wait = retryAfterMs === null ? {} : { retryAfterMs };
+  if (status === 429) return { kind: "transient", code, httpStatus: status, accepted: "no", ...wait };
+  if (status >= 500) return { kind: "transient", code, httpStatus: status, accepted: "unknown", ...wait };
+  // Another request with this key is still running, so the email may be on its way.
+  if (code === "concurrent_idempotent_requests") {
+    return { kind: "transient", code, httpStatus: status, accepted: "unknown" };
+  }
+  // A bad key or an unverified domain is our fault, not the message's. Keep the mail until it is fixed.
+  if (status === 401 || status === 403) return { kind: "transient", code, httpStatus: status, accepted: "no" };
+  return { kind: "permanent", code, httpStatus: status };
+}
+
+function parseRetryAfter(value: string | null, nowMs: number): number | null {
+  if (!value) return null;
+  const ms = /^\d{1,7}$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - nowMs;
+  return Number.isFinite(ms) ? Math.min(Math.max(ms, 0), 24 * 3_600_000) : null;
+}
