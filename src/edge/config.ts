@@ -83,7 +83,7 @@ export function loadEdgePublicBaseUrl(env: Env): string {
   } catch {
     // Reported below without the value.
   }
-  if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+  if (!url || url.protocol !== "https:" || url.username || url.password || /[?#]/.test(EDGE_PUBLIC_BASE_URL)) {
     throw new Error("EDGE_PUBLIC_BASE_URL must be a plain https URL");
   }
   return url.href.replace(/\/+$/, "");

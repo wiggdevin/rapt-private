@@ -33,12 +33,15 @@ minter compares it with the limit for that type, and the signature binds it.
 The grant's clock starts **before** the order is read. If a deletion starts after that read, the grant still ends at
 most 120 s after the deletion began.
 
-An upload that started just before the end can finish later. So the fence's horizon must satisfy:
+An upload that started just before the end can finish later. **Nothing in the URL limits how long an upload takes**: R2
+checks the expiry when the request arrives. The fence's horizon should satisfy:
 
 `maxGrantHorizonMs >= 120 s + the longest upload + clock skew`
 
-The default horizon is 300 s, which leaves 180 s for the upload. **Fence owner: raise the horizon if large files on slow
-phones are allowed.** `issueSingleKeyStagingGrant` in the fence reports its own, longer expiry. Use the `expiresAtMs`
+The default horizon is 300 s, which leaves 180 s for the upload. A slower one could land after the fence's sweep, and a
+photo would stay in the bucket after the deletion receipt. **Fence owner: raise the horizon if large files on slow phones
+are allowed, and sweep `staging/<order>/` once more a day later.** A lifecycle rule that expires `staging/` after one day
+is a good second net. `issueSingleKeyStagingGrant` in the fence reports its own, longer expiry. Use the `expiresAtMs`
 from this minter for the client.
 
 ## API team: what to do

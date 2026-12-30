@@ -29,6 +29,8 @@ export const EDGE_SHARD_CACHE_CONTROL = "public, max-age=31536000, immutable";
 export const EDGE_JWKS_CACHE_CONTROL = "public, max-age=300, must-revalidate";
 export const EDGE_JWKS_KEY = "v2/jwks.json";
 const JSON_TYPE = "application/json";
+/** Published shards checked after each publish. With 256 shards and a 60 s heartbeat, one round takes 32 minutes. */
+const SHARDS_CHECKED_PER_PUBLISH = 8;
 
 export type EdgePublishRefusal =
   /** The ledger read is older than what is already public. Usually a lagging replica or a restored database. */
@@ -87,6 +89,7 @@ export interface EdgePublisherOptions {
 
 interface CurrentHead {
   etag: string;
+  kid: string;
   digest: string;
   head: EdgeHeadPayload;
 }
@@ -172,13 +175,18 @@ export class EdgeManifestPublisher {
     const { shardBits, shards } = await this.buildShards(snapshot, current, warnings);
     const samePosition =
       current !== null && snapshot.epoch === current.head.ledger_epoch && snapshot.seq === current.head.ledger_seq;
-    if (current && samePosition && sameShards(shards, current.head)) {
+    // A head signed with the previous key is always replaced, so that key can be retired.
+    if (current && samePosition && current.kid === this.options.signer.kid && sameShards(shards, current.head)) {
       const age = nowMs - Date.parse(current.head.issued_at);
       if (age >= 0 && age < this.refreshAfterMs) {
         return { status: "unchanged", ...describe(current.head, 0, warnings) };
       }
     }
 
+    for (const { sha256, body } of distinct(shards)) {
+      // Its cards show "temporarily unavailable". Stopping here would do that to every card once the head expires.
+      if (!(await verifyEdgeShard(body, sha256)).ok) warn(warnings, "shard_refused_by_players");
+    }
     const shardsUploaded = await this.uploadShards(shards, current?.head);
     const head: EdgeHeadPayload = {
       v: 2,
@@ -203,7 +211,9 @@ export class EdgeManifestPublisher {
       cacheControl: EDGE_HEAD_CACHE_CONTROL,
       condition,
     });
-    return put.ok ? { status: "published", ...summary } : null;
+    if (!put.ok) return null;
+    if (current) await this.restoreLostShards(shards, current.head, head.generation, warnings);
+    return { status: "published", ...summary };
   }
 
   private async buildShards(snapshot: LedgerSnapshot, current: CurrentHead | null, warnings: EdgeWarnings) {
@@ -224,7 +234,7 @@ export class EdgeManifestPublisher {
     if (!object) return null;
     const opened = await openEdgeHead(object.body, this.options.trustedKeys);
     if (!opened.ok) throw new EdgePublishRefusedError("pointer_untrusted");
-    return { etag: object.etag, digest: opened.value.digest, head: opened.value.head };
+    return { etag: object.etag, ...opened.value };
   }
 
   /**
@@ -244,16 +254,44 @@ export class EdgeManifestPublisher {
 
   private async uploadShards(shards: readonly EdgeShardObject[], current?: EdgeHeadPayload): Promise<number> {
     const have = new Set(current?.shards);
-    const missing = [...new Map(shards.filter((s) => !have.has(s.sha256)).map((s) => [s.sha256, s])).values()];
-    const created = await mapInBatches(missing, (shard) =>
-      this.options.store.put(edgeShardKey(shard.sha256), shard.body, {
-        contentType: JSON_TYPE,
-        cacheControl: EDGE_SHARD_CACHE_CONTROL,
-        // 412 means these exact bytes are already there: the key is their hash.
-        condition: { ifNoneMatch: "*" },
+    const missing = distinct(shards).filter((s) => !have.has(s.sha256));
+    return (await mapInBatches(missing, (shard) => this.putShard(shard))).filter(Boolean).length;
+  }
+
+  /** False if it was there already: a 412 means these exact bytes, because the key is their hash. */
+  private async putShard(shard: EdgeShardObject): Promise<boolean> {
+    const put = await this.options.store.put(edgeShardKey(shard.sha256), shard.body, {
+      contentType: JSON_TYPE,
+      cacheControl: EDGE_SHARD_CACHE_CONTROL,
+      condition: { ifNoneMatch: "*" },
+    });
+    return put.ok;
+  }
+
+  /**
+   * Shards the previous head already named are not uploaded again, so one that was deleted would stay lost. Each
+   * publish offers the next few again. It runs after the head is out and ignores storage errors, because it must never
+   * delay or fail a withdrawal.
+   */
+  private async restoreLostShards(
+    shards: readonly EdgeShardObject[],
+    previous: EdgeHeadPayload,
+    generation: number,
+    warnings: EdgeWarnings,
+  ): Promise<void> {
+    const have = new Set(previous.shards);
+    const kept = distinct(shards).filter((s) => have.has(s.sha256));
+    const groups = Math.ceil(kept.length / SHARDS_CHECKED_PER_PUBLISH);
+    const start = (generation % Math.max(groups, 1)) * SHARDS_CHECKED_PER_PUBLISH;
+    await Promise.all(
+      kept.slice(start, start + SHARDS_CHECKED_PER_PUBLISH).map(async (shard) => {
+        try {
+          if (await this.putShard(shard)) warn(warnings, "published_shard_restored");
+        } catch (error) {
+          if (!(error instanceof EdgeStoreError)) throw error;
+        }
       }),
     );
-    return created.filter((r) => r.ok).length;
   }
 
   private backoff(attempt: number): Promise<void> {
@@ -289,6 +327,10 @@ function describe(
     shardsUploaded,
     warnings,
   };
+}
+
+function distinct(shards: readonly EdgeShardObject[]): EdgeShardObject[] {
+  return [...new Map(shards.map((s) => [s.sha256, s])).values()];
 }
 
 function sameShards(shards: readonly EdgeShardObject[], head: EdgeHeadPayload): boolean {

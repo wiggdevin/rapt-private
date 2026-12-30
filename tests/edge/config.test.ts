@@ -53,7 +53,7 @@ describe("edge configuration", () => {
 
   it("takes only a plain https base URL", () => {
     expect(loadEdgePublicBaseUrl({ EDGE_PUBLIC_BASE_URL: "https://edge.example.com/" })).toBe("https://edge.example.com");
-    for (const bad of ["http://edge.example.com", "https://u:p@edge.example.com", "https://edge.example.com/?a=1", "x"]) {
+    for (const bad of ["http://edge.example.com", "https://u:p@edge.example.com", "https://edge.example.com/?a=1", "https://edge.example.com/?", "https://edge.example.com/#", "x"]) {
       expect(() => loadEdgePublicBaseUrl({ EDGE_PUBLIC_BASE_URL: bad })).toThrow(/plain https URL/);
     }
   });

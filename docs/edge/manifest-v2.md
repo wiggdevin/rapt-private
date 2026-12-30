@@ -16,9 +16,12 @@ Two rules decide every trade-off here:
 | `v2/shards/<sha256>.json` | Editions, withdrawn editions, keyed hashes of withdrawn copies and deleted orders | Never. New content gets a new key |
 | `v2/jwks.json` | Public keys, for operators and for the player build | On key rotation |
 
-A scan is **two GETs**: the head, then the one shard of that edition. A third GET happens only when the CDN returned
-a head that is expired or older than one this device has already seen. That request adds `?fresh=…`, which is a
-different cache key and so reaches the bucket.
+A scan is **two GETs**: the head, then the one shard of that edition. More happen in two rare cases:
+
+- The CDN returned a head that is expired or older than one this device has already seen. One more GET adds `?fresh=…`,
+  which is a different cache key and so reaches the bucket.
+- Another scan on the same device accepted a newer head while this one was waiting. The check then runs once more, so a
+  slow scan cannot answer from before a withdrawal.
 
 ### Head
 
@@ -62,10 +65,12 @@ To rotate a key:
 
 1. Create the new key and a new `kid`. Ship a player that pins both public keys.
 2. When that player has reached people, switch `EDGE_MANIFEST_ED25519_PRIVATE_KEY` and `EDGE_MANIFEST_KID`. Pass the old
-   public key as `previousKeys` for the first publish.
-3. Ship a player without the old key.
+   public key as `previousKeys`.
+3. Remove `previousKeys` only after a publish with the new key returned `published`. Before that the head may still carry
+   the old signature, and the publisher would stop with `pointer_untrusted`.
+4. Ship a player without the old key.
 
-If a key leaks, do step 3 as soon as possible: until then the thief's heads are accepted. Rollback memory written under
+If a key leaks, do step 4 as soon as possible: until then the thief's heads are accepted. Rollback memory written under
 a key that is no longer pinned is ignored, so a thief cannot lock devices out with a huge generation.
 
 Create a key without writing it to disk, and store the output directly as the secret:
@@ -93,7 +98,7 @@ Cloudflare settings needed on the hostname in `EDGE_PUBLIC_BASE_URL`:
 - Browser Cache TTL: "Respect Existing Headers". Otherwise Cloudflare may raise `max-age=0`.
 - Keep the query string in the cache key, or `?fresh=` stops working. Always Online off.
 - CORS on the bucket: `GET` from the player's origins.
-- No lifecycle rule on `v2/`. A shard can stay current for months, and nobody uploads it again while the head names it.
+- No lifecycle rule on `v2/`. A shard can stay current for months.
 
 ## How long a withdrawal takes
 
@@ -109,9 +114,13 @@ publisher is dead, the bucket is unreachable or a CDN keeps an old copy forever,
 
 Two honest exceptions:
 
-- A device whose clock is slow sees `expires_at` late by the same amount. Clocks more than 120 s slow cannot read a
-  current head at all, but would accept an old one if a cache served it and the device had no newer memory.
+- A device whose clock is slow sees `expires_at` late by the same amount. It refuses a head that is issued more than
+  120 s after its own time. So a clock that is 10 minutes slow refuses a fresh head, but accepts one that is 8 minutes
+  old or more, if a cache serves it and the device has no newer memory.
 - An animation that is already playing is not interrupted. The player decides again on the next play.
+
+The other direction only costs playback: a phone whose clock is more than about 9 minutes **fast** sees every head as
+expired, so every card shows "temporarily unavailable".
 
 The price of the hard limit: **if the publisher stops for 10 minutes, every card shows "temporarily unavailable".**
 Alert when no publish has succeeded for 3 minutes.
@@ -130,8 +139,13 @@ Step 4 is why two publishers cannot move the head backwards. The loser gets 412,
 it retries, so it cannot repeat its old view. If the reply to its own successful PUT was lost, it recognises its head by
 digest.
 
+After the head is out, it offers up to 8 of the unchanged shards again with `If-None-Match: *`, in turn. That puts back a
+shard someone deleted, within one heartbeat for up to 8 shards and within 32 minutes for 256. A storage error here never
+fails the publish.
+
 At an **unchanged** ledger position, content may only become more restrictive. That lets a withdrawal go out while it is
-still `pending_durable`, and it stops a stray database edit from granting playback. Held-back grants are counted.
+still `pending_durable`, and it stops a stray database edit from granting playback. `generic_public` may go from true to false, never back. Held-back
+grants are counted.
 
 | Refusal (`EdgePublishRefusedError.code`) | Meaning | What to do |
 |---|---|---|
@@ -143,8 +157,17 @@ still `pending_durable`, and it stops a stray database edit from granting playba
 
 After a lost head, bootstrap with a generation **above any that was ever published**. Devices refuse lower ones.
 
-`warnings` in the result are counts. Alert on all of them: a rejected row, a held-back grant, a tombstone the ledger no
-longer has, an unreadable published shard, or a shard above the target size.
+`warnings` in the result are counts. Alert on all of them:
+
+| Warning | Meaning |
+|---|---|
+| `active_edition_rejected`, `withdrawn_edition_id_rejected`, `withdrawn_ref_rejected` | A row is malformed and was left out. For the last two, **a withdrawal is not published**: fix the row at once |
+| `grant_held_back` | A grant changed without a new ledger sequence |
+| `tombstone_kept` | A withdrawal disappeared from the ledger without a new sequence. It stays published. When the sequence did move, the ledger is believed and there is no warning |
+| `published_shard_unreadable` | A current shard is gone or altered |
+| `published_shard_restored` | A current shard was gone and is back. Find out who deleted it |
+| `shard_over_target` | A shard is above 24 KB: slower, still correct |
+| `shard_refused_by_players` | A shard is too large or malformed. Its cards show "temporarily unavailable" |
 
 ## One manifest or shards
 
@@ -161,7 +184,7 @@ never merge back, so the layout cannot flap. One edition cannot be split, so an 
 copies makes a larger shard and raises `shard_over_target`. It stays correct. Above about 20,000 withdrawn copies of one
 edition, change the format.
 
-A heartbeat writes only the head, which is one PUT a minute.
+A heartbeat writes the head and offers up to 8 shards again: at most 9 PUTs a minute, or about 390,000 a month.
 
 ## Threat cases
 
@@ -184,14 +207,16 @@ and forged data, not against a modified player.
 
 1. Copy `src/edge/verifier.ts` unchanged. It has no imports. Run `tests/edge/vectors/edge-manifest-v2.json` against it.
 2. Pin the public keys in the build.
-3. For each scan:
+3. Create the rollback store **once** per page, then check each scan:
 
 ```ts
+const rollback = storageRollbackStore(localStorage);
+
 const { verdict, card } = await checkCard({
   baseUrl: EDGE_PUBLIC_BASE_URL,
   editionId,
   keys: PINNED_KEYS,
-  rollback: storageRollbackStore(localStorage),
+  rollback,
   copyRefs, // only if a live copy check returned them for this card
 });
 ```

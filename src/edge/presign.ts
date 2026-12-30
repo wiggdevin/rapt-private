@@ -64,7 +64,15 @@ export class MediaUrlMinter {
   private readonly host: string;
   private readonly bucket: string;
 
-  constructor(private readonly options: MediaUrlMinterOptions) {
+  /** `#`, not `private`: it holds the credentials and must stay out of `console.log` and `JSON.stringify`. */
+  readonly #options: MediaUrlMinterOptions;
+
+  constructor(options: MediaUrlMinterOptions) {
+    this.#options = options;
+    // NaN would pass every size comparison below.
+    if (!Object.values(options.maxUploadBytes).every(isPositiveInt)) {
+      throw new Error("maxUploadBytes must hold positive integers");
+    }
     this.host = r2Host(options.accountId);
     this.bucket = assertBucketName(options.bucket);
   }
@@ -82,7 +90,7 @@ export class MediaUrlMinter {
     assertOrderId(orderId);
     if (!isPositiveInt(generation)) throw new EdgeGrantRefusedError("invalid_generation");
     if (!isPositiveInt(attempt)) throw new EdgeGrantRefusedError("invalid_attempt");
-    const limits = this.options.maxUploadBytes;
+    const limits = this.#options.maxUploadBytes;
     const limit = Object.hasOwn(limits, contentType) ? limits[contentType] : undefined;
     if (limit === undefined) throw new EdgeGrantRefusedError("content_type_not_allowed");
     if (!isPositiveInt(contentLength) || contentLength > limit) {
@@ -123,11 +131,11 @@ export class MediaUrlMinter {
   }
 
   private now(): number {
-    return (this.options.now ?? Date.now)();
+    return (this.#options.now ?? Date.now)();
   }
 
   private async activeGeneration(orderId: string): Promise<number> {
-    const order = await this.options.orders.getOrder(orderId);
+    const order = await this.#options.orders.getOrder(orderId);
     if (!order) throw new EdgeGrantRefusedError("order_not_found");
     if (order.deletionState !== "ACTIVE") throw new EdgeGrantRefusedError("order_not_active");
     return order.orderGeneration;
@@ -142,7 +150,7 @@ export class MediaUrlMinter {
   ): string {
     return presignUrl(
       { method, path: `/${this.bucket}/${key}`, headers: { ...headers, host: this.host } },
-      { credentials: this.options.credentials, region: R2_REGION, timestampMs },
+      { credentials: this.#options.credentials, region: R2_REGION, timestampMs },
       expiresIn,
     );
   }

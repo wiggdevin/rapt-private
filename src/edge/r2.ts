@@ -49,7 +49,8 @@ export const R2_REGION = "auto";
 
 export function r2Host(accountId: string): string {
   if (!/^[A-Za-z0-9]+$/.test(accountId)) throw new Error("CLOUDFLARE_ACCOUNT_ID is not a bare account id");
-  return `${accountId}.r2.cloudflarestorage.com`;
+  // Clients send the host in lower case, and the signature covers it.
+  return `${accountId.toLowerCase()}.r2.cloudflarestorage.com`;
 }
 
 export function assertBucketName(bucket: string): string {
@@ -62,7 +63,11 @@ export class R2ObjectStore implements EdgeObjectStore {
   private readonly host: string;
   private readonly bucket: string;
 
-  constructor(private readonly options: R2ObjectStoreOptions) {
+  /** `#`, not `private`: it holds the credentials and must stay out of `console.log` and `JSON.stringify`. */
+  readonly #options: R2ObjectStoreOptions;
+
+  constructor(options: R2ObjectStoreOptions) {
+    this.#options = options;
     this.host = r2Host(options.accountId);
     this.bucket = assertBucketName(options.bucket);
   }
@@ -104,7 +109,7 @@ export class R2ObjectStore implements EdgeObjectStore {
     body: Uint8Array,
     extraHeaders: Record<string, string>,
   ): Promise<Response> {
-    const timestampMs = (this.options.now ?? Date.now)();
+    const timestampMs = (this.#options.now ?? Date.now)();
     const path = `/${this.bucket}/${key}`;
     const payloadHash = sha256Hex(body);
     const headers: Record<string, string> = {
@@ -114,14 +119,14 @@ export class R2ObjectStore implements EdgeObjectStore {
     };
     const authorization = signHeaders(
       { method, path, headers: { ...headers, host: this.host }, payloadHash },
-      { credentials: this.options.credentials, region: R2_REGION, timestampMs },
+      { credentials: this.#options.credentials, region: R2_REGION, timestampMs },
     );
     try {
-      return await (this.options.fetch ?? fetch)(`https://${this.host}${encodeS3Path(path)}`, {
+      return await (this.#options.fetch ?? fetch)(`https://${this.host}${encodeS3Path(path)}`, {
         method,
         headers: { ...headers, authorization },
         redirect: "error",
-        signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
+        signal: AbortSignal.timeout(this.#options.timeoutMs ?? 10_000),
         ...(method === "PUT" ? { body: body as Uint8Array<ArrayBuffer> } : {}),
       });
     } catch {

@@ -155,7 +155,72 @@ describe("edge verifier", () => {
       if (url.includes("head.json")) await rollback.save({ kid, generation: 50, digest: "x" });
       return w.options.fetch!(url, init);
     }) as typeof fetch;
-    await checkCard({ ...w.options, rollback, fetch: slow });
+    expect((await checkCard({ ...w.options, rollback, fetch: slow })).verdict).toEqual({
+      status: "unavailable",
+      reason: "rolled_back",
+    });
     expect(JSON.parse([...items.values()][0]!).generation).toBe(50);
+  });
+
+  /** One CDN copy from before the withdrawal of alpha, and one from after it. */
+  async function beforeAndAfter() {
+    const w = await world();
+    const old = w.r2.objects.get("/edge-test/v2/head.json")!.body as Uint8Array<ArrayBuffer>;
+    w.ledger.current = snapshot({ seq: 11, withdrawnEditionIds: ["alpha"] });
+    await w.publisher().publish();
+    const stale = (delay?: Promise<void>, part = "head.json") =>
+      (async (url: string, init: RequestInit) => {
+        if (url.includes(part)) await delay;
+        return url.includes("head.json") ? new Response(old) : w.options.fetch!(url, init);
+      }) as typeof fetch;
+    return { ...w, stale };
+  }
+
+  it.each(["head.json", "shards"])("a slow scan does not answer from before a withdrawal (waits on %s)", async (part) => {
+    const w = await beforeAndAfter();
+    const { rollback } = memoryStorage();
+    let release = () => {};
+    const slow = checkCard({ ...w.options, rollback, fetch: w.stale(new Promise((r) => (release = r)), part) });
+    await new Promise((r) => setTimeout(r, 5));
+    expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("withdrawn");
+    release();
+    expect((await slow).verdict).toEqual({ status: "unavailable", reason: "rolled_back" });
+  });
+
+  it("recovers its memory from a damaged or blocked storage", async () => {
+    const w = await beforeAndAfter();
+    const damaged = new Map([["k", "{"]]);
+    const stores = [
+      storageRollbackStore({ getItem: (k) => damaged.get(k) ?? null, setItem: (k, v) => void damaged.set(k, v) }, "k"),
+      storageRollbackStore({
+        getItem: () => {
+          throw new Error("SecurityError");
+        },
+        setItem: () => {
+          throw new Error("QuotaExceededError");
+        },
+      }),
+    ];
+    for (const rollback of stores) {
+      expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("withdrawn");
+      expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict).toMatchObject({
+        reason: "rolled_back",
+      });
+    }
+  });
+
+  it("keeps the newest generation when an asynchronous store is written in parallel", async () => {
+    const w = await beforeAndAfter();
+    let stored: EdgeSeenHead | null = null;
+    const tick = () => new Promise((r) => setTimeout(r, 2));
+    const rollback = {
+      load: async () => (await tick(), stored),
+      save: async (seen: EdgeSeenHead) => void (await tick(), (stored = seen)),
+    };
+    await Promise.all([
+      checkCard({ ...w.options, rollback }),
+      checkCard({ ...w.options, rollback, fetch: w.stale() }),
+    ]);
+    expect(stored).toMatchObject({ generation: 2 });
   });
 });

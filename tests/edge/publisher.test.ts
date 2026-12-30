@@ -171,6 +171,63 @@ describe("edge manifest publisher", () => {
     expect(await scan(w, "new")).toMatchObject({ status: "active" });
   });
 
+  it.each([
+    { bundleUrl: "HTTPS://cdn.example.com/r/" },
+    { bundleUrl: " https://cdn.example.com/r/" },
+    { bundleUrl: "https:cdn.example.com/r/" },
+    { publicationRev: 2 ** 53 },
+    { releaseEpoch: 2 ** 53 },
+  ])("an odd row %o never makes the shard unreadable for the others", async (over) => {
+    w.ledger.current = snapshot({ activeEditions: [edition("alpha"), edition("odd", over)], withdrawnEditionIds: ["beta"] });
+    await w.publisher().bootstrap({ generation: 1 });
+    expect(await scan(w, "alpha")).toMatchObject({ status: "active" });
+    expect(await scan(w, "beta")).toEqual({ status: "withdrawn", scope: "edition" });
+  });
+
+  it("at the same ledger position lets an edition start to need the copy check", async () => {
+    await w.publisher().bootstrap({ generation: 1 });
+    w.ledger.current = snapshot({ activeEditions: [edition("alpha", { genericPublic: false })] });
+    expect((await w.publisher().publish()).warnings).toEqual({});
+    expect(await scan(w, "alpha")).toMatchObject({ status: "copy_check_required" });
+    w.ledger.current = snapshot();
+    expect((await w.publisher().publish()).warnings).toMatchObject({ grant_held_back: 3 });
+    expect(await scan(w, "alpha")).toMatchObject({ status: "copy_check_required" });
+  });
+
+  it("a shard too large for players is counted and does not stop a withdrawal elsewhere", async () => {
+    const withdrawnCopies = Array.from({ length: 230_000 }, (_, i) => ({ copyId: `c${i}`, editionId: "alpha" }));
+    w.ledger.current = snapshot({ withdrawnCopies, withdrawnEditionIds: ["beta"] });
+    expect((await w.publisher().bootstrap({ generation: 1 })).warnings).toEqual({
+      shard_over_target: 1,
+      shard_refused_by_players: 1,
+    });
+    expect(await scan(w, "alpha")).toMatchObject({ status: "unavailable" });
+    expect(await scan(w, "beta")).toEqual({ status: "withdrawn", scope: "edition" });
+  });
+
+  it("does not fail a publish because a kept shard could not be checked", async () => {
+    await w.publisher().bootstrap({ generation: 1 });
+    w.clock.ms += 60_000;
+    let limited = 0;
+    w.r2.before = (method, path) => {
+      if (method !== "PUT" || !path.includes("/shards/")) return;
+      limited++;
+      return new Response("", { status: 429 });
+    };
+    expect(await w.publisher().publish()).toMatchObject({ status: "published", generation: 2, warnings: {} });
+    expect(limited).toBe(1);
+  });
+
+  it("puts back a current shard that vanished from the bucket, and says so", async () => {
+    await w.publisher().bootstrap({ generation: 1 });
+    for (const path of w.r2.objects.keys()) if (path.includes("/shards/")) w.r2.objects.delete(path);
+    w.clock.ms += 60_000;
+    expect((await w.publisher().publish()).warnings).toEqual({ published_shard_restored: 1 });
+    expect(await scan(w, "alpha")).toMatchObject({ status: "active" });
+    w.clock.ms += 60_000;
+    expect((await w.publisher().publish()).warnings).toEqual({});
+  });
+
   it("still publishes a restriction when a published shard is gone, and revives nothing", async () => {
     await w.publisher().bootstrap({ generation: 1 });
     for (const path of w.r2.objects.keys()) if (path.includes("/shards/")) w.r2.objects.delete(path);
@@ -234,9 +291,9 @@ describe("edge manifest publisher", () => {
     await w.publisher().bootstrap({ generation: 1 });
     const next = newSigner("edge-test-2");
     const both = { ...w.keys, [next.kid]: next.publicJwk.x };
-    w.ledger.current = snapshot({ seq: 11 });
-    await w.publisher({ signer: next, trustedKeys: both }).publish();
-    expect((await head(w, both)).generation).toBe(2);
+    // Same content, seconds later: it must still re-sign, so that the old key can go.
+    expect((await w.publisher({ signer: next, trustedKeys: both }).publish()).status).toBe("published");
+    expect((await head(w, { [next.kid]: next.publicJwk.x })).generation).toBe(2);
 
     expect(await publishEdgeJwks(w.store, [w.signer.publicJwk, next.publicJwk])).toBe(true);
     expect(pinnedKeysFromJwks(JSON.parse(w.r2.text(`/${EDGE_BUCKET}/v2/jwks.json`)))).toEqual(both);

@@ -1,6 +1,8 @@
+import { inspect } from "node:util";
 import { beforeEach, describe, expect, it } from "vitest";
 import { InMemoryDurableDeletionStore, RaceFreeDeletionFence, InMemoryMediaBucket } from "../../src/deletion/fence.js";
 import { MediaUrlMinter } from "../../src/edge/presign.js";
+import { R2ObjectStore } from "../../src/edge/r2.js";
 import { ACCOUNT, Clock, CREDENTIALS, FakeR2 } from "./support.js";
 
 const BUCKET = "media-test";
@@ -127,7 +129,41 @@ describe("signed media URLs", () => {
     ).rejects.toMatchObject({ code: "invalid_expiry" });
   });
 
-  it("never puts the secret in a URL or an error", async () => {
+  it("refuses a size limit that is not a number", () => {
+    for (const limit of [Number.NaN, Number.POSITIVE_INFINITY, 0]) {
+      expect(
+        () =>
+          new MediaUrlMinter({
+            accountId: ACCOUNT,
+            bucket: BUCKET,
+            credentials: CREDENTIALS,
+            orders,
+            maxUploadBytes: { "image/jpeg": limit },
+          }),
+      ).toThrow(/maxUploadBytes/);
+    }
+  });
+
+  it("signs the host in the case that clients send", async () => {
+    const upper = new MediaUrlMinter({
+      accountId: ACCOUNT.toUpperCase(),
+      bucket: BUCKET,
+      credentials: CREDENTIALS,
+      orders,
+      maxUploadBytes: { "image/jpeg": 5000 },
+      now: clock.now,
+    });
+    const { url, headers } = await upper.mintUpload(request);
+    expect((await put(url, headers)).status).toBe(200);
+  });
+
+  it("never puts the secret in a URL, an error or a dump of the object", async () => {
+    const store = new R2ObjectStore({ accountId: ACCOUNT, bucket: BUCKET, credentials: CREDENTIALS });
+    for (const object of [minter, store]) {
+      expect(inspect(object, { depth: 9, showHidden: true }) + JSON.stringify(object)).not.toContain(
+        CREDENTIALS.secretAccessKey,
+      );
+    }
     const { url } = await minter.mintUpload(request);
     expect(url).not.toContain(CREDENTIALS.secretAccessKey);
     const error = await minter.mintUpload({ ...request, orderId: "ord-secret" }).catch((e: Error) => e.message);

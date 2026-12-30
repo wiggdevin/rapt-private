@@ -288,9 +288,16 @@ export interface CheckCardResult {
  * One scan: GET the head, GET one shard, decide. Never throws.
  *
  * If the CDN hands back a head that has expired or is older than one already seen, it asks once more under a
- * different cache key, which reaches the bucket. That is the only case with a third GET.
+ * different cache key, which reaches the bucket. If another check on this device accepts a newer head while this one
+ * is waiting, the whole check runs once more. Those are the only cases with more than two GETs.
  */
 export async function checkCard(options: CheckCardOptions): Promise<CheckCardResult> {
+  let result = await checkOnce(options);
+  if (result === "overtaken") result = await checkOnce(options);
+  return result === "overtaken" ? { verdict: { status: "unavailable", reason: "rolled_back" } } : result;
+}
+
+async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | "overtaken"> {
   const unavailable = (reason: EdgeUnavailableReason): CheckCardResult => ({
     verdict: { status: "unavailable", reason },
   });
@@ -325,6 +332,13 @@ export async function checkCard(options: CheckCardOptions): Promise<CheckCardRes
     const shard = await verifyEdgeShard(shardBytes, sha);
     if (!shard.ok) return unavailable(shard.reason);
 
+    // Another check may have accepted a newer head, with a withdrawal in it, while this one was waiting.
+    const latest = options.rollback ? await loadSeen(options.rollback) : null;
+    if (latest && has(options.keys, latest.kid)) {
+      if (latest.generation > head.generation) return "overtaken";
+      if (latest.generation === head.generation && latest.digest !== digest) return unavailable("generation_conflict");
+    }
+
     const card: VerifiedEdgeCard = { editionId: options.editionId, head, shard: shard.value, verifiedAtMs };
     const verdict = decideCard(card, {
       nowMs: now(),
@@ -336,13 +350,22 @@ export async function checkCard(options: CheckCardOptions): Promise<CheckCardRes
   }
 }
 
-/** Keeps the newest accepted head in `localStorage`. Blocked or cleared storage behaves like a first visit. */
+/**
+ * Keeps the newest accepted head in `localStorage`, and in memory for when storage is blocked, full or damaged. Create
+ * it once per page, not once per scan, or the copy in memory is lost.
+ */
 export function storageRollbackStore(
   storage: Pick<Storage, "getItem" | "setItem">,
   key = "rapt.edge.seen.v2",
 ): EdgeRollbackStore {
-  const load = (): EdgeSeenHead | null => {
-    const value: unknown = JSON.parse(storage.getItem(key) ?? "null");
+  let memory: EdgeSeenHead | null = null;
+  const stored = (): EdgeSeenHead | null => {
+    let value: unknown;
+    try {
+      value = JSON.parse(storage.getItem(key) ?? "null");
+    } catch {
+      return null;
+    }
     return isObject(value) &&
       typeof value["kid"] === "string" &&
       typeof value["digest"] === "string" &&
@@ -350,7 +373,16 @@ export function storageRollbackStore(
       ? { kid: value["kid"], generation: value["generation"], digest: value["digest"] }
       : null;
   };
-  return { load, save: (seen) => storage.setItem(key, JSON.stringify(seen)) };
+  return {
+    load: () => {
+      const saved = stored();
+      return memory && (!saved || memory.generation > saved.generation) ? memory : saved;
+    },
+    save: (seen) => {
+      memory = seen;
+      storage.setItem(key, JSON.stringify(seen));
+    },
+  };
 }
 
 async function loadSeen(store: EdgeRollbackStore): Promise<EdgeSeenHead | null> {
@@ -361,14 +393,21 @@ async function loadSeen(store: EdgeRollbackStore): Promise<EdgeSeenHead | null> 
   }
 }
 
-async function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead, keys: EdgePinnedKeys): Promise<void> {
-  try {
-    // Another tab may have saved a newer head while this one was fetching.
-    const latest = await store.load();
-    if (!latest || !has(keys, latest.kid) || latest.generation < seen.generation) await store.save(seen);
-  } catch {
-    // Storage is blocked: the next visit starts without rollback memory.
-  }
+const saving = new WeakMap<EdgeRollbackStore, Promise<void>>();
+
+/** Load and save are two steps, so saves to one store run one after another. Two tabs can still interleave. */
+function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead, keys: EdgePinnedKeys): Promise<void> {
+  const save = async (): Promise<void> => {
+    try {
+      const latest = await store.load();
+      if (!latest || !has(keys, latest.kid) || latest.generation < seen.generation) await store.save(seen);
+    } catch {
+      // Storage is blocked: the next visit starts without rollback memory.
+    }
+  };
+  const done = (saving.get(store) ?? Promise.resolve()).then(save);
+  saving.set(store, done);
+  return done;
 }
 
 async function getBytes(

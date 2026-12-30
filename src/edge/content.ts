@@ -57,11 +57,13 @@ export type EdgeWarning =
   | "grant_held_back"
   | "tombstone_kept"
   | "published_shard_unreadable"
-  | "shard_over_target";
+  | "published_shard_restored"
+  | "shard_over_target"
+  | "shard_refused_by_players";
 
 export type EdgeWarnings = Partial<Record<EdgeWarning, number>>;
 
-const count = z.number().int().nonnegative();
+const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 /** Ids and versions are public, so the alphabet rules out addresses, URLs and free text. */
 const publicId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 
@@ -79,8 +81,9 @@ const editionSchema = z.object({
 function isPlainHttpsUrl(value: string): boolean {
   try {
     const url = new URL(value);
-    // A query or fragment is where a token or a card secret would hide.
-    return url.protocol === "https:" && !url.username && !url.password && !/[?#]/.test(value);
+    // A query or fragment is where a token or a card secret would hide. The exact prefix is what the verifier demands:
+    // `new URL` also accepts "HTTPS://" and " https://", and one refused edition makes its whole shard unreadable.
+    return value.startsWith("https://") && !url.username && !url.password && !/[?#\s]/.test(value);
   } catch {
     return false;
   }
@@ -180,8 +183,10 @@ export function clampToRestriction(
   for (const [id, edition] of next.editions) {
     if (withdrawnEditions.has(id)) continue;
     const before = current.editions.get(id);
-    if (!before || !sameEdition(before, edition)) warn(warnings, "grant_held_back");
-    if (before) editions.set(id, before);
+    // Starting to need the copy check is a restriction, so it is the one field that may change here.
+    const kept = before && { ...before, generic_public: before.generic_public && edition.generic_public };
+    if (!kept || !sameEdition(kept, edition)) warn(warnings, "grant_held_back");
+    if (kept) editions.set(id, kept);
   }
   return { refKid: next.refKid, editions, withdrawnEditions, withdrawnRefs };
 }
