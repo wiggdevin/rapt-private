@@ -230,9 +230,12 @@ begin
     or not rapt_final_proof(fence, new.internal_prefix_empty_verified_at)) then
     perform rapt_refuse('receipt_proof', 'FINAL needs a clean second sweep, recorded at its verification time, after every confirmation and not before the last revision');
   end if;
+  -- The same proof as for FINAL, but copies may still be outstanding.
   if new.internal_prefix_empty_verified_at <> coalesce(last.internal_prefix_empty_verified_at, 'infinity')
-    and rapt_second_sweep_proof(fence, new.internal_prefix_empty_verified_at) is null then
-    perform rapt_refuse('receipt_proof', 'a new verification time needs a clean second sweep that was recorded at that time');
+    and (new.internal_prefix_empty_verified_at < last.issued_at
+      or rapt_second_sweep_proof(fence, new.internal_prefix_empty_verified_at) is distinct from
+        (select count(*) from external_copies where order_id = new.order_id and confirmed_at is not null)) then
+    perform rapt_refuse('receipt_proof', 'a new verification time needs a clean second sweep, recorded then, after every confirmation so far and not before the last revision');
   end if;
   if new.corrects_revision is not null
     and not exists (select 1 from deletion_incidents where order_id = new.order_id and contradicts_revision = new.corrects_revision) then

@@ -174,6 +174,36 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     expect(await order.sweep("second")).toMatchObject({ internalPrefixEmptyVerifiedAt: order.now().toISOString() });
   });
 
+  it("refuses a new verification time from before the last revision or the last confirmation, also while a copy is outstanding", async () => {
+    const order = await prepare("claim", ["claim-a", "claim-b"]);
+    await order.ready();
+    await order.sweep("second");
+    const claim = (at: Date) => order.revise({ internalPrefixEmptyVerifiedAt: at.toISOString() });
+    // Clean results that the application records without a revision.
+    const early = await order.begin("second");
+    await order.clock.advance(5);
+    const before = order.now();
+    await order.app(order.result(early));
+    await order.clock.advance(5);
+    await order.revise({});
+    await expectRefused(claim(before), "receipt_proof");
+    await order.app(order.result(await order.begin("second")));
+    await order.app(sql`update external_copies set confirmed_at = ${order.now()}, confirmed_by = 'v', evidence_ref = 'e' where copy_id = 'claim-a'`);
+    await expectRefused(claim(order.now()), "receipt_proof");
+    await order.app(order.result(await order.begin("second")));
+    await claim(order.now());
+  });
+
+  it("takes a clean result, and no other step of a sweep, from a transaction with another isolation level", async () => {
+    const order = await prepare("levels");
+    await order.ready();
+    const seq = await order.begin("second");
+    const write = (statement: SQL) => t.database.withTransaction((tx) => tx.execute(statement), { isolation: "repeatable read" });
+    await expectRefused(write(order.result(seq, 1)), "read_committed_required");
+    await write(order.result(seq));
+    await order.app(order.deleted);
+  });
+
   it("refuses an incident with leftovers beside a verification time, also when a correction is open", async () => {
     const order = await prepare("open");
     await order.ready();

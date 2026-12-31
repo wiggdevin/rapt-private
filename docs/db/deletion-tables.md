@@ -20,7 +20,7 @@ these names. A name that ends in `_check` is a constraint of its table.
 | `sweep_begins` | A sweep that skips a number, has another horizon than its order, or already has a result |
 | `sweep_second`, `sweep_promotions` | A second sweep that begins before the horizon, before `DELETE_ORDER`, the first sweep and the closed list are recorded, or while a promotion is not released |
 | `deletion_time` | A step that is not dated with the present time, see below |
-| `read_committed_required` | A change of an order, a grant, a promotion, a sweep, a finding or a receipt in a transaction with another isolation level |
+| `read_committed_required` | In a transaction with another isolation level: a change of an order, a new grant, promotion, external copy or revision, the beginning of a sweep, and a finding. A clean result is taken: a confirmation that it does not see is not counted, so it proves less |
 | `staging_grants_limits_check`, `staging_grants_expires_check` | A grant that `grantSettledAtMs` could not read. The limits are exactly the five of `DeletionHorizonLimits`, in whole seconds that are one year or less together, and the expiry is before the year 9999 |
 | `media_promotions_key_check` | A final key that `isFinalKeyOf` does not accept for this order |
 | `write_once`, `append_only` | Changing a time, a release, a confirmation or the result of a sweep that is set, and registering a promotion under an id that was only released |
@@ -31,7 +31,7 @@ these names. A name that ends in `_check` is a constraint of its table.
 | `receipt_horizon` | A horizon that was satisfied and no longer is |
 | `receipt_correction` | A revision after a FINAL one that does not name it, or that gives another opening time than the revision that opened the correction |
 | `receipt_final` | FINAL for an order that is not DELETED, with an open list of external copies or a copy that is not confirmed, directly after another FINAL one, or finalized before the deletion started or before the verification time |
-| `receipt_proof` | FINAL without a clean second sweep that was recorded at the verification time, after every confirmation, and not before the last revision was issued. A new verification time on a PROVISIONAL revision without a clean second sweep that was recorded then. A new copy or an incident that leaves a FINAL revision as the current one |
+| `receipt_proof` | FINAL without a clean second sweep that was recorded at the verification time, after every confirmation, and not before the last revision was issued. A new verification time on a PROVISIONAL revision without the same proof, except that copies may still be outstanding. A new copy or an incident that leaves a FINAL revision as the current one |
 | `receipt_finding` | Leftovers, in a result or an incident, that leave a verification time in the current revision |
 | `deletion_receipt_revisions_finalized_check` | FINAL that is finalized before it was issued |
 | `receipt_incident` | A revision that corrects a FINAL one for which no incident is recorded |
@@ -68,8 +68,8 @@ The database does not check these. The conformance kit of the store does:
   `outstanding` or `confirmed` is not compared with the copies.
 - **What an incident names.** Its copies are not looked up, and its number of leftovers is not compared with a sweep.
 - **The refusal of a clean result.** The database judges a second sweep itself, whatever the store wrote. For a first
-  sweep it believes the store that the horizon had not moved and that nothing was found since it began. DELETED, and a
-  new verification time on a PROVISIONAL revision, may rest on a result from before the last revision was issued.
+  sweep it believes the store that the horizon had not moved and that nothing was found since it began. DELETED may
+  rest on a result from before the last revision was issued.
 - **Times that no proof uses:** when a copy or a promotion was registered, a promotion released, the list of copies
   closed, a step marked as done or the ledger's answer stored, and that the expiry of a grant fits its limits.
 
