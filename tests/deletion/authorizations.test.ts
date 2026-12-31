@@ -219,8 +219,23 @@ describe("promotions", () => {
     expect(await store.registerPromotion(elsewhere)).toEqual({ ok: true });
   });
 
-  it("leave an id free that was released without being registered", async () => {
+  it("never get an id that was released before it was registered, so a release can be repeated", async () => {
     await store.releasePromotion(ORDER, "p1");
+    // The answer was lost. Someone registers the id, and then the release is repeated.
+    const registered = await promote();
+    await store.releasePromotion(ORDER, "p1");
+    expect(registered).toEqual({ ok: false, reason: "id_already_used" });
+    expect(await store.listPromotions(ORDER)).toEqual([]);
+
+    await store.createActiveOrder("ord_2");
+    const elsewhere = { orderId: "ord_2", generation: 1, promotionId: "p1", finalKey: "orders/ord_2/a.png" };
+    expect(await store.registerPromotion(elsewhere)).toEqual({ ok: true });
+  });
+
+  it("cannot be released under an invalid id, and a release for an unknown order does nothing", async () => {
+    await expect(store.releasePromotion(ORDER, "a b")).rejects.toThrow("Invalid promotion id");
+    await store.releasePromotion("ord_x", "p1");
+    expect(await store.getOrder("ord_x")).toBeNull();
     expect(await promote()).toEqual({ ok: true });
   });
 
@@ -630,9 +645,47 @@ describe("what the caller hands in is read once, before the state", () => {
     });
     await expect(declare(broken)).rejects.toThrow("unreadable");
     await expect(close(broken)).rejects.toThrow("unreadable");
-    await expect(declare({} as ExternalCopyId[])).rejects.toThrow(TypeError);
-    await expect(close({} as ExternalCopyId[])).rejects.toThrow(TypeError);
+    for (const notAList of [{}, { length: 0 }, "", new Set(copies), null]) {
+      await expect(declare(notAList as unknown as ExternalCopyId[])).rejects.toThrow("not a list");
+      await expect(close(notAList as unknown as ExternalCopyId[])).rejects.toThrow("not a list");
+    }
     expect(await everything()).toEqual(before);
+  });
+
+  describe.each(["declareExternalCopies", "closeExternalCopies"] as const)("a list given to %s", (call) => {
+    beforeEach(async () => {
+      await send("old");
+      await confirm("old");
+      await begin();
+    });
+
+    it("may give one object that changes for every entry: each is copied before the next is read", async () => {
+      const shared: ExternalCopyId = { copyId: "", kind: "print_vendor" };
+      const entry = (copyId: string) => ({ get: () => Object.assign(shared, { copyId }) });
+      const list = Object.defineProperties([], { 0: entry("fresh"), 1: entry("old") }) as ExternalCopyId[];
+      const { copies: known } = await store[call]({ orderId: ORDER, copies: list });
+      expect(known.filter((copy) => !copy.confirmation).map((copy) => copy.copyId)).toEqual(["fresh"]);
+    });
+
+    it("has the length it had when that was read, once", async () => {
+      let reads = 0;
+      const shrinking = new Proxy([...copies], {
+        get: (target, name) => (name === "length" ? (reads++ === 0 ? 2 : 1) : Reflect.get(target, name)),
+      });
+      await store[call]({ orderId: ORDER, copies: shrinking });
+      expect(await copyIds()).toEqual(["old", "c1", "c2"]);
+      expect(reads).toBe(1);
+    });
+
+    it.each([
+      ["first", [, copies[1]]],
+      ["last", [copies[0], ,]],
+      ["null", [copies[0], null]],
+    ])("is refused as a whole if an entry is missing: %s", async (_, list) => {
+      const before = await everything();
+      await expect(store[call]({ orderId: ORDER, copies: list as ExternalCopyId[] })).rejects.toThrow("is missing");
+      expect(await everything()).toEqual(before);
+    });
   });
 
   it("a horizon that starts another deletion while it is read cannot shorten that one", async () => {

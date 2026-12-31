@@ -106,8 +106,9 @@ export interface DeletionAuthorizationStore {
     finalKey: string;
   }): Promise<FenceDecision>;
   /**
-   * Call it when the copy can no longer write. Works in every state and changes neither state nor generation. A repeat
-   * does nothing, because the id is never given out again. Nor does an id that is not registered, which stays free.
+   * Call it when the copy can no longer write. Works in every state and changes neither state nor generation. The id is
+   * used up from then on, also if it was never registered: a later registration under it is refused. So a repeat does
+   * nothing and can never remove another promotion.
    */
   releasePromotion(orderId: string, promotionId: string): Promise<void>;
   listPromotions(orderId: string): Promise<PromotionRecord[]>;
