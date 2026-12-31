@@ -1,15 +1,15 @@
 import pg from "pg";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { PlaneCDatabase } from "../../src/db/client.js";
-import { PostgresDeletionStore } from "../../src/db/deletion-store.js";
+import { PostgresDeletionStore, type AppendDeleteOrder } from "../../src/db/deletion-store.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS, MAX_DELETION_LIMITS_SUM_SECONDS, MAX_TIMESTAMP_MS } from "../../src/deletion/horizon.js";
 import type { DurableDeletionStore, ExternalCopyKind } from "../../src/deletion/ports.js";
-import { openHarness, type Harness } from "./deletion-fixture.js";
+import { openHarness, PausePoints, TestLedger, type Harness } from "./deletion-fixture.js";
 import { describeWithDatabase } from "./support.js";
 
 describeWithDatabase("the deletion store, beyond the kit", (t) => {
   let harness: Harness;
-  beforeAll(async () => void (harness = await openHarness(t, ({ database }) => new PostgresDeletionStore(database) as unknown as DurableDeletionStore)));
+  beforeAll(async () => void (harness = await openHarness(t, (database, append) => new PostgresDeletionStore(database, append))));
   afterAll(() => harness?.close());
   const ids = (names: string[], kind: ExternalCopyKind = "ai_vendor") => names.map((copyId) => ({ copyId, kind }));
 
@@ -63,6 +63,7 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
         Object.assign(Object.create(database) as PlaneCDatabase, {
           withTransaction: (work: Parameters<PlaneCDatabase["withTransaction"]>[0]) => database.withTransaction(work, { maxAttempts: 1 }),
         }),
+        new TestLedger().append(),
       ),
     ) as [PostgresDeletionStore, PostgresDeletionStore];
     const holder = new pg.Client(t.connection());
@@ -98,7 +99,7 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     await clock.advance(startedAtMs - clock.nowMs());
     const database = new PlaneCDatabase({ ...t.connection(), options: "-c role=rapt_app -c datestyle=SQL,DMY" }, { max: 1 });
     try {
-      const store = new PostgresDeletionStore(database);
+      const store = new PostgresDeletionStore(database, new TestLedger().append());
       await store.createActiveOrder("february");
       const grant = await store.authorizeStagingGrant({ orderId: "february", limits: DEFAULT_DELETION_HORIZON_LIMITS });
       const started = await store.beginDeletion({ orderId: "february", horizonMs: 1_000 });
@@ -114,7 +115,7 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
   });
 
   it("refuses a number where an order id belongs, in every method", async () => {
-    const { store } = await harness.open();
+    const { store, lookups } = await harness.open();
     await store.createActiveOrder("12345");
     const orderId = 12345 as unknown as string;
     const before = await store.getOrder("12345");
@@ -134,12 +135,27 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
       beginDeletion: () => store.beginDeletion({ orderId, horizonMs: 1 }),
       getReceipt: () => store.getReceipt(orderId),
       listReceiptRevisions: () => store.listReceiptRevisions(orderId),
+      recordDurableDeleteOrder: () => store.recordDurableDeleteOrder(orderId, 2),
+      markDurableDeleteRecorded: () => store.markDurableDeleteRecorded(orderId),
+      beginSweep: () => store.beginSweep({ orderId, kind: "first" }),
+      recordSweep: () => store.recordSweep({ orderId, seq: 1, leftovers: 0 }),
+      listSweeps: () => store.listSweeps(orderId),
+      listIncidents: () => store.listIncidents(orderId),
     };
     expect(Object.keys(calls).sort()).toEqual(
       Object.getOwnPropertyNames(PostgresDeletionStore.prototype).filter((name) => !["constructor", "step", "stepOnKnown"].includes(name)).sort(),
     );
+    const lookupsBefore = lookups();
     for (const [name, call] of Object.entries(calls)) await expect(call(), name).rejects.toThrow("Invalid order id");
+    // Neither the database nor the ledger was asked.
+    expect(lookups()).toBe(lookupsBefore);
     expect(await store.getOrder("12345")).toEqual(before);
+  });
+
+  it("is watched at the ledger too, where a call that gets no further still counts as a lookup", async () => {
+    const points = new PausePoints();
+    await new TestLedger().append(points)("o1", 2);
+    expect(points.lookups).toBe(1);
   });
 
   it("gives no grant that a deletion could not wait for, however late it is", async () => {
@@ -157,6 +173,40 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     await expect(store.authorizeStagingGrant({ orderId: "too-late", limits })).rejects.toMatchObject({ constraint: "staging_grants_expires_check" });
     expect(await store.listStagingGrants("too-late")).toEqual([]);
     expect(await store.beginDeletion({ orderId: "too-late", horizonMs: 1 })).toMatchObject({ deletionState: "DELETING" });
+  });
+
+  it("starts a deletion near the end of 9999 if the stored start leaves room for every grant, and otherwise changes nothing", async () => {
+    const { store, clock, overlap } = await harness.open();
+    const year = MAX_DELETION_LIMITS_SUM_SECONDS;
+    const limits = { ...DEFAULT_DELETION_HORIZON_LIMITS, maxTokenLifeSeconds: 1, maxJobRuntimeSeconds: 0 };
+    limits.maxJobRuntimeSeconds = year - Object.values(limits).reduce((sum, seconds) => sum + seconds, 0);
+    const grantedAtMs = MAX_TIMESTAMP_MS - (year + 1) * 1000;
+    const seen = { fits: 0, late: 0 };
+    for (const [name, back] of [["fits", -1_001], ["late", 0]] as const) {
+      for (let point = 1, isReached = true; isReached; point++) {
+        const orderId = `${name}-${point}`;
+        await clock.advance(grantedAtMs - clock.nowMs());
+        await store.createActiveOrder(orderId);
+        await store.authorizeStagingGrant({ orderId, limits });
+        await clock.advance(back);
+        let failure: unknown;
+        const start = () => store.beginDeletion({ orderId, horizonMs: 1 }).then(() => {}, (error: unknown) => void (failure = error));
+        isReached = await overlap(start, () => clock.advance(1_001), point);
+        const order = (await store.getOrder(orderId))!;
+        if (failure === undefined) {
+          expect(order).toMatchObject({ deletionState: "DELETING", horizonExpiresAtMs: MAX_TIMESTAMP_MS - 1000 });
+          if (isReached && order.deletionStartedAtMs! > grantedAtMs + back) seen[name]++;
+          continue;
+        }
+        expect(name).toBe("late");
+        expect(String(failure)).toContain("The deadline is not a usable timestamp");
+        expect(order).toMatchObject({ deletionState: "ACTIVE", orderGeneration: 1 });
+        expect(order.deletionStartedAtMs).toBeUndefined();
+        expect(await store.listReceiptRevisions(orderId)).toEqual([]);
+        seen.late++;
+      }
+    }
+    expect(Math.min(seen.fits, seen.late)).toBeGreaterThan(1);
   });
 
   it("states every change of the external copies in a new receipt revision", async () => {
@@ -180,5 +230,189 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     ]);
     expect(revisions[3]?.issuedAt).toBe(revisions[2]?.issuedAt);
     expect(await store.getReceipt(orderId)).toEqual(revisions[3]);
+  });
+
+  it("does not finish a receipt while the clock is behind a confirmation that no revision names", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "behind";
+    await store.createActiveOrder(orderId);
+    await store.declareExternalCopies({ orderId, copies: ids(["behind-1", "behind-2"]) });
+    await store.beginDeletion({ orderId, horizonMs: 1_000 });
+    await store.recordDurableDeleteOrder(orderId, 2);
+    await store.markDurableDeleteRecorded(orderId);
+    await store.closeExternalCopies({ orderId, copies: [] });
+    const sweep = async (kind: "first" | "second") => {
+      const begun = await store.beginSweep({ orderId, kind });
+      return store.recordSweep({ orderId, seq: begun.ok ? begun.ticket.seq : 0, leftovers: 0 });
+    };
+    await sweep("first");
+    await clock.advance(5_000);
+    // One of two copies of a kind: the receipt still says "outstanding", so there is no new revision.
+    await store.confirmExternalCopy({ orderId, copyId: "behind-1", confirmedBy: "v", evidenceRef: "e" });
+    expect(await store.listReceiptRevisions(orderId)).toHaveLength(1);
+    await clock.advance(-1_000);
+    await store.confirmExternalCopy({ orderId, copyId: "behind-2", confirmedBy: "v", evidenceRef: "e" });
+    expect(await sweep("second")).toEqual({ ok: false, reason: "clock_behind_receipt" });
+    await clock.advance(1_000);
+    expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
+  });
+
+  it("takes the result of a sweep for an order with more copies than a call takes arguments", { timeout: 60_000 }, async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "many";
+    await store.createActiveOrder(orderId);
+    const batches = Array.from({ length: 9 }, (_, batch) => ids(Array.from({ length: 16_000 }, (_, i) => `many-${batch}-${i}`)));
+    for (const copies of batches) await store.declareExternalCopies({ orderId, copies });
+    await store.beginDeletion({ orderId, horizonMs: 1_000 });
+    await store.recordDurableDeleteOrder(orderId, 2);
+    await store.markDurableDeleteRecorded(orderId);
+    // Every copy again, and one of them many times: nothing of this is new.
+    const known = [...batches.flat(), ...ids(Array.from({ length: 70_000 }, () => "many-0-0"))];
+    expect((await store.closeExternalCopies({ orderId, copies: known })).copies).toHaveLength(9 * 16_000);
+    const sweep = async (kind: "first" | "second") => {
+      const begun = await store.beginSweep({ orderId, kind });
+      return store.recordSweep({ orderId, seq: begun.ok ? begun.ticket.seq : 0, leftovers: 0 });
+    };
+    expect(await sweep("first")).toMatchObject({ ok: true });
+    await clock.advance(5_000);
+    await store.confirmExternalCopy({ orderId, copyId: "many-4-8000", confirmedBy: "v", evidenceRef: "e" });
+    await clock.advance(-1_000);
+    expect(await sweep("second")).toEqual({ ok: false, reason: "clock_behind_receipt" });
+    await clock.advance(1_000);
+    expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "PROVISIONAL" } });
+    expect(await store.getOrder(orderId)).toMatchObject({ deletionState: "DELETED" });
+  });
+
+  it("writes a first revision that is missing when the start of a deletion is repeated, and finishes the deletion", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "no-receipt";
+    await store.createActiveOrder(orderId);
+    await store.declareExternalCopies({ orderId, copies: ids(["no-receipt-1"]) });
+    const startedAt = new Date(clock.nowMs());
+    const start = "update order_fences set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = $2, horizon_expires_at = $2 where order_id = $1";
+    await t.sql.query(start, [orderId, startedAt]);
+    expect(await store.getReceipt(orderId)).toBeNull();
+    await clock.advance(500);
+    for (let repeat = 0; repeat < 2; repeat++) {
+      expect(await store.beginDeletion({ orderId, horizonMs: 1_000 })).toMatchObject({ orderGeneration: 2, horizonExpiresAtMs: startedAt.getTime() + 1_000 });
+      expect(await store.listReceiptRevisions(orderId)).toMatchObject([
+        { revision: 1, status: "PROVISIONAL", issuedAt: startedAt.toISOString(), externalCopies: { ai_vendor: "outstanding" } },
+      ]);
+    }
+    await store.recordDurableDeleteOrder(orderId, 2);
+    await store.markDurableDeleteRecorded(orderId);
+    await store.closeExternalCopies({ orderId, copies: [] });
+    await store.confirmExternalCopy({ orderId, copyId: "no-receipt-1", confirmedBy: "v", evidenceRef: "e" });
+    await clock.advance(1_000);
+    for (const kind of ["first", "second"] as const) {
+      const begun = await store.beginSweep({ orderId, kind });
+      expect(await store.recordSweep({ orderId, seq: begun.ok ? begun.ticket.seq : 0, leftovers: 0 })).toMatchObject({ ok: true });
+    }
+    expect(await store.getReceipt(orderId)).toMatchObject({ status: "FINAL" });
+  });
+
+  it("takes a confirmation that comes after the clean sweep, and finishes the receipt with the next one", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "late";
+    await store.createActiveOrder(orderId);
+    await store.declareExternalCopies({ orderId, copies: ids(["late-1"]) });
+    await store.beginDeletion({ orderId, horizonMs: 1_000 });
+    await store.recordDurableDeleteOrder(orderId, 2);
+    await store.markDurableDeleteRecorded(orderId);
+    await store.closeExternalCopies({ orderId, copies: [] });
+    const sweep = async (kind: "first" | "second") => {
+      const begun = await store.beginSweep({ orderId, kind });
+      return store.recordSweep({ orderId, seq: begun.ok ? begun.ticket.seq : 0, leftovers: 0 });
+    };
+    await sweep("first");
+    // The second time inside the correction that a copy found after FINAL has opened.
+    for (const copyId of ["late-1", "late-2"]) {
+      await store.declareExternalCopies({ orderId, copies: ids([copyId]) });
+      await clock.advance(5_000);
+      expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "PROVISIONAL" } });
+      await clock.advance(1_000);
+      await store.confirmExternalCopy({ orderId, copyId, confirmedBy: "v", evidenceRef: "e" });
+      expect(await store.getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", externalCopies: { ai_vendor: "confirmed" } });
+      expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
+    }
+    expect(await store.listIncidents(orderId)).toHaveLength(1);
+  });
+
+  it("keeps the first answer of the ledger, and stores nothing that is not one", async () => {
+    let answer: unknown;
+    let asked = 0;
+    const store = new PostgresDeletionStore(t.database, async () => {
+      asked++;
+      if (answer instanceof Error) throw answer;
+      return answer as Awaited<ReturnType<AppendDeleteOrder>>;
+    });
+    const stored = async () => (await t.sql.query("select ledger_seq::int as seq, head_hash as hash from delete_orders where order_id = 'led'")).rows;
+    const [hash, otherHash] = ["1".repeat(64), "2".repeat(64)];
+    await store.createActiveOrder("led");
+    await store.beginDeletion({ orderId: "led", horizonMs: 1_000 });
+    await expect(store.recordDurableDeleteOrder("a/b", 2)).rejects.toThrow();
+    for (const generation of [0, 1.5, 2 ** 31, "2" as unknown as number]) {
+      await expect(store.recordDurableDeleteOrder("led", generation)).rejects.toThrow("Invalid order generation");
+    }
+    expect(asked).toBe(0);
+
+    const unusable = [{ ledgerSeq: 0, headHash: hash }, { ledgerSeq: -1, headHash: hash }, { ledgerSeq: "7", headHash: hash }, { ledgerSeq: 7 }, { ledgerSeq: 7, headHash: hash.slice(1) }, { ledgerSeq: 7, headHash: [hash] }];
+    for (answer of [new Error("no answer"), ...unusable]) {
+      await expect(store.recordDurableDeleteOrder("led", 2)).rejects.toThrow(/no answer|no usable answer/);
+      await expect(store.markDurableDeleteRecorded("led")).rejects.toThrow("is not in the durable log");
+    }
+    expect(await stored()).toEqual([]);
+
+    answer = { ledgerSeq: 7, headHash: hash };
+    await store.recordDurableDeleteOrder("led", 2);
+    await store.recordDurableDeleteOrder("led", 2);
+    for (answer of [{ ledgerSeq: 8, headHash: hash }, { ledgerSeq: 7, headHash: otherHash }]) {
+      await expect(store.recordDurableDeleteOrder("led", 2)).rejects.toThrow("names another DELETE_ORDER entry");
+    }
+    expect(await stored()).toEqual([{ seq: 7, hash }]);
+
+    // One entry of the ledger is about one order.
+    answer = { ledgerSeq: 7, headHash: hash };
+    await expect(store.recordDurableDeleteOrder("led-2", 2)).rejects.toMatchObject({ constraint: "delete_orders_head_hash_key" });
+  });
+
+  it("refuses a sweep number that the column has no room for, before it looks for the sweep", async () => {
+    const { store, lookups } = await harness.open();
+    const before = lookups();
+    for (const seq of [0, -1, 1.5, 2 ** 31, NaN]) {
+      await expect(store.recordSweep({ orderId: "led", seq, leftovers: 0 })).rejects.toThrow("Invalid sweep number");
+    }
+    expect(lookups()).toBe(before);
+    await expect(store.recordSweep({ orderId: "led", seq: 2 ** 31 - 1, leftovers: 0 })).rejects.toThrow("Unknown sweep");
+  });
+
+  it("does not take DELETE_ORDER of another generation for the present one", async () => {
+    const store = new PostgresDeletionStore(t.database, new TestLedger().append());
+    await store.createActiveOrder("older");
+    await store.beginDeletion({ orderId: "older", horizonMs: 1_000 });
+    await store.recordDurableDeleteOrder("older", 1);
+    await expect(store.markDurableDeleteRecorded("older")).rejects.toThrow("is not in the durable log");
+    await store.recordDurableDeleteOrder("older", 2);
+    await store.markDurableDeleteRecorded("older");
+    expect(await store.getOrder("older")).toMatchObject({ orderGeneration: 2, durableDeleteRecorded: true });
+  });
+
+  it("holds no connection while it asks the ledger", async () => {
+    const single = new PlaneCDatabase({ ...t.connection(), options: "-c role=rapt_app" }, { max: 1, waitTimeoutMs: 2_000 });
+    const asked: string[] = [];
+    try {
+      const store = new PostgresDeletionStore(single, async (orderId) => {
+        // Would wait forever for the only connection if the call held it.
+        asked.push((await store.getOrder(orderId))!.deletionState);
+        expect((await t.sql.query("select from delete_orders where order_id = $1", [orderId])).rowCount).toBe(0);
+        return { ledgerSeq: 1, headHash: "3".repeat(64) };
+      });
+      await store.createActiveOrder("held");
+      await store.beginDeletion({ orderId: "held", horizonMs: 1_000 });
+      await store.recordDurableDeleteOrder("held", 2);
+      expect(asked).toEqual(["DELETING"]);
+    } finally {
+      await single.close(1_000);
+    }
   });
 });

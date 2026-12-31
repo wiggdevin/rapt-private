@@ -29,7 +29,8 @@ with `DATABASE_DIRECT_URL`.
    every role. A number that the insert supplies is replaced without an error, and `returning` gives the stored one.
    An insert loses the number that the column's default had drawn, so there are gaps. To load rows with their old
    ids, the owner disables that trigger first.
-   Call `rapt_close('function <name>(<types>)')` for a `security definer` function.
+   Call `rapt_close('function <name>(<types>)')` for a `security definer` function. Such a function has
+   `search_path = pg_catalog, pg_temp` and writes `public.` before everything of ours that it uses.
 
 3. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from
    the TypeScript schema, and compares their tables, columns, constraints and indexes. Triggers, functions,
@@ -89,6 +90,12 @@ There is no down migration. Write a new one that fixes the problem and ship it.
 
 1. Deploy the previous application version if the new one is failing. This works when each
    migration only adds things, so add first and remove later.
+   Never go back to a build without `0002_deletion_sweeps` once that migration is applied, and stop every such build
+   before you apply it. It does not know incidents and sweeps, so it must not write to these tables.
+   Until its file commits, `0002_deletion_sweeps` blocks every use of `order_fences`, `deletion_receipt_revisions`,
+   `external_copies` and `media_promotions`. It reads their rows once for the new checks, and stops at a time that is
+   `infinity`, before 1970 or after the year 9999, and at a verification time without a satisfied horizon. Nothing is
+   deployed yet, so these tables are empty.
 2. Write the forward fix, test it from empty and on a copy with the bad migration applied, and ship it.
 3. To retire a column, stop writing it, then stop reading it, and leave it in place. Removing data
    is a manual decision with a backup, outside this runner.
