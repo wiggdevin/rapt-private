@@ -60,6 +60,7 @@ describe("the order", () => {
       deletionState: "ACTIVE",
       orderGeneration: 1,
       inFlightPromotions: 0,
+      durableDeleteRecorded: false,
     });
     await expect(store.createActiveOrder("a/b")).rejects.toThrow("Invalid order id");
   });
@@ -72,6 +73,7 @@ describe("the order", () => {
       deletionState: "DELETING",
       orderGeneration: 2,
       inFlightPromotions: 0,
+      durableDeleteRecorded: false,
       deletionStartedAtMs: 5_000,
       horizonExpiresAtMs: 5_000 + HORIZON_MS,
     });
