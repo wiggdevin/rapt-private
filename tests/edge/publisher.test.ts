@@ -226,7 +226,8 @@ describe("edge manifest publisher", () => {
 
     // The way out in docs/edge/manifest-v2.md: the edition is withdrawn and its copies are not listed.
     w.ledger.current = snapshot({ seq: 12, withdrawnEditionIds: ["alpha", "beta"] });
-    expect(await w.publisher().publish()).toMatchObject({ status: "published", generation: 2, warnings: {} });
+    const { generation, warnings } = await w.publisher().publish();
+    expect({ generation, warnings }).toEqual({ generation: 2, warnings: {} });
     for (const id of ["alpha", "beta"]) expect(await scan(w, id)).toEqual(WITHDRAWN);
     expect(await scan(w, "alpha", copy("c7"))).toMatchObject({ status: "withdrawn" });
   }, 30_000); // Hashes 230,000 ids twice, which takes seconds on a CI runner.
@@ -301,6 +302,91 @@ describe("edge manifest publisher", () => {
     expect(cut.size).toBe(32);
     expect(warnings).toEqual({ published_shard_restored: 32 });
     expect(await scan(w, "e-7")).toMatchObject({ status: "active" });
+  });
+
+  describe("before the head moves", () => {
+    const isShard = (path: string) => path.includes("/shards/");
+    const failing = (status: number) => new Response("", { status });
+    beforeEach(async () => {
+      w.ledger.current = snapshot({ activeEditions: spread() });
+      await w.publisher().bootstrap({ generation: 1 });
+      w.clock.ms += 60_000;
+    });
+
+    it("uploads the reused shards that are gone or cut, also when no shard can be read back", async () => {
+      const [gone, cut, ...others] = shardPaths(w) as [string, string, ...string[]];
+      const good = new Map(shardPaths(w).map((path) => [path, w.r2.text(path)]));
+      w.r2.objects.delete(gone);
+      w.r2.objects.set(cut, { ...w.r2.objects.get(cut)!, etag: '"cut"', body: new Uint8Array(20) });
+      let atHeadWrite = new Map<string, string>();
+      w.r2.before = (method, path) => {
+        if (method === "GET" && isShard(path)) return failing(503);
+        if (method === "PUT" && path === HEAD_PATH) atHeadWrite = new Map([...good.keys()].map((p) => [p, w.r2.text(p)]));
+      };
+      expect(await w.publisher().publish()).toMatchObject({
+        generation: 2,
+        shardsUploaded: 0,
+        warnings: { published_shard_restored: 2, published_shard_unverified: others.length + 2 },
+      });
+      expect(atHeadWrite).toEqual(good);
+    });
+
+    it.each([
+      [503, { name: "EdgePublishFailedError", attempts: 6 }],
+      [403, { name: "EdgeStoreError", operation: "head", status: 403 }],
+    ])("leaves the head alone when it cannot check the shards: %s", async (status, error) => {
+      const [gone] = shardPaths(w) as [string];
+      w.r2.objects.delete(gone);
+      w.r2.before = (method, path) => (method === "HEAD" && path === gone ? failing(status) : undefined);
+      const sent = w.r2.requests.length;
+      await expect(w.publisher().publish()).rejects.toMatchObject(error);
+      expect(w.r2.requests.slice(sent).filter((r) => r.method === "PUT")).toEqual([]);
+      expect((await head(w)).generation).toBe(1);
+      expect(w.alerts).toEqual([{ code: "publish_failed", count: 1 }]);
+    });
+
+    it("reads a shard when the store does not say its size", async () => {
+      const [gone] = shardPaths(w) as [string];
+      w.r2.objects.delete(gone);
+      let there = false;
+      w.r2.before = (method, path) => {
+        if (method === "HEAD") return new Response(null, { headers: { etag: '"e"' } });
+        if (method === "PUT" && path === HEAD_PATH) there = w.r2.objects.has(gone);
+      };
+      expect(await w.publisher().publish()).toMatchObject({ generation: 2, warnings: { published_shard_restored: 1 } });
+      expect(there).toBe(true);
+    });
+
+    it("starts again when somebody else restores the shard first", async () => {
+      const [gone] = shardPaths(w) as [string];
+      const object = w.r2.objects.get(gone)!;
+      w.r2.objects.delete(gone);
+      w.r2.before = (method, path) => {
+        if (method === "PUT" && path === gone) w.r2.objects.set(gone, object);
+      };
+      const { generation, warnings } = await w.publisher().publish();
+      expect({ generation, warnings }).toEqual({ generation: 2, warnings: {} }); // It was not this run that restored it.
+      expect(w.r2.requests.filter((r) => r.path === gone && r.status === 412)).toHaveLength(1);
+    });
+  });
+
+  it.each([503, 403])("waits for a whole batch when one of its requests fails with %s", async (status) => {
+    w.ledger.current = snapshot({ activeEditions: spread() });
+    let [writes, open] = [0, 0];
+    w.r2.before = async (method, path) => {
+      if (method !== "PUT" || path === HEAD_PATH) return;
+      if (writes++ === 0) return new Response("", { status });
+      open++;
+      await new Promise((resolve) => setImmediate(resolve));
+      open--;
+    };
+    const openAtRetry: number[] = [];
+    const sleep = async () => void openAtRetry.push(open);
+    const run = w.publisher({ sleep }).bootstrap({ generation: 1 });
+    if (status === 503) expect(await run).toMatchObject({ status: "published" });
+    else await expect(run).rejects.toMatchObject({ status: 403 });
+    expect(open).toBe(0);
+    expect(openAtRetry).toEqual(status === 503 ? [0] : []);
   });
 
   describe("the publication budget", () => {

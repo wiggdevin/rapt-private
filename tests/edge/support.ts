@@ -109,32 +109,25 @@ export class FakeR2 {
   }
 
   private authorize(url: URL, method: string, headers: Record<string, string>, body: Uint8Array): string | null {
-    const raw = url.search.slice(1).split("&").filter(Boolean);
-    const params = new URLSearchParams(url.search);
-    const presigned = params.has("X-Amz-Signature");
     const auth = headers["authorization"] ?? "";
     const field = (name: string) => new RegExp(`${name}=([^,]+)`).exec(auth)?.[1] ?? "";
-    const credential = presigned ? (params.get("X-Amz-Credential") ?? "") : field("Credential");
-    const signed = presigned ? (params.get("X-Amz-SignedHeaders") ?? "") : field("SignedHeaders");
-    const given = presigned ? params.get("X-Amz-Signature") : field("Signature");
-    const date = (presigned ? params.get("X-Amz-Date") : headers["x-amz-date"]) ?? "";
+    const credential = field("Credential");
+    const signed = field("SignedHeaders");
+    const date = headers["x-amz-date"] ?? "";
     const issued = Date.parse(date.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3T$4:$5:$6Z"));
-    if (presigned) {
-      if (this.clock.ms >= issued + Number(params.get("X-Amz-Expires")) * 1000) return "ExpiredRequest";
-    } else {
-      if (Math.abs(this.clock.ms - issued) > 15 * 60_000) return "RequestTimeTooSkewed";
-      if (headers["x-amz-content-sha256"] !== sha(body)) return "XAmzContentSHA256Mismatch";
-    }
+    // Written this way round so that a missing or unreadable date is refused too.
+    if (!(Math.abs(this.clock.ms - issued) <= 15 * 60_000)) return "RequestTimeTooSkewed";
+    if (headers["x-amz-content-sha256"] !== sha(body)) return "XAmzContentSHA256Mismatch";
     const names = signed.split(";");
     if (!names.includes("host")) return "SignatureDoesNotMatch";
     const request = [
       method,
       url.pathname,
-      raw.filter((p) => !p.startsWith("X-Amz-Signature=")).sort().join("&"),
+      url.search.slice(1),
       ...names.map((n) => `${n}:${headers[n] ?? ""}`),
       "",
       signed,
-      presigned ? "UNSIGNED-PAYLOAD" : sha(body),
+      sha(body),
     ].join("\n");
     const [id, day, region, service, end] = credential.split("/");
     if (id !== CREDENTIALS.accessKeyId || region !== "auto" || service !== "s3" || end !== "aws4_request") {
@@ -142,7 +135,7 @@ export class FakeR2 {
     }
     const key = mac(mac(mac(mac(`AWS4${CREDENTIALS.secretAccessKey}`, day ?? ""), region), service), end);
     const toSign = `AWS4-HMAC-SHA256\n${date}\n${day}/${region}/${service}/${end}\n${sha(request)}`;
-    return mac(key, toSign).toString("hex") === given ? null : "SignatureDoesNotMatch";
+    return mac(key, toSign).toString("hex") === field("Signature") ? null : "SignatureDoesNotMatch";
   }
 }
 

@@ -2,27 +2,30 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { loadEdgeBucket, loadEdgePublicBaseUrl } from "./config.js";
 import type { EdgeWarnings, LedgerActiveEdition, LedgerSnapshot } from "./content.js";
-import { EdgeManifestPublisher, EdgePublishFailedError } from "./publisher.js";
-import { EdgeStoreError, R2ObjectStore, type EdgeObjectStore } from "./r2.js";
+import { EdgeManifestPublisher, EdgePublishFailedError, type EdgePublisherOptions } from "./publisher.js";
+import { EdgeStoreError, R2ObjectStore } from "./r2.js";
 import { EdgePublishRefusedError } from "./refusal.js";
-import { createEdgeRefDeriver, isLedgerId } from "./refs.js";
+import { createEdgeRefDeriver } from "./refs.js";
+import { sha256Hex } from "./sigv4.js";
 import { createEdgeSigner } from "./signer.js";
-import { checkCard, memoryRollbackStore, type EdgeUnavailableReason } from "./verifier.js";
+import { checkCard, EDGE_HEAD_KEY, memoryRollbackStore, type EdgeUnavailableReason } from "./verifier.js";
 
 /**
  * Publishes a small manifest under a prefix of its own and scans every card in it over the public address, as a phone
  * that has never scanned before. For a person or a staging job: docs/edge/drill.md.
  */
 
+/** The answer repeats ids, so nothing that could be an address or carry a signature may pass for one. */
+const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
 const text = z.string().min(1).max(512);
 const count = z.number().int().nonnegative();
 
 const cardSchema = z.strictObject({
-  copy_id: z.string().refine(isLedgerId),
-  edition_id: text,
+  copy_id: id,
+  edition_id: id,
   /** What the ledger says about it. This is what gets published, not what the scan is expected to find. */
   state: z.enum(["allowed", "withdrawn_edition", "withdrawn_copy"]),
-  design_id: text,
+  design_id: id,
   bundle_sha256: text,
   bundle_url: text,
   min_shell_version: text,
@@ -90,7 +93,7 @@ export async function runEdgeDrill(input: string, options: EdgeDrillOptions): Pr
     requests++;
     return send(url, { ...init, redirect: "error" });
   };
-  const { store, baseUrl } = openEdge(options.env, prefix, { fetch: counted, now });
+  const { store, baseUrl, sentHeads } = openEdge(options.env, prefix, { fetch: counted, now });
 
   // Both keys live as long as this run. No player pins this one, so nothing published here can pass for the real thing.
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -110,6 +113,11 @@ export async function runEdgeDrill(input: string, options: EdgeDrillOptions): Pr
     sleep,
   });
   const { warnings } = await publisher.bootstrap({ generation });
+  // Any of them: a write without a reply can land after the next one was sent.
+  const stored = await store.get(EDGE_HEAD_KEY);
+  if (!stored || !sentHeads.has(sha256Hex(stored.body))) {
+    throw new EdgeDrillError("The head in the bucket is not the one that this run wrote");
+  }
 
   const results: EdgeDrillCardResult[] = [];
   // One after the other, so that each scan has its own count.
@@ -170,20 +178,26 @@ function parseRequest(input: string): z.infer<typeof requestSchema> {
   return parsed.data;
 }
 
-/** The same prefix for writing and for reading. */
+/** The same prefix for writing and for reading. `sentHeads` has the digest of every head that was sent to the bucket. */
 function openEdge(
   env: EdgeDrillOptions["env"],
   prefix: string,
   io: { fetch: typeof fetch; now: () => number },
-): { store: EdgeObjectStore; baseUrl: string } {
+): { store: EdgePublisherOptions["store"]; baseUrl: string; sentHeads: ReadonlySet<string> } {
   try {
     const baseUrl = `${loadEdgePublicBaseUrl(env)}/${prefix}`;
     const bucket = new R2ObjectStore({ ...loadEdgeBucket(env), ...io });
+    const sentHeads = new Set<string>();
     return {
       baseUrl,
+      sentHeads,
       store: {
         get: (key) => bucket.get(prefix + key),
-        put: (key, body, options) => bucket.put(prefix + key, body, options),
+        head: (key) => bucket.head(prefix + key),
+        put: (key, body, options) => {
+          if (key === EDGE_HEAD_KEY) sentHeads.add(sha256Hex(body));
+          return bucket.put(prefix + key, body, options);
+        },
       },
     };
   } catch (error) {

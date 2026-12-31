@@ -38,6 +38,7 @@ in its environment. It makes its own signing key and reference key for each run 
   that finds a head there stops. The manifest that players read is at `v2/`, so a drill cannot reach it.
 - `state` is `allowed`, `withdrawn_edition` or `withdrawn_copy`. It is what the ledger says, and it gets published. It is
   not compared with what the scan finds: that is for the caller to do.
+- `copy_id`, `edition_id` and `design_id` are 1 to 64 letters, digits, `-` and `_`, and start with a letter or digit.
 - 1 to 100 cards, and each `copy_id` once. Cards of one edition must agree about the edition. No other fields.
 
 ## Answer, on stdout
@@ -46,7 +47,7 @@ One line of JSON. Here it has line breaks:
 
 ```json
 {
-  "requests": 8,
+  "requests": 9,
   "result": {
     "warnings": {},
     "cards": [
@@ -75,12 +76,30 @@ One line of JSON. Here it has line breaks:
 allowed card is allowed with the right hash, that a withdrawn one has its own reason and not `unavailable`, and that both
 show the generation and the ledger position of the request.
 
+After the publication, the script reads the head from the bucket and compares it with what it sent. If it is another one,
+or none, that is an error, and no card is scanned.
+
 After an error the exit code is 1, stdout is empty, and stderr has one line without any value from the request or the
-environment. Objects may have been written by then, and the number of requests is lost.
+environment. The number of requests is lost.
 
 ## What it leaves, and what it does not show
 
-- One head and one or more shards stay under the prefix, also after an error. The caller deletes them.
+What stays under the prefix:
+
+| End of the run | Left behind |
+|---|---|
+| Exit code 0 | One head and one or more shards |
+| The request is refused, or a setting is missing or wrong | Nothing. No request was sent |
+| The prefix already has a head (`pointer_untrusted`) | Nothing new. What the earlier run left is still there |
+| The first read of the bucket fails | Nothing |
+| A shard cannot be written | No head. None, some or all of the shards |
+| The write of the head is refused, for example with a 403 | All shards, no head |
+| The write of the head gets no reply or a 5xx, until the script gives up | All shards, and perhaps a head: the write can have landed |
+| The head cannot be read back, or is not the one that was sent | All shards, and whatever head is there now |
+| The process is stopped from outside | Any of these |
+
+The caller deletes everything under the prefix, whatever the exit code is.
+
 - The ledger rows are the caller's word. The script does not read a database.
 - It checks the signed pointer to a card's content. It does not fetch the content at `bundle_url`.
 - It runs the verifier in Node, not in a browser.

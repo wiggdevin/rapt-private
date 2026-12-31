@@ -246,7 +246,9 @@ On each attempt:
 2. Read one ledger snapshot, after the head. **Only a fresh read is signed**: from the primary, at most 10 s away from
    this server's clock, and not behind the head in epoch or sequence.
 3. Build the shards. Read every published shard that would change, and carry its restrictions over.
-4. PUT the new shards with `If-None-Match: *`. On a 412, read the object back and replace it if the bytes are wrong.
+4. PUT the new shards with `If-None-Match: *`. On a 412, read the object back and replace it if the bytes are wrong. Ask
+   for the size of every shard that is used again, with a HEAD, and upload it if it is gone or has another size. **If any
+   of this cannot be completed, the head does not move.**
 5. Sign the head with generation + 1 and PUT it with `If-Match: <etag from step 1>`.
 6. On 412, 429, 5xx or a lost reply: wait with jitter, then start again at step 1.
 
@@ -257,8 +259,10 @@ the digest of the payload.
 To try this against a real bucket, under a prefix of its own: [drill.md](drill.md).
 
 After the head is out, **every shard it names is read back and its digest checked**: the ones just written, the old ones,
-and also when nothing had to be published. A lost, cut or altered shard is replaced and reported. A storage error here never fails the publish, but it is
-reported too, and the other shards are still checked. After eight errors it stops and counts the rest as unverified. The cost is one GET per shard and heartbeat: one a minute now, at most 256.
+and also when nothing had to be published. This finds altered bytes of the right size. A lost, cut or altered shard is
+replaced and reported. A storage error here never fails the publish, but it is reported too, and the other shards are
+still checked. After eight errors it stops and counts the rest as unverified. The cost is one GET per shard and
+heartbeat: one a minute now, at most 256.
 
 ### Restrictions stay
 
@@ -402,8 +406,8 @@ publication is refused with `shard_too_large` and the old head stays until it ex
 are still listed. Withdraw the edition **and** leave the copies that are not public yet out of the ledger's answer. The
 edition's withdrawal covers them. Do not reinstate it before the format has changed and those copies are listed again.
 
-A heartbeat is one PUT, one GET of the head and one GET of every shard. A publication also reads each shard that changes
-and writes its successor.
+A heartbeat is one PUT and one GET of the head, and one HEAD and one GET of every shard. A publication also reads each
+shard that changes and writes its successor.
 
 ## Threat cases
 

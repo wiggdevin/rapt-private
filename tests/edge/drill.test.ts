@@ -66,7 +66,7 @@ describe("edge drill", () => {
     const answer = await run();
     const seen = { generation: 7, ledger: { epoch: 2, seq: 41 }, requests: 2 };
     expect(answer).toEqual({
-      requests: 8,
+      requests: 9,
       result: {
         warnings: {},
         cards: [
@@ -75,7 +75,7 @@ describe("edge drill", () => {
         ],
       },
     });
-    expect(sent).toHaveLength(8);
+    expect(sent).toHaveLength(9);
     expect(sent.filter((line) => line.includes("edge.example.com"))).toHaveLength(4);
   });
 
@@ -151,8 +151,57 @@ describe("edge drill", () => {
     const answer = await run();
     expect(answer.requests).toBe(sent.length);
     // Two more tries of the publisher, two requests each. The first scan ends at its first request.
-    expect(answer.requests).toBe(8 + 4 - 1);
+    expect(answer.requests).toBe(9 + 4 - 1);
     expect(answer.result.cards.map((c) => [c.detail, c.requests])).toEqual([["network", 1], [null, 2]]);
+  });
+
+  const HEAD = `/${EDGE_BUCKET}/${PREFIX}v2/head.json`;
+
+  it.each(["replaced", "gone"])("gives no answer when its head is %s after the write", async (state) => {
+    w.r2.after = (method, path) => {
+      if (method !== "PUT" || path !== HEAD) return;
+      if (state === "gone") w.r2.objects.delete(path);
+      else w.r2.objects.set(path, { ...w.r2.objects.get(path)!, body: new TextEncoder().encode("{}") });
+    };
+    expect(await failure(run())).toBe("The head in the bucket is not the one that this run wrote");
+    expect(sent.at(-1)).toBe(`GET ${ACCOUNT}.r2.cloudflarestorage.com ${HEAD}`);
+  });
+
+  it("knows its head when an earlier write lands after a later one was sent", async () => {
+    const { fetch: send } = options;
+    let late: (() => Promise<unknown>) | null = null;
+    let writes = 0;
+    options.fetch = (async (url: string, init?: RequestInit) => {
+      if (init?.method === "PUT" && new URL(url).pathname === HEAD) {
+        if (++writes === 1) {
+          late = () => send!(url, init);
+          throw new TypeError("no reply");
+        }
+        await late!();
+      }
+      return send!(url, init);
+    }) as typeof fetch;
+    expect((await run()).result.cards.map((c) => c.allowed)).toEqual([true, false]);
+    expect(writes).toBe(2);
+  });
+
+  it("leaves only shards when the write of the head is refused, and nothing when the request is", async () => {
+    expect(await failure(run({ generation: 0 }))).toContain("generation");
+    expect(w.r2.objects.size).toBe(0);
+    w.r2.before = (method, path) => (method === "PUT" && path === HEAD ? new Response("", { status: 403 }) : undefined);
+    expect(await failure(run())).toBe("R2 put failed: 403 Unknown");
+    const left = [...w.r2.objects.keys()];
+    expect(left).toHaveLength(1);
+    expect(left[0]).toContain(`${PREFIX}v2/shards/`);
+  });
+
+  it("takes 100 cards and no more", async () => {
+    const cards = Array.from({ length: 101 }, (_, i) => card(`copy-${i}`, `edition-${i}`, "allowed"));
+    expect(await failure(run({ cards }))).toBe("The request is not valid at: cards");
+    expect(sent).toEqual([]);
+    const answer = await run({ cards: cards.slice(1) });
+    expect(answer.result.cards.filter((c) => c.allowed && c.requests === 2)).toHaveLength(100);
+    expect(answer.requests).toBe(sent.length);
   });
 
   it("passes on the publisher's warnings", async () => {
@@ -177,6 +226,23 @@ describe("edge drill", () => {
   ])("refuses %s before any request", async (_name, over, field) => {
     expect(await failure(run(over))).toBe(`The request is not valid at: ${field}`);
     expect(sent).toEqual([]);
+  });
+
+  it.each(["copy_id", "edition_id", "design_id"])("takes only plain ids as %s, and repeats no refused one", async (field) => {
+    const cards = (id: unknown) => ({ cards: [{ ...card("copy-1", "alpha", "allowed"), [field]: id }] });
+    const address = "https://bucket.example.com/key?X-Amz-Signature=0123abcd";
+    for (const id of [address, "bucket.example.com", "a/b", "a b", "a\n", "k\u00f6pie", "", "x".repeat(65), 7, null]) {
+      expect(await failure(run(cards(id)))).toBe(`The request is not valid at: cards.0.${field}`);
+    }
+    expect(sent).toEqual([]);
+    expect((await run(cards(`Az09-_${"x".repeat(58)}`))).result.warnings).toEqual({});
+  });
+
+  it("repeats no other refused value either", async () => {
+    const secret = "https://bucket.example.com/key?X-Amz-Signature=0123abcd";
+    for (const over of [{ prefix: secret }, { [secret]: 1 }, { cards: [{ ...card("c", "e", secret), [secret]: secret }] }]) {
+      expect(await failure(run(over))).toMatch(/^The request is not valid at: [a-z0-9._, ]+$/);
+    }
   });
 
   it("refuses cards that contradict each other", async () => {
@@ -242,7 +308,7 @@ describe("edge drill as a child process", () => {
     expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
     expect(stdout).toBe(JSON.stringify(JSON.parse(stdout)));
     expect(JSON.parse(stdout)).toMatchObject({
-      requests: 8,
+      requests: 9,
       result: { warnings: {}, cards: [{ allowed: true }, { allowed: false, reason: "withdrawn_edition" }] },
     });
   }, 30_000);

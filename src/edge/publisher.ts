@@ -12,7 +12,7 @@ import {
   type LedgerReadPort,
   type LedgerSnapshot,
 } from "./content.js";
-import { EdgeStoreError, type EdgeObjectStore, type EdgePutCondition } from "./r2.js";
+import { EdgeStoreError, type EdgeObjectStore, type EdgePutCondition, type ObjectInfoPort } from "./r2.js";
 import { EdgePublishRefusedError, type EdgePublishRefusal } from "./refusal.js";
 import type { EdgeRefDeriver } from "./refs.js";
 import { sha256Hex } from "./sigv4.js";
@@ -74,7 +74,7 @@ export interface EdgeAlert {
 }
 
 export interface EdgePublisherOptions {
-  store: EdgeObjectStore;
+  store: EdgeObjectStore & ObjectInfoPort;
   ledger: LedgerReadPort;
   signer: EdgeSigner;
   refs: EdgeRefDeriver;
@@ -233,7 +233,7 @@ export class EdgeManifestPublisher {
     }
 
     for (const { sha256, body } of distinct(shards)) {
-      // Its cards show "temporarily unavailable". Stopping here would do that to every card once the head expires.
+      // The builder has refused what is too large. Anything else stops only the cards in this shard, so it is reported.
       if (!(await verifyEdgeShard(body, sha256)).ok) warn(warnings, "shard_refused_by_players");
     }
     const shardsUploaded = await this.uploadShards(shards, current?.head, warnings);
@@ -322,18 +322,21 @@ export class EdgeManifestPublisher {
     return shard.value;
   }
 
+  /** When this returns, every shard is in the bucket. If that cannot be made sure, it throws, and the head stays. */
   private async uploadShards(
     shards: readonly EdgeShardObject[],
     current: EdgeHeadPayload | undefined,
     warnings: EdgeWarnings,
   ): Promise<number> {
     const have = new Set(current?.shards);
-    const missing = distinct(shards).filter((s) => !have.has(s.sha256));
     let uploaded = 0;
-    await mapInBatches(missing, async (shard) => {
-      if (await this.putShard(shard, { ifNoneMatch: "*" })) uploaded++;
+    await mapInBatches(distinct(shards), async (shard) => {
+      let restored = false;
+      if (have.has(shard.sha256)) restored = await this.restoreShard(shard);
+      else if (await this.putShard(shard, { ifNoneMatch: "*" })) uploaded++;
       // Something is there already. It must be these exact bytes before a head may point to it.
-      else if (await this.repairShard(shard)) warn(warnings, "published_shard_restored");
+      else restored = await this.repairShard(shard);
+      if (restored) warn(warnings, "published_shard_restored");
     });
     return uploaded;
   }
@@ -347,11 +350,27 @@ export class EdgeManifestPublisher {
     return put.ok;
   }
 
+  /** Replaces one shard if it is gone or has another size. It is not read, so altered bytes are left to `checkShards`. */
+  private async restoreShard(shard: EdgeShardObject): Promise<boolean> {
+    let info: Awaited<ReturnType<ObjectInfoPort["head"]>>;
+    try {
+      info = await this.options.store.head(edgeShardKey(shard.sha256));
+    } catch (error) {
+      // The store did not say the size. Reading the object tells it too.
+      if (error instanceof EdgeStoreError && error.code === "IncompleteReply") return this.repairShard(shard);
+      throw error;
+    }
+    return info?.size === shard.body.length ? false : this.replaceShard(shard, info);
+  }
+
   /** Reads one shard back and replaces it if it is gone or altered. True if it had to. */
   private async repairShard(shard: EdgeShardObject): Promise<boolean> {
     const object = await this.options.store.get(edgeShardKey(shard.sha256));
-    if (object && sha256Hex(object.body) === shard.sha256) return false;
-    if (await this.putShard(shard, object ? { ifMatch: object.etag } : { ifNoneMatch: "*" })) return true;
+    return object && sha256Hex(object.body) === shard.sha256 ? false : this.replaceShard(shard, object);
+  }
+
+  private async replaceShard(shard: EdgeShardObject, found: { etag: string } | null): Promise<true> {
+    if (await this.putShard(shard, found ? { ifMatch: found.etag } : { ifNoneMatch: "*" })) return true;
     throw new EdgeStoreError("put", 412, "ShardChanged", true);
   }
 
@@ -425,10 +444,13 @@ function sameShards(shards: readonly EdgeShardObject[], head: EdgeHeadPayload): 
   return shards.length === head.shards.length && shards.every((s, i) => s.sha256 === head.shards[i]);
 }
 
+/** After a failure the rest of the batch still finishes, so no request is running when this throws. */
 async function mapInBatches<T, R>(items: readonly T[], fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const out: R[] = [];
   for (let i = 0; i < items.length; i += BATCH) {
-    out.push(...(await Promise.all(items.slice(i, i + BATCH).map((item, j) => fn(item, i + j)))));
+    const batch = items.slice(i, i + BATCH).map((item, j) => fn(item, i + j));
+    await Promise.allSettled(batch);
+    out.push(...(await Promise.all(batch)));
   }
   return out;
 }
