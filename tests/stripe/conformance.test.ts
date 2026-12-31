@@ -2635,6 +2635,19 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     }),
   ],
   [
+    "overwrites the checkout request only after a session exists",
+    CHECKOUT,
+    (parts) => ({
+      orders: {
+        saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          const state = insidesOf(parts).orders.get(request.orderId);
+          if (state?.checkoutSession) state.checkoutRequest = request;
+          return parts.orders.saveCheckoutRequest(request);
+        },
+      },
+    }),
+  ],
+  [
     "changes the saved request when saving the checkout session",
     CHECKOUT,
     (parts) => ({

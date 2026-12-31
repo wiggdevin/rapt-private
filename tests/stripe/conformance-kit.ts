@@ -1919,6 +1919,11 @@ const PAYING: ConformanceCase[] = [
       assert(checkout);
       assert.deepEqual(namedIn(checkout.request), kept, "saving the session changed the request");
       assert.equal(checkout.session?.id, sessionId);
+      const retry = await save(later)(await store.worker());
+      assert.deepEqual(namedIn(retry.request), kept, "a retry after saving the session returned a different request");
+      const saved = (await (await store.worker()).orders.getCheckoutOrder(orderId))?.checkout;
+      assert(saved);
+      assert.deepEqual(namedIn(saved.request), kept, "a retry after saving the session changed the request");
     }
   }),
 

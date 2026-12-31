@@ -162,3 +162,5 @@ may-play reads too, also for a delivery that has stored its event by then. These
 - **The ledger.** `withdraw_playback` counts as applied only once Log A, Witness B and the decision file
   have it. The kit asks the port, and does not look behind it.
 - **How long rows are kept.** An event whose row was deleted is a new one to every adapter.
+- **One refund or dispute id that comes back with another payment.** Stripe does not send that. The database
+  should have a unique key on those ids.
