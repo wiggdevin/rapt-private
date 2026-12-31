@@ -253,6 +253,29 @@ describeWithDatabase("migration runner", (t) => {
     },
   );
 
+  it("calls the result unknown when the server ends the connection during COMMIT, and applies the file next time", async () => {
+    await migrate();
+    const all = [...files, extra(files.length, slowCommit)];
+    const run = migrate({ migrations: all }).catch((e: unknown) => e);
+    try {
+      let ended = 0;
+      for (let i = 0; i < 100 && ended === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const { rowCount } = await t.sql.query(
+          "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and query = 'commit' and state = 'active'",
+        );
+        ended = rowCount ?? 0;
+      }
+      expect(ended).toBe(1);
+      expect(String(await run)).toContain("result is unknown; run the migrations again");
+      expect(await absent("public.piece")).toBe(true);
+      expect((await migrate({ migrations: all })).applied).toEqual(["0002_extra"]);
+    } finally {
+      await run;
+      await t.sql.query("drop table if exists piece; drop function if exists piece_slow; delete from rapt_migrations.applied where tag like '%_extra'");
+    }
+  });
+
   it("still says rolled back when Postgres refuses the COMMIT", async () => {
     const sql = "create table piece (id int unique deferrable initially deferred); insert into piece values (1), (1);";
     await expect(migrate({ migrations: [...files, extra(files.length, sql)] })).rejects.toThrow(/failed and was rolled back \(SQLSTATE 23505/);
