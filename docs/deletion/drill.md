@@ -50,9 +50,9 @@ generation of the order before its deletion. No other fields. All four can be re
 `ledger` is the entry of `DELETE_ORDER` that the caller has written to the ledger **for generation 2**, after `begin`:
 its own sequence number and hash. The drill records the caller's word for it and does not read the ledger.
 
-The link works for 48 hours from `prepare`, for anyone who has it. Its path is
-`/<bucket>/<RAPT_STORE_PREFIX>orders/<orderId>/artwork.jpg` on `<account>.r2.cloudflarestorage.com`. A print service
-that accepts only certain hosts and folders has to allow that folder, for example `<host>/<bucket>/drills/`.
+The link comes from `signMediaLink` ([signed-urls.md](../edge/signed-urls.md)). It works for 48 hours from `prepare`,
+for anyone who has it. The coordinator takes it only if its `PRINT_ASSET_ALLOWED_HOSTS` has an entry for the folder of
+the run: `<account>.r2.cloudflarestorage.com/<bucket>/<RAPT_STORE_PREFIX>orders/`.
 
 ## Answer, on stdout
 

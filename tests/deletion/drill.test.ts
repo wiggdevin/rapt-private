@@ -13,6 +13,7 @@ import {
   runDeletionDrill,
   type DeletionDrillOptions,
   type DrillStore,
+  type OpenDrillStore,
   type PreparedArtwork,
   type WitnessedDeleteOrder,
 } from "../../src/deletion/drill.js";
@@ -52,7 +53,7 @@ class Database {
     this.memory = new InMemoryDeletionStore(() => new Date(now()));
   }
 
-  open = async (_env: unknown, deleteOrder: WitnessedDeleteOrder): Promise<DrillStore> => {
+  open: OpenDrillStore = async (_env, { deleteOrder }) => {
     this.opened++;
     const before = this.statements;
     const recordDurableDeleteOrder = async (orderId: string, generation: number) => {
@@ -199,7 +200,9 @@ describe("deletion drill", () => {
       options.openStore = db.open;
       await begun();
       s3.answerNext(() => error(500, "InternalError"), skip);
-      expect(await failure(run(DELETE))).toMatch(/InternalError|500|media_remains/);
+      expect(await failure(run(DELETE))).toMatch(
+        /^(Bucket list failed: 500 InternalError|The deletion cannot go on: media_remains)$/,
+      );
       expect((await run(DELETE)).result).toMatchObject({ objects_and_versions_absent: true });
       expect(db.closed).toBe(db.opened);
     }
@@ -238,7 +241,7 @@ describe("deletion drill", () => {
   it("gives no proof while a file cannot be deleted", async () => {
     await begun();
     s3.locked.add(ARTWORK);
-    expect(await failure(run(DELETE))).not.toBe("no error");
+    expect(await failure(run(DELETE))).toBe("The deletion cannot go on: media_remains");
     expect(keys()).toEqual([ARTWORK]);
     s3.locked.clear();
     expect((await run(DELETE)).result).toMatchObject({ objects_and_versions_absent: true });
@@ -354,7 +357,7 @@ describe("deletion drill", () => {
     expect([keys(), s3.uploads]).toEqual([["orders/ord-1/real.jpg"], []]);
     s3.put(ARTWORK);
     s3.locked.add(ARTWORK);
-    expect(await failure(run({ op: "cleanup" }))).not.toBe("no error");
+    expect(await failure(run({ op: "cleanup" }))).toBe("Bucket remove failed: 200 AccessDenied");
   });
 
   it("proves nothing with a store in memory, or with one that asked no database", async () => {
@@ -371,7 +374,13 @@ describe("deletion drill", () => {
 
   it("gives the store no ledger entry that the caller has not witnessed", async () => {
     let deleteOrder: WitnessedDeleteOrder;
-    options.openStore = (env, given) => ((deleteOrder = given), db.open(env, given));
+    const operations: string[] = [];
+    options.openStore = (env, given) => {
+      deleteOrder = given.deleteOrder;
+      operations.push(given.op);
+      return db.open(env, given);
+    };
+    await prepare();
     await begun();
     const refused = "The request has no ledger entry for this deletion";
     expect(await failure(deleteOrder!("ord-1", 2))).toBe(refused);
@@ -379,6 +388,7 @@ describe("deletion drill", () => {
     expect(await deleteOrder!("ord-1", 2)).toEqual({ ledgerSeq: 41, headHash: LEDGER.headHash });
     expect(await failure(deleteOrder!("ord-1", 1))).toBe(refused);
     expect(await failure(deleteOrder!("ord-2", 2))).toBe(refused);
+    expect(operations).toEqual(["prepare", "begin", "delete"]);
   });
 
   const secret = "https://bucket.example.com/key?X-Amz-Signature=0123abcd";
@@ -405,7 +415,8 @@ describe("deletion drill", () => {
         options.env = { ...ENV, RAPT_ENVIRONMENT };
         expect(await failure(run({ op }))).toBe("RAPT_ENVIRONMENT is not staging");
       }
-      for (const folder of ["orders/", "drills/", "drills", "drills/1", "/drills/1/", "drills/../", "drills//", "x/drills/1/"]) {
+      const folders = ["", "orders/", "drills/", "drills/1", "/drills/1/", "drills/../", "drills//", "x/drills/1/"];
+      for (const folder of folders) {
         options.env = { ...ENV, RAPT_STORE_PREFIX: folder };
         expect(await failure(run({ op }))).toBe("RAPT_STORE_PREFIX is not a folder below drills/");
       }
@@ -433,9 +444,10 @@ describe("deletion drill as a child process", () => {
     symlinkSync(join(root, "node_modules"), join(dir, "node_modules"));
     writeFileSync(join(dir, "package.json"), '{"type":"module"}');
     writeFileSync(join(dir, "network.js"), `
-      globalThis.fetch = async () => new Response(
-        '<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
-        "<IsTruncated>false</IsTruncated></ListBucketResult>");`);
+      globalThis.fetch = async (url) => {
+        const root = url.includes("uploads=") ? "ListMultipartUploadsResult" : "ListBucketResult";
+        return new Response("<" + root + "><IsTruncated>false</IsTruncated></" + root + ">");
+      };`);
     const { options: compiler } = ts.getParsedCommandLineOfConfigFile(join(root, "tsconfig.json"), {}, {
       ...ts.sys,
       onUnRecoverableConfigFileDiagnostic: () => {},
@@ -451,6 +463,13 @@ describe("deletion drill as a child process", () => {
       input: typeof over === "string" ? over : JSON.stringify({ orderId: "ord-1", generation: 1, ...over }),
       encoding: "utf8",
     });
+
+  it("answers with one compact JSON object and nothing else", () => {
+    const { status, stdout, stderr } = start({ op: "cleanup" });
+    expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
+    // Three prefixes, objects and uploads of each, before and after.
+    expect(stdout).toBe('{"requests":{"logA":12,"postgres":0},"result":{}}');
+  }, 30_000);
 
   it("writes nothing to stdout after an error, and stops without a durable store", () => {
     const failed = (message: string) => ({ status: 1, stdout: "", stderr: `Deletion drill failed: ${message}\n` });

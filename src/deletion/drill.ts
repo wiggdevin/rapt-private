@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import jpeg from "jpeg-js";
 import { z } from "zod";
-import { EdgeStoreError, r2Host, R2_REGION, R2ObjectStore, type R2Location } from "../edge/r2.js";
-import { presignUrl, sha256Hex } from "../edge/sigv4.js";
+import { loadMediaBucket } from "../edge/config.js";
+import { signMediaLink } from "../edge/media-links.js";
+import { EdgeStoreError, r2Host, R2_REGION, R2ObjectStore } from "../edge/r2.js";
+import { sha256Hex } from "../edge/sigv4.js";
 import type { StoredMedia } from "./bucket.js";
 import {
   BucketError,
@@ -36,7 +38,7 @@ export const DRILL_LIMITS: Readonly<DeletionHorizonLimits> = Object.freeze({
   transactionDelaySeconds: 1,
 });
 
-const ARTWORK_LIFE_SECONDS = 48 * 60 * 60;
+const ARTWORK_FILENAME = "artwork.jpg";
 const EXPECTED_COMPLETION_DAYS = 30;
 const HTTP_TIMEOUT_MS = 10_000;
 /** For the horizon and for a clock of the store that is behind. The caller stops the process after 60 seconds. */
@@ -95,7 +97,11 @@ export interface DrillStore {
   statements(): number;
   close(): Promise<void>;
 }
-export type OpenDrillStore = (env: Env, deleteOrder: WitnessedDeleteOrder) => Promise<DrillStore>;
+/** `prepare` is the operation that may still have to create the tables. */
+export type OpenDrillStore = (
+  env: Env,
+  request: { op: "prepare" | "begin" | "delete"; deleteOrder: WitnessedDeleteOrder },
+) => Promise<DrillStore>;
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -123,7 +129,7 @@ export async function runDeletionDrill(input: string, options: DeletionDrillOpti
   // Needs no store, so it also works after a run that broke off.
   if (request.op === "cleanup") return { requests, result: await cleanup(request.orderId, media) };
 
-  const opened = await options.openStore(options.env, witnessOf(request));
+  const opened = await options.openStore(options.env, { op: request.op, deleteOrder: witnessOf(request) });
   const { store } = opened;
   try {
     // It forgets everything when the process ends, so what `delete` saw would not be what `begin` had written.
@@ -162,12 +168,12 @@ async function prepare(orderId: string, store: DurableDeletionStore, media: Dril
   const order = await store.createActiveOrder(orderId);
   assertThat(order.deletionState === "ACTIVE" && order.orderGeneration === 1, "The order is already being deleted");
   const artwork = drawArtwork(orderId);
-  const key = `${finalPrefixFor(orderId)}artwork.jpg`;
+  const key = finalPrefixFor(orderId) + ARTWORK_FILENAME;
   await media.create(key, artwork);
   // The listing that proves the deletion later has to see the file now, or an empty one would prove nothing.
   const listed = await media.list(orderId);
   assertThat(listed.length === 1 && listed[0]?.key === key, "The listing does not have exactly the artwork");
-  const { url, expiresAtMs } = media.link(key);
+  const { url, expiresAtMs } = media.linkToArtwork(orderId);
   const artworkSha256 = sha256Hex(artwork);
   // As the vendor will load it. This also covers a file that an earlier run had left at this key.
   assertThat((await media.load(url)) === artworkSha256, "The artwork behind the link is not the one of this order");
@@ -305,38 +311,12 @@ function parseRequest(input: string): DrillRequest {
 
 type DrillMedia = ReturnType<typeof openMedia>;
 
-const SETTINGS = [
-  "RAPT_ENVIRONMENT",
-  "RAPT_STORE_PREFIX",
-  "CLOUDFLARE_ACCOUNT_ID",
-  "R2_ACCESS_KEY_ID",
-  "R2_SECRET_ACCESS_KEY",
-  "R2_BUCKET_MEDIA",
-] as const;
-
 /** The media bucket. Everything here adds the folder of this run, so nothing outside of it is reachable. */
 function openMedia(env: Env, io: { fetch: typeof fetch; now: () => number }) {
-  const missing = SETTINGS.filter((name) => !env[name]?.trim());
-  if (missing.length > 0) throw new DeletionDrillError(`Missing environment: ${missing.join(", ")}`);
-  const setting = (name: (typeof SETTINGS)[number]) => env[name]!.trim();
-  assertThat(setting("RAPT_ENVIRONMENT") === "staging", "RAPT_ENVIRONMENT is not staging");
-  const keyPrefix = setting("RAPT_STORE_PREFIX");
+  assertThat(env["RAPT_ENVIRONMENT"]?.trim() === "staging", "RAPT_ENVIRONMENT is not staging");
+  const keyPrefix = env["RAPT_STORE_PREFIX"]?.trim() ?? "";
   assertThat(/^drills\/(?:[A-Za-z0-9_-]+\/)+$/.test(keyPrefix), "RAPT_STORE_PREFIX is not a folder below drills/");
-  const location: R2Location = {
-    accountId: setting("CLOUDFLARE_ACCOUNT_ID"),
-    bucket: setting("R2_BUCKET_MEDIA"),
-    credentials: { accessKeyId: setting("R2_ACCESS_KEY_ID"), secretAccessKey: setting("R2_SECRET_ACCESS_KEY") },
-  };
-  const client = { ...location, ...io, timeoutMs: HTTP_TIMEOUT_MS };
-  let host: string;
-  let objects: R2ObjectStore;
-  try {
-    host = r2Host(location.accountId);
-    objects = new R2ObjectStore(client);
-  } catch (error) {
-    // Nothing was sent yet, and these two name a setting without its value.
-    throw new DeletionDrillError((error as Error).message);
-  }
+  const { client, host, objects } = connect(env, io);
   /** A new client for every use, so that no result can come from an earlier one. */
   const bucket = () => new S3MediaBucket({ ...client, host, region: R2_REGION, keyPrefix });
   return {
@@ -353,14 +333,8 @@ function openMedia(env: Env, io: { fetch: typeof fetch; now: () => number }) {
       const condition = { ifNoneMatch: "*" } as const;
       await objects.put(keyPrefix + key, body, { contentType: "image/jpeg", cacheControl: "private", condition });
     },
-    link(key: string): { url: string; expiresAtMs: number } {
-      // A signature has whole seconds, and the life of the link counts from there.
-      const timestampMs = Math.floor(io.now() / 1000) * 1000;
-      const path = `/${location.bucket}/${keyPrefix}${key}`;
-      const context = { credentials: location.credentials, region: R2_REGION, timestampMs };
-      const url = presignUrl({ method: "GET", path, headers: { host } }, context, ARTWORK_LIFE_SECONDS);
-      return { url, expiresAtMs: timestampMs + ARTWORK_LIFE_SECONDS * 1000 };
-    },
+    linkToArtwork: (orderId: string) =>
+      signMediaLink({ ...client, keyPrefix }, { orderId, filename: ARTWORK_FILENAME, use: "print" }, io.now()),
     /** The digest of what a stranger gets who has only the link. */
     async load(url: string): Promise<string> {
       try {
@@ -373,6 +347,16 @@ function openMedia(env: Env, io: { fetch: typeof fetch; now: () => number }) {
       throw new DeletionDrillError("The link to the artwork does not work");
     },
   };
+}
+
+/** Sends nothing yet. An error here names a setting without its value. */
+function connect(env: Env, io: { fetch: typeof fetch; now: () => number }) {
+  try {
+    const client = { ...loadMediaBucket(env), ...io, timeoutMs: HTTP_TIMEOUT_MS };
+    return { client, host: r2Host(client.accountId), objects: new R2ObjectStore(client) };
+  } catch (error) {
+    throw new DeletionDrillError((error as Error).message);
+  }
 }
 
 /** 5 x 7 inches at 300 dpi: a soft pattern in colours of its own for each order. Made up, no photo, and repeatable. */
