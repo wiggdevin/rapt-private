@@ -51,10 +51,8 @@ A cancellation stops work. It does not delete what the provider had already rece
 keeps the receipt PROVISIONAL, also when the cancellation is confirmed.
 
 The store cannot enforce this. `evidenceRef` is a reference that it stores and does not read, so the number of an open
-ticket would be accepted like any other. The comment on `ExternalCopyConfirmation` in `ports.ts` speaks of "the ticket
-or request that proves it": that means a ticket whose answer states the deletion, not one that only asks for it. A
-confirmation is never taken back, and its id is used up. If one was given too early, declare the copy again under a new
-id. After a FINAL receipt that opens a correction.
+ticket would be accepted like any other. A confirmation is never taken back, and its id is used up. If one was given too
+early, declare the copy again under a new id. After a FINAL receipt that opens a correction.
 
 ## Rules for every method
 
