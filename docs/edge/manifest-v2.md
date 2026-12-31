@@ -27,7 +27,8 @@ A scan is **two GETs**: the head, then the one shard of that edition. More happe
 
 ### Head
 
-A flattened JWS (RFC 7515, 7.2.2) with the members `payload`, `protected` and `signature`. The signature covers the
+A flattened JWS (RFC 7515, 7.2.2) with **exactly three members**: `payload`, `protected` and `signature`. Any other
+member, such as JWS's unsigned `header` or its `signatures` list, makes the head `malformed`. The signature covers the
 exact bytes, so there is no canonical JSON to get wrong. The protected header is
 `{"alg":"ES256","kid":"…","typ":"rapt-edge-head+jws"}`.
 
@@ -48,6 +49,7 @@ exact bytes, so there is no canonical JSON to get wrong. The protected header is
 | `withdrawn_editions` | Withdrawn for good reason: the player says so |
 | `unavailable_editions` | A restriction for this edition exists but could not be read. "Temporarily unavailable" until someone repairs it |
 | `withdrawn_refs` | Ref key id, then edition id, to keyed hashes of withdrawn copies and deleted orders |
+| `unresolved_refs` | For the publisher only, and left out when empty. Same layout. Restrictions that a change of ref key left without a name under the new key. Their editions are in `unavailable_editions` too |
 
 Shards have no signature of their own, because the signed head pins their exact bytes.
 
@@ -70,18 +72,18 @@ algorithm and no fallback library. Every other `alg`, `none`, another `typ` and 
 
 A browser without the algorithm cannot verify anything, so every card on it would be "temporarily unavailable".
 
-| | Ed25519 | ES256 |
-|---|---|---|
-| Safari and iOS | 17.0 | 7 |
-| Chrome | 137 | 37 |
-| Edge | 137 | 79. Edge 12 to 18 had WebCrypto without ECDSA |
-| Firefox | 129 | 34 |
-| Global share | 90.26 % ([caniuse](https://caniuse.com/mdn-api_subtlecrypto_verify_ed25519)) | No separate figure found |
+| First version | Ed25519 | WebCrypto itself | ES256 |
+|---|---|---|---|
+| Safari and iOS | 17.0 | 11 without a prefix | 11 ([WebKit](https://webkit.org/blog/7790/update-on-web-cryptography/)) |
+| Chrome | 137 | 37 | 37 at the earliest. We found no source for ECDSA on its own |
+| Edge | 137 | 12 | 79. Edge 12 to 18 had no ECDSA |
+| Firefox | 129 | 34 | 36 ([release notes](https://developer.mozilla.org/en-US/docs/Mozilla/Firefox/Releases/36)) |
+| Global share | 90.26 % ([caniuse](https://caniuse.com/mdn-api_subtlecrypto_verify_ed25519)) | 97.53 % ([caniuse](https://caniuse.com/cryptography)) | No separate figure found. At most the share of WebCrypto |
 
-The versions are for `SubtleCrypto.verify`, from the
+Where no other source is named, the versions are from the
 [MDN compatibility data](https://raw.githubusercontent.com/mdn/browser-compat-data/main/api/SubtleCrypto.json), read in
-December 2026. WebCrypto as a whole is at [97.53 %](https://caniuse.com/cryptography). That is an upper bound for ES256,
-not a measurement of it.
+December 2026. The table is about the signature only. The verifier and the player also need newer things, such as
+`fetch` and `AbortController`, so the oldest browser that can play a card is newer than these.
 
 What ES256 costs, and what we do about it:
 
@@ -148,18 +150,28 @@ Cloudflare settings needed on the hostname in `EDGE_PUBLIC_BASE_URL`:
 
 | Step | Worst case |
 |---|---|
-| Ledger commit to a new head | A few seconds if `publishNow()` succeeds. Otherwise the next heartbeat: 60 s plus the run itself, which can add about 15 s when the bucket answers 412 or 429 |
+| Wait for the next heartbeat | 60 s. A few seconds if `publishNow()` succeeds |
+| Publication: from the start of the run until the new head is stored | **15 s, the budget.** Not a limit that the code enforces |
 | Edge cache | 30 s. With tiered cache 60 s, because each tier may hold its own copy |
 | A device that verified just before | 60 s |
-| **Total through the heartbeat** | **165 s, or 195 s with tiered cache** |
+| **Total: 60 + publication + cache + 60** | **165 s, or 195 s with tiered cache** |
 
-When the bucket does not answer at all, each request waits 10 s before it is tried again, so a run can take over a
-minute and still succeed. Then only the hard limit below is a promise.
+The total holds only under these conditions:
+
+- **Publication stays within its budget**, `EDGE_PUBLICATION_BUDGET_MS`. Every run measures it (`publicationMs` in the
+  result). A slower run still publishes, and it alerts with `publish_over_budget`. For that withdrawal, put the measured
+  time in the formula. A bucket that does not answer costs 10 s for each try, so a run can take over a minute.
+- **A heartbeat starts every 60 s, counted from start to start**, and it succeeds. A scheduler that waits 60 s after the
+  end of the last run, or that starts late, adds that time.
+- The edge respects `s-maxage`.
+
+A request that is on its way adds its own seconds. Outside these conditions only the hard limit below is a promise.
 
 A device that scans any card and gets the new head drops everything it knew from older heads at once. That is also true
 when its clock is so wrong that it refuses the new head itself.
 
 The 60 s are measured on the device's clock and on a timer that clock corrections do not move. The larger one counts.
+Both start in the moment the head's response arrives, before its body is read and before anything is stored.
 
 ### The hard limit
 
@@ -199,13 +211,17 @@ The player must say what the person is holding. There is no default.
 | `{ kind: "physical_copy", copyRef }` | Also: this copy is not withdrawn, and its order is not deleted |
 | `{ kind: "personalized", entitlement }` | The live check says entitled, **and** neither its copy nor its order is withdrawn in the manifest |
 
-Anything missing, incomplete or malformed is `unavailable`, never `active`. If a copy cannot be identified, do not fall
-back to `public_preview`: a withdrawn copy would play.
+**A known withdrawal comes first.** An edition that is withdrawn answers `withdrawn` whatever the identity is, also when
+it is missing. So does an incomplete answer of the live check in which one ref is withdrawn. In every other case, anything
+missing, incomplete or malformed is `unavailable`. It is never `active`. If a copy cannot be identified, do not fall back
+to `public_preview`: a withdrawn copy would play.
 
-`copyRef` is `<ref key id>.<hash>`. A player cannot compute it, because it needs the server's key. **Open decision: where
-a printed card gets its `copyRef` without a server call.** The obvious way is to put it in the printed link. A printed
-ref never changes, so the key that made it (`EDGE_MANIFEST_SIGNING_KEY`) must then stay in `previousRefs` for as long as
-those cards exist.
+`copyRef` is `<ref key id>.<hash>`, an opaque value that the caller supplies. Nothing in the player derives it.
+
+**Whatever derives a printed card's reference must stay valid for as long as the card exists.** So the derivation is
+either unkeyed over a high-entropy card value, or it uses a key that is retained for the card's lifetime. Which one is
+not decided here; it comes with the API that hands the reference out. The refs in this manifest are keyed with
+`EDGE_MANIFEST_SIGNING_KEY`. If printed cards use them, that key must stay in `previousRefs` as long as those cards exist.
 
 The live check for personalised media is `EdgeEntitlementPort.check({ editionId, signal })`. It must read the ledger's
 primary and return the copy ref, the order ref and the ledger position it read. An answer from an older position than
@@ -232,8 +248,8 @@ Step 5 is why two publishers cannot move the head backwards. The loser gets 412,
 it retries, so it cannot repeat its old view. If the reply to its own successful PUT was lost, it recognises its head by
 the digest of the payload.
 
-After the head is out, **every shard it names is read back and its digest checked**, also when nothing had to be
-published. A lost, cut or altered shard is replaced and reported. A storage error here never fails the publish, but it is
+After the head is out, **every shard it names is read back and its digest checked**: the ones just written, the old ones,
+and also when nothing had to be published. A lost, cut or altered shard is replaced and reported. A storage error here never fails the publish, but it is
 reported too, and the other shards are still checked. After eight errors it stops and counts the rest as unverified. The cost is one GET per shard and heartbeat: one a minute now, at most 256.
 
 ### Restrictions stay
@@ -248,7 +264,8 @@ lifts nothing. Only a reinstatement in the snapshot does, and only when all of t
 - it names exactly that edition, or exactly that copy;
 - the same snapshot does not restrict it again.
 
-**A deleted order is never lifted**, and neither are its copies.
+**A deleted order is never lifted**, and neither are its copies. Reinstating an edition lifts only what was said about the
+edition itself. Its withdrawn copies, its deleted orders and its unresolved restrictions stay.
 
 Two cases that surprise people: a pending restriction that was aborted, and a bad row that was repaired, both need a
 witnessed reinstatement as well. The publisher cannot tell them from a row that got lost.
@@ -298,10 +315,11 @@ without ids. It must reach a person. The same warnings are in the result.
 |---|---|
 | `restriction_malformed` | A restriction could not be read. Its edition is **off** until the row is repaired and reinstated |
 | `restriction_kept` | A published restriction is no longer in the ledger, and nothing reinstated it. It stays |
-| `restriction_unmatched` | During a ref key change, a kept hash has no name under the new key. Its edition is off |
-| `reinstatement_rejected` | A reinstatement has no witness, a bad id or a future sequence. Or it is not newer than what is published, while its card is still off: issue a new one |
+| `restriction_unmatched` | A restriction has no name under the current ref key, so its edition is off. Counted in **every** run until it is resolved: see "Changing the ref key" |
+| `reinstatement_rejected` | A reinstatement has no witness, a bad id or a future sequence. Or it is not newer than what is published, while its card is still off: issue a new one. Or its edition has an unresolved restriction: resolve that first |
 | `active_edition_rejected` | A grant is malformed or doubled |
 | `grant_held_back` | A grant changed without a new ledger sequence |
+| `publish_over_budget` | It took more than 15 s to get the head out, so a withdrawal can take longer than the 165 s or 195 s above. If it repeats, look at the bucket and the database |
 | `published_shard_restored` | A shard was gone or altered and is right again. Find out why |
 | `published_shard_unverified` | Shards could not be read back |
 | `shard_over_target` | A shard is above 24 KB: slower, still correct |
@@ -312,6 +330,17 @@ without ids. It must reach a person. The same warnings are in the result.
 `EDGE_MANIFEST_SIGNING_KEY` makes the refs. To change it, set the new key and pass the old one in `previousRefs`. Shards
 then carry hashes for both, and refs of either key work. Take the old key away only when no player holds a ref made with
 it. After that, old refs give `identity_outdated`.
+
+A hash cannot be translated from one key to another. The publisher can only make the new one from the ledger row. If the
+row of a published restriction is gone when the new key arrives, the restriction is **unresolved**: a card with a ref of
+the new key would not be recognised. So its edition is turned off, and it stays off in every later generation. The alert
+is `restriction_unmatched`. To resolve it:
+
+1. Put the withdrawn copy or the deleted order back into the ledger's answer. Or, for a copy that may play again, issue a
+   witnessed reinstatement of that copy. A deleted order can only be resolved with its row and the rows of its copies.
+2. Issue a witnessed reinstatement of the edition, in the same snapshot or later. Earlier ones are rejected.
+
+This needs the key that made the old hash. If it is no longer in `previousRefs`, add it again first.
 
 ## Monitoring
 
@@ -326,7 +355,7 @@ if (health.status === "alert") page(health.problems);
 2. It alerts when the head has expired or is older than **180 s**, which is three missed heartbeats. With one check a minute the alert
    comes at most 240 s after the last head. That leaves 360 s before cards stop.
 3. It also alerts when the head or any shard is missing, altered or signed by an unknown key, when the clock is wrong,
-   and when the store does not answer.
+   and when the store does not answer. It checks every shard, also after one of them could not be read.
 4. Send a ping to a dead man's switch after every check, whatever the result. That covers the monitor itself.
 5. Record `head.ageSeconds`, `head.generation` and `head.ledgerSeq`. An age that grows is the first sign of trouble.
 
@@ -350,13 +379,14 @@ withdrawn copies of one edition make a shard of 48 KB: `shard_over_target`, slow
 4 MB, about 220,000 withdrawn copies. Above it, players refuse the shard, its cards are "temporarily unavailable" and
 `shard_refused_by_players` alerts. Change the format long before that, at about 20,000 in one edition.
 
-A heartbeat is one PUT, two GETs and one GET per further shard.
+A heartbeat is one PUT, one GET of the head and one GET of every shard. A publication also reads each shard that changes
+and writes its successor.
 
 ## Threat cases
 
 | Threat | Answer |
 |---|---|
-| Attacker forges a manifest | ES256 with pinned keys. `alg: none`, other algorithms, another `typ` and any `crit` are refused |
+| Attacker forges a manifest | ES256 with pinned keys. `alg: none`, other algorithms, another `typ`, any `crit` and any extra envelope member are refused |
 | Someone changes the signature into its valid twin | The head keeps its name, so nothing changes |
 | Attacker replays an old signed head | `expires_at`, and the device remembers the highest generation and ledger position it has seen |
 | CDN serves a stale head after a withdrawal | Same, plus one retry that bypasses the cache |
@@ -408,9 +438,16 @@ const { verdict, card } = await checkCard({
 5. Never cache a verdict yourself. If you cache a head, name it by generation, ledger sequence and `card.digest`, never by
    its signature.
 
-The verifier also keeps the mark of each store in memory, for when storage is blocked, full or damaged. It lasts as long
-as the page and belongs to the store object, which is why the store is created once. A store of your own that throws makes
-the verdict `unavailable`.
+The verifier also keeps the mark of each store in memory, for when storage is blocked, full or damaged. Every mark it
+loads raises that copy, so what another tab saw counts even if storage fails later. It lasts as long as the page and
+belongs to the store object, which is why the store is created once.
+
+If you write a store of your own:
+
+- **`save(seen, keys)` must never lower the stored mark.** Other tabs save to the same place, in any order. Read what is
+  stored, take `newestSeen(stored, seen, keys)`, and write that, as one step. In IndexedDB that is one `readwrite`
+  transaction.
+- A store that throws makes the verdict `unavailable`.
 
 ## API team: what to do
 
@@ -429,13 +466,65 @@ the verdict `unavailable`.
 4. Implement the live entitlement check for personalised media. It answers
    `{ status: "entitled", editionId, copyRef: refs.copyRef(copyId), orderRef: refs.orderRef(orderId), ledgerEpoch, ledgerSeq }`,
    `{ status: "withdrawn" }` or `{ status: "not_entitled" }`, from the primary. `refs` is
-   `createEdgeRefDeriver(EDGE_MANIFEST_SIGNING_KEY)`.
+   `createEdgeRefDeriver(EDGE_MANIFEST_SIGNING_KEY)`. Its helpers throw for a blank id: answer an error then, never
+   `entitled`.
 5. Wire `alert` to something that wakes a person, and set up the monitor above.
 6. Before launch: run `bootstrap({ generation: 1 })` once and `publishEdgeJwks` once.
 
 Variables for the publisher: `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_EDGE`,
 `EDGE_MANIFEST_ES256_PRIVATE_KEY`, `EDGE_MANIFEST_KID`, `EDGE_MANIFEST_SIGNING_KEY` (32 characters or more).
 `EDGE_PUBLIC_BASE_URL` is for the player and for smoke checks only.
+
+## Migration notes
+
+For code written against the first version of this module.
+
+**Keys and variables**
+
+| Before | Now |
+|---|---|
+| `EDGE_MANIFEST_ED25519_PRIVATE_KEY` | `EDGE_MANIFEST_ES256_PRIVATE_KEY`, PKCS#8 on P-256 |
+| Pinned key: one string. JWK `OKP`, `Ed25519` | `{ x, y }`. JWK `EC`, `P-256`, `alg: "ES256"` |
+
+**Player** (`verifier.ts`; copy the whole file again)
+
+| Before | Now |
+|---|---|
+| Ed25519 helper, and a callback to replace it | `webCryptoEs256Verify`. `openEdgeHead(bytes, keys)` has no callback |
+| `checkCard({ copyRefs, … })` | `identity`, `keys` and `rollback` are required. `copyRefs` is gone |
+| `decideCard`, synchronous | `await replayCard(card, { identity, keys, rollback })` |
+| Reason `copy_check_required` | `identity_required`, `identity_outdated`, `entitlement_unavailable`, `entitlement_refused`, `edition_unavailable`, `storage` |
+| `VerifiedEdgeCard` | Also `digest`, `verifiedAtElapsedMs`, `clockOffsetMs`. Do not replay a card that an older version stored |
+| `EdgeSeenHead` | Also `ledgerEpoch`, `ledgerSeq`. `verifyEdgeHead` requires `seen`, which may be null |
+| `storageRollbackStore(localStorage)` | `storageRollbackStore(() => localStorage)`. New: `memoryRollbackStore()` |
+| `EdgeRollbackStore.save(seen)` | `save(seen, keys)`, which never lowers the mark. New: `newestSeen` |
+| `verifyEdgeShard(bytes, sha256)` | A third, optional argument: the byte limit |
+| Head with extra envelope members | `malformed` |
+| A head could live for 900 s | 600 s, `EDGE_MAX_LIFETIME_S`. A verified card is reused for at most 60 s, `EDGE_MAX_REUSE_S` |
+
+**Shard format.** `withdrawn_refs` is keyed by ref key id and then edition, and `ref_kid` is gone. New:
+`unavailable_editions`, and the optional `unresolved_refs`.
+
+**Publisher and API**
+
+| Before | Now |
+|---|---|
+| `createEdgePublisherFromEnv(env, ledger, …)` | `createEdgePublisherFromEnv(env, { ledger, alert, … })`. `alert` is required |
+| `readSnapshot()` | `readSnapshot(published)`. The snapshot needs `readAtMs`, `primary`, `reinstatements` and `deletedOrders[].copyIds` |
+| `clampToRestriction` | `carryRestrictions`. New: `edgeShardsAt`, and `EdgeContent.unresolvedRefs` |
+| Refusal types in `publisher.ts` | In `refusal.ts`. The package index exports both |
+| Result of a publish | Also `publicationMs`. New option `elapsedMs`, new constant `EDGE_PUBLICATION_BUDGET_MS`, new warning `publish_over_budget` |
+| `EdgeRefDeriver` | Also `deletedCopyMark`. All three helpers **throw** for a blank or malformed id. New: `isLedgerId` |
+
+**Media URLs** ([signed-urls.md](signed-urls.md))
+
+| Before | Now |
+|---|---|
+| `MAX_UPLOAD_GRANT_SECONDS` | `UPLOAD_GRANT_MAX_SECONDS` |
+| `new MediaUrlMinter({ … })` | `deletion` is required: `{ fenceHorizonMs, limits, transactionDelaySeconds }` |
+| `createMediaUrlMinterFromEnv(env, orders, maxUploadBytes)` | A fourth argument, `deletion` |
+| Refusals of `mintUpload` | Also `deletion_horizon_too_short` |
+| Your own object store adapter | `ObjectInfoPort.head(key)` returns size, type, `etag` and last-modified time, or null |
 
 ## Not tested against the real service
 

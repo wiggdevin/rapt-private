@@ -22,6 +22,7 @@ Both ask the order port first. Anything but an ACTIVE order is refused, and an u
 | The URL is used twice, or by someone else after the upload | `if-none-match: *` is signed, so an existing object gives 412 |
 | Multipart parameters are added | Every query parameter is signed: 403 |
 | An upload lands after its URL expired, or after deletion began | Never promoted, and swept. See "Deletion" |
+| The fence is configured to wait too short a time | No upload URL is made: `deletion_horizon_too_short` |
 | Path tricks in ids or filenames | Strict alphabets. A filename cannot contain `/` or start with `.` |
 | A URL leaks into a log | It works until it expires, so never log one. Refusals carry only a code |
 
@@ -42,6 +43,23 @@ const maxGrantHorizonMs = 1000 * deletionHorizonSeconds({
   clockSkewSeconds,
 }); // = 120 + the three of them
 ```
+
+**The minter refuses to make an upload URL when the fence does not wait that long.** It takes the horizon that the fence
+really runs with, and compares:
+
+```ts
+deletion: {
+  fenceHorizonMs, // the `maxGrantHorizonMs` that the fence was given
+  limits, // the same three as above
+  transactionDelaySeconds, // the longest time between the fence's start time and the commit of DELETING
+}
+// Refused with `deletion_horizon_too_short` unless
+// fenceHorizonMs >= 1000 * (120 + the three limits + transactionDelaySeconds)
+```
+
+`transactionDelaySeconds` is needed because the fence reads its start time before it commits DELETING. A grant can be
+minted in between. It must be above zero, and it is only true if a statement or transaction timeout enforces it. Reading
+is not affected. With the fence's own default of five minutes, **every upload is refused**: configure the fence first.
 
 The first two have no default, because this module cannot know them. **They are only true if something enforces them**:
 a timeout on the job, and a limit on the transfer. R2's documentation states no limit for how long an accepted upload may
@@ -71,13 +89,26 @@ there. It stays, in case the store changes.
 
 This module cannot change the fence. It needs:
 
-- `maxGrantHorizonMs` from `deletionHorizonSeconds`. Its default of five minutes covers no job and no slow upload.
+- `maxGrantHorizonMs` of at least `1000 * (deletionHorizonSeconds(limits) + transactionDelaySeconds)`, from the same
+  configuration as the minter's `deletion`. Its default of five minutes covers no job and no slow upload.
 - A start time read **after** the change to DELETING is committed. Today it is read before, so a slow commit shortens the
-  horizon by that time. Until then, `clockSkewSeconds` must cover it.
-- The first sweep at the start of the deletion. Today both sweeps run back to back after the horizon. That is safe for
-  the receipt, but photos stay longer than they must.
+  horizon by that time. Until then, `transactionDelaySeconds` must cover it.
+- The first sweep at the start of the deletion, with a `PROVISIONAL` receipt. Today both sweeps run back to back after the
+  horizon, so photos stay longer than they must, and nothing is recorded before that.
 - A copy that is pinned to the `etag` which `verifyStagedObject` returned (`x-amz-copy-source-if-match`).
 - `issueSingleKeyStagingGrant` must not make real URLs: its grant lives as long as the whole horizon.
+
+The fence itself changes in its own piece of work. These three cases from the review fail today at the fence, and are the
+**acceptance tests** for that work. Times are from the start time that the fence records.
+
+| Case | Today | Must be |
+|---|---|---|
+| The fence runs with its default horizon. An upload that the store accepted in time completes at 301 s | The receipt is `FINAL` at 300 s | Not `FINAL` while an accepted upload can still complete |
+| Horizon 320 s, DELETING commits after 10 s. A URL is minted at 9 s, its upload runs from 128 s to 327 s | `FINAL` at 320 s | The horizon counts from the commit, or includes the delay |
+| A deletion begins while a file is in `staging/` | The file stays, there is no provisional receipt, and both sweeps run together at the end | First sweep at once, with a `PROVISIONAL` receipt. The second after the horizon |
+
+Until then the minter's check keeps the first two from happening with URLs made here, because it mints none under such a
+horizon.
 
 ## Before a promotion
 
@@ -106,7 +137,8 @@ or raise `UPLOAD_GRANT_MAX_SECONDS`. The horizon follows it.
    the bytes are.
 6. When promoting, store `Cache-Control: private, no-store` on the object.
 7. Set the lifecycle rules from "Deletion", and schedule `sweepMediaOrphans`.
-8. CORS on the media bucket: `PUT` and `GET` from your origins, allowed headers `content-type` and `if-none-match`. An
+8. Pass `deletion` from the same configuration that sets up the fence. A wrong value there cannot be seen from here.
+9. CORS on the media bucket: `PUT` and `GET` from your origins, allowed headers `content-type` and `if-none-match`. An
    expired URL answers without CORS headers, so a browser sees a network error. Check `expiresAtMs` first.
 
 Signed URLs work only on `<account>.r2.cloudflarestorage.com`, not on a custom domain.
