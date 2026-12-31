@@ -202,6 +202,7 @@ export const authEnrollmentInvites = pgTable(
   (t) => [
     uniqueIndex("auth_enrollment_invites_token_idx").on(t.tokenSha256),
     index("auth_enrollment_invites_user_idx").on(t.userId),
+    uniqueIndex("auth_enrollment_invites_enrolled_idx").on(t.userId, t.credentialID).where(sql`enrolled_at is not null`),
     check("auth_enrollment_invites_token_check", hex64("token_sha256")),
     check(
       "auth_enrollment_invites_expiry_check",

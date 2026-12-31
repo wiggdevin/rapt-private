@@ -151,6 +151,8 @@ CREATE UNIQUE INDEX "auth_enrollment_invites_token_idx" ON "auth_enrollment_invi
 --> statement-breakpoint
 CREATE INDEX "auth_enrollment_invites_user_idx" ON "auth_enrollment_invites" USING btree ("user_id");
 --> statement-breakpoint
+CREATE UNIQUE INDEX "auth_enrollment_invites_enrolled_idx" ON "auth_enrollment_invites" USING btree ("user_id","credential_id") WHERE enrolled_at is not null;
+--> statement-breakpoint
 -- Enrolment ---------------------------------------------------------------------------------------
 -- An invite is spent before its passkey is stored, in two transactions. Whatever happens in between,
 -- the passkey must still answer to an invite that counts at the moment it is stored.
@@ -175,9 +177,9 @@ begin
        and (new.consumed_at, new.credential_id) is distinct from (old.consumed_at, old.credential_id) then
       perform public.rapt_refuse('auth_enrollment_invites_final', 'an invite is spent once, on one credential');
     end if;
-    if new.enrolled_at is distinct from old.enrolled_at and not exists (
-      select 1 from public.auth_passkeys where user_id = new.user_id and credential_id = new.credential_id) then
-      perform public.rapt_refuse('auth_enrollment_invites_enrolled_passkey', 'an invite is used when its passkey is stored');
+    if new.enrolled_at is distinct from old.enrolled_at and (new.expires_at <= clock_timestamp() or not exists (
+      select 1 from public.auth_passkeys where user_id = new.user_id and credential_id = new.credential_id)) then
+      perform public.rapt_refuse('auth_enrollment_invites_enrolled_passkey', 'an invite is used when its passkey is stored, before it expires');
     end if;
     return new;
   end if;
@@ -273,22 +275,24 @@ end $$;
 create trigger auth_passkeys_use_invite after insert on auth_passkeys
   for each row execute function rapt_auth_passkeys_use_invite();
 --> statement-breakpoint
--- The database cannot tell who changes a role or somebody's access, so it names itself and no person.
+-- The database cannot tell who adds a person or changes a role or somebody's access, so it names itself and no person.
 create function rapt_auth_users_audit() returns trigger
 language plpgsql set search_path = pg_catalog, pg_temp as $$
 begin
   insert into public.audit_log (actor_id, actor_kind, action, outcome, target_type, target_id, details)
-    select 'database', 'system', action, 'allowed', 'user', new.id, jsonb_build_object('from_status', was, 'to_status', becomes)
+    select 'database', 'system', action, 'allowed', 'user', new.id,
+      jsonb_strip_nulls(jsonb_build_object('from_status', was, 'to_status', becomes))
     from (values
-      ('auth.change_role', old.role is distinct from new.role, old.role, new.role),
-      ('auth.change_access', old.disabled_at is distinct from new.disabled_at,
+      ('auth.add_user', tg_op = 'INSERT', null, new.role),
+      ('auth.change_role', tg_op = 'UPDATE' and old.role is distinct from new.role, old.role, new.role),
+      ('auth.change_access', tg_op = 'UPDATE' and old.disabled_at is distinct from new.disabled_at,
         case when old.disabled_at is null then 'enabled' else 'disabled' end,
         case when new.disabled_at is null then 'enabled' else 'disabled' end)
     ) as change (action, happened, was, becomes) where happened;
   return null;
 end $$;
 --> statement-breakpoint
-create trigger auth_users_audit after update on auth_users
+create trigger auth_users_audit after insert or update on auth_users
   for each row execute function rapt_auth_users_audit();
 --> statement-breakpoint
 select rapt_own_table(('public.' || t)::regclass, 'deletable') from unnest(array[

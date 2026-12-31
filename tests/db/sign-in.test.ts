@@ -213,14 +213,40 @@ describeWithDatabase("sign-in tables", (t) => {
     });
   });
 
+  it("records a new person with their role, or refuses them", async () => {
+    const add = (id: string, role: "owner" | "agent") => t.database.db.insert(schema.authUsers).values({ id, name: "x", email: `${id}@example.test`, role });
+    const added = (role: string) => ({ action: "auth.add_user", actor_id: "database", actor_kind: "system", actor_role: null, outcome: "allowed", details: { to_status: role } });
+    const [owner, agent] = [uid("usr"), uid("usr")];
+    await add(owner, "owner"); // Never enrols.
+    await add(agent, "agent");
+    expect(await auditOf("user", owner)).toEqual([added("owner")]);
+    expect(await auditOf("user", agent)).toEqual([added("agent")]);
+    // Nobody is added here, so only the change counts.
+    await add(owner, "agent").onConflictDoNothing();
+    expect(await auditOf("user", owner)).toEqual([added("owner")]);
+    await add(owner, "agent").onConflictDoUpdate({ target: schema.authUsers.id, set: { role: "agent" } });
+    expect((await auditOf("user", owner)).map((row) => row.action)).toEqual(["auth.add_user", "auth.change_role"]);
+    const refused = uid("usr");
+    await refuseInsert("auth_users_email_lowercase_check", "auth_users", { id: refused, name: "x", email: "X@example.test", role: "owner" });
+    await q("alter table audit_log add constraint no_add check (action <> 'auth.add_user') not valid");
+    try {
+      await expectRefused(add(refused, "owner"), "no_add");
+    } finally {
+      await q("alter table audit_log drop constraint no_add");
+    }
+    expect((await q("select from auth_users where id = $1", [refused])).rowCount).toBe(0);
+    expect(await auditOf("user", refused)).toEqual([]);
+  });
+
   it("records every change of a role or of somebody's access, or refuses the change", async () => {
     const person = await seedUser(t.sql, "operator");
+    const changes = async () => (await auditOf("user", person)).slice(1); // The first says that they were added.
     const users = schema.authUsers;
     const change = (values: Partial<typeof users.$inferInsert>) => t.database.db.update(users).set(values).where(eq(users.id, person));
     const row = (action: string, from: string, to: string) =>
       ({ action, actor_id: "database", actor_kind: "system", actor_role: null, outcome: "allowed", details: { from_status: from, to_status: to } });
     await change({ name: "Other", role: "operator", disabledAt: null });
-    expect(await auditOf("user", person)).toEqual([]);
+    expect(await changes()).toEqual([]);
     await change({ role: "owner" });
     await change({ disabledAt: new Date(1_000) });
     await change({ disabledAt: new Date(2_000) });
@@ -232,7 +258,7 @@ describeWithDatabase("sign-in tables", (t) => {
       row("auth.change_role", "owner", "agent"),
       row("auth.change_access", "disabled", "enabled"),
     ];
-    expect(await auditOf("user", person)).toEqual(written);
+    expect(await changes()).toEqual(written);
     await q("alter table audit_log add constraint no_change check (action not like 'auth.change%') not valid");
     try {
       await expectRefused(change({ role: "owner" }), "no_change");
@@ -305,6 +331,41 @@ describeWithDatabase("sign-in tables", (t) => {
         }
       });
     }
+  });
+
+  it("lets two owners invite each other when each locks both people first, in the order of their ids", async () => {
+    const [one, two] = [await seedInviter(), await seedInviter()];
+    const lock = (client: pg.Client) => client.query("select from auth_users where id in ($1, $2) order by id for no key update", [one, two]);
+    await other(async (first) => {
+      await other(async (second) => {
+        await lock(first);
+        const locked = lock(second);
+        await waitsForLock(second);
+        const invites = [await seedInvite(first, two, { created_by: one })];
+        await first.query("commit");
+        await locked;
+        invites.push(await seedInvite(second, one, { created_by: two }));
+        await second.query("commit");
+        for (const id of invites) expect(await inviteOf(id)).toMatchObject({ cancelled_at: null });
+      });
+    });
+  });
+
+  it("marks one invite used for a credential, and none that has expired", async () => {
+    const [owner, person] = [await seedInviter(), await seedUser(t.sql, "operator")];
+    const { credentialId } = await seedPasskey(t.sql, person);
+    const second = await seedInvite(t.sql, person, { created_by: owner });
+    await spendInvite(t.sql, second, credentialId);
+    const mark = () => t.database.db.update(schema.authEnrollmentInvites).set({ enrolledAt: new Date() }).where(eq(schema.authEnrollmentInvites.id, second));
+    await expectRefused(mark(), "auth_enrollment_invites_enrolled_idx");
+    await q("begin");
+    await q("set local session_replication_role = replica");
+    await q("update auth_enrollment_invites set expires_at = clock_timestamp() where id = $1", [second]);
+    await q("commit");
+    await expectRefused(mark(), "auth_enrollment_invites_enrolled_passkey");
+    await q("delete from auth_enrollment_invites where user_id = $1 and id <> $2", [person, second]);
+    await expectRefused(mark(), "auth_enrollment_invites_enrolled_passkey");
+    expect((await inviteOf(second)).enrolled_at).toBeNull();
   });
 
   it("takes an invite from an enabled owner with a passkey, and one that nobody issued only from the owner of the table", async () => {

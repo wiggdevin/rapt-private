@@ -16,7 +16,7 @@ It can be **cancelled** (`cancelled_at`) until it is used. Cancelled and used ar
 | Sets `created_at` of an invite from its own clock | No invite lasts longer than 24 hours |
 | Refuses a passkey without an invite for that person, spent on that credential, not cancelled, used or expired | A session or a second registration cannot add a passkey |
 | Marks the invite used and writes the audit row `auth.enroll_passkey`, with the invite id | The three are stored together or not at all |
-| Refuses `enrolled_at` while the passkey is missing | An invite is never "used" without its passkey |
+| Refuses `enrolled_at` while the passkey is missing, after the invite expired, and on a second invite for the same person and credential | One passkey uses one invite. A credential that was removed cannot be enrolled again while its used invite is kept |
 | Takes an invite that nobody issued (`created_by` empty) only from a role with the rights of the table's owner | The first owner and a recovery are the operator's work; the application cannot start either |
 | Refuses such an invite while the person has a passkey | Recovery has to remove the lost passkeys first |
 | Refuses any other invite unless its creator is an enabled owner with a passkey | The application cannot name just anybody, such as the invited person |
@@ -35,18 +35,17 @@ Updates have no such rule.
 ## What the database cannot know
 
 The application manages roles and may disable people. The database cannot tell a right change from a wrong
-one: that check belongs to the sign-in code. It does leave a trace. Every change of `role` or `disabled_at`
-writes an audit row in the same transaction:
+one: that check belongs to the sign-in code. It does leave a trace. Every new person, the first
+owner too, and every change of `role` or `disabled_at` writes an audit row in the same transaction:
 
 | Column | Value |
 |---|---|
-| `action` | `auth.change_role` or `auth.change_access` |
+| `action` | `auth.add_user`, `auth.change_role` or `auth.change_access` |
 | `actor_kind`, `actor_id` | `system`, `database`: it does not know the person, and names none |
 | `target_type`, `target_id` | `user` and the person's id |
-| `details` | `from_status` and `to_status`: the two roles, or `enabled` and `disabled` |
+| `details` | `from_status` and `to_status`: the two roles, or `enabled` and `disabled`. A new person has only `to_status`, their role |
 
-The time in `disabled_at` is not in the row. A new person gets no such row; the row of their enrolment holds
-their role. The code writes its own audit row with the person who made the change.
+The time in `disabled_at` is not in the row, nor that a new person was added disabled. The code writes its own audit row with the person who made the change.
 
 The database also believes the application about who the creator of an invite is. The code has to take that
 from the session.
@@ -62,9 +61,12 @@ Its `registration.afterVerification` hook gets the credential id before the pass
 - Compute `expires_at` in SQL, or stay a little under 24 hours. The limit counts from the database's clock.
 - Cancel with `cancelled_at = now() where cancelled_at is null and enrolled_at is null`. That reaches spent
   invites as well.
-- Storing an invite cancels the older ones by itself. If the code locks the person first, use
-  `for no key update`; `for share` can deadlock with the trigger (2).
-- In cases 1 and 2 PostgreSQL ends one of the two transactions with `40P01`. Nothing of it is stored, and
+- Storing an invite cancels the older ones by itself, and locks both people. If the code locks people before
+  that, use `for no key update`; `for share` can deadlock with the trigger (2). Lock both, creator and invited,
+  in one statement: `select … where id in (…) order by id for no key update`. Otherwise lock neither: with only
+  one of them locked, two owners who invite each other can deadlock (3).
+- Two recoveries at the same time can deadlock when the two owners had invited each other (4).
+- In cases 1 to 4 PostgreSQL ends one of the two transactions with `40P01`. Nothing of it is stored, and
   the whole transaction can be repeated. The repeat meets the rules above as they are by then: an enrolment
   that lost to a new invite is refused, and so is a recovery invite when the enrolment won.
 - Recovery locks the person's row, deletes the passkeys, cancels the invites that person issued, then stores
@@ -89,7 +91,8 @@ version is pinned in `package.json` yet; the sign-in PR does that. These tables 
   to set it;
 - `verification.storeIdentifier` set to hash identifiers;
 - a rate-limit store of its own: `auth_rate_limits` is not the library's model;
-- ids in the form the tables take: letters, digits, `-` and `_`, up to 128. The library's default ids fit.
+- ids in the form the tables take: a letter or a digit first, then letters, digits, `-` and `_`, up to 128
+  characters in all. The library's default ids fit.
 
 Open for the sign-in PR: the library stores `auth_sessions.token` as it is, not as a digest. That PR has to
 decide whether this stays.
