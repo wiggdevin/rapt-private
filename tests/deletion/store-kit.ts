@@ -1,8 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
 import { finalPrefixFor } from "../../src/deletion/keys.js";
-import type { DurableDeletionStore, ExternalCopyKind, SweepKind } from "../../src/deletion/ports.js";
+import type { DurableDeletionStore, ExternalCopyKind, FencedOrderRecord, SweepKind } from "../../src/deletion/ports.js";
 
 /**
  * What a store has to bring to be checked. The kit only calls the methods of `DurableDeletionStore`, and never looks
@@ -12,6 +13,9 @@ import type { DurableDeletionStore, ExternalCopyKind, SweepKind } from "../../sr
  * sends its statements. There is one point before each statement of the call, BEGIN and COMMIT included, and one more
  * when the last statement has been answered and the method has not returned yet. At its point the wrapper either starts
  * `meanwhile` and waits, or ends the connection and throws. The kit fails if a call was never held or never cut.
+ *
+ * The WRAPPER has to start `meanwhile`, from inside the method of `store` that reached the point. The kit tells that by
+ * its async context, so starting it from anywhere else fails, also while the call is still running.
  */
 export interface DeletionStoreFixture {
   store: DurableDeletionStore;
@@ -109,6 +113,8 @@ export async function preparedOrder(fixture: DeletionStoreFixture, steps: readon
 /** The calls of one order in short form. Ids of promotions and copies get the order id in front. */
 function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, orderId: string, tickets: number[]) {
   const startMs = fixture.clock.nowMs();
+  /** The generation that the last call of `promote` or `print` named. */
+  const named: { generation?: number } = {};
   const id = (name: string) => `${orderId}-${name}`;
   const copiesOf = (names: readonly string[], kind: ExternalCopyKind) =>
     names.map((name) => ({ copyId: id(name), kind }));
@@ -126,19 +132,21 @@ function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, or
     ...reads,
     orderId,
     id,
+    named,
     create: () => use(store.createActiveOrder(orderId)),
     grant: (limits: DeletionHorizonLimits = LIMITS) =>
       send((request) => store.authorizeStagingGrant(request), { orderId, limits: { ...limits } }),
-    promote: (name = "p1", file = "a.png", generation = 1) =>
-      send((request) => store.registerPromotion(request), {
-        orderId,
-        generation,
-        promotionId: id(name),
-        finalKey: finalPrefixFor(orderId) + file,
-      }),
+    promote: (name = "p1", file = "a.png", generation = 1) => {
+      named.generation = generation;
+      const finalKey = finalPrefixFor(orderId) + file;
+      const request = { orderId, generation, promotionId: id(name), finalKey };
+      return send((given) => store.registerPromotion(given), request);
+    },
     release: (name = "p1") => use(store.releasePromotion(orderId, id(name))),
-    print: (name = "c1", kind: ExternalCopyKind = "print_vendor", generation = 1) =>
-      send((request) => store.authorizeExternalCopy(request), { orderId, generation, copyId: id(name), kind }),
+    print: (name = "c1", kind: ExternalCopyKind = "print_vendor", generation = 1) => {
+      named.generation = generation;
+      return send((request) => store.authorizeExternalCopy(request), { orderId, generation, copyId: id(name), kind });
+    },
     declare: (names: readonly string[], kind: ExternalCopyKind = "print_vendor") =>
       send((request) => store.declareExternalCopies(request), { orderId, copies: copiesOf(names, kind) }),
     close: (names: readonly string[] = [], kind: ExternalCopyKind = "print_vendor") =>
@@ -221,6 +229,22 @@ async function outcome(call: () => Promise<unknown>): Promise<unknown> {
   }
 }
 
+/**
+ * Runs a step with nothing beside it, and gives what a race may answer in its place. That is the same answer, with one
+ * exception: if the step is refused while the order is not ACTIVE and the step named an old generation, both refusals are
+ * true, and `ports.ts` does not say which one comes first.
+ */
+async function allowedAnswer(order: OrderCalls, step: Step): Promise<unknown> {
+  const before = (await outcome(order.order)) as FencedOrderRecord | null;
+  delete order.named.generation;
+  const answer = order.comparable(await outcome(() => step(order)));
+  const { generation } = order.named;
+  if (!before || before.deletionState === "ACTIVE") return answer;
+  if (generation === undefined || generation === before.orderGeneration) return answer;
+  const either = [`order_state_${before.deletionState}`, "stale_generation"].map((reason) => ({ ok: false, reason }));
+  return either.some((refusal) => isSame(refusal, answer)) ? expect.toBeOneOf(either) : answer;
+}
+
 export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCheck[] {
   return [
     {
@@ -230,22 +254,20 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
         for (let position = 0; position <= meanwhile.length; position++) {
           const { order } = await preparedOrder(fixture, prepare);
           const others: unknown[] = [];
-          for (const step of meanwhile.slice(0, position)) others.push(await outcome(() => step(order)));
-          const own = await outcome(() => call(order));
-          for (const step of meanwhile.slice(position)) others.push(await outcome(() => step(order)));
-          allowed.push([order.comparable({ own, answers: others }), await order.look()]);
+          for (const step of meanwhile.slice(0, position)) others.push(await allowedAnswer(order, step));
+          const own = await allowedAnswer(order, call);
+          for (const step of meanwhile.slice(position)) others.push(await allowedAnswer(order, step));
+          allowed.push([{ own, answers: others }, await order.look()]);
         }
-        await atEveryPoint(async (point) => {
+        await overlapAtEveryPoint(fixture, async (overlap) => {
           const { order, other } = await preparedOrder(fixture, prepare);
           const others: unknown[] = [];
           let own: unknown;
-          const reached = await overlapped(
-            fixture,
+          const reached = await overlap(
             async () => void (own = await outcome(() => call(order))),
             async () => {
               for (const step of meanwhile) others.push(await outcome(() => step(other)));
             },
-            point,
           );
           if (!reached) return false;
           expect(allowed).toContainEqual([order.comparable({ own, answers: others }), await order.look()]);
@@ -282,15 +304,13 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
     {
       name: `${name}: is seen by another connection as a whole or not at all`,
       async run(fixture) {
-        await atEveryPoint(async (point) => {
+        await overlapAtEveryPoint(fixture, async (overlap) => {
           const { order, other } = await preparedOrder(fixture, prepare);
           const before = await order.look();
           let seen: Record<string, unknown> = {};
-          const reached = await overlapped(
-            fixture,
+          const reached = await overlap(
             async () => void (await outcome(() => call(order))),
             async () => void (seen = await other.look()),
-            point,
           );
           if (!reached) return false;
           const after = await order.look();
@@ -311,33 +331,52 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
 /** Both sides come from `comparable`, which sorts fields and lists. */
 const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-/** `overlap` of the fixture. What it says is not believed: `meanwhile` has to start while `call` is running. */
-export async function overlapped(
+type Overlap = (call: () => Promise<void>, meanwhile: () => Promise<void>) => Promise<boolean>;
+
+/** Everything that runs on behalf of a call, up to the statements that the store sends for it. */
+const insideCall = new AsyncLocalStorage<object>();
+
+/**
+ * `overlap` of the fixture, at every pause point. What it says is not believed. The signal has to come from inside the
+ * call: `meanwhile` starts in the async context of `call`, before `call` has ended. And at one point at least, `call` was
+ * really held: `meanwhile` started and ended inside it. Before its first statement a call has no lock, so nothing keeps
+ * a correct store from that.
+ */
+export async function overlapAtEveryPoint(
   fixture: DeletionStoreFixture,
-  call: () => Promise<void>,
-  meanwhile: () => Promise<void>,
-  point: number,
-): Promise<boolean> {
-  const seen = { isRunning: false, startedDuring: 0, startedOutside: 0, ended: 0 };
-  const reached = await fixture.overlap(
-    async () => {
-      seen.isRunning = true;
-      await call();
-      seen.isRunning = false;
-      seen.ended++;
-    },
-    async () => {
-      seen[seen.isRunning ? "startedDuring" : "startedOutside"]++;
-      await meanwhile();
-      seen.ended++;
-    },
-    point,
+  run: (overlap: Overlap) => Promise<boolean>,
+): Promise<void> {
+  let wasHeld = false;
+  await atEveryPoint((point) =>
+    run(async (call, meanwhile) => {
+      const thisCall = {};
+      const seen = { isRunning: false, startedInside: 0, ended: 0 };
+      const reached = await fixture.overlap(
+        () =>
+          insideCall.run(thisCall, async () => {
+            seen.isRunning = true;
+            await call();
+            seen.isRunning = false;
+            seen.ended++;
+          }),
+        async () => {
+          const isInside = seen.isRunning && insideCall.getStore() === thisCall;
+          if (isInside) seen.startedInside++;
+          await insideCall.exit(meanwhile);
+          if (isInside && seen.isRunning) wasHeld = true;
+          seen.ended++;
+        },
+        point,
+      );
+      const started = reached ? 1 : 0;
+      if (seen.startedInside !== started) {
+        throw new Error(`Harness: at pause point ${point} the second call did not start from inside the first one`);
+      }
+      if (seen.ended !== 1 + started) throw new Error(`Harness: at pause point ${point} a call was still running`);
+      return reached;
+    }),
   );
-  const started = reached ? 1 : 0;
-  if (seen.startedDuring !== started || seen.startedOutside > 0 || seen.ended !== 1 + started) {
-    throw new Error(`Harness: at pause point ${point} the two calls did not overlap as reported`);
-  }
-  return reached;
+  if (!wasHeld) throw new Error("Harness: the call never waited at a pause point until the other one had ended");
 }
 
 /** `cut` of the fixture. A call that was cut must not get its answer, also when it was committed before. */
