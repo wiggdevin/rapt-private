@@ -75,3 +75,18 @@ export async function acrossPort<T>(call: () => T | Promise<T>): Promise<T> {
     throw new PortError(failureCodeOf(error));
   }
 }
+
+/** The same for a call that may hang. The caller stops waiting for it, but cannot stop it. */
+export function callPort<T>(call: () => Promise<T>, timeoutMs: number): Promise<T> {
+  return acrossPort(async () => {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new PortError("call_timeout")), timeoutMs);
+    });
+    try {
+      return await Promise.race([call(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+}

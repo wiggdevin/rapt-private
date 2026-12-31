@@ -206,6 +206,20 @@ describe("what the inbox already has", () => {
   });
 });
 
+describe("a refund whose restriction was lost", () => {
+  it("has its card off again, though the inbox knows the event", async () => {
+    const { h, stripe, sweep } = setup();
+    await pay(h, stripe);
+    const event = refunded();
+    stripe.add(event);
+    await h.deliver(event);
+    h.restrictions.dropPending(event.id);
+    expect(await h.playable()).toBe(true);
+    expect((await sweep.run()).replayed).toEqual([]);
+    expect(await h.playable()).toBe(false);
+  });
+});
+
 describe("a missed payment", () => {
   it("marks its order paid", async () => {
     const { h, stripe, sweep } = setup();
@@ -356,7 +370,8 @@ describe("the limits of one run", () => {
 
   it("end a run whose time is up, in the middle of a page if need be", async () => {
     const { stripe, h, newSweep } = setup({
-      wrapInbox: (inbox) => observe(inbox, async () => h.clock.advance(1_000)),
+      wrapInbox: (inbox) =>
+        observe(inbox, async (method) => void (method === "insertIfNew" && h.clock.advance(1_000))),
     });
     stripe.add(...manyRefunds(8));
     const error = await incomplete(newSweep({ maxDurationMs: 3_000 }).run());

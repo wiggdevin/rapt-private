@@ -7,10 +7,9 @@ import {
   UnexpectedEventShapeError,
   type HandledEventType,
 } from "./events.js";
-import { CodedFailure, failureCodeOf, StripeApiError, type FailureCode } from "./failures.js";
-import { WrongStripeModeError } from "./intake.js";
+import { callPort, failureCodeOf, StripeApiError, type FailureCode } from "./failures.js";
+import { storeEvent, WrongStripeModeError } from "./intake.js";
 import { systemClock, type Clock, type WebhookInbox } from "./ports.js";
-import { restrictionOf } from "./restrictions.js";
 
 /** Stripe's own limit for one page. */
 const PAGE_SIZE = 100;
@@ -50,7 +49,7 @@ const SweepOptionsSchema = z
     maxPages: z.number().int().min(1).max(10_000).default(500),
     /** A run starts nothing new after this. It can overrun by the call it is waiting for. */
     maxDurationMs: z.number().int().min(1).max(3_600_000).default(600_000),
-    /** A call to Stripe or the inbox that takes longer counts as failed. */
+    /** Reading one page or storing one event counts as failed if it takes longer. */
     callTimeoutMs: z.number().int().min(1).max(300_000).default(10_000),
   })
   .strict();
@@ -102,18 +101,6 @@ export class SweepIncompleteError extends Error {
   }
 }
 
-async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new CodedFailure("call_timeout")), timeoutMs);
-  });
-  try {
-    return await Promise.race([work, timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /** One run on its way. */
 interface Run {
   createdFrom: number;
@@ -125,15 +112,15 @@ interface Run {
 
 /**
  * Finds webhooks that never arrived. It lists what Stripe has sent lately and stores every event
- * the inbox does not have, just as the webhook would have done. So a missed refund or dispute takes
- * its card off here, before this run ends. The next drain does the rest.
+ * with `storeEvent`, just as the webhook would have done. That leaves an event the inbox knows
+ * alone, but for a restriction that was lost. So a missed refund or dispute takes its card off
+ * here, before this run ends. The next drain does the rest.
  *
- * It asks the inbox nothing but `insertIfNew`, which leaves an event it knows alone. Runs may
- * overlap each other, the webhook and any drain.
+ * Runs may overlap each other, the webhook and any drain.
  */
 export class StripeEventSweep {
   private readonly livemode: boolean;
-  private readonly inbox: Pick<WebhookInbox, "insertIfNew">;
+  private readonly inbox: Pick<WebhookInbox, "insertIfNew" | "ensurePending">;
   private readonly stripe: StripeEventsApi;
   private readonly clock: Clock;
   private readonly options: z.output<typeof SweepOptionsSchema>;
@@ -141,7 +128,7 @@ export class StripeEventSweep {
   constructor(deps: {
     /** True in production. Nothing from the other mode is stored. */
     livemode: boolean;
-    inbox: Pick<WebhookInbox, "insertIfNew">;
+    inbox: Pick<WebhookInbox, "insertIfNew" | "ensurePending">;
     stripe: StripeEventsApi;
     clock?: Clock;
     options?: SweepOptions;
@@ -170,12 +157,18 @@ export class StripeEventSweep {
       failures: new Set(),
     };
     for (const types of PASSES) {
-      await this.pass(types, run);
+      try {
+        await this.pass(types, run);
+      } catch (error) {
+        if (error instanceof WrongStripeModeError) throw error;
+        run.failures.add(failureCodeOf(error));
+      }
       if (run.failures.size > 0) throw new SweepIncompleteError(run.report, [...run.failures]);
     }
     return run.report;
   }
 
+  /** Throws if Stripe fails, and stops early if the inbox is down or a limit is reached. */
   private async pass(types: HandledEventType[], run: Run): Promise<void> {
     const { createdFrom, failures } = run;
     const outOfTime = (): boolean => this.clock.now().getTime() >= run.endMs;
@@ -188,15 +181,8 @@ export class StripeEventSweep {
         return;
       }
       run.pagesLeft -= 1;
-      let page: StripeEventPage;
-      try {
-        page = await this.call(this.stripe.listEvents({ types, createdFrom, startingAfter, limit: PAGE_SIZE }));
-        // There would be nothing to go on from.
-        if (page.hasMore && page.events.length === 0) throw new StripeApiError("unavailable");
-      } catch (error) {
-        failures.add(failureCodeOf(error));
-        return;
-      }
+      const request: ListEventsRequest = { types, createdFrom, startingAfter, limit: PAGE_SIZE };
+      const page: StripeEventPage = await this.call(() => this.stripe.listEvents(request));
       for (const listed of page.events) {
         if (outOfTime()) {
           failures.add("limit_reached");
@@ -207,6 +193,8 @@ export class StripeEventSweep {
         startingAfter = listed.id;
       }
       hasMore = page.hasMore;
+      // There would be nothing to go on from.
+      if (hasMore && page.events.length === 0) throw new StripeApiError("unavailable");
     }
   }
 
@@ -228,7 +216,7 @@ export class StripeEventSweep {
 
     const { eventId, type: eventType, createdAt } = event;
     try {
-      const stored = await this.call(this.inbox.insertIfNew(event, restrictionOf(event)));
+      const stored = await this.call(() => storeEvent(this.inbox, event));
       if (stored === "inserted") report.replayed.push({ eventId, eventType, createdAt });
       return true;
     } catch (error) {
@@ -239,8 +227,8 @@ export class StripeEventSweep {
     }
   }
 
-  private call<T>(work: Promise<T>): Promise<T> {
-    return withTimeout(work, this.options.callTimeoutMs);
+  private call<T>(work: () => Promise<T>): Promise<T> {
+    return callPort(work, this.options.callTimeoutMs);
   }
 }
 

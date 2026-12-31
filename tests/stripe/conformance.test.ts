@@ -74,6 +74,7 @@ function inMemoryStore(breakage?: Breakage): () => Promise<StripeStore> {
       elapse: async (ms) => clock.advance(ms),
       inboxRow: async (eventId) => inbox.get(eventId) ?? null,
       holds: async (payment, stage) => restrictions.holdsOn(payment, stage),
+      losePending: async (eventId) => restrictions.dropPending(eventId),
       close: async () => undefined,
     };
   };
@@ -187,6 +188,76 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
         async insertIfNew(event: InboxEvent, pending: Restriction | null) {
           if (pending) restrictions.addPending(pending);
           return inbox.insertIfNew(event, pending);
+        },
+      },
+    }),
+  ],
+  [
+    "sets the pending restriction again although the permanent one is in",
+    "a repeated delivery changes nothing",
+    ({ restrictions }) => ({
+      inbox: { ensurePending: async (pending: Restriction) => restrictions.addPending(pending) },
+    }),
+  ],
+  [
+    "takes a repeat for proof that the restriction is there",
+    "a restriction that was lost comes back",
+    () => ({ inbox: { ensurePending: async () => undefined } }),
+  ],
+  [
+    "stores the event first and its restriction after, and calls a repeat a duplicate",
+    "a delivery that fails at any one statement is made good",
+    ({ inbox, restrictions }, atStep) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const stored = await inbox.insertIfNew(event, null);
+          await atStep();
+          if (stored === "inserted" && pending) restrictions.addPending(pending);
+          return stored;
+        },
+        ensurePending: async () => undefined,
+      },
+    }),
+  ],
+  [
+    "looks for the permanent restriction and sets the pending one in two steps",
+    "a handover in the middle of a repeat",
+    ({ restrictions }, atStep) => ({
+      inbox: {
+        async ensurePending(pending: Restriction) {
+          if (restrictions.isPermanent(pending.eventId)) return;
+          await atStep();
+          restrictions.addPending(pending);
+        },
+      },
+    }),
+  ],
+  [
+    "goes by the lane to see if a restriction is missing, and moves the event last",
+    "a repeat in the middle of the handover",
+    (parts, atStep) => ({
+      inbox: {
+        async ensurePending(pending: Restriction) {
+          if (parts.row(pending.eventId).lane === "restricting") parts.restrictions.addPending(pending);
+        },
+        async moveToAccounting(claimed: ClaimedEvent) {
+          parts.restrictions.dropPending(claimed.event.eventId);
+          await atStep();
+          Object.assign(parts.row(claimed.event.eventId), { lane: "accounting", status: "waiting" });
+          return true;
+        },
+      },
+    }),
+  ],
+  [
+    "moves an event on whatever became of its withdrawal",
+    "an event does not move on without a permanent restriction",
+    (parts) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          parts.restrictions.dropPending(claimed.event.eventId);
+          Object.assign(parts.row(claimed.event.eventId), { lane: "accounting", status: "waiting" });
+          return true;
         },
       },
     }),
@@ -491,6 +562,9 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
       inbox: {
         insertIfNew: (event: InboxEvent, pending: Restriction | null) =>
           inbox.insertIfNew(event, pending?.paymentIntentId ? pending : null),
+        ensurePending: async (pending: Restriction) => {
+          if (pending.paymentIntentId) await inbox.ensurePending(pending);
+        },
       },
     }),
   ],
@@ -540,12 +614,9 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
       const keyOf = ({ facts }: ClaimedEvent["event"]) => ("chargeId" in facts ? facts.chargeId : null) ?? "";
       return {
         inbox: {
-          async insertIfNew(event: InboxEvent, pending: Restriction | null) {
-            const stored = await inbox.insertIfNew(event, null);
-            if (stored === "inserted" && pending) {
-              restrictions.addPending({ ...pending, eventId: pending.chargeId ?? "" });
-            }
-            return stored;
+          insertIfNew: (event: InboxEvent) => inbox.insertIfNew(event, null),
+          async ensurePending(pending: Restriction) {
+            restrictions.addPending({ ...pending, eventId: pending.chargeId ?? "" });
           },
           async moveToAccounting(claimed: ClaimedEvent) {
             restrictions.dropPending(keyOf(claimed.event));
