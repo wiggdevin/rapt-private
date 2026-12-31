@@ -149,6 +149,19 @@ export interface HarnessOptions {
   wrapOrders?: (orders: OrderCommands) => Pick<OrderCommands, "apply">;
   wrapStripe?: (stripe: StripeApi) => Pick<StripeApi, "getChargeId">;
   handler?: Pick<WebhookHandlerOptions, "onStored" | "onFailure">;
+  /** False for an order that has not been through checkout. */
+  checkedOut?: boolean;
+}
+
+/** What checkout does before a buyer can pay: without a saved session, no payment counts. */
+export function openPage(orders: OrderCommands, orderId: string, sessionId: string): Promise<boolean> {
+  return orders.saveCheckoutSession(orderId, {
+    id: sessionId,
+    url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+    total: TOTAL,
+    expiresAt: START_SECONDS + 3600,
+    livemode: false,
+  });
 }
 
 /** The whole path from HTTP request to order commands, on in-memory ports. */
@@ -159,6 +172,8 @@ export function harness(options: HarnessOptions = {}) {
   const orders = new InMemoryOrderCommands(restrictions);
   const stripe = new FakeStripeApi(clock);
   orders.addOrder(order());
+  // The in-memory port saves it before it returns.
+  if (options.checkedOut !== false) void openPage(orders, ORDER_ID, "cs_test_100");
   const inboxPort = options.wrapInbox?.(inbox) ?? inbox;
   const intake = new StripeWebhookIntake({ config: options.config ?? WEBHOOK_CONFIG, inbox: inboxPort, clock });
   const handle = createStripeWebhookHandler({ intake, ...options.handler });
