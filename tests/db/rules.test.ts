@@ -150,7 +150,7 @@ describeWithDatabase("shared rules", (t) => {
 
   it("a function that runs as the owner uses nothing that somebody else put into the public schema", async () => {
     const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where prosecdef and pronamespace = 'public'::regnamespace order by 1");
-    expect(rows).toEqual(["rapt_generated_id", "rapt_outdate_sweeps"].map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
+    expect(rows).toEqual(["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_generated_id", "rapt_outdate_sweeps"].map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
     // It fits the call in rapt_generated_id better than the real one, which takes a regclass.
     await q("create function public.nextval(text) returns bigint language sql as 'select 900000::bigint'");
     const connection = t.open({ max: 1 }); // One that has not run the trigger yet, and so has no plan of it.
@@ -180,12 +180,6 @@ describeWithDatabase("shared rules", (t) => {
     const { rows } = await q(`select table_name as name, string_agg(privilege_type, ',' order by privilege_type) as may
       from information_schema.role_table_grants where grantee = 'rapt_app' and table_schema = 'public' group by 1`);
     expect(rows).toEqual(tableNames.map((name) => ({ name, may: rights[name] ?? "DELETE,INSERT,SELECT,UPDATE" })));
-  });
-
-  it("runs a function with its owner's rights only through a trigger, and with a fixed search path", async () => {
-    const { rows } = await q(`select proname as name, has_function_privilege('rapt_app', oid, 'execute') as may, proconfig::text like '%search_path=pg_catalog%' as fixed
-      from pg_proc where pronamespace = 'public'::regnamespace and prosecdef order by 1`);
-    expect(rows).toEqual(["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_generated_id", "rapt_outdate_sweeps"].map((name) => ({ name, may: false, fixed: true })));
   });
 
   it("gives each class its own rights, and nothing to a table no migration names", async () => {

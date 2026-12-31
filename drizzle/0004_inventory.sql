@@ -70,6 +70,7 @@ CREATE INDEX "inventory_movements_sku_idx" ON "inventory_movements" USING btree 
 -- Inventory: quantities change only through movements and reservations ------------------------
 -- rapt_app has no UPDATE on the two quantity columns (see the grants below). The two apply
 -- functions run as their owner instead, and nobody else may attach them to a table of their own.
+-- They name the schema of everything that is ours.
 create function rapt_inventory_quantity_guard() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
@@ -92,12 +93,12 @@ create trigger print_inventory_quantity_guard before insert or update on print_i
   for each row execute function rapt_inventory_quantity_guard();
 --> statement-breakpoint
 create function rapt_apply_inventory_movement() returns trigger
-language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
-  update print_inventory set on_hand_qty = on_hand_qty + new.delta
+  update public.print_inventory set on_hand_qty = on_hand_qty + new.delta
     where sku = new.sku and stock_mode = 'physical_stock';
   if not found then
-    perform rapt_refuse('inventory_physical_stock_only', 'only physical_stock SKUs have stock');
+    perform public.rapt_refuse('inventory_physical_stock_only', 'only physical_stock SKUs have stock');
   end if;
   return null;
 end $$;
@@ -108,36 +109,36 @@ create trigger inventory_movements_apply after insert on inventory_movements
   for each row execute function rapt_apply_inventory_movement();
 --> statement-breakpoint
 create function rapt_apply_inventory_reservation() returns trigger
-language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
   if tg_op = 'INSERT' then
     if new.status <> 'held' then
-      perform rapt_refuse('inventory_reservations_start_held', 'a reservation starts as held');
+      perform public.rapt_refuse('inventory_reservations_start_held', 'a reservation starts as held');
     end if;
-    update print_inventory set reserved_qty = reserved_qty + new.quantity
+    update public.print_inventory set reserved_qty = reserved_qty + new.quantity
       where sku = new.sku and stock_mode = 'physical_stock';
     if not found then
-      perform rapt_refuse('inventory_physical_stock_only', 'only physical_stock SKUs are reserved');
+      perform public.rapt_refuse('inventory_physical_stock_only', 'only physical_stock SKUs are reserved');
     end if;
     return null;
   end if;
   if (new.id, new.sku, new.reference, new.quantity)
      is distinct from (old.id, old.sku, old.reference, old.quantity) then
-    perform rapt_refuse('inventory_reservations_frozen', 'release a reservation and make a new one');
+    perform public.rapt_refuse('inventory_reservations_frozen', 'release a reservation and make a new one');
   end if;
   if old.status <> 'held' and (new.settled_at, new.expires_at, new.created_at)
      is distinct from (old.settled_at, old.expires_at, old.created_at) then
-    perform rapt_refuse('inventory_reservations_final', format('a %s reservation is final', old.status));
+    perform public.rapt_refuse('inventory_reservations_final', format('a %s reservation is final', old.status));
   end if;
   if new.status = old.status then
     return null;
   end if;
   if old.status <> 'held' then
-    perform rapt_refuse('inventory_reservations_final', format('a %s reservation is final', old.status));
+    perform public.rapt_refuse('inventory_reservations_final', format('a %s reservation is final', old.status));
   end if;
-  update print_inventory set reserved_qty = reserved_qty - old.quantity where sku = old.sku;
+  update public.print_inventory set reserved_qty = reserved_qty - old.quantity where sku = old.sku;
   if new.status = 'committed' then
-    insert into inventory_movements (id, sku, delta, kind, idempotency_key)
+    insert into public.inventory_movements (id, sku, delta, kind, idempotency_key)
       values ('mov_' || new.id, new.sku, -new.quantity, 'sold', 'reservation:' || new.id);
   end if;
   return null;
