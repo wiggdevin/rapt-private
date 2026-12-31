@@ -17,6 +17,7 @@ import {
   SEEDS,
   TAIL_PIECES,
   disguise,
+  namedReferenceHosts,
   nearMiss,
   opensCardPage,
   pathLikeTail,
@@ -27,8 +28,8 @@ import {
 
 const MESSAGE = "must not contain a card scan link";
 
-/** The field must refuse the value, by the card-link check, without repeating it in the error. */
-function expectRefused(field: Field, value: string): EmailValidationError {
+/** The field must refuse the value, by the card-link check or a named one, without repeating it in the error. */
+function expectRefused(field: Field, value: string, by: readonly string[] = [MESSAGE]): EmailValidationError {
   let error: unknown;
   try {
     field.render(value);
@@ -38,7 +39,7 @@ function expectRefused(field: Field, value: string): EmailValidationError {
   expect(error, `${field.name} accepted a card link`).toBeInstanceOf(EmailValidationError);
   const failure = error as EmailValidationError;
   // Other rules could refuse a value too; that must not hide a gap in this one.
-  expect(failure.issues.map((issue) => issue.message)).toContain(MESSAGE);
+  expect(failure.issues.some((issue) => by.includes(issue.message)), `${field.name} refused it for something else`).toBe(true);
   expect(JSON.stringify([failure.message, failure.issues])).not.toContain(CODE);
   return failure;
 }
@@ -190,6 +191,17 @@ describe("no email field lets a card link through", SUITE, () => {
     }
     // Link fields refuse a value with no scheme before they look any further.
     for (const field of URL_FIELDS) expectRefused(field, `https://${seed}`);
+  });
+
+  it("with a letter of the name written as a named reference, in every field", () => {
+    // Text that a mail client shows as the name is refused for naming the store.
+    const refusals = [MESSAGE, "must not name the store's web address"];
+    for (const host of namedReferenceHosts()) {
+      const link = `${host}/c/${CODE}`;
+      for (const field of TEXT_FIELDS) if (link.length <= field.max) expectRefused(field, link, refusals);
+      const carried = `https://raptcards.com/help?next=${encodeURIComponent(link)}`;
+      for (const field of URL_FIELDS) expectRefused(field, carried, refusals);
+    }
   });
 
   it("in any field, whatever follows the card code", () => {
