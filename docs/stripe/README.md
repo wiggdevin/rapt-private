@@ -82,6 +82,10 @@ says `inquiry` until the next event for it arrives.
   the card still goes off and a person looks at the rest. The same goes for a refund or dispute whose
   `object` says that it is something else. A payment event has to be readable in full and be a checkout
   session, or nothing is granted and Stripe sends it again.
+- **Whole objects.** Stripe can send a payment or charge as a whole object in place of its id. Then the id
+  is taken from the object. If there is something else in that place, it is never read as "no payment" or
+  "no charge", because it may be another payment. The card that the other id names goes off, nothing goes in
+  the books, and a person looks at it.
 - **Paid means complete.** A paid event grants something only if its session is `complete`. If it says
   `open` or `expired`, a person looks at it.
 - **Paid once.** The `mark_paid` id is built from the order and the payment, so repeats, both paid

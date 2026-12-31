@@ -15,6 +15,8 @@ export const OrderIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 export const StripeIdSchema = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
 const stripeId = StripeIdSchema;
 const statusCode = z.string().regex(/^[a-z_]{1,64}$/);
+/** How Stripe names a payment or charge: by its id, or as the whole object. */
+const namedId = z.union([stripeId, z.object({ id: stripeId }).transform((object) => object.id)]);
 
 const RefundTotalDetails = z.object({
   /** What the charge was for. It has to be the whole payment. */
@@ -31,9 +33,9 @@ const reference = { paymentIntentId: stripeId.nullable(), chargeId: stripeId.nul
  * The only parts of an event we keep: ids, amounts and states. The full payload holds the buyer's
  * name, email and address, so it is never stored. All values survive JSON unchanged.
  *
- * Refunds and disputes keep `details: null` when only the payment could be read. That is enough to
- * take the card off. A dispute's status stands apart, because it tells an inquiry from a chargeback
- * even when the rest is unreadable.
+ * Refunds and disputes keep `details: null` when one id of the payment could be read, but not all the
+ * rest. That is enough to take the card off. A dispute's status stands apart, because it tells an
+ * inquiry from a chargeback even when the rest is unreadable.
  */
 export const StripeFactsSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -134,7 +136,7 @@ const CheckoutSessionFacts = z
     mode: statusCode,
     status: statusCode.nullable(),
     payment_status: statusCode,
-    payment_intent: stripeId.nullable(),
+    payment_intent: namedId.nullable(),
     amount_total: amount.nullable(),
     currency: currency.nullable(),
     metadata: orderIdFromMetadata,
@@ -156,22 +158,25 @@ const CheckoutSessionFacts = z
   );
 
 /**
- * Reads what a refund or dispute is about. One readable id is enough, whatever else is wrong with
- * the event. Two nulls are an answer: Stripe says there is no id. Anything less is unreadable.
+ * Reads which payment a refund or dispute is about, and its details. One readable id is enough to hold
+ * the card. Null means that there is no such id. Anything else that is not an id may be the name of
+ * another payment, so then the details do not count as read, and a person looks at the event. With no
+ * id to go by, the event is only readable if Stripe says that there is none.
  */
-function readReference(
+function readPayment<Details>(
   object: Record<string, unknown>,
   chargeField: "id" | "charge",
+  details: { safeParse(value: unknown): { data?: Details | undefined } },
   ctx: z.RefinementCtx,
-): PaymentReference {
-  const paymentIntent = stripeId.nullable().safeParse(object["payment_intent"]);
-  const charge = stripeId.nullable().safeParse(object[chargeField]);
-  const found = { paymentIntentId: paymentIntent.data ?? null, chargeId: charge.data ?? null };
-  if (found.paymentIntentId === null && found.chargeId === null) {
-    if (!paymentIntent.success) ctx.addIssue({ code: "custom", path: ["payment_intent"], message: "unreadable" });
-    if (!charge.success) ctx.addIssue({ code: "custom", path: [chargeField], message: "unreadable" });
+): PaymentReference & { details: Details | null } {
+  const idIn = (field: string): string | null => namedId.safeParse(object[field]).data ?? null;
+  const payment = { paymentIntentId: idIn("payment_intent"), chargeId: idIn(chargeField) };
+  const unreadable = ["payment_intent", chargeField].filter((field) => object[field] !== null && idIn(field) === null);
+  if (payment.paymentIntentId === null && payment.chargeId === null) {
+    for (const field of unreadable) ctx.addIssue({ code: "custom", path: [field], message: "unreadable" });
   }
-  return found;
+  const isRead = unreadable.every((field) => object[field] === undefined);
+  return { ...payment, details: isRead ? (details.safeParse(object).data ?? null) : null };
 }
 
 // An `object` that says it is something else makes the details unreadable. It still holds the card.
@@ -185,8 +190,7 @@ const ChargeRefundedDetails = z
 const ChargeRefundedFacts = StripeObject.transform(
   (charge, ctx): StripeFacts => ({
     kind: "charge_refunded",
-    ...readReference(charge, "id", ctx),
-    details: ChargeRefundedDetails.safeParse(charge).data ?? null,
+    ...readPayment(charge, "id", ChargeRefundedDetails, ctx),
   }),
 );
 
@@ -200,8 +204,7 @@ const RefundEventDetails = z
 const RefundFacts = StripeObject.transform(
   (refund, ctx): StripeFacts => ({
     kind: "refund",
-    ...readReference(refund, "charge", ctx),
-    details: RefundEventDetails.safeParse(refund).data ?? null,
+    ...readPayment(refund, "charge", RefundEventDetails, ctx),
   }),
 );
 
@@ -215,9 +218,8 @@ const DisputeEventDetails = z
 const DisputeFacts = StripeObject.transform(
   (dispute, ctx): StripeFacts => ({
     kind: "dispute",
-    ...readReference(dispute, "charge", ctx),
     status: statusCode.safeParse(dispute["status"]).data ?? null,
-    details: DisputeEventDetails.safeParse(dispute).data ?? null,
+    ...readPayment(dispute, "charge", DisputeEventDetails, ctx),
   }),
 );
 

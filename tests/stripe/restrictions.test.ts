@@ -596,6 +596,8 @@ describe("a card is off from the moment the refund is acknowledged", () => {
 describe("refunds and disputes that name only a charge", () => {
   const byCharge = [
     ["refund.created", refund({ payment_intent: null })],
+    // Left out altogether, which says no more than null does.
+    ["refund.updated", refund({ payment_intent: undefined })],
     ["charge.refunded", charge({ payment_intent: null })],
     ["charge.dispute.created", dispute({ payment_intent: null })],
     ["charge.dispute.closed", dispute({ payment_intent: null, status: "won" })],
@@ -694,13 +696,27 @@ describe("refunds and disputes that are only partly readable", () => {
     expect(await h.playable()).toBe(false);
   });
 
-  it("hold the card by charge when the payment intent is unreadable, and the other way round", async () => {
-    for (const object of [refund({ payment_intent: { id: PAYMENT_ID } }), refund({ charge: { id: CHARGE_ID } })]) {
-      const h = harness();
-      await h.deliver(paid());
-      await h.processor.drain();
-      expect((await h.deliver(stripeEvent("refund.updated", object))).status).toBe(200);
-      expect(await h.playable()).toBe(false);
+  it.each([
+    ["refund total", "charge.refunded", charge, "id"],
+    ["refund", "refund.updated", refund, "charge"],
+    ["dispute", "charge.dispute.updated", dispute, "charge"],
+  ] as const)("hold the card by one id when the other in a %s is unreadable, and book nothing", async (...row) => {
+    const [, type, of, chargeField] = row;
+    // Neither an id nor the word that there is none. So each may be the name of another payment.
+    for (const unreadable of [{}, { id: null }, { id: "ch 200" }, { object: "charge", charge: "ch_200" }, [], 7, ""]) {
+      for (const field of ["payment_intent", chargeField]) {
+        const h = harness();
+        await h.deliver(paid());
+        await h.processor.drain();
+        const event = stripeEvent(type, of({ [field]: unreadable }));
+        expect(await h.deliver(event)).toEqual({ status: 200, code: "stored" });
+        expect(await h.playable()).toBe(false);
+        expect((await h.processor.drain()).needsReview).toMatchObject([
+          { eventId: event.id, reason: "unreadable_details" },
+        ]);
+        expect(h.kinds()).toEqual(["mark_paid", "withdraw_playback"]);
+        expect(await h.playable()).toBe(false);
+      }
     }
   });
 
@@ -708,6 +724,7 @@ describe("refunds and disputes that are only partly readable", () => {
     for (const object of [
       refund({ payment_intent: 1, charge: 2 }),
       refund({ payment_intent: null, charge: 2 }),
+      refund({ payment_intent: null, charge: { object: "charge" } }),
       refund({ payment_intent: undefined, charge: null }),
     ]) {
       const h = harness();

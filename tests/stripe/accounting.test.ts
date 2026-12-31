@@ -255,10 +255,20 @@ describe("refund accounting", () => {
       void openPage(h.orders, SECOND, other.id);
       return h;
     };
+    /** The other way round. Now the first payment on record matches by its charge. */
+    const crossed = { payment_intent: "pi_200", charge: CHARGE_ID };
+    /** With the whole charge in it, which Stripe can send in place of the id. */
+    const expanded = { payment_intent: PAYMENT_ID, charge: { id: "ch_200", object: "charge" } };
     const events: [string, string, Record<string, unknown>, string][] = [
       ["a refund total", "charge.refunded", charge({ id: "ch_200" }), "refund"],
+      ["a crossed refund total", "charge.refunded", charge({ payment_intent: "pi_200" }), "refund"],
+      ["an expanded refund total", "charge.refunded", charge({ payment_intent: { id: "pi_200" } }), "refund"],
       ["one refund", "refund.updated", refund(mixed), "refund"],
+      ["one crossed refund", "refund.updated", refund(crossed), "refund"],
+      ["one expanded refund", "refund.created", refund(expanded), "refund"],
       ["a dispute", "charge.dispute.created", dispute(mixed), "dispute"],
+      ["a crossed dispute", "charge.dispute.created", dispute(crossed), "dispute"],
+      ["an expanded dispute", "charge.dispute.updated", dispute(expanded), "dispute"],
     ];
     const emptyBooks = { refundedTotal: null, fullyRefunded: false, refunds: {}, disputes: {} };
 

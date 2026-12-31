@@ -305,6 +305,30 @@ describe("what the inbox keeps", () => {
     ]);
   });
 
+  it.each(HANDLED_EVENT_TYPES)("reads a payment or charge that comes as a whole object by its id: %s", async (type) => {
+    const of = type.startsWith("checkout.") ? session
+      : type.startsWith("refund.") ? refund
+      : type === "charge.refunded" ? charge : dispute;
+    const plain = stripeEvent(type, of());
+    for (const field of ["payment_intent", "charge"].filter((name) => name in of())) {
+      const h = harness();
+      const whole = { id: of()[field], billing_details: { email: BUYER_EMAIL } };
+      const event = stripeEvent(type, of({ [field]: whole }), { id: plain.id });
+      expect(toInboxEvent(event)).toEqual(toInboxEvent(plain));
+      expect(await h.deliver(event)).toEqual({ status: 200, code: "stored" });
+      expect(JSON.stringify(h.inbox.all())).not.toContain(BUYER_EMAIL);
+    }
+  });
+
+  it.each([{}, { id: 7 }, 7, ""])("refuses a checkout event whose payment is %j", async (payment) => {
+    const failures: IntakeFailure[] = [];
+    const h = harness({ handler: { onFailure: (failure) => failures.push(failure) } });
+    const event = stripeEvent("checkout.session.completed", session({ payment_intent: payment }));
+    expect(await h.deliver(event)).toEqual({ status: 500, code: "unexpected_event_shape" });
+    expect(failures).toMatchObject([{ eventId: event.id, fields: ["data.object.payment_intent"] }]);
+    expect(h.inbox.all()).toEqual([]);
+  });
+
   it.each([undefined, null, "charge", 7])("refuses a checkout event whose object says it is %s", async (object) => {
     const failures: IntakeFailure[] = [];
     const h = harness({ handler: { onFailure: (failure) => failures.push(failure) } });
