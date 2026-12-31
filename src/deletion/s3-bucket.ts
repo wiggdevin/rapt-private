@@ -121,8 +121,9 @@ export class S3MediaBucket implements MediaBucket {
   }
 
   async *listMedia(prefix: string): AsyncIterable<StoredMedia> {
-    yield* this.list(this.#keepsVersions ? VERSIONS : OBJECTS, prefix);
+    // A completed multipart upload is visible in the subsequent object or version listing.
     yield* this.list(UPLOADS, prefix);
+    yield* this.list(this.#keepsVersions ? VERSIONS : OBJECTS, prefix);
   }
 
   async removeMedia(media: readonly StoredMedia[]): Promise<void> {
