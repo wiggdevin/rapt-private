@@ -187,6 +187,10 @@ describe("a link field carries no store address", SUITE, () => {
           `\\${card}\\${CODE}`,
           `%20/../${card}/${CODE}`,
           `a"/../${card}/${CODE}`,
+          `watch/${CODE}`,
+          `https:/${card}/${CODE}`,
+          ` /${card}/${CODE}`,
+          `a%2Fb/../${card}/${CODE}`,
         ]);
         for (let layer = s.between(1, 3); layer > 0; layer--) path = encodeURIComponent(path);
         const url = `https://${s.pick(["", "www."])}raptcards.com/${s.pick(["help?next=", "help?", "orders/1?back=", "help#"])}`;

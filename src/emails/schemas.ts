@@ -1,15 +1,32 @@
 import { z } from "zod/v3";
 import { safeHttpsUrl } from "./escape.js";
-import { STORE_HOST, canonicalize, isScanLink, namesStoreHost, normalise, reachesCardPath } from "./scan-link.js";
+import {
+  MAX_DECODE_PASSES,
+  STORE_HOST,
+  canonicalize,
+  isScanLink,
+  namesStoreHost,
+  normalise,
+  percentDecodeOnce,
+  reachesCardPath,
+} from "./scan-link.js";
 
 const SCAN_LINK_MESSAGE = "must not contain a card scan link";
 const STORE_NAME_MESSAGE = "must not name the store's web address";
+
+/**
+ * The start of an encoded word (`=?utf-8?b?...`). A mail client decodes one in a
+ * subject or a From name, past every check made here.
+ */
+export const ENCODED_WORD = /=\?[^?]*\?[bq]\?/i;
+export const ENCODED_WORD_MESSAGE = "must not contain an encoded mail header word";
 
 /**
  * The rule for free text: it never names the store's hostname. A card link is
  * one way to do that, and gets its own message.
  */
 export function refuseStoreAddress(value: string, ctx: z.RefinementCtx): void {
+  if (ENCODED_WORD.test(value)) ctx.addIssue({ code: z.ZodIssueCode.custom, message: ENCODED_WORD_MESSAGE });
   const cardLink = isScanLink(value);
   if (!cardLink && !namesStoreHost(value)) return;
   ctx.addIssue({ code: z.ZodIssueCode.custom, message: cardLink ? SCAN_LINK_MESSAGE : STORE_NAME_MESSAGE });
@@ -71,10 +88,39 @@ const isStoreHost = (hostname: string): boolean => {
   return host === STORE_HOST || host.endsWith(`.${STORE_HOST}`);
 };
 
-/** A path, query value or fragment decoded and read as a path from the site root, as a redirect or router might. */
-function readsAsCardPath(part: string): boolean {
-  const read = normalise(part);
-  return read !== null && /[/\\]/.test(read) && reachesCardPath(read);
+/** Whether a browser resolving `reference` against `base` lands on a card page of ours. */
+function landsOnCardPage(reference: string, base: URL): boolean {
+  let target: URL;
+  try {
+    target = new URL(reference, base);
+  } catch {
+    return false;
+  }
+  return isStoreHost(target.hostname) && reachesCardPath(normalise(target.pathname) ?? "");
+}
+
+/**
+ * Whether a redirect or a router on our own site could turn a path, query value or
+ * fragment into a card page. At each depth of percent-encoding it is read as a
+ * path from the site root, and resolved against the link as a browser would
+ * resolve a redirect. A value with no slash is not a path.
+ */
+function leadsToCardPage(part: string, base: URL): boolean {
+  let current = part;
+  for (let depth = 0; depth <= MAX_DECODE_PASSES; depth++) {
+    const read = normalise(current);
+    if (read !== null && /[/\\]/.test(read)) {
+      if (reachesCardPath(read)) return true;
+      // Resolved against the link, and against the site root as a router would.
+      if (landsOnCardPage(current, base) || landsOnCardPage(current.replace(/^[\s/\\]+/, ""), new URL("/", base))) {
+        return true;
+      }
+    }
+    const next = percentDecodeOnce(current);
+    if (next === current) break;
+    current = next;
+  }
+  return false;
 }
 
 /**
@@ -83,8 +129,8 @@ function readsAsCardPath(part: string): boolean {
  * The raw value, the normalised URL, every query key and value and the fragment
  * go through the card-link detector. Beyond that, no query or fragment may name
  * the store, which covers redirect parameters, and on another host neither may
- * the path. On our own host neither the decoded path nor a query value or fragment
- * may read as a card path, since a redirect there needs no hostname.
+ * the path. On our own host neither the path nor a query value or fragment may
+ * lead to a card page, since a redirect there needs no hostname.
  */
 function linkProblem(raw: string, safe: string): string | null {
   const url = new URL(safe);
@@ -93,7 +139,8 @@ function linkProblem(raw: string, safe: string): string | null {
   const cardLink = [raw, safe, ...carried].some(
     (part) => isScanLink(part) || (part.startsWith("/") && isScanLink(`${url.origin}${part}`)),
   );
-  if (cardLink || (onStore && [url.pathname, ...carried].some(readsAsCardPath))) return SCAN_LINK_MESSAGE;
+  const redirects = onStore && [url.pathname, ...carried].some((part) => leadsToCardPage(part, url));
+  if (cardLink || redirects) return SCAN_LINK_MESSAGE;
   const mustNotName = [url.search, url.hash, ...carried, ...(onStore ? [] : [url.pathname])];
   return mustNotName.some(namesStoreHost) ? STORE_NAME_MESSAGE : null;
 }
@@ -212,7 +259,7 @@ export const cardShippedSchema = z
     shippedAt: isoTimestamp,
     carrier: text(80).optional(),
     trackingNumber: text(80).optional(),
-    /** Carrier tracking page. Any https host, but never a scan link. */
+    /** Carrier tracking page. The renderer also holds its host to the configured carrier hosts. */
     trackingUrl: externalHttpsUrl,
     estimatedDelivery: z
       .object({ earliest: isoTimestamp, latest: isoTimestamp.optional() })

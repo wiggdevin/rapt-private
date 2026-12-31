@@ -1,6 +1,6 @@
 /**
- * Keeps card scan links (`raptcards.com/c/...` and `/e/...`) out of email. A
- * card's code is its key, so no email may carry one.
+ * Keeps card scan links (`raptcards.com/c/...`, `/e/...` and `/watch/...`) out of
+ * email. A card's code is its key, so no email may carry one.
  *
  * Two checks live here:
  *   - `namesStoreHost`, for free text and for what a link carries: the store's
@@ -21,11 +21,11 @@
 /** The store's own hostname. Free text never names it. */
 export const STORE_HOST = "raptcards.com";
 
-const MAX_DECODE_PASSES = 5;
+export const MAX_DECODE_PASSES = 5;
 
 const utf8 = new TextDecoder("utf-8");
 
-function percentDecodeOnce(value: string): string {
+export function percentDecodeOnce(value: string): string {
   return value.replace(/(?:%[0-9a-f]{2})+/gi, (run) =>
     utf8.decode(Uint8Array.from(run.slice(1).split("%"), (hex) => parseInt(hex, 16))),
   );
@@ -63,8 +63,8 @@ const UNSEEN = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}]/gu;
 
 /**
  * Named HTML character references that can spell part of an address or draw
- * nothing. Every numeric reference is read as well, and so are the letters of the
- * double-struck, script and fraktur alphabets (`&ropf;`, `&ascr;`, `&tfr;`).
+ * nothing. Every numeric reference is read as well, and so are accented letters
+ * and the double-struck, script and fraktur alphabets (`&ropf;`, `&ascr;`).
  */
 const NAMED_REFERENCES = new Map<string, string>(
   Object.entries({
@@ -73,11 +73,14 @@ const NAMED_REFERENCES = new Map<string, string>(
     lrm: "\u200e", rlm: "\u200f", zerowidthspace: "\u200b", negativeverythinspace: "\u200b",
     negativethinspace: "\u200b", negativemediumspace: "\u200b", negativethickspace: "\u200b", nobreak: "\u2060",
     applyfunction: "\u2061", af: "\u2061", invisibletimes: "\u2062", it: "\u2062", invisiblecomma: "\u2063",
-    ic: "\u2063", complexes: "c", primes: "p", reals: "r",
+    ic: "\u2063", complexes: "c", primes: "p", reals: "r", real: "r", re: "r", realine: "r", order: "o",
+    orderof: "o", ordm: "o", ordf: "a", cayleys: "c", mellintrf: "m", phmmat: "m", dd: "d", differentiald: "d",
+    capitaldifferentiald: "d",
   }),
 );
 
-const REFERENCE = /&(?:#x0*([0-9a-f]{1,6});?|#0*([0-9]{1,7});?|([a-z])(?:opf|scr|fr);|(amp|nbsp|shy);?|([a-z]+);)/g;
+const REFERENCE =
+  /&(?:#x0*([0-9a-f]{1,6});?|#0*([0-9]{1,7});?|([a-z])(?:opf|scr|fr|acute|grave|circ|uml|tilde|ring|cedil|caron);|(amp|nbsp|shy);?|([a-z]+);)/g;
 
 /** Expects lower case, which `fold` gives. */
 function decodeReferences(value: string): string {
@@ -130,13 +133,13 @@ export function namesStoreHost(value: string): boolean {
   return text === null || text.replace(/\p{M}/gu, "").includes(STORE_HOST);
 }
 
-const isCardSegment = (segment: string): boolean => {
-  const name = segment.split(/[?#]/)[0];
-  return name === "c" || name === "e";
-};
+/** First path segments that open a card: the two scan routes and the web player's own. */
+const CARD_SEGMENTS: ReadonlySet<string> = new Set(["c", "e", "watch"]);
+
+const isCardSegment = (segment: string): boolean => CARD_SEGMENTS.has(segment.split(/[?#]/)[0] as string);
 
 /**
- * True when `c` or `e` is ever the first segment of the path: as written, before
+ * True when a card segment is ever the first segment of the path: as written, before
  * any later `..` removes it, or once empty and dot segments are resolved. A mail
  * client links the visible text and can stop short of trailing `..` segments.
  */

@@ -133,7 +133,7 @@ export function storeHost(s: Source): string {
 /** From the first path separator up to and including the card segment, dot segments and all. */
 function cardPath(s: Source): string {
   const before = s.pick(["", "", "./", "x/../", "help/.././", "a/b/../../", "../", "/"]);
-  return `${s.pick(SEPARATORS)}${before}${s.pick(["c", "e", "C", "E"])}`;
+  return `${s.pick(SEPARATORS)}${before}${s.pick(["c", "e", "C", "E", "watch", "Watch"])}`;
 }
 
 /** What may follow the card segment without changing that it is one. */
@@ -185,7 +185,7 @@ export function opensCardPage(link: string): boolean {
   if (host !== "raptcards.com" && !host.endsWith(".raptcards.com")) return false;
   const first = url.pathname.split("/").find((segment) => segment !== "") ?? "";
   const decoded = first.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-  return decoded.toLowerCase() === "c" || decoded.toLowerCase() === "e";
+  return ["c", "e", "watch"].includes(decoded.toLowerCase());
 }
 
 /** A link that is not a card link: another host that looks like ours, or one of our own other pages. */

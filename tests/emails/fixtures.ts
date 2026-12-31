@@ -87,6 +87,7 @@ export const TEST_RECIPIENT = "buyer@example.com";
 export const SCAN_LINKS: readonly string[] = [
   "https://raptcards.com/c/TESTCODE",
   "https://raptcards.com/e/TESTCODE",
+  "https://raptcards.com/watch/TESTCODE",
   "https://www.raptcards.com/c/TESTCODE",
   "https://RAPTCARDS.com/C/TESTCODE",
   "https://raptcards.com//c/TESTCODE",

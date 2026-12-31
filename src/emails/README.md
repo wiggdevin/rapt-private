@@ -36,10 +36,14 @@ in the From name) and the footer line.
 
 The value is read as it could be displayed: Unicode compatibility forms and case
 folded, invisible, format and control characters removed, and percent escapes and
-HTML character references decoded until nothing changes, at most five rounds. A
-value that needs more is refused. If `raptcards.com` appears anywhere in the
+HTML character references (numeric ones, and the named ones that can spell part of
+the address) decoded until nothing changes, at most five rounds. A value that
+needs more is refused. If `raptcards.com` appears anywhere in the
 result, accents and other marks ignored, the value is refused, whatever stands
 before or after it.
+
+Free text also may not hold an encoded mail header word (`=?utf-8?b?...`), which a
+mail client would decode in the subject or the From name.
 
 So `help@raptcards.com`, `evil-raptcards.com` and `raptcards.community` are
 refused too. That is the price of not guessing where a mail client will start or
@@ -52,17 +56,19 @@ Each link field has a list of hosts it may use:
 - the order, help and site links: `raptcards.com` or `www.raptcards.com`;
 - the tracking link: the send config's `trackingHosts`, matched exactly. The
   built-in list is `tools.usps.com`, `www.ups.com`, `www.fedex.com` and
-  `www.dhl.com`. Add a carrier's host there before sending its links.
+  `www.dhl.com`. Giving `trackingHosts` replaces that list, so to add a carrier
+  pass `[...DEFAULT_TRACKING_HOSTS, "its.host"]`.
 
 No query key, query value or fragment may name the store, read the same way as
 free text, which covers redirect parameters. On another host neither may the path.
-On the store's own host, a path, query value or fragment that reads as a `c` or `e`
-path once decoded is refused as well, since a redirect there needs no hostname.
+A card link is a path on the store's host that starts `/c/`, `/e/` or `/watch/`.
+On that host, a path, query value or fragment that could lead a redirect or a
+router to one of them is refused, since that needs no hostname.
 
 The whole link also goes through `isScanLink`. It reads the path after the store's
 hostname on its own and then the whole remainder of the link as one path, and
-refuses the link if `c` or `e` is ever the first segment on either reading, as
-written or after `.` and `..` are resolved. The finished email goes through the
+refuses the link if `c`, `e` or `watch` is ever the first segment on either
+reading, as written or after `.` and `..` are resolved. The finished email goes through the
 same check.
 
 These checks refuse when in doubt, so they can block an email that carried no

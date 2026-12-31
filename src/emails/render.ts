@@ -5,6 +5,8 @@ import { isScanLink, namesStoreHost } from "./scan-link.js";
 import type { LayoutInput } from "./layout.js";
 import {
   DEFAULT_TRACKING_HOSTS,
+  ENCODED_WORD,
+  ENCODED_WORD_MESSAGE,
   cardShippedSchema,
   deletionReceiptSchema,
   giftReceivedSchema,
@@ -225,7 +227,8 @@ function buildContent(
 /**
  * The last gate, over what actually leaves: input checks cannot see what
  * joining or cleaning up values might produce. The From name is free text by
- * now, so it may not name the store's address either.
+ * now, so it may not name the store's address either, and removing punctuation
+ * from it must not have formed an encoded mail header word.
  */
 function assertNoScanLink(parts: Record<string, readonly string[]>, displayName: string): void {
   const issues: z.ZodIssue[] = Object.entries(parts)
@@ -241,6 +244,9 @@ function assertNoScanLink(parts: Record<string, readonly string[]>, displayName:
       path: ["output", "from"],
       message: "must not name the store's web address",
     };
+  }
+  if (ENCODED_WORD.test(displayName)) {
+    issues[issues.length] = { code: z.ZodIssueCode.custom, path: ["output", "from"], message: ENCODED_WORD_MESSAGE };
   }
   if (issues.length > 0) throw new EmailValidationError("rendered email", new z.ZodError(issues));
 }

@@ -142,6 +142,31 @@ describe("free text never names the store's hostname", () => {
     expect(() => gift({ senderName: value })).not.toThrow();
   });
 
+  it.each(["&real;aptcards.com", "raptcar&dd;s.com", "raptcards.c&order;m", "r&aacute;ptcards.com", "&Cayleys;ards.co&Mellintrf;"])(
+    "reads the named reference in %j",
+    (value) => {
+      expect(namesStoreHost(value)).toBe(value !== "&Cayleys;ards.co&Mellintrf;");
+    },
+  );
+
+  it.each([
+    "=?utf-8?q?raptcards=2Ecom=2Fc=2FTESTCODE?=",
+    "=?utf-8?b?cmFwdGNhcmRzLmNvbS9jL1RFU1RDT0RF?=",
+    "Hi =?UTF-8?B?eA==?=",
+  ])("refuses the encoded mail header word %j", (value) => {
+    expect(refusal(() => gift({ senderName: value }))).toEqual(["must not contain an encoded mail header word"]);
+    expect(refusal(() => gift({}, { ...TEST_CONFIG, brandName: value }))).not.toBeNull();
+  });
+
+  it("refuses an encoded word that only removing punctuation would form", () => {
+    const brandName = "=:?utf-8?q?x?=";
+    expect(refusal(() => gift({}, { ...TEST_CONFIG, brandName }))).toEqual(["must not contain an encoded mail header word"]);
+  });
+
+  it.each(["2 + 2 = ?", "Are we =?", "a=?b"])("still allows %j", (senderName) => {
+    expect(() => gift({ senderName })).not.toThrow();
+  });
+
   it("holds a receipt id to the same rule", () => {
     expect(refusal(() => receipt({ receiptId: "raptcards.com" }))).toEqual([STORE]);
   });
@@ -197,6 +222,15 @@ describe("a link field is held to its allow-list and carries no store address", 
     "https://raptcards.com/%20%2F..%2Fc/TESTCODE",
     "https://raptcards.com/x%22%2F..%2Fe/TESTCODE",
     "https://www.raptcards.com/help?next=%2520%252F..%252Fc%252FTESTCODE",
+    "https://raptcards.com/help?next=https:/c/TESTCODE",
+    "https://raptcards.com/help?next=https:c/TESTCODE",
+    "https://raptcards.com/help?next=%20/c/TESTCODE",
+    "https://raptcards.com/help?next=+/c/TESTCODE",
+    "https://raptcards.com/help?next=a%252Fb/../c/TESTCODE",
+    "https://raptcards.com/orders/1?back=a%252Fb%2F..%2Fc%2FTESTCODE",
+    "https://raptcards.com/help#a%2Fb/../c/TESTCODE",
+    "https://raptcards.com/help?next=https:/e/TESTCODE",
+    "https://raptcards.com/help?next=watch/TESTCODE",
   ])("refuses %s, a card path once decoded", (helpUrl) => {
     expect(refusal(() => gift({}, { ...TEST_CONFIG, helpUrl }))).toEqual(["must not contain a card scan link"]);
   });
