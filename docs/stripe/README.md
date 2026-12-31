@@ -66,13 +66,15 @@ says `inquiry` until the next event for it arrives.
 | `refund.created`, `refund.updated` | `withdraw_playback`, `record_refund` | Review if failed or canceled |
 | `refund.failed` | `withdraw_playback`, `record_refund` | Review |
 | `charge.dispute.created` | `withdraw_playback`, `record_dispute` | Review if it is an inquiry |
+| `charge.dispute.updated` | `withdraw_playback`, `record_dispute` | Review if it is an inquiry, or ended in our favour |
 | `charge.dispute.closed` | `withdraw_playback`, `record_dispute` | Review if it ended in our favour |
 | Anything else | None. Stored as ignored | |
 
 - **Every refund and dispute event withdraws,** whatever its status. So a closed dispute turns the card
   off even if the event that opened it never came. A webhook never restores playback. A person does
   that through the approval path. A later refund or dispute event for the same payment withdraws it
-  again.
+  again. New evidence counts: Stripe sends `charge.dispute.updated` for it. So send all evidence before
+  you turn a disputed card back on.
 - **By payment intent and by charge.** Stripe may leave the payment intent out of a refund or dispute.
   Then the charge alone turns the card off. Checkout events do not name the charge, so the processor
   asks Stripe for it before it marks an order paid. If Stripe does not answer, the payment waits.
@@ -80,6 +82,10 @@ says `inquiry` until the next event for it arrives.
   the card still goes off and a person looks at the rest. The same goes for a refund or dispute whose
   `object` says that it is something else. A payment event has to be readable in full and be a checkout
   session, or nothing is granted and Stripe sends it again.
+- **Whole objects.** Stripe can send a payment or charge as a whole object in place of its id. Then the id
+  is taken from the object. If there is something else in that place, it is never read as "no payment" or
+  "no charge", because it may be another payment. The card that the other id names goes off, nothing goes in
+  the books, and a person looks at it.
 - **Paid means complete.** A paid event grants something only if its session is `complete`. If it says
   `open` or `expired`, a person looks at it.
 - **Paid once.** The `mark_paid` id is built from the order and the payment, so repeats, both paid
@@ -91,10 +97,13 @@ says `inquiry` until the next event for it arrives.
   paid. A refund total has to come from a charge for the whole payment. If a refund arrives before the
   payment, it is kept aside and checked when the payment is known. A dispute can be for another amount
   or currency.
+- **Two payments in one refund.** If a refund or dispute has the intent of one payment and the charge of
+  another, every card it names goes off, and a person finds out whose it is. It goes in nobody's books.
 - **Refunds are added up.** If the successful refunds of a payment come to more than was paid, a person
   looks at them. They all stay on record, because each one is what Stripe reported, and an earlier one can
   still fail and make room. If they came before the payment and one of them also does not fit, the review
-  names only that one. So check the sum too when `refund_does_not_fit_payment` is on a payment event.
+  names only that one. So check the sum too when `refund_does_not_fit_payment` is on a payment event, and
+  both when `payment_reference_conflict` is.
 - **A stored row has to make sense.** If its type, facts and lane do not belong together, no command is
   made from it. It is retried, and shows up in `DrainReport.stuck`.
 - **Any order.** Commands depend on the event alone. Two statuses from the same second always end the
@@ -108,6 +117,9 @@ says `inquiry` until the next event for it arrives.
 | `accounting` | The bookkeeping of the same events, afterwards | 30 minutes |
 | `standard` | Payments | 30 minutes |
 
+The lanes run side by side and none waits for another. The books are looked at again after every batch of
+withdrawals, so they are kept even while withdrawals never stop coming.
+
 Each lane goes by due time, then by the order the events were stored in. So an event that keeps failing
 goes to the back of its lane and cannot keep a new one waiting. The first retry comes after 5 seconds,
 and the wait doubles from there. Nothing is ever given up.
@@ -119,7 +131,7 @@ and the wait doubles from there. Nothing is ever given up.
   `hold = 'inquiry'` first. `DrainReport.needsReview` lists the ones from that run, and is lost if the
   process stops.
 - **Refunds and disputes still kept aside after a day.** Their payment is not one of ours, or its event
-  never came. The adapter has the list.
+  never came, or they contradict it. The adapter has the list.
 - **`DrainReport.stuck`**, and **`DrainIncompleteError`**, which means the inbox itself failed.
 - **`DrainReport.leaseLost` in run after run.** Once is normal: a worker was slow. If it goes on, look for
   an event that never leaves the `restricting` lane. Its permanent restriction is missing or names another
@@ -193,8 +205,8 @@ them on Postgres.
 | Repeated payment | Keep the session, charge, amount and currency of an applied `mark_paid` with its command id. A repeat that differs in any of them is rejected with a review code, never answered as a duplicate. |
 | Charge ownership | A charge belongs to one order, and an order has one charge. Unique constraint on the charge id. |
 | Session ownership | A checkout session belongs to one order, and an order has one session. Enforce both: a unique constraint on the session id, and a conditional write that never replaces an order's session with another. |
-| Session rule | `saveCheckoutSession` ties the session to the order before the buyer gets the address. Every later `mark_paid` and `mark_payment_failed` checks that tie in its own transaction and is rejected if it names another session. If the order has none yet, a command that is applied sets it. On a canceled or deleting order neither is applied, so none is set: `mark_paid` is rejected there, and `mark_payment_failed` is a duplicate. |
-| Payment references | A restriction, refund or dispute belongs to a payment if the payment intents are equal **or** the charges are equal. One is enough, even if the other differs. A null equals nothing, not even another null, so use `=` and never `is not distinct from`. A restriction with two nulls cannot exist. |
+| Session rule | `saveCheckoutSession` ties the session to the order before the buyer gets the address. Every later `mark_paid` and `mark_payment_failed` checks that tie in its own transaction and is rejected if it names another session. If none was saved, it is rejected as well, with `unknown_session`: the command never sets the tie. On a canceled or deleting order `mark_paid` is rejected and `mark_payment_failed` is a duplicate, also if no session was ever saved for it. |
+| Payment references | A restriction, refund or dispute belongs to a payment if the payment intents are equal **or** the charges are equal. One is enough to hold the card, even if the other differs. The books need more: if the other differs and neither is null, `contradicts` in `restrictions.ts`, nothing is recorded. A null equals nothing, not even another null, so use `=` and never `is not distinct from`. A restriction with two nulls cannot exist. |
 | Restrictions | Independent payment/charge-keyed pending and permanent restriction records, each unique on the event id. Neither is ever replaced by another one of the same event. No foreign key requiring an existing order. No dependency on locks held by payment or grant processing. |
 | Handover | Delete a pending restriction only in a transaction that has found the permanent one of the same event for the same payment. Same payment means both ids as in the stored event, not in what the worker hands in. Without it, change nothing and return false. An event that names no payment, or whose type we ignored when it was stored, needs none. |
 | Repair | Every delivery sets the pending restriction of a stored refund or dispute again if it is missing, unless the permanent one of the same event for the same payment is there. The stored event says for which payment, even if the delivery names another or none. Never replace a pending restriction. Leave none behind when it meets the handover. |
@@ -285,7 +297,7 @@ in a test database, delete them.
 | `InboxOutcome` with `needs_review` has a `hold`, and its `reason` is a `ReviewReason` | Store both |
 | `OrderCommands.mayPlayOrPrint(orderId)` is new and asynchronous | Use it for every play, grant and print |
 | `OrderCommands.saveCheckoutRequest` and `saveCheckoutSession` are new, and `CheckoutOrder` needs `checkout`, a `CheckoutAttempt` or null | Store the request and the session with the order. `saveCheckoutSession` returns false, and changes nothing, on an ownership conflict |
-| `CommandResult` can carry a `review`. `RejectionReason` has seven more values: `amount_not_chargeable`, `payment_bound_to_another_order`, `session_bound_to_another_order`, `order_bound_to_another_session`, `payment_has_another_charge`, `refund_does_not_fit_payment`, `refunds_exceed_payment` | Return the review again for a repeat. Refund commands can now be rejected. `withdraw_playback` still may not |
+| `CommandResult` can carry a `review`. `RejectionReason` has nine more values: `amount_not_chargeable`, `payment_bound_to_another_order`, `session_bound_to_another_order`, `order_bound_to_another_session`, `unknown_session`, `payment_has_another_charge`, `payment_reference_conflict`, `refund_does_not_fit_payment`, `refunds_exceed_payment` | Return the review again for a repeat. Refund commands can now be rejected. `withdraw_playback` still may not |
 | `StripeApi.getChargeId(paymentIntentId)` is new | `fetch` between `buildPaymentIntentRequest` and `parsePaymentIntentCharge` |
 | `StripeApiErrorKind`: 401 and 403 are now `unavailable`, not `rejected`. It and `StripeApiError` moved from `ports.ts` to `failures.ts` | Change the mapping in the HTTP client. With the old one, `start()` could say that no page is open while one is |
 
@@ -293,7 +305,7 @@ in a test database, delete them.
 
 | Changed | What to do |
 |---|---|
-| `refund.created` is handled, so `HANDLED_EVENT_TYPES` has nine types | Subscribe the endpoint to it |
+| `refund.created` and `charge.dispute.updated` are handled, so `HANDLED_EVENT_TYPES` has ten types | Subscribe the endpoint to both |
 | `apiVersion` is `pinned`, `other` or `missing` (`ApiVersionIndicator`) instead of the version text | Make it a short column |
 | `StripeFacts` of `charge.refunded`: `refundedTotal` and `fullyRefunded` moved into `details`, which also has `charged`, what the charge was for. `details` is null if any of them could not be read. `chargeId` can be null | Read all three from `details`. Check `details` and `chargeId` for null first |
 | `StripeFacts` of a refund: `refundId`, `amount` and `status` moved into `details`, which is null if any of them could not be read. `status` can be null too. `chargeId` is new and can be null | Read all three from `details`. Check `details`, `details.status` and `chargeId` for null first |
@@ -304,9 +316,9 @@ in a test database, delete them.
 | `withdraw_playback` has `hold` instead of `reason` (`HoldKind`), with `inquiry` as a third value | Rename the column |
 | Refund, dispute and withdrawal commands name a `PaymentReference`: `paymentIntentId` and `chargeId`, either of which can be null | Match with `samePayment`, or as in "Payment references" above |
 | `record_refund_total` has `charged` | Checked by `refundFits` |
-| `ReviewReason` comes from the list `REVIEW_REASONS`, which has twelve more values: the seven new rejection reasons, `unexpected_event_state`, `no_payment_reference`, `unreadable_details`, `inquiry_opened` and `unrecognized_refusal`. The comments there say what each one means | Show them in the review queue |
+| `ReviewReason` comes from the list `REVIEW_REASONS`, which has fourteen more values: the nine new rejection reasons, `unexpected_event_state`, `no_payment_reference`, `unreadable_details`, `inquiry_opened` and `unrecognized_refusal`. The comments there say what each one means | Show them in the review queue |
 | `refundSupersedes` and `disputeSupersedes` give two statuses from the same second a fixed order, unknown ones too | Nothing |
-| New: `Restriction`, `restrictionOf`, `samePayment`, `sameRestriction`, `AccountingCommand`, `isConsistent`, `isChargeable`, `paymentConflict`, `refundFits`, `refundsExceed` | Use them in the adapter, so that both sides apply the same rule |
+| New: `Restriction`, `restrictionOf`, `samePayment`, `sameRestriction`, `contradicts`, `AccountingCommand`, `isConsistent`, `isChargeable`, `paymentConflict`, `refundFits`, `refundsExceed` | Use them in the adapter, so that both sides apply the same rule |
 
 ### Processor, intake and checkout
 

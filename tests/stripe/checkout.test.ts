@@ -17,7 +17,9 @@ import {
   type CheckoutConfig,
   type CreateCheckoutSessionParams,
   type InMemoryOrder,
+  type MarkPaidCommand,
   type StripeCheckoutSession,
+  type WithdrawPlaybackCommand,
 } from "../../src/stripe/index.js";
 import {
   CHARGE_ID,
@@ -56,6 +58,27 @@ const paramsFor = (orderId: string): CreateCheckoutSessionParams => ({
   cancelUrl: CONFIG.cancelUrl,
   expiresAt: START_SECONDS + CHECKOUT_WINDOW_SECONDS,
 });
+
+const paidBy = (checkoutSessionId: string): MarkPaidCommand => ({
+  kind: "mark_paid",
+  commandId: "c1",
+  eventId: "evt_1",
+  occurredAt: START_SECONDS,
+  orderId: ORDER_ID,
+  checkoutSessionId,
+  paymentIntentId: PAYMENT_ID,
+  chargeId: CHARGE_ID,
+  amount: TOTAL,
+});
+const withdrawn: WithdrawPlaybackCommand = {
+  kind: "withdraw_playback",
+  commandId: "c2",
+  eventId: "evt_2",
+  occurredAt: START_SECONDS,
+  paymentIntentId: PAYMENT_ID,
+  chargeId: CHARGE_ID,
+  hold: "refund",
+};
 
 async function codeOf(work: Promise<unknown>): Promise<string> {
   const error: unknown = await work.then(
@@ -250,6 +273,27 @@ describe("starting checkout", () => {
     expect(await codeOf(checkout.start(ORDER_ID))).toBe("session_mismatch");
   });
 
+  it("keeps the payment of an order that is added again with other facts", async () => {
+    const { checkout, orders } = setup();
+    const { sessionId } = await checkout.start(ORDER_ID);
+    await orders.apply(paidBy(sessionId));
+    const paid = orders.payment(ORDER_ID);
+    expect(paid).toMatchObject({ paymentIntentId: PAYMENT_ID, chargeId: CHARGE_ID, paid: TOTAL });
+    const changed = {
+      lines: [{ description: "Card", unitAmount: usd(2030), quantity: 1 }],
+      total: usd(2030),
+      createdAt: new Date(START.getTime() + 60_000),
+    };
+    for (const playable of [true, false]) {
+      if (!playable) await orders.apply(withdrawn);
+      orders.addOrder(order(playable ? changed : {}));
+      expect(await orders.getCheckoutOrder(ORDER_ID)).toMatchObject({ ...order(playable ? changed : {}), payable: false });
+      expect(orders.payment(ORDER_ID)).toEqual(paid);
+      expect(orders.orderStatus(ORDER_ID)).toBe("paid");
+      expect(await orders.mayPlayOrPrint(ORDER_ID)).toBe(playable);
+    }
+  });
+
   it("refuses an order that is missing or already paid", async () => {
     const { checkout, orders, calls } = setup();
     const asked: string[] = [];
@@ -262,17 +306,9 @@ describe("starting checkout", () => {
       expect(await codeOf(checkout.start(id))).toBe("order_not_found");
     }
     expect(asked).toEqual(["ord_missing"]);
-    await orders.apply({
-      kind: "mark_paid",
-      commandId: "c1",
-      eventId: "evt_1",
-      occurredAt: START_SECONDS,
-      orderId: ORDER_ID,
-      checkoutSessionId: "cs_1",
-      paymentIntentId: PAYMENT_ID,
-      chargeId: CHARGE_ID,
-      amount: TOTAL,
-    });
+    const { sessionId } = await checkout.start(ORDER_ID);
+    calls.length = 0;
+    await orders.apply(paidBy(sessionId));
     expect(await codeOf(checkout.start(ORDER_ID))).toBe("order_not_payable");
     expect(calls).toEqual([]);
   });
