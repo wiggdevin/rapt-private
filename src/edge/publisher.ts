@@ -136,7 +136,7 @@ export class EdgeManifestPublisher {
   /**
    * Publishes a commit without waiting for the heartbeat. `commit` is its ledger position; for a restriction that is
    * blocking but not yet durable, the current position. When this resolves, the public head contains that position. If
-   * it rejects, the commit is NOT public: try again, and keep the heartbeat running as the backstop.
+   * it rejects, the commit may not be public: try again, and keep the heartbeat running as the backstop.
    */
   publishNow(commit: LedgerPosition): Promise<EdgePublishResult> {
     if (!isPosition(commit)) throw new Error("publishNow needs the ledger position of the commit");
@@ -351,16 +351,16 @@ export class EdgeManifestPublisher {
    */
   private async checkShards({ shards, uploaded }: Landed, warnings: EdgeWarnings): Promise<void> {
     const waiting = distinct(shards).filter((s) => !uploaded.has(s.sha256));
+    let failed = 0;
     while (waiting.length > 0) {
       const results = await Promise.allSettled(waiting.splice(0, BATCH).map((shard) => this.repairShard(shard)));
       const restored = results.filter((r) => r.status === "fulfilled" && r.value).length;
-      const failed = results.filter((r) => r.status === "rejected").length;
+      failed += results.filter((r) => r.status === "rejected").length;
       warn(warnings, "published_shard_restored", restored);
-      if (failed > 0) {
-        warn(warnings, "published_shard_unverified", failed + waiting.length);
-        return;
-      }
+      // One bad shard must not hide the others. This many means that the store is down.
+      if (failed >= BATCH) break;
     }
+    warn(warnings, "published_shard_unverified", failed + waiting.length);
   }
 
   private backoff(attempt: number): Promise<void> {

@@ -9,6 +9,9 @@ import { presignUrl } from "./sigv4.js";
 export const UPLOAD_GRANT_MAX_SECONDS = 120;
 export const MAX_MEDIA_READ_SECONDS = 300;
 
+/** The filenames that `mintRead` serves and `promoteStagedUpload` accepts. */
+export const isMediaFilename = (name: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name);
+
 /** `DurableDeletionStore` already satisfies this. Read it from the primary, never from a replica or a cache. */
 export interface OrderAccessPort {
   getOrder(orderId: string): Promise<{ deletionState: OrderDeletionState; orderGeneration: number } | null>;
@@ -123,7 +126,7 @@ export class MediaUrlMinter {
   async mintRead(request: { orderId: string; filename: string; expiresInSeconds?: number }): Promise<MediaReadUrl> {
     const { orderId, filename } = request;
     assertOrderId(orderId);
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(filename)) throw new EdgeGrantRefusedError("invalid_filename");
+    if (!isMediaFilename(filename)) throw new EdgeGrantRefusedError("invalid_filename");
     const expiresIn = expiry(request.expiresInSeconds, MAX_MEDIA_READ_SECONDS);
     const timestampMs = this.now();
     await this.activeGeneration(orderId);

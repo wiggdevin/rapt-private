@@ -1,5 +1,5 @@
 import { stagingPrefixFor, type MediaBucketAdapter, type RaceFreeDeletionFence } from "../deletion/fence.js";
-import { UPLOAD_GRANT_MAX_SECONDS, type OrderAccessPort, type UploadGrant } from "./presign.js";
+import { isMediaFilename, UPLOAD_GRANT_MAX_SECONDS, type OrderAccessPort, type UploadGrant } from "./presign.js";
 import type { ObjectInfoPort } from "./r2.js";
 
 /**
@@ -57,6 +57,8 @@ export async function promoteStagedUpload(options: {
   if (!grant.key.startsWith(prefix) || !/^[1-9]\d*$/.test(grant.key.slice(prefix.length))) {
     return { promoted: false, reason: "wrong_order" };
   }
+  // Under any other name `mintRead` could never serve the file.
+  if (!isMediaFilename(finalFilename)) return { promoted: false, reason: "invalid_filename" };
   const check = await verifyStagedObject(objects, grant);
   if (!check.ok) return { promoted: false, reason: check.reason };
   return fence.promoteStagingToFinal({ orderId, jobGeneration: generation, stagingKey: grant.key, finalFilename });

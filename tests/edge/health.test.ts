@@ -40,6 +40,15 @@ describe("edge health", () => {
     expect((await check()).problems).toEqual(["head_too_old"]);
   });
 
+  it("alerts when a head with a short life has expired", async () => {
+    w.clock.ms += 60_000;
+    await w.publisher({ ttlSeconds: 60 }).publish();
+    w.clock.ms += 59_999;
+    expect((await check()).problems).toEqual([]);
+    w.clock.ms += 1;
+    expect((await check()).problems).toEqual(["head_too_old"]);
+  });
+
   it("names every other problem", async () => {
     expect((await check(pin(newSigner("other")))).problems).toEqual(["head_untrusted"]);
     w.clock.ms -= 121_000;

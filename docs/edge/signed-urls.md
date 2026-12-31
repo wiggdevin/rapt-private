@@ -54,7 +54,8 @@ The order of events (architecture, section 4):
    R2 usually removes objects [within 24 hours of expiration](https://developers.cloudflare.com/r2/buckets/object-lifecycles/),
    so count on two days, not one.
 2. Deletion begins: the order leaves ACTIVE, no new URL is minted and no promotion passes the fence. The grant's clock
-   starts **before** the order is read, so a grant that raced the deletion still ends at most 120 s after it.
+   starts **before** the order is read, so a grant that raced the deletion still ends at most 120 s after the change to
+   DELETING was **committed**. The horizon counts from that commit.
 3. **First sweep**, right away: objects, versions, multipart uploads and temporary files. The receipt is `PROVISIONAL`.
 4. Wait for the horizon.
 5. **Second sweep**, of the same four. The receipt becomes `FINAL` only when it finds nothing left and every external copy
@@ -71,6 +72,8 @@ there. It stays, in case the store changes.
 This module cannot change the fence. It needs:
 
 - `maxGrantHorizonMs` from `deletionHorizonSeconds`. Its default of five minutes covers no job and no slow upload.
+- A start time read **after** the change to DELETING is committed. Today it is read before, so a slow commit shortens the
+  horizon by that time. Until then, `clockSkewSeconds` must cover it.
 - The first sweep at the start of the deletion. Today both sweeps run back to back after the horizon. That is safe for
   the receipt, but photos stay longer than they must.
 - A copy that is pinned to the `etag` which `verifyStagedObject` returned (`x-amz-copy-source-if-match`).
@@ -87,6 +90,7 @@ and compares it with the grant, and then the fence, which checks ACTIVE and the 
 | `size_mismatch`, `content_type_mismatch` | Not what was granted |
 | `late_upload` | The store dates the object at or after the end of the grant. Ask for a new upload |
 | `wrong_order` | The grant is for another order or generation |
+| `invalid_filename` | `mintRead` would refuse this final name: letters, digits, `.`, `_` and `-`, at most 128, not starting with a sign |
 
 **An upload must therefore finish within its 120 s to be usable.** For large files on slow phones, make the files smaller
 or raise `UPLOAD_GRANT_MAX_SECONDS`. The horizon follows it.

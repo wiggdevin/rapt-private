@@ -253,6 +253,21 @@ describe("edge manifest publisher", () => {
     expect(reads).toBe(8); // One failed batch is enough.
   });
 
+  it("one shard that cannot be read does not keep the others from being repaired", async () => {
+    w.ledger.current = snapshot({ activeEditions: spread() });
+    await w.publisher().bootstrap({ generation: 1 });
+    const paths = shardPaths(w);
+    w.r2.objects.delete(paths.at(-1)!);
+    w.r2.before = (method, path) =>
+      method === "GET" && path === paths[0] ? new Response("", { status: 503 }) : undefined;
+    w.clock.ms += 60_000;
+    expect((await w.publisher().publish()).warnings).toEqual({
+      published_shard_unverified: 1,
+      published_shard_restored: 1,
+    });
+    expect(shardPaths(w)).toHaveLength(paths.length);
+  });
+
   it("replaces wrong bytes under a new shard's name before the head points to it", async () => {
     const other = setup();
     other.ledger.current = snapshot({ seq: 11, activeEditions: [edition("next")] });
@@ -418,11 +433,33 @@ describe("edge manifest publisher", () => {
       ["from the future", { commitSeq: 13 }, { reinstatement_rejected: 1 }],
       ["with a blank operation", { opId: " " }, { reinstatement_rejected: 1 }],
       ["of an order", { kind: "order" }, { reinstatement_rejected: 1 }],
-      ["from before the published position", { commitSeq: 11 }, {}],
+      ["from before the published position", { commitSeq: 11 }, { reinstatement_rejected: 1 }],
     ])("a reinstatement %s lifts nothing", async (_, over, warnings) => {
       w.ledger.current = snapshot({ seq: 12, reinstatements: [lift(over as Partial<LedgerReinstatement>)] });
       expect((await w.publisher().publish()).warnings).toEqual({ restriction_kept: 5, ...warnings });
       expect(await scan(w, "beta")).toEqual(WITHDRAWN);
+    });
+
+    it("an old reinstatement is only reported while it is needed", async () => {
+      const old = [lift({ commitSeq: 11 }), lift({ kind: "copy", editionId: "alpha", copyId: "copy-1", commitSeq: 11 })];
+      const publish = async (over: Partial<TestSnapshot>) => {
+        w.ledger.current = snapshot({ reinstatements: old, ...over } as Partial<LedgerSnapshot>);
+        return (await w.publisher().publish()).warnings;
+      };
+      expect(await publish({ seq: 12 })).toEqual({ restriction_kept: 5, reinstatement_rejected: 2 });
+      // Restricted again, and the ledger says so.
+      const again = { withdrawnEditionIds: ["beta"], withdrawnCopies: [{ copyId: "copy-1", editionId: "alpha" }] };
+      expect(await publish({ seq: 13, ...again })).toEqual({ restriction_kept: 3 });
+      const lifted = old.map((r) => ({ ...r, commitSeq: 14 }));
+      expect(await publish({ seq: 14, reinstatements: lifted })).toEqual({ restriction_kept: 3 });
+      expect(await publish({ seq: 15, reinstatements: lifted })).toEqual({ restriction_kept: 3 });
+      expect(await scan(w, "beta")).toMatchObject({ status: "active" });
+    });
+
+    it("an old reinstatement of a deleted order's copy is no news: nothing can lift it", async () => {
+      const row = lift({ kind: "copy", editionId: "alpha", copyId: "copy-7", commitSeq: 11 });
+      w.ledger.current = snapshot({ seq: 12, reinstatements: [row] });
+      expect((await w.publisher().publish()).warnings).toEqual({ restriction_kept: 5 });
     });
 
     it("a restriction in the same snapshot beats a reinstatement", async () => {

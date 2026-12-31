@@ -105,7 +105,7 @@ export type EdgeVerdict =
   /** Show "temporarily unavailable". */
   | { status: "unavailable"; reason: EdgeUnavailableReason };
 
-/** The newest head this client has accepted: its high-water mark. The signature is not part of it, see the docs. */
+/** The newest signed head this client has read: its high-water mark. The signature is not part of it, see the docs. */
 export interface EdgeSeenHead {
   kid: string;
   generation: number;
@@ -228,15 +228,18 @@ export async function verifyEdgeHead(
   options: VerifyEdgeHeadOptions,
 ): Promise<Result<OpenedEdgeHead>> {
   const opened = await openEdgeHead(bytes, options.keys);
-  if (!opened.ok) return opened;
-  const { head, digest } = opened.value;
+  return opened.ok ? checkHead(opened.value, options) : opened;
+}
+
+function checkHead(opened: OpenedEdgeHead, options: VerifyEdgeHeadOptions): Result<OpenedEdgeHead> {
+  const { head, digest } = opened;
   const issued = Date.parse(head.issued_at);
   const expires = Date.parse(head.expires_at);
   if (expires - issued > EDGE_MAX_LIFETIME_S * 1000) return fail("lifetime_too_long");
   if (issued - options.nowMs > EDGE_MAX_CLOCK_SKEW_S * 1000) return fail("not_yet_valid");
   if (!(options.nowMs < expires)) return fail("expired");
   const order = compareToSeen(head, digest, options.seen, options.keys);
-  return order === "ok" ? opened : fail(order);
+  return order === "ok" ? { ok: true, value: opened } : fail(order);
 }
 
 function compareToSeen(
@@ -296,6 +299,8 @@ export interface VerifiedEdgeCard {
   shard: EdgeShard;
   /** Device clock. */
   verifiedAtMs: number;
+  /** The same moment on `elapsedMs`. */
+  verifiedAtElapsedMs: number;
   /** How far the device clock was behind the server's. Never negative. */
   clockOffsetMs: number;
 }
@@ -306,6 +311,8 @@ export interface ReplayCardOptions {
   /** The same store as for `checkCard`: it knows whether a newer head was seen since. */
   rollback: EdgeRollbackStore;
   now?: () => number;
+  /** A timer that clock corrections do not move. Default `performance.now()`. */
+  elapsedMs?: () => number;
   /** For each request and for the entitlement check. Default 4000. */
   timeoutMs?: number;
 }
@@ -356,7 +363,7 @@ const unavailable = (reason: EdgeUnavailableReason): EdgeVerdict => ({ status: "
 /** Null when a newer head was accepted while this one was in use. */
 async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | null> {
   const now = options.now ?? Date.now;
-  const seen = await loadSeen(options.rollback);
+  const seen = await loadSeen(options.rollback, options.keys);
   const base = options.baseUrl.replace(/\/+$/, "");
   let clockOffsetMs = 0;
   const get = async (path: string, cache: RequestCache, maxBytes: number): Promise<Uint8Array | null> => {
@@ -368,21 +375,23 @@ async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | n
 
   const getHead = async (query: string): Promise<Result<OpenedEdgeHead>> => {
     const bytes = await get(`${EDGE_HEAD_KEY}${query}`, "no-cache", MAX_HEAD_BYTES);
-    return bytes
-      ? verifyEdgeHead(bytes, { keys: options.keys, nowMs: now() + clockOffsetMs, seen })
-      : fail("network");
+    if (!bytes) return fail("network");
+    const read = await openEdgeHead(bytes, options.keys);
+    if (!read.ok) return read;
+    const checked = checkHead(read.value, { keys: options.keys, nowMs: now() + clockOffsetMs, seen });
+    // A head that this clock refuses still proves that older ones are out of date.
+    if (checked.ok || checked.reason === "not_yet_valid" || checked.reason === "expired") {
+      await saveSeen(options.rollback, seenHead(read.value), options.keys);
+    }
+    return checked;
   };
   let opened = await getHead("");
   if (!opened.ok && opened.reason === "rolled_back") opened = await getHead(`?fresh=g${seen?.generation ?? 0}`);
   else if (!opened.ok && opened.reason === "expired") opened = await getHead(freshTime());
   if (!opened.ok) return { verdict: unavailable(opened.reason) };
-  const { head, kid, digest } = opened.value;
+  const { head, digest } = opened.value;
   const verifiedAtMs = now();
-  await saveSeen(
-    options.rollback,
-    { kid, generation: head.generation, ledgerEpoch: head.ledger_epoch, ledgerSeq: head.ledger_seq, digest },
-    options.keys,
-  );
+  const verifiedAtElapsedMs = elapsed(options);
 
   const sha = head.shards[await edgeShardIndex(options.editionId, head.shard_bits)];
   if (sha === undefined) return { verdict: unavailable("malformed") };
@@ -395,7 +404,8 @@ async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | n
   if (!shard.ok && shard.reason === "shard_mismatch") shard = await getShard(freshTime());
   if (!shard.ok) return { verdict: unavailable(shard.reason) };
 
-  const card = { editionId: options.editionId, head, digest, shard: shard.value, verifiedAtMs, clockOffsetMs };
+  const { editionId } = options;
+  const card = { editionId, head, digest, shard: shard.value, verifiedAtMs, verifiedAtElapsedMs, clockOffsetMs };
   const verdict = await decide(card, options);
   return verdict && { verdict, card };
 }
@@ -418,16 +428,21 @@ async function standing(
   card: VerifiedEdgeCard,
   options: ReplayCardOptions,
 ): Promise<"current" | "overtaken" | EdgeUnavailableReason> {
-  const seen = await loadSeen(options.rollback);
+  const seen = await loadSeen(options.rollback, options.keys);
   // After the wait for the store, not before it.
-  const nowMs = (options.now ?? Date.now)();
-  if (!(nowMs + card.clockOffsetMs < Date.parse(card.head.expires_at))) return "expired";
-  const age = nowMs - card.verifiedAtMs;
-  // A negative age means the device clock moved back, so the age is unknown.
-  if (!(age >= 0 && age <= Math.min(card.head.max_stale_s, EDGE_MAX_REUSE_S) * 1000)) return "stale";
+  const clockAge = (options.now ?? Date.now)() - card.verifiedAtMs;
+  // The clock can be set back and the timer can stop while the device sleeps, so the larger one counts.
+  const age = Math.max(clockAge, elapsed(options) - card.verifiedAtElapsedMs);
+  if (!(card.verifiedAtMs + age + card.clockOffsetMs < Date.parse(card.head.expires_at))) return "expired";
+  // A negative clock age means the clock was set back since, so nothing it says is certain.
+  if (!(clockAge >= 0 && age <= Math.min(card.head.max_stale_s, EDGE_MAX_REUSE_S) * 1000)) return "stale";
   const order = compareToSeen(card.head, card.digest, seen, options.keys);
   if (order === "rolled_back") return "overtaken";
   return order === "ok" ? "current" : order;
+}
+
+function elapsed(options: ReplayCardOptions): number {
+  return options.elapsedMs ? options.elapsedMs() : (globalThis.performance?.now() ?? 0);
 }
 
 function decideFromManifest(
@@ -528,30 +543,24 @@ export function memoryRollbackStore(): EdgeRollbackStore {
 }
 
 /**
- * Keeps the mark in `localStorage`, and in memory for when storage is blocked, full or damaged. Create it once per page,
- * not once per scan, or the copy in memory is lost. It takes a function, because reading `localStorage` can throw.
+ * Keeps the mark in `localStorage`. When storage is blocked, full or damaged, the verifier's own copy in memory still
+ * protects the page. Create it once per page, not once per scan, or that copy is lost. It takes a function, because
+ * reading `localStorage` can throw.
  */
 export function storageRollbackStore(
   storage: () => Pick<Storage, "getItem" | "setItem">,
   key = "rapt.edge.seen.v2",
 ): EdgeRollbackStore {
-  const memory = memoryRollbackStore();
-  const stored = (): EdgeSeenHead | null => {
-    try {
-      const value: unknown = JSON.parse(storage().getItem(key) ?? "null");
-      return isSeenHead(value) ? value : null;
-    } catch {
-      return null;
-    }
-  };
   return {
-    load: async () => {
-      const kept = await memory.load();
-      const saved = stored();
-      return kept && (!saved || kept.generation > saved.generation) ? kept : saved;
+    load: () => {
+      try {
+        const value: unknown = JSON.parse(storage().getItem(key) ?? "null");
+        return isSeenHead(value) ? value : null;
+      } catch {
+        return null;
+      }
     },
     save: (seen) => {
-      void memory.save(seen);
       try {
         storage().setItem(key, JSON.stringify(seen));
       } catch {
@@ -563,7 +572,26 @@ export function storageRollbackStore(
 
 const STORAGE_FAILED = new Error("The rollback store failed");
 
-async function loadSeen(store: EdgeRollbackStore): Promise<EdgeSeenHead | null> {
+/** The mark of each store as this page knows it. It holds even when the store cannot save. */
+const marks = new WeakMap<EdgeRollbackStore, EdgeSeenHead>();
+
+const seenHead = ({ head, kid, digest }: OpenedEdgeHead): EdgeSeenHead => ({
+  kid,
+  generation: head.generation,
+  ledgerEpoch: head.ledger_epoch,
+  ledgerSeq: head.ledger_seq,
+  digest,
+});
+
+function isNewer(seen: EdgeSeenHead, than: EdgeSeenHead | null | undefined, keys: EdgePinnedKeys): boolean {
+  return (
+    !than ||
+    !has(keys, than.kid) ||
+    (than.generation < seen.generation && than.ledgerEpoch <= seen.ledgerEpoch && than.ledgerSeq <= seen.ledgerSeq)
+  );
+}
+
+async function loadStored(store: EdgeRollbackStore): Promise<EdgeSeenHead | null> {
   try {
     return await store.load();
   } catch {
@@ -571,21 +599,23 @@ async function loadSeen(store: EdgeRollbackStore): Promise<EdgeSeenHead | null> 
   }
 }
 
+async function loadSeen(store: EdgeRollbackStore, keys: EdgePinnedKeys): Promise<EdgeSeenHead | null> {
+  const stored = await loadStored(store);
+  const mark = marks.get(store);
+  return mark && has(keys, mark.kid) && isNewer(mark, stored, keys) ? mark : stored;
+}
+
 const saving = new WeakMap<EdgeRollbackStore, Promise<void>>();
 
 /** Load and save are two steps, so saves to one store run one after another. Two tabs can still interleave. */
 function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead, keys: EdgePinnedKeys): Promise<void> {
+  if (isNewer(seen, marks.get(store), keys)) marks.set(store, seen);
   const save = async (): Promise<void> => {
-    const latest = await loadSeen(store);
-    const newer =
-      !latest ||
-      !has(keys, latest.kid) ||
-      (latest.generation < seen.generation &&
-        latest.ledgerEpoch <= seen.ledgerEpoch &&
-        latest.ledgerSeq <= seen.ledgerSeq);
-    if (!newer) return;
+    const stored = await loadStored(store);
+    const mark = marks.get(store) ?? seen;
+    if (!isNewer(mark, stored, keys)) return;
     try {
-      await store.save(seen);
+      await store.save(mark);
     } catch {
       throw STORAGE_FAILED;
     }

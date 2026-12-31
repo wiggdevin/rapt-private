@@ -120,6 +120,12 @@ describe("staged uploads", () => {
     expect(await bucket.listPrefix("orders/")).toEqual([]);
   });
 
+  it.each(["", "my photo.jpg", "../ord-2/photo.jpg", ".hidden"])("never promotes to a name it could not serve: '%s'", async (finalFilename) => {
+    await finishUpload();
+    expect(await promote({ finalFilename })).toEqual({ promoted: false, reason: "invalid_filename" });
+    expect(await bucket.listPrefix("orders/")).toEqual([]);
+  });
+
   it("takes a grant only for its own order and generation", async () => {
     await finishUpload();
     const keyed = (key: string) => promote({ grant: { ...grant, key } });

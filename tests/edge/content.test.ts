@@ -161,6 +161,8 @@ describe("edge manifest content", () => {
       ["an impossible edition id", { withdrawnCopies: [{ copyId: "c", editionId: "bad id" }] }],
       ["no edition id", { deletedOrders: [{ orderId: "o", editionId: NONE, copyIds: [] }] }],
       ["no row", { withdrawnCopies: [null as never] }],
+      ["a copy without its edition", { withdrawnCopies: ["copy-7" as never] }],
+      ["an order without its edition", { deletedOrders: ["ord-7" as never] }],
       ["no list", { withdrawnEditionIds: undefined as never }],
     ])("stops everything when the edition is unknown: %s", (_, over) => {
       expect(() => build({ activeEditions: [edition("alpha")], ...over })).toThrow(/restriction_unreadable/);

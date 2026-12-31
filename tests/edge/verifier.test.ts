@@ -198,6 +198,73 @@ describe("edge verifier", () => {
     expect(await w.replay(card)).toEqual(no("rolled_back"));
   });
 
+  it("counts real time when the device clock is corrected backwards", async () => {
+    const w = await world();
+    let elapsed = 1_000;
+    const { card } = await checkCard({ ...w.options, now: () => T0 + 100_000, elapsedMs: () => elapsed });
+    const at = (ms: number) => w.replay(card, { now: () => ms, elapsedMs: () => elapsed });
+    elapsed += 60_000;
+    expect((await at(T0 + 100_000)).status).toBe("active");
+    elapsed += 1;
+    expect(await at(T0 + 100_001)).toEqual(no("stale"));
+    elapsed += 500_000;
+    expect(await at(T0 + 100_001)).toEqual(no("expired"));
+    // A card kept across a reload: the timer started again, so only the clock is left.
+    elapsed = 0;
+    expect((await at(T0 + 160_000)).status).toBe("active");
+    expect(await at(T0 + 160_001)).toEqual(no("stale"));
+  });
+
+  it.each([
+    ["not_yet_valid", -180_000],
+    ["expired", 600_000],
+  ])("a newer head counts as seen even when it is refused as %s", async (reason, clockError) => {
+    const w = await world();
+    const { rollback } = memoryStorage();
+    const { card } = await checkCard({ ...w.options, rollback });
+    w.ledger.current = snapshot({ seq: 11, withdrawnEditionIds: ["alpha"] });
+    await w.publisher().publish();
+    const now = () => T0 + clockError;
+    expect((await checkCard({ ...w.options, rollback, now })).verdict).toEqual(no(reason));
+    expect(await w.replay(card, { rollback })).toEqual(no("rolled_back"));
+  });
+
+  it("a store that can no longer save does not bring an older head back", async () => {
+    const w = await beforeAndAfter();
+    const { card } = await checkCard({ ...w.options, fetch: w.stale() });
+    let stored: EdgeSeenHead | null = null;
+    let full = false;
+    const rollback = {
+      load: () => stored,
+      save: (seen: EdgeSeenHead) => {
+        if (full) throw new Error("QuotaExceededError");
+        stored = seen;
+      },
+    };
+    expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict.status).toBe("active");
+    full = true;
+    for (let scan = 1; scan <= 2; scan++) {
+      expect((await checkCard({ ...w.options, rollback })).verdict).toEqual(no("storage"));
+    }
+    expect(await w.replay(card, { rollback })).toEqual(no("rolled_back"));
+    expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict).toEqual(no("rolled_back"));
+    full = false;
+    expect((await checkCard({ ...w.options, rollback })).verdict).toEqual({ status: "withdrawn", scope: "edition" });
+    expect(stored).toMatchObject({ generation: 2 });
+  });
+
+  it("uses the browser's own timer unless it is given one", async () => {
+    const w = await world();
+    const timer = vi.spyOn(performance, "now").mockReturnValue(5_000);
+    try {
+      const { card } = await checkCard({ ...w.options, elapsedMs: undefined });
+      timer.mockReturnValue(65_001);
+      expect(await w.replay(card, { elapsedMs: undefined })).toEqual(no("stale"));
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
   it("is unavailable when the network, the crypto or the storage fails", async () => {
     const w = await world();
     const verdict = async (over: Partial<CheckCardOptions>) => (await checkCard({ ...w.options, ...over })).verdict;

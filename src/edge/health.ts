@@ -46,7 +46,8 @@ export async function checkEdgeHealth(options: {
     else if (!opened.ok) problems.add("head_untrusted");
     else {
       const payload = opened.value.head;
-      const ageSeconds = ((options.now ?? Date.now)() - Date.parse(payload.issued_at)) / 1000;
+      const nowMs = (options.now ?? Date.now)();
+      const ageSeconds = (nowMs - Date.parse(payload.issued_at)) / 1000;
       head = {
         ageSeconds,
         generation: payload.generation,
@@ -54,7 +55,7 @@ export async function checkEdgeHealth(options: {
         ledgerSeq: payload.ledger_seq,
         expiresAt: payload.expires_at,
       };
-      if (ageSeconds > EDGE_HEAD_ALERT_AGE_S) problems.add("head_too_old");
+      if (ageSeconds > EDGE_HEAD_ALERT_AGE_S || !(nowMs < Date.parse(payload.expires_at))) problems.add("head_too_old");
       if (ageSeconds < -EDGE_MAX_CLOCK_SKEW_S) problems.add("head_from_future");
       for (const sha256 of new Set(payload.shards)) {
         const shard = await options.store.get(edgeShardKey(sha256));

@@ -148,12 +148,18 @@ Cloudflare settings needed on the hostname in `EDGE_PUBLIC_BASE_URL`:
 
 | Step | Worst case |
 |---|---|
-| Ledger commit to a new head | A few seconds if `publishNow()` succeeds. Otherwise the next heartbeat: 60 s plus the run itself, which can add about 15 s when it has to retry |
+| Ledger commit to a new head | A few seconds if `publishNow()` succeeds. Otherwise the next heartbeat: 60 s plus the run itself, which can add about 15 s when the bucket answers 412 or 429 |
 | Edge cache | 30 s. With tiered cache 60 s, because each tier may hold its own copy |
 | A device that verified just before | 60 s |
 | **Total through the heartbeat** | **165 s, or 195 s with tiered cache** |
 
-A device that scans any card and gets the new head drops everything it knew from older heads at once.
+When the bucket does not answer at all, each request waits 10 s before it is tried again, so a run can take over a
+minute and still succeed. Then only the hard limit below is a promise.
+
+A device that scans any card and gets the new head drops everything it knew from older heads at once. That is also true
+when its clock is so wrong that it refuses the new head itself.
+
+The 60 s are measured on the device's clock and on a timer that clock corrections do not move. The larger one counts.
 
 ### The hard limit
 
@@ -168,7 +174,8 @@ card. That read came before the commit, so the limit also holds from the commit.
 | The publisher **and** the database are fast by E | E |
 
 There is no upper bound for E in the second row. A phone that is very slow refuses a fresh head, because `issued_at` is
-more than 120 s ahead of it. But it accepts an old one if a cache still serves it and the phone has not seen a newer head.
+more than 120 s ahead of it, and remembers it. But it accepts an old one if a cache still serves it and the phone has
+not received a newer head.
 
 So between the ledger commit and these limits, **a withdrawn card can still play on a device that has not seen the new
 head**. That time is bounded. It is not zero. Making it zero needs a live check on every scan, which only personalised
@@ -208,8 +215,8 @@ a withdrawal in either place wins.
 ## Publishing
 
 `publish()` is the 60 s heartbeat. `publishNow({ epoch, seq })` publishes a commit at once: when it resolves, the public
-head contains that position. **When it rejects, the commit is not public.** Try again, and leave the heartbeat running
-as the backstop. For a restriction that is blocking but not yet durable, pass the current position.
+head contains that position. **When it rejects, the commit may not be public**: a write can succeed although its reply
+was lost. Try again, and leave the heartbeat running as the backstop. For a restriction that is blocking but not yet durable, pass the current position.
 
 On each attempt:
 
@@ -227,7 +234,7 @@ the digest of the payload.
 
 After the head is out, **every shard it names is read back and its digest checked**, also when nothing had to be
 published. A lost, cut or altered shard is replaced and reported. A storage error here never fails the publish, but it is
-reported too. The cost is one GET per shard and heartbeat: one a minute now, at most 256.
+reported too, and the other shards are still checked. After eight errors it stops and counts the rest as unverified. The cost is one GET per shard and heartbeat: one a minute now, at most 256.
 
 ### Restrictions stay
 
@@ -235,7 +242,9 @@ What is restricted in one generation stays restricted in the next. A row that di
 lifts nothing. Only a reinstatement in the snapshot does, and only when all of this is true:
 
 - it is `witnessed`, and names an operation;
-- its `commitSeq` is above the published sequence and not above the snapshot's;
+- its `commitSeq` is above the published sequence and not above the snapshot's. `commitSeq` is the sequence at which the
+  reinstatement became final, **not** one that was reserved before the witness confirmed. Otherwise another commit can be
+  published in between, and the reinstatement comes too late for good;
 - it names exactly that edition, or exactly that copy;
 - the same snapshot does not restrict it again.
 
@@ -290,7 +299,7 @@ without ids. It must reach a person. The same warnings are in the result.
 | `restriction_malformed` | A restriction could not be read. Its edition is **off** until the row is repaired and reinstated |
 | `restriction_kept` | A published restriction is no longer in the ledger, and nothing reinstated it. It stays |
 | `restriction_unmatched` | During a ref key change, a kept hash has no name under the new key. Its edition is off |
-| `reinstatement_rejected` | A reinstatement has no witness, a bad id or a future sequence |
+| `reinstatement_rejected` | A reinstatement has no witness, a bad id or a future sequence. Or it is not newer than what is published, while its card is still off: issue a new one |
 | `active_edition_rejected` | A grant is malformed or doubled |
 | `grant_held_back` | A grant changed without a new ledger sequence |
 | `published_shard_restored` | A shard was gone or altered and is right again. Find out why |
@@ -314,7 +323,7 @@ if (health.status === "alert") page(health.problems);
 ```
 
 1. Run it every **60 s**, on a **different scheduler** than the publisher's, and with its own read-only credentials.
-2. It alerts when the head is older than **180 s**, which is three missed heartbeats. With one check a minute the alert
+2. It alerts when the head has expired or is older than **180 s**, which is three missed heartbeats. With one check a minute the alert
    comes at most 240 s after the last head. That leaves 360 s before cards stop.
 3. It also alerts when the head or any shard is missing, altered or signed by an unknown key, when the clock is wrong,
    and when the store does not answer.
@@ -382,18 +391,25 @@ const { verdict, card } = await checkCard({
 
 | `verdict.status` | Do |
 |---|---|
-| `active` | Check the bundle against `bundle_sha256`, then play |
+| `active` | See step 4 |
 | `withdrawn` | Say the card was withdrawn |
 | `unavailable` | "Temporarily unavailable", with a retry. Do not show `reason` to people |
 
-4. To play again without a fetch, call `replayCard(card, { identity, keys: PINNED_KEYS, rollback })` with the **same**
-   store. It answers `unavailable` once the card is 60 s old, has expired, or a newer head was seen. Then call
-   `checkCard` again. For personalised media it repeats the live check.
+4. On `active`, in this order:
+   - Compare `edition.min_shell_version` with the player's own version. The verifier does not. If the player is too old,
+     ask for an update.
+   - Load the bundle and check it against `bundle_sha256`.
+   - **Right before every play, the first one too**, call `replayCard(card, { identity, keys: PINNED_KEYS, rollback })`
+     with the **same** store. A verdict is only true at the moment it is given, and a slow download can take longer than
+     the manifest lives. It makes no request, except the live check for personalised media.
+   - If it answers `unavailable`, because the card is 60 s old, has expired, or a newer head was seen, call `checkCard`
+     again. If that is `active` with the same `bundle_sha256`, play at once.
 5. Never cache a verdict yourself. If you cache a head, name it by generation, ledger sequence and `card.digest`, never by
    its signature.
 
-`storageRollbackStore` falls back to memory when storage is blocked, full or damaged. The memory lasts as long as the
-page. A store of your own that throws makes every verdict `unavailable`.
+The verifier also keeps the mark of each store in memory, for when storage is blocked, full or damaged. It lasts as long
+as the page and belongs to the store object, which is why the store is created once. A store of your own that throws makes
+the verdict `unavailable`.
 
 ## API team: what to do
 
@@ -403,7 +419,8 @@ page. A store of your own that throws makes every verdict `unavailable`.
    - Active: only rows whose grant is durable. Withdrawn: also `pending_durable` ones.
    - Return bad rows as they are. A row that the adapter leaves out is a restriction nobody hears about.
    - `reinstatements`: every one with a `commitSeq` above `published.seq`. `witnessed` is true only for a dual-witnessed
-     commit.
+     commit. Raise the sequence when the witness confirms, and use that number as `commitSeq`.
+   - `deletedOrders`: orders in **DELETING** as well as DELETED. `DELETING` can last for hours.
    - `deletedOrders[].copyIds`: all copies of that order. An empty list means it had none.
 2. Raise the ledger sequence with every change that grants something. A grant without a new sequence is held back.
 3. Call `publishNow(position)` after each commit that changes entitlement, and `publish()` from a job every 60 s.

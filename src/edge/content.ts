@@ -20,7 +20,11 @@ export interface LedgerActiveEdition {
 export type LedgerReinstatement = {
   editionId: string;
   opId: string;
-  /** Ledger sequence of the COMMIT. It lifts only what was published before it. */
+  /**
+   * The ledger sequence at which this COMMIT became final and visible. Raise the sequence when the witness confirms; the
+   * number reserved earlier will not do, because a newer one may be public by then. It lifts only what was published
+   * before it.
+   */
   commitSeq: number;
   /** True only when both the log and the witness hold the COMMIT and no ABORT exists. */
   witnessed: boolean;
@@ -130,7 +134,7 @@ export function warn(warnings: EdgeWarnings, key: EdgeWarning, by = 1): void {
 
 /** The edition a malformed row is about, or null. Only surrounding blanks are forgiven. */
 function identifyEdition(row: unknown): string | null {
-  const value = typeof row === "object" && row !== null ? (row as Record<string, unknown>)["editionId"] : row;
+  const value = typeof row === "object" && row !== null ? (row as Record<string, unknown>)["editionId"] : undefined;
   const parsed = publicId.safeParse(typeof value === "string" ? value.trim() : value);
   return parsed.success ? parsed.data : null;
 }
@@ -167,7 +171,7 @@ export function buildEdgeContent(
   for (const id of restrictionRows(snapshot.withdrawnEditionIds)) {
     const parsed = publicId.safeParse(id);
     if (parsed.success) withdrawnEditions.add(parsed.data);
-    else malformed(id);
+    else malformed({ editionId: id });
   }
   for (const row of restrictionRows(snapshot.withdrawnCopies)) {
     const { data } = copySchema.safeParse(row);
@@ -241,7 +245,7 @@ export function carryRestrictions(
   warnings: EdgeWarnings = {},
 ): EdgeContent {
   const { snapshot, refs } = at;
-  const lifted = readReinstatements(snapshot, at.published, warnings);
+  const { lifted, tooOld } = readReinstatements(snapshot, at.published, warnings);
   const editionLifted = (id: string) => lifted.some((r) => r.kind === "edition" && r.editionId === id);
 
   const result: EdgeContent = {
@@ -288,6 +292,22 @@ export function carryRestrictions(
     }
   }
 
+  // Someone reinstated this and it stays off, so say so. Unless the ledger itself restricts it again.
+  const needed = tooOld.filter((r) => {
+    if (r.kind === "edition") {
+      const { editionId: id } = r;
+      const before = published.withdrawnEditions.has(id) || published.unavailableEditions.has(id);
+      return before && !next.withdrawnEditions.has(id) && !next.unavailableEditions.has(id);
+    }
+    return shared.some((deriver) => {
+      const has = (content: EdgeContent, ref: string) =>
+        content.withdrawnRefs.get(deriver.refKid)?.get(r.editionId)?.has(hashOf(ref)) ?? false;
+      const ref = deriver.copyRef(r.copyId);
+      return has(published, ref) && !has(next, ref) && !has(published, deriver.deletedCopyMark(r.copyId));
+    });
+  });
+  warn(warnings, "reinstatement_rejected", needed.length);
+
   if (snapshot.epoch === at.published.epoch && snapshot.seq === at.published.seq) {
     for (const [id, edition] of next.editions) {
       if (result.withdrawnEditions.has(id) || result.unavailableEditions.has(id)) continue;
@@ -306,17 +326,19 @@ function readReinstatements(
   snapshot: LedgerSnapshot,
   published: LedgerPosition,
   warnings: EdgeWarnings,
-): Array<z.infer<typeof reinstatementSchema>> {
+): Record<"lifted" | "tooOld", Array<z.infer<typeof reinstatementSchema>>> {
   const rows: readonly unknown[] = Array.isArray(snapshot.reinstatements) ? snapshot.reinstatements : [];
-  return rows.flatMap((row) => {
+  const valid = rows.flatMap((row) => {
     const { data } = reinstatementSchema.safeParse(row);
-    if (!data || data.commitSeq > snapshot.seq) {
-      warn(warnings, "reinstatement_rejected");
-      return [];
-    }
-    // An older one was visible when the restriction was published, so the restriction came after it.
-    return data.commitSeq > published.seq ? [data] : [];
+    if (data && data.commitSeq <= snapshot.seq) return [data];
+    warn(warnings, "reinstatement_rejected");
+    return [];
   });
+  // An older one was visible when the restriction was published, so the restriction came after it.
+  return {
+    lifted: valid.filter((r) => r.commitSeq > published.seq),
+    tooOld: valid.filter((r) => r.commitSeq <= published.seq),
+  };
 }
 
 function sameEdition(a: EdgeEdition, b: EdgeEdition): boolean {
