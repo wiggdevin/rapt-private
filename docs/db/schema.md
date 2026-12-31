@@ -66,7 +66,8 @@ A rule refuses with SQLSTATE 23514 and a constraint name; unique and foreign key
   `deletion_receipt_revisions`.
 - **Stock.** A new SKU starts at 0. Change stock by inserting movements or reservations.
 - **Payments.** An order can have more than one successful payment, because a customer can be charged
-  twice. Record the duplicate and refund it.
+  twice. Record the duplicate and refund it. That refund stops the order for good, like any other full
+  refund, so what was bought needs a new order.
 - **Order status** moves forward only. `refunded`, `canceled` and `payment_failed` can be reached from
   any status that has the facts for it, and lead nowhere except to each other.
 - **Provider ids** on payments, refunds and disputes are written once. Succeeded and canceled payments,
@@ -74,21 +75,27 @@ A rule refuses with SQLSTATE 23514 and a constraint name; unique and foreign key
   customer or succeeded can never add up to more than the payment.
 - **Payment restrictions.** Once a payment's refunds cover it, even if only requested, or any dispute is
   recorded, a trigger adds a `payment_restrictions` row. Nothing removes it: not a failed refund, not a
-  won dispute. One restricted payment blocks the whole order, even if another payment succeeded.
+  won dispute. One restricted payment blocks the whole order, even if another payment succeeded. Adding
+  a refund or a dispute waits for work on the order that is committing. A row inserted directly does not
+  wait, and counts for everything that starts after it commits.
 - **Eligibility.** `rapt_order_block_reason(order, generation)` returns null when an order may be printed
   or played, and otherwise the first reason why not: `order_must_be_active`, `order_generation_stale`,
   `order_not_paid`, `order_payment_restricted` or `customer_erased`. An order needs a paid status and
   succeeded payments that cover its total. Extend this one function for a new reason to stop.
 - **Editions and cards.** What they are bound to is frozen at insert. Withdrawing always works. Going
   back from `withdrawn`, or from a `pending_durable` that was once `active`, needs a `reinstatements`
-  row by an enabled owner, written after the restriction and in the same transaction. A card that
+  row by an enabled owner, written after the restriction and in the same transaction. Withdrawing again
+  is a new restriction. A card that
   belongs to an order also needs that order to pass the eligibility function.
 - **Print jobs** start `queued`. Submitting one, or trying again, needs an order that passes the
-  eligibility function, at least one line, the next attempt number and a lease (`lease_owner`,
-  `lease_expires_at`). While a lease runs nobody else can claim the job. After submission the job, its
-  lines, those order lines and the address are frozen. The status moves forward only and never back to
-  `queued`, because after a timeout the vendor may have it. Vendor updates and cancelling are always
-  allowed. An order line can be in only one open job, across all vendors.
+  eligibility function, at least one line, no withdrawn edition (`print_jobs_edition_restricted`), the
+  next attempt number and a lease (`lease_owner`, `lease_expires_at`). While a lease runs nobody else can
+  claim the job. After submission the job and its lines are frozen. So are the order, SKU, edition,
+  quantity and personalisation of those order lines until the job fails or is cancelled, and the address
+  while a job is `submitting`, `accepted` or `in_production`. The status moves forward only and never back
+  to `queued`, because after a timeout the vendor may have it. Vendor updates and cancelling are always
+  allowed. An order line can be in only one open job, across all vendors. A withdrawn card does not stop
+  a reprint of its line.
 - **Mode B jobs** go `queued`, `running`, `qa_passed` or `qa_flagged`, `promoted`. A failed job can be
   queued again. Every step that moves work forward needs an ACTIVE order on the job's generation;
   `cancelled`, `rejected_stale` and `failed` never do. Rows can be deleted once the order's deletion has
@@ -119,18 +126,19 @@ A rule refuses with SQLSTATE 23514 and a constraint name; unique and foreign key
 
 | Table | What | Kept until |
 |---|---|---|
-| `customers` | Email, name | Erasure |
+| `customers` | Email, name | Erasure. The Stripe customer id is kept |
 | `order_recipients` | Name, address, gift text | The order is DELETED, or erasure |
-| `crm_contacts`, `crm_interactions` | Name, company, email, summary | Erasure replaces the text and keeps the row. Matches the customer, their orders, and contacts with the same address |
+| `crm_contacts`, `crm_interactions` | Name, company, email, summary | Erasure replaces the text and keeps the row, which then takes no new text (`erased_at`). Matches the customer, their orders, and contacts with the same address. A new contact with that address is not recognised |
 | `crm_notes`, `crm_contact_tags` | Free text and labels | Erasure |
 | `email_outbox` | Address | The email is sent, canceled, suppressed or failed |
 | `email_suppressions` | Keyed hash of an address | Kept, so a blocked address stays blocked |
 | `registered_media_copies`, `staging_upload_grants`, `mode_b_jobs` | Where a customer's photos and artwork are, by id | Kept as proof of deletion; Mode B jobs can be deleted |
-| `payments`, `refunds`, `disputes`, `payment_restrictions`, `print_jobs`, `print_events` | Provider ids and tracking numbers that lead to a person at the provider | Kept as financial and shipping records |
+| `deletion_receipts`, `deletion_external_copies`, `copy_deletion_confirmations`, `deletion_receipt_revisions` | Ids, times, and who confirmed a deletion | Kept as proof of deletion |
+| `orders`, `payments`, `refunds`, `disputes`, `payment_restrictions`, `print_jobs`, `print_events` | Provider ids and tracking numbers that lead to a person at the provider | Kept as financial and shipping records |
 | `auth_users` | Staff name and email | Kept, because the audit log refers to it |
 | `auth_passkeys`, `auth_sessions`, `auth_enrollment_invites` | Staff credentials, session times, invites | Revoked, ended or expired |
 | `auth_verifications` | Temporary sign-in and enrolment challenges, with the staff member's id, name and email during enrolment | 5 minutes, then the next `pruneExpiredAuthRows` |
-| `auth_rate_limits` | Digest of a client's network address | The window ends, then the next `pruneExpiredAuthRows` |
+| `auth_rate_limits` | Digest of a client's network address, and ids of staff and invites | The window ends, then the next `pruneExpiredAuthRows` |
 | `content_revisions`, `content_items` | Text written for publication. No customer data | Kept |
 
 How long the rows that are kept stay is the owner's decision and is not set here.

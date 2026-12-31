@@ -177,6 +177,12 @@ describeWithDatabase("schema rules", (t) => {
       return receiptId;
     };
 
+    it("takes only a receipt id that the audit log can name", async () => {
+      const orderId = await deleted();
+      const row = { order_id: orderId, order_generation: 2, status: "PROVISIONAL", internal_prefix_empty_verified_at: new Date() };
+      for (const id of ["", "del:1", "del 1", "-del", "jamie@example.test", "a".repeat(129)]) await refuseInsert("deletion_receipts_id_check", "deletion_receipts", { ...row, receipt_id: id });
+    });
+
     it("stays PROVISIONAL until every copy is confirmed, then FINAL for good", async () => {
       const receiptId = await issue(await deleted(), "PROVISIONAL", { ai_vendor: "outstanding", downloaded_print_composite: "outstanding", print_vendor: "not_applicable" });
       const confirm = "update deletion_external_copies set status = 'confirmed', confirmed_at = now() where receipt_id = $1 and copy_kind = $2";
@@ -392,7 +398,7 @@ describeWithDatabase("schema rules", (t) => {
     };
 
     it.each(["repeatable read", "serializable"] as const)("refuses rules that read after locking under %s", async (level) => {
-      const { orderId } = await seedOrder(t.sql);
+      const { orderId, customerId } = await seedOrder(t.sql);
       const itemId = await seedItem(t.sql, orderId);
       const payId = uid("pay");
       await insert(t.sql, "payments", { id: payId, order_id: orderId, stripe_payment_intent_id: uid("pi"), amount_cents: 900, status: "succeeded" });
@@ -402,6 +408,7 @@ describeWithDatabase("schema rules", (t) => {
       await under(level, "insert into print_job_items (print_job_id, order_item_id, order_id, copies) values ($1, $2, $3, 1)", [jobId, itemId, orderId])();
       await under(level, "insert into registered_media_copies (id, order_id, order_generation, location, reference) values ($1, $2, 1, 'ai_vendor', 'x')", [uid("copy"), orderId])();
       await under(level, "update orders set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = now(), deletion_horizon_expires_at = now() where id = $1", [orderId])();
+      await under(level, "update customers set erased_at = now(), email = null, name = null where id = $1", [customerId])();
       // Ordinary changes are still allowed.
       await q(`begin isolation level ${level}`);
       await q("update orders set status = 'paid' where id = $1", [orderId]);
@@ -823,6 +830,31 @@ describeWithDatabase("schema rules", (t) => {
       await refuseInsert("customer_erased", "crm_notes", { id: uid("note"), contact_id: linked, author_id: operator, body: "Jamie" });
       await refuseInsert("customer_erased", "crm_interactions", talk(other, { order_id: orderId }));
       await refuse("customer_erased", "update crm_contacts set customer_id = $2 where id = $1", [other, customerId]);
+      // The contact that only shared the address stays empty too.
+      for (const change of ["display_name = 'Jamie'", "company = 'Example Co'", "email = 'jamie@example.test'", "erased_at = null"]) await refuse("customer_erased", `update crm_contacts set ${change} where id = $1`, [sharing]);
+      await refuseInsert("customer_erased", "crm_notes", { id: uid("note"), contact_id: sharing, author_id: operator, body: "Jamie" });
+      await refuseInsert("customer_erased", "crm_interactions", talk(sharing));
+      await q("update crm_contacts set kind = 'other' where id = $1", [sharing]);
+    });
+
+    it("leaves no note behind that was being written while the contact was erased", async () => {
+      const operator = await seedUser(t.sql, "operator");
+      for (const first of ["erasure", "note"]) {
+        const { customerId } = await seedOrder(t.sql);
+        const contact = uid("con");
+        await insert(t.sql, "crm_contacts", { id: contact, kind: "press", display_name: "Jamie", email: `${customerId.toLowerCase()}@example.test` });
+        const erase = (c: pg.Client) => c.query("update customers set erased_at = now(), email = null, name = null where id = $1", [customerId]);
+        const note = (c: pg.Client) => insert(c, "crm_notes", { id: uid("note"), contact_id: contact, author_id: operator, body: "Jamie" });
+        await t.second(async (client) => {
+          await q("begin");
+          await (first === "erasure" ? erase(t.sql) : note(t.sql));
+          const second = first === "erasure" ? expectRefused(note(client), "customer_erased") : erase(client);
+          await t.waitingOrDone(client, second);
+          await q("commit");
+          await second;
+        });
+        expect((await q("select 1 from crm_notes where contact_id = $1", [contact])).rowCount).toBe(0);
+      }
     });
 
     it("schedules a post only with another human's approval of that exact revision", async () => {

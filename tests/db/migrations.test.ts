@@ -78,7 +78,10 @@ describe("schema and migration files", () => {
     ['select 1 as "a;"; commit;', "COMMIT"],
     ["select $a$ $b$ ; $a$; commit;", "COMMIT"],
     ["select 1 as a$x$; commit; select 1 as b$x$;", "COMMIT"],
-    ["create function f() returns int language sql begin atomic select case when true then 1 end; end; commit;", "COMMIT"],
+    ["select E'a'\n'\\''; commit; select '';", "COMMIT"],
+    ["select E'a' -- more\n  -- and more\n  '\\''; commit; select '';", "COMMIT"],
+    ["select 1 as \u00a0$$; commit; select 1 as \u00a0$$;", "COMMIT"],
+    ["select 1 as \u3000$$; commit; select 1 as \u3000$$;", "COMMIT"],
     ["create function f(begin int) returns int language sql return 1; commit;", "COMMIT"],
   ])("refuses transaction control: %s", (sql, keyword) => {
     expect(() => refuseTransactionControl("0009_x", sql)).toThrow(`0009_x.sql contains ${keyword};`);
@@ -89,13 +92,22 @@ describe("schema and migration files", () => {
     "do $$ begin perform 1; end $$;",
     "create function f() returns int language plpgsql as $f$ begin return 1; end; $f$;",
     "select case when true then 1\nend;",
-    "create or replace function f() returns int language sql begin atomic select 1; select case when true then 2 end as end; end;",
+    "select 'a'\n'\\'; select '; commit;';",
+    "select E'a' '\\'; select '; commit;';",
     "select 'it''s; commit;', E'\\'; commit;', \"; commit;\";",
     "-- commit;\n/* /* */ commit; */ select 1;",
     "prepare p as select 1;",
     "create rule r as on insert to t do also (select 1; select 2);",
   ])("leaves the transaction alone: %s", (sql) => {
     expect(() => refuseTransactionControl("0009_x", sql)).not.toThrow();
+  });
+
+  it.each([
+    "create function f() returns int language sql begin atomic select 1; end;",
+    "create function f() returns int language sql begin atomic select 1 case; end; commit;",
+    "create procedure p() begin /* x */ ATOMIC select 1; end;",
+  ])("refuses a function body that is not a string: %s", (sql) => {
+    expect(() => refuseTransactionControl("0009_x", sql)).toThrow("0009_x.sql contains BEGIN ATOMIC;");
   });
 
   it("does not let a string that looks like a comment hide destructive SQL", () => {
@@ -262,6 +274,50 @@ describeWithDatabase(
     it("applies a later migration on top of the existing history", async () => {
       const next = extra(files.length, "create table later (id text);", "later");
       expect((await runMigrations(t.connection(), { migrations: [...files, next] })).applied).toEqual([next.tag]);
+    });
+  },
+  { migrate: false },
+);
+
+describeWithDatabase(
+  "migrating on a server that has its own roles",
+  (t) => {
+    /** Everything happens in one transaction that is rolled back, because roles belong to the whole server. */
+    const migrated = async (before: string, check: () => Promise<void>) => {
+      await t.sql.query("begin");
+      try {
+        await t.sql.query(before);
+        for (const file of loadMigrations()) await t.sql.query(file.sql);
+        await check();
+      } finally {
+        await t.sql.query("rollback");
+      }
+    };
+    const role = (name: string, options = "") =>
+      `do $$ begin if not exists (select 1 from pg_roles where rolname = '${name}') then create role ${name} ${options}; end if; end $$;`;
+
+    it("keeps the promotion counter from REST roles that are granted every new function", async () => {
+      const rest = ["anon", "authenticated", "service_role"];
+      await migrated(`${rest.map((name) => role(name)).join("")} alter default privileges in schema public grant execute on functions to ${rest.join(", ")};`, async () => {
+        const { rows } = await t.sql.query(
+          `select r.name, p.proname, has_function_privilege(r.name, p.oid, 'execute') as may
+           from unnest($1::text[]) as r (name), pg_proc p where p.proname in ('rapt_acquire_promotion_slot', 'rapt_release_promotion_slot') order by 1, 2`,
+          [[...rest, "rapt_app"]],
+        );
+        expect(rows).toHaveLength(8);
+        for (const row of rows) expect(row).toMatchObject({ may: row.name === "rapt_app" });
+      });
+    });
+
+    it("works for a database owner who may not change an existing rapt_app", async () => {
+      const notices: string[] = [];
+      t.sql.on("notice", (notice) => notices.push(notice.message ?? ""));
+      const owner = `${t.name}_owner`;
+      await migrated(`${role("rapt_app")} create role ${owner} createrole; grant create on database ${t.name} to ${owner}; alter schema public owner to ${owner}; set local role ${owner};`, async () => {
+        const { rows } = await t.sql.query("select current_user::text as who, pg_get_userbyid(relowner)::text as owner from pg_class where oid = 'orders'::regclass");
+        expect(rows).toEqual([{ who: owner, owner }]);
+        expect(notices.join("\n")).toContain("rapt_app timeouts not set");
+      });
     });
   },
   { migrate: false },

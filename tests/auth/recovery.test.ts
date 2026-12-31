@@ -18,8 +18,8 @@ import {
   type PublicationEnvelope,
 } from "../../src/auth/index.js";
 import type { PlaneCDatabase } from "../../src/db/client.js";
-import { sha256, uid } from "../db/fixtures.js";
-import { describeWithDatabase } from "../db/support.js";
+import { insert, sha256, uid } from "../db/fixtures.js";
+import { describeWithDatabase, expectRefused } from "../db/support.js";
 import { Browser, ORIGIN, RP_ID, testConfig } from "./support.js";
 
 const envelope: PublicationEnvelope = {
@@ -112,6 +112,10 @@ describeWithDatabase("recovering an owner who lost every passkey", (test) => {
     const result = await asDatabaseOwner((database) => recoverOwner(database, { ownerEmail: ` ${email.toUpperCase()} `, inviteTokenSha256: tokenSha256, reason }));
     expect(result).toMatchObject({ userId: principal.userId, removedPasskeys: 1, endedSessions: 1, withdrawnApprovals: 1 });
     expect(await held()).toEqual({ passkeys: 0, sessions: 0, invites: 1, approval: "revoked", recoveries: 1 });
+
+    // Somebody who had just spent the older invite is still storing their passkey.
+    const late = { id: uid("pk"), user_id: principal.userId, public_key: "x", credential_id: uid("cred"), counter: 0, device_type: "singleDevice", backed_up: false };
+    await expectRefused(insert(test.sql, "auth_passkeys", late), "auth_passkeys_superseded");
 
     const revoked = await test.sql.query("select revoked_by from publication_approvals where approval_id = $1", [approvalId]);
     expect(revoked.rows).toEqual([{ revoked_by: principal.userId }]);

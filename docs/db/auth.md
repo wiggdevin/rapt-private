@@ -39,7 +39,9 @@ database each time.
 
 Refusals are audited under the action name. The log cannot be pruned, so each person, and strangers for
 each reason, get at most 60 rows a minute. When more were refused, one `access.refusals_suppressed` row
-says how many. It is written at the next refusal of that kind or by `pruneExpiredAuthRows`.
+says how many. It is written at the next refusal of that kind or by `pruneExpiredAuthRows`. A decision on
+a proposal that is refused later, such as one already decided or a failed step-up, is always recorded. The
+limit of 20 requests a minute per route covers those.
 
 ## Actions that matter
 
@@ -65,8 +67,8 @@ sign in again and repeat the request.
 
 **What this guarantees.** The check locks the user row and the session row until your transaction ends.
 If the sign-out, removal, role change or disabling committed first, your transaction is refused. If your
-transaction got there first, the other one waits for it and takes effect right after. Everything in
-`src/auth` that manages people or decides on a publication does this. A handler that relies on the snapshot
+transaction got there first, the other one waits for it and takes effect right after. Every operation in
+`src/auth` that acts for a signed-in person does this. A handler that relies on the snapshot
 alone has no such guarantee: it can still finish after the person's access has ended.
 
 Then run the agent drill in its test:
@@ -95,15 +97,15 @@ Everything else is 404, including the rest of better-auth.
   once an owner has a passkey.
 - Everyone else, and every extra passkey: an owner calls `createConsoleUser` and
   `createEnrollmentInvite`. An invite works once, for 30 minutes. A session alone cannot add a passkey.
-- `revokePasskey` and `disableUser` also end the person's sessions and withdraw the approvals they
-  signed that have not been spent. They also cancel the invites that person issued, so create a
-  replacement invite after revoking, not before.
+- `revokePasskey` and `disableUser` also end the person's sessions and withdraw unspent approvals: those
+  signed with that passkey, or all the person signed. They also cancel the invites that person issued, so
+  create a replacement invite after revoking, not before.
 - Nobody can be invited while disabled.
-- The last passkey of an enabled owner cannot be removed. If that one is lost or stolen, use the
-  recovery below.
+- The last passkey among all enabled owners cannot be removed. One owner can remove another's only
+  passkey. If the last one is lost or stolen, use the recovery below.
 - **Enrol two owner passkeys**, so that losing one is not an emergency.
 
-A session lasts 12 hours at most and ends after 30 minutes without a request. It belongs to the passkey
+A session lasts 12 hours at most and ends after about 30 minutes without a request, up to a minute early. It belongs to the passkey
 that opened it. Over https the cookie is `__Host-rapt.session_token`: `Secure`, `HttpOnly`,
 `SameSite=Strict`, with no domain, so a sibling subdomain cannot set it. Signing out deletes the session
 row itself and answers 500 if that fails.
@@ -118,7 +120,8 @@ There is no route for this, and it refuses to run as the application role.
    `recoverOwner(database, { ownerEmail, inviteTokenSha256, reason })`. `reason` is a code such as
    `lost_device:INC-12`, and goes into the audit log.
 3. In one transaction that removes the owner's passkeys, ends their sessions, cancels invites to and
-   from them, withdraws their unspent approvals and stores the invite. It works for an enabled owner only.
+   from them, withdraws their unspent approvals and stores the invite. A passkey still being enrolled with an
+   older invite is refused. It works for an enabled owner only.
 4. The owner enrols a new passkey with `token` within 30 minutes. It works once. After that, repeat from
    step 1 with a new token.
 

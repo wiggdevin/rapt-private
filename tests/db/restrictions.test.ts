@@ -166,6 +166,52 @@ describeWithDatabase("nothing stopped comes back", (t) => {
     });
   });
 
+  describe("printing a withdrawn edition", () => {
+    const set = "update edition_pointers set status = $2 where edition_id = $1";
+    const job = async () => {
+      const { orderId } = await seedOrder(t.sql);
+      const { jobId, itemId } = await seedPrintJob(t.sql, orderId);
+      return { orderId, jobId, editionId: (await one("select edition_id from order_items where id = $1", [itemId]))!["edition_id"] as string };
+    };
+
+    it.each(["withdrawn", "pending_durable"])("does not submit or retry one that was made %s, until it is reinstated", async (off) => {
+      const { orderId, jobId, editionId } = await job();
+      await claimPrintJob(t.sql, jobId, -1);
+      await q(set, [editionId, off]);
+      await expectRefused(claimPrintJob(t.sql, jobId), "print_jobs_edition_restricted");
+      await claimPrintJob(t.sql, (await seedPrintJob(t.sql, orderId)).jobId); // the order's other lines still print
+      await q("begin");
+      await reinstate(t.sql, "edition", editionId, await seedUser(t.sql, "owner"));
+      await q(set, [editionId, "active"]);
+      await q("commit");
+      await q("set role rapt_app");
+      try {
+        await claimPrintJob(t.sql, jobId, -1);
+      } finally {
+        await q("reset role");
+      }
+      await q(set, [editionId, "withdrawn"]);
+      await q("update print_jobs set status = 'cancelled' where id = $1", [jobId]);
+    });
+
+    it("prints one that has never been live", async () => {
+      const { orderId } = await seedOrder(t.sql);
+      const [editionId, sku, jobId, itemId] = [uid("edition"), uid("sku"), uid("pj"), uid("item")];
+      await insert(t.sql, "edition_pointers", { edition_id: editionId, design_id: "design", bundle_sha256: "a".repeat(64), bundle_url: "https://cdn.example.test/b", min_shell_version: "1.0.0", status: "pending_durable" });
+      await insert(t.sql, "print_inventory", { sku, edition_id: editionId, vendor: "prodigi", unit_cost_cents: 150, retail_price_cents: 900 });
+      await insert(t.sql, "order_items", { id: itemId, order_id: orderId, line_number: 1, sku, edition_id: editionId, quantity: 1, unit_price_cents: 900 });
+      await insert(t.sql, "print_jobs", { id: jobId, order_id: orderId, order_generation: 1, vendor: "prodigi", idempotency_key: uid("k"), fulfillment_mode: "direct_gift_mail" });
+      await insert(t.sql, "print_job_items", { print_job_id: jobId, order_item_id: itemId, order_id: orderId, copies: 1 });
+      await claimPrintJob(t.sql, jobId);
+    });
+
+    it("does not let a submission slip past a withdrawal that is committing", async () => {
+      const [a, b] = [await job(), await job()];
+      expect(await race(() => q(set, [a.editionId, "withdrawn"]), (c) => claimPrintJob(c, a.jobId))).toBe("print_jobs_edition_restricted");
+      expect(await race(() => claimPrintJob(t.sql, b.jobId), (c) => c.query(set, [b.editionId, "withdrawn"]))).toBe("committed");
+    });
+  });
+
   describe("editions and cards", () => {
     const edition = "update edition_pointers set status = $2 where edition_id = $1";
     const card = "update card_entitlements set status = $2 where copy_id = $1";
@@ -191,6 +237,39 @@ describeWithDatabase("nothing stopped comes back", (t) => {
         await q("rollback");
         await q(text, [id, "withdrawn"]);
         if (off === "withdrawn") await refuse("reinstatement_required", text, [id, "pending_durable"]);
+      }
+    });
+
+    it("counts restricting something again as a new restriction, and an unrelated change as none", async () => {
+      const owner = await seedUser(t.sql, "owner");
+      const { editionId } = await seedSku(t.sql);
+      const copyId = await seedCard(t.sql, null);
+      for (const [text, kind, id, unrelated] of [
+        [edition, "edition", editionId, "update edition_pointers set min_shell_version = '1.0.1' where edition_id = $1"],
+        [card, "copy", copyId, "update card_entitlements set personalized_media_prefix = null where copy_id = $1"],
+      ] as const) {
+        await q(text, [id, "withdrawn"]);
+        await q("begin");
+        await reinstate(t.sql, kind, id, owner);
+        await q(text, [id, "withdrawn"]);
+        await refuse("reinstatement_required", text, [id, "active"]);
+        await q("rollback");
+        // Somebody withdraws it again after the owner's decision was written, and before it is used.
+        await t.second(async (client) => {
+          await client.query("begin");
+          await reinstate(client, kind, id, owner);
+          await q("begin");
+          await q(text, [id, "withdrawn"]);
+          const activation = expectRefused(client.query(text, [id, "active"]), "reinstatement_required");
+          await t.waitingOrDone(client, activation);
+          await q("commit");
+          await activation;
+        });
+        await q("begin");
+        await reinstate(t.sql, kind, id, owner);
+        await q(unrelated, [id]);
+        await q(text, [id, "active"]);
+        await q("commit");
       }
     });
 
@@ -330,6 +409,16 @@ describeWithDatabase("nothing stopped comes back", (t) => {
       await startDeletion(t.sql, orderId);
       await q("delete from mode_b_jobs where order_id = $1", [orderId]);
     });
+  });
+
+  it("cancels artwork jobs, running ones too, with nothing but the status", async () => {
+    const { orderId } = await seedOrder(t.sql);
+    const jobs = [await seedModeBJob(t.sql, orderId), await seedModeBJob(t.sql, orderId, 2), await seedModeBJob(t.sql, orderId, 3)];
+    await moveModeBJob(t.sql, jobs[0]!, "running");
+    await moveModeBJob(t.sql, jobs[1]!, "running");
+    await q("update mode_b_jobs set status = 'cancelled' where id = $1", [jobs[0]]);
+    await q("update mode_b_jobs set status = 'cancelled' where order_id = $1 and status <> 'cancelled'", [orderId]);
+    expect((await q("select distinct status, lease_owner, lease_expires_at from mode_b_jobs where order_id = $1", [orderId])).rows).toEqual([{ status: "cancelled", lease_owner: null, lease_expires_at: null }]);
   });
 
   describe("email", () => {

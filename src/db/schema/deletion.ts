@@ -26,6 +26,8 @@ export const deletionReceipts = pgTable(
   (t) => [
     uniqueIndex("deletion_receipts_order_idx").on(t.orderId),
     index("deletion_receipts_provisional_idx").on(t.issuedAt).where(sql`status = 'PROVISIONAL'`),
+    // The audit row of a reopened receipt names it, so the id must be one the audit log accepts.
+    check("deletion_receipts_id_check", sql`receipt_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'`),
     check("deletion_receipts_status_check", oneOf("status", ["PROVISIONAL", "FINAL"])),
     check("deletion_receipts_finalized_check", sql`(status = 'FINAL') = (finalized_at is not null)`),
   ],

@@ -42,7 +42,8 @@ Shared types and helpers:
 - If the vendor's time is before `registered_at`, that answer does not cover the copy. Ask again; never
   change the vendor's time.
 - Insert the `deletion_receipt` email after the receipt, with `order_generation` and
-  `deletion_receipt_id`. Do that before erasing the customer.
+  `deletion_receipt_id`. Erase the customer only when that email is `sent`: erasure cancels one that is
+  still waiting or being sent.
 
 ## Notes for payments
 
@@ -50,7 +51,8 @@ Shared types and helpers:
   never refused because of an order's state.
 - For a full refund or any dispute that arrives before its payment, insert a `payment_restrictions` row with
   the payment intent id. It takes effect as soon as the payment exists. You may insert one for any other
-  refund that should stop the order.
+  refund that should stop the order. It is never made to wait, so work that is committing at that moment
+  still goes through.
 - Restrictions go by payment intent id only. If an event has just a charge id, look up the intent first.
 - A refund the bank sends back later stays `succeeded` here. Handle it as a new fact, not as a status change.
 

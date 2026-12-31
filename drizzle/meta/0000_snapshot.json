@@ -1,5 +1,5 @@
 {
-  "id": "839de216-b72e-41d2-9323-c7bb6e9924ba",
+  "id": "29c4df1a-e07f-40e8-9a74-dd2a055cdb57",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -5169,6 +5169,10 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
+        "deletion_receipts_id_check": {
+          "name": "deletion_receipts_id_check",
+          "value": "receipt_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'"
+        },
         "deletion_receipts_status_check": {
           "name": "deletion_receipts_status_check",
           "value": "\"status\" in ('PROVISIONAL', 'FINAL')"
@@ -5717,6 +5721,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "erased_at": {
+          "name": "erased_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -5805,13 +5815,13 @@
             {
               "expression": "updated_at",
               "isExpression": false,
-              "asc": false,
+              "asc": true,
               "nulls": "last"
             },
             {
               "expression": "id",
               "isExpression": false,
-              "asc": false,
+              "asc": true,
               "nulls": "last"
             }
           ],

@@ -237,10 +237,23 @@ end $$;
 --> statement-breakpoint
 revoke execute on function rapt_acquire_promotion_slot(text, integer), rapt_release_promotion_slot(text) from public;
 --> statement-breakpoint
+-- Supabase grants every new function to its REST roles by name, so taking it from PUBLIC is not enough.
+do $$
+declare
+  public_role text;
+begin
+  foreach public_role in array array['anon', 'authenticated', 'service_role'] loop
+    if exists (select 1 from pg_roles where rolname = public_role) then
+      execute format('revoke execute on function rapt_acquire_promotion_slot(text, integer), rapt_release_promotion_slot(text) from %I', public_role);
+    end if;
+  end loop;
+end $$;
+--> statement-breakpoint
 -- The one answer to "may this order be printed or played?": null for yes, otherwise the rule that
 -- says no. Every guard that prints, plays or grants asks it, and a later migration that adds a reason
--- replaces this function instead of adding a second check. It locks the order, so the answer holds
--- until the caller's transaction ends: refunds, disputes and deletions take the same lock.
+-- replaces this function instead of adding a second check. It locks the order, and refunds, disputes and
+-- deletions take the same lock, so they wait for the caller. A restriction inserted directly does not
+-- wait, and can appear before the caller commits.
 create function rapt_order_block_reason(target_order text, generation integer) returns text
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 declare
@@ -387,6 +400,10 @@ begin
       else false
     end) then
       perform rapt_refuse('mode_b_jobs_transition', format('a job cannot go from %s to %s', old.status, new.status));
+    end if;
+    if new.status <> 'running' then
+      new.lease_owner := null;
+      new.lease_expires_at := null;
     end if;
   end if;
   if new.status not in ('cancelled', 'rejected_stale', 'failed')
@@ -723,6 +740,15 @@ begin
     if not exists (select 1 from print_job_items where print_job_id = new.id) then
       perform rapt_refuse('print_jobs_need_items', 'a print job needs at least one line before it is submitted');
     end if;
+    -- Lock first, then look: a withdrawal that was committing is then seen.
+    perform 1 from edition_pointers where edition_id in (
+      select l.edition_id from print_job_items i join order_items l on l.id = i.order_item_id where i.print_job_id = new.id
+    ) order by edition_id for share;
+    if exists (select 1 from print_job_items i join order_items l on l.id = i.order_item_id
+               join edition_pointers e on e.edition_id = l.edition_id
+               where i.print_job_id = new.id and e.status <> 'active' and e.restricted_at is not null) then
+      perform rapt_refuse('print_jobs_edition_restricted', 'an edition in this job was withdrawn; cancel the job');
+    end if;
   end if;
   return new;
 end $$;
@@ -822,7 +848,7 @@ begin
   end if;
   new.restricted_at := old.restricted_at;
   if new.status = old.status then
-    return new;
+    return new; -- rapt_restricted_again handles a status that was written once more
   end if;
   if new.status = 'withdrawn' or old.status = 'active' then
     new.restricted_at := clock_timestamp();
@@ -842,6 +868,23 @@ create trigger edition_pointers_restriction before insert or update on edition_p
 --> statement-breakpoint
 create trigger card_entitlements_restriction before insert or update on card_entitlements
   for each row execute function rapt_restriction_guard('copy');
+--> statement-breakpoint
+-- Restricting something that is already off is a new decision, so an older reinstatement no longer
+-- counts. An update of other columns is not. These run after the two triggers above (by name).
+create function rapt_restricted_again() returns trigger
+language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+begin
+  new.restricted_at := clock_timestamp();
+  return new;
+end $$;
+--> statement-breakpoint
+create trigger edition_pointers_restriction_again before update of status on edition_pointers
+  for each row when (new.status = old.status and old.status <> 'active' and old.restricted_at is not null)
+  execute function rapt_restricted_again();
+--> statement-breakpoint
+create trigger card_entitlements_restriction_again before update of status on card_entitlements
+  for each row when (new.status = old.status and old.status <> 'active' and old.restricted_at is not null)
+  execute function rapt_restricted_again();
 --> statement-breakpoint
 create function rapt_card_entitlement_guard() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
@@ -1272,13 +1315,15 @@ language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 declare
   contacts text[];
 begin
+  -- A stricter level would not see what others wrote while this waited for them, and leave it behind.
+  perform rapt_require_read_committed();
   update email_outbox set status = 'canceled'
     where (customer_id = new.id or lower(recipient_email) = old.email or order_id in (select id from orders where customer_id = new.id))
       and status in ('pending', 'sending');
   delete from order_recipients where order_id in (select id from orders where customer_id = new.id);
 
   select coalesce(array_agg(id), '{}') into contacts from crm_contacts where customer_id = new.id or email = old.email;
-  update crm_contacts set display_name = 'Erased contact', company = null, email = null where id = any (contacts);
+  update crm_contacts set display_name = 'Erased contact', company = null, email = null, erased_at = new.erased_at where id = any (contacts);
   delete from crm_notes where contact_id = any (contacts);
   delete from crm_contact_tags where contact_id = any (contacts);
   update crm_interactions set summary = '[erased]'
@@ -1307,6 +1352,10 @@ begin
     if old.customer_id is not null and new.customer_id is distinct from old.customer_id then
       perform rapt_refuse('crm_contacts_customer_frozen', 'an unlinked contact would escape its customer''s erasure; delete it instead');
     end if;
+    if old.erased_at is not null and (new.erased_at, new.display_name, new.company, new.email)
+       is distinct from (old.erased_at, old.display_name, old.company, old.email) then
+      perform rapt_refuse('customer_erased', 'an erased contact cannot be filled in again');
+    end if;
   end if;
   if (new.display_name, new.company, new.email) is distinct from ('Erased contact', null::text, null::text) then
     perform rapt_require_unerased(new.customer_id);
@@ -1327,6 +1376,11 @@ begin
     perform rapt_require_unerased((select customer_id from orders where id = new.order_id));
   end if;
   perform rapt_require_unerased((select customer_id from crm_contacts where id = new.contact_id));
+  -- A contact erased for its address alone has no customer to ask. The lock makes that erasure wait too.
+  perform 1 from crm_contacts where id = new.contact_id for share;
+  if exists (select 1 from crm_contacts where id = new.contact_id and erased_at is not null) then
+    perform rapt_refuse('customer_erased', 'nothing personal is stored for an erased contact');
+  end if;
   return new;
 end $$;
 --> statement-breakpoint
@@ -1359,6 +1413,11 @@ begin
   if user_role is null then
     perform rapt_refuse('auth_passkeys_enabled_user', 'only an enabled user can enrol a passkey');
   end if;
+  -- An enrolment spends its invite first. One still open that no person issued is a recovery or a new
+  -- bootstrap, which this passkey, enrolled with an older invite, must not survive.
+  if exists (select 1 from auth_enrollment_invites where user_id = new.user_id and created_by is null and consumed_at is null) then
+    perform rapt_refuse('auth_passkeys_superseded', 'a recovery replaced the invite this passkey was enrolled with');
+  end if;
   insert into audit_log (actor_id, actor_kind, actor_role, action, outcome, target_type, target_id)
     values (new.user_id, 'human', user_role, 'auth.enroll_passkey', 'allowed', 'passkey', new.id);
   return new;
@@ -1384,6 +1443,9 @@ begin
   execute format('alter role rapt_app in database %I set statement_timeout = ''10s''', current_database());
   execute format('alter role rapt_app in database %I set lock_timeout = ''5s''', current_database());
   execute format('alter role rapt_app in database %I set idle_in_transaction_session_timeout = ''10s''', current_database());
+exception when insufficient_privilege then
+  -- Somebody else created the role. The settings on the login still apply.
+  raise warning 'rapt_app timeouts not set: the migrating role has no ADMIN option on rapt_app';
 end $$;
 --> statement-breakpoint
 -- Closes one table to everybody and opens it to rapt_app as far as its class allows. Every table this

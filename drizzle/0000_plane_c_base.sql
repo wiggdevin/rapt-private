@@ -580,6 +580,7 @@ CREATE TABLE "deletion_receipts" (
 	"internal_prefix_empty_verified_at" timestamp with time zone NOT NULL,
 	"issued_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"finalized_at" timestamp with time zone,
+	CONSTRAINT "deletion_receipts_id_check" CHECK (receipt_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'),
 	CONSTRAINT "deletion_receipts_status_check" CHECK ("status" in ('PROVISIONAL', 'FINAL')),
 	CONSTRAINT "deletion_receipts_finalized_check" CHECK ((status = 'FINAL') = (finalized_at is not null))
 );
@@ -646,6 +647,7 @@ CREATE TABLE "crm_contacts" (
 	"email" text,
 	"company" text,
 	"owner_id" text,
+	"erased_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "crm_contacts_kind_check" CHECK ("kind" in ('customer', 'retailer', 'press', 'partner', 'other')),
@@ -920,7 +922,7 @@ CREATE UNIQUE INDEX "crm_contacts_customer_idx" ON "crm_contacts" USING btree ("
 CREATE UNIQUE INDEX "crm_contacts_email_idx" ON "crm_contacts" USING btree ("email");--> statement-breakpoint
 CREATE INDEX "crm_contacts_owner_idx" ON "crm_contacts" USING btree ("owner_id");--> statement-breakpoint
 CREATE INDEX "crm_contacts_kind_idx" ON "crm_contacts" USING btree ("kind","updated_at");--> statement-breakpoint
-CREATE INDEX "crm_contacts_recent_idx" ON "crm_contacts" USING btree ("updated_at" DESC NULLS LAST,"id" DESC NULLS LAST);--> statement-breakpoint
+CREATE INDEX "crm_contacts_recent_idx" ON "crm_contacts" USING btree ("updated_at","id");--> statement-breakpoint
 CREATE INDEX "crm_interactions_contact_idx" ON "crm_interactions" USING btree ("contact_id","occurred_at");--> statement-breakpoint
 CREATE INDEX "crm_interactions_order_idx" ON "crm_interactions" USING btree ("order_id");--> statement-breakpoint
 CREATE INDEX "crm_notes_contact_idx" ON "crm_notes" USING btree ("contact_id","created_at");--> statement-breakpoint
