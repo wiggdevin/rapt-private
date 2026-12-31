@@ -1,6 +1,5 @@
 import { ResendMailer, type MailerOptions } from "./mailer.js";
-import { ResendWebhookHandler, type MailReplayPort } from "./webhook.js";
-import type { MailSuppressionPort } from "./suppression.js";
+import { ResendWebhookHandler, type ResendWebhookOptions } from "./webhook.js";
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -25,7 +24,7 @@ export function createResendMailerFromEnv(
 
 export function createResendWebhookHandlerFromEnv(
   env: Env,
-  options: { suppression: MailSuppressionPort; replay: MailReplayPort; now?: () => number },
+  options: Omit<ResendWebhookOptions, "secret">,
 ): ResendWebhookHandler {
   return new ResendWebhookHandler({ ...options, secret: requireEnv(env, "RESEND_WEBHOOK_SECRET") });
 }

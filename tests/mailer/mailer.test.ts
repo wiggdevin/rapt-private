@@ -2,7 +2,8 @@ import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
 import { createResendMailerFromEnv } from "../../src/mailer/config.js";
 import { ResendMailer, type MailerOptions } from "../../src/mailer/mailer.js";
-import { InMemoryMailOutbox } from "../../src/mailer/outbox.js";
+import { InMemoryMailOutbox, type MailOutboxPort } from "../../src/mailer/outbox.js";
+import { DEFAULT_SENDS_PER_SECOND, InProcessMailRateLimiter } from "../../src/mailer/rate-limit.js";
 import { InMemoryMailSuppression } from "../../src/mailer/suppression.js";
 import type { MailMessage } from "../../src/mailer/types.js";
 
@@ -27,6 +28,11 @@ const error = (status: number, name: string, headers = {}): Reply => ({
   headers,
 });
 
+const apiKeyInvalid = (status: number): Reply => ({
+  status,
+  body: { statusCode: status, name: "validation_error", message: "API key is invalid" },
+});
+
 function setup(replies: Reply[] = [], over: Partial<MailerOptions> = {}) {
   const clock = { ms: T0 };
   const requests: Array<{ url: string; headers: Record<string, string>; body: any }> = [];
@@ -34,6 +40,8 @@ function setup(replies: Reply[] = [], over: Partial<MailerOptions> = {}) {
   const logs: unknown[] = [];
   const outbox = new InMemoryMailOutbox();
   const suppression = new InMemoryMailSuppression();
+  /** Something that happens while the mailer waits. */
+  const during = { wait: async () => {}, request: async () => {} };
   const options: MailerOptions = {
     apiKey: "test-api-key",
     fromDomain: "send.example.com",
@@ -48,16 +56,18 @@ function setup(replies: Reply[] = [], over: Partial<MailerOptions> = {}) {
     sleep: async (ms) => {
       waits.push(ms);
       clock.ms += ms;
+      await during.wait();
     },
     fetch: (async (url: string, init: RequestInit) => {
       requests.push({ url, headers: init.headers as Record<string, string>, body: JSON.parse(String(init.body)) });
       const reply = replies.shift() ?? ok;
+      await during.request();
       if (reply === "network") throw new TypeError(`fetch failed for ${ADDRESS}`);
       return new Response(JSON.stringify(reply.body ?? {}), { status: reply.status, headers: reply.headers ?? {} });
     }) as typeof fetch,
     ...over,
   };
-  return { mailer: new ResendMailer(options), clock, requests, waits, logs, outbox, suppression };
+  return { mailer: new ResendMailer(options), during, clock, requests, waits, logs, outbox, suppression };
 }
 
 describe("Resend mailer", () => {
@@ -78,6 +88,8 @@ describe("Resend mailer", () => {
         to: ["pat.example@example.com"],
         reply_to: "help@example.com",
         subject: message.subject,
+        html: "<p>Hello Pat</p>",
+        text: "Hello Pat",
         tags: [
           { name: "order", value: "ord-1" },
           { name: "template", value: "order_confirmation" },
@@ -121,6 +133,16 @@ describe("Resend mailer", () => {
     expect(long.waits).toEqual([]);
   });
 
+  it("honours a Retry-After that is a date, and one on a server error", async () => {
+    const date = new Date(T0 + 5000).toUTCString();
+    const dated = setup([error(429, "rate_limit_exceeded", { "retry-after": date })]);
+    await dated.mailer.send(message);
+    expect(dated.waits).toEqual([6000]);
+    const down = setup([error(503, "service_unavailable", { "retry-after": "5" })]);
+    await down.mailer.send(message);
+    expect(down.waits).toEqual([6000]);
+  });
+
   it("is bounded: four tries, then the outbox delivers it later", async () => {
     const t = setup([500, 500, 500, 500].map((status) => ({ status })));
     const result = await t.mailer.send(message);
@@ -135,6 +157,16 @@ describe("Resend mailer", () => {
 
   it.each([
     [error(400, "validation_error"), { status: "failed", code: "validation_error" }],
+    [error(422, "validation_error"), { status: "failed", code: "validation_error" }],
+    [error(400, "invalid_idempotency_key"), { status: "failed", code: "invalid_idempotency_key" }],
+    [error(404, "not_found"), { status: "failed", code: "not_found" }],
+    [apiKeyInvalid(400), { status: "deferred", code: "api_key_rejected" }],
+    [apiKeyInvalid(401), { status: "deferred", code: "validation_error" }],
+    [error(409, "resource_locked"), { status: "deferred", code: "resource_locked" }],
+    [error(409, "resource_in_use"), { status: "failed", code: "resource_in_use" }],
+    [error(401, "restricted_api_key"), { status: "deferred", code: "restricted_api_key" }],
+    [error(403, "suspended_api_key"), { status: "deferred", code: "suspended_api_key" }],
+    [error(429, "monthly_quota_exceeded"), { status: "deferred", code: "monthly_quota_exceeded" }],
     [error(422, "invalid_parameter"), { status: "failed", code: "invalid_parameter" }],
     [error(409, "invalid_idempotent_request"), { status: "failed", code: "invalid_idempotent_request" }],
     [error(400, `Bad ${ADDRESS}`), { status: "failed", code: "http_400" }],
@@ -192,7 +224,7 @@ describe("Resend mailer", () => {
 
   it("sends the same event to a new address after a suppression, and still only once", async () => {
     const t = setup();
-    await t.suppression.suppress(ADDRESS, "hard_bounce");
+    t.suppression.suppress(ADDRESS, "hard_bounce");
     expect((await t.mailer.send(message)).status).toBe("suppressed");
     const corrected = { ...message, to: "new@example.com" };
     expect((await t.mailer.send(corrected)).status).toBe("sent");
@@ -221,7 +253,7 @@ describe("Resend mailer", () => {
   it("does not write to a suppressed address, also when suppressed while queued", async () => {
     const t = setup([{ status: 500 }, { status: 500 }, { status: 500 }, { status: 500 }]);
     await t.mailer.send(message);
-    await t.suppression.suppress("pat.example@example.com", "complaint");
+    t.suppression.suppress("pat.example@example.com", "complaint");
     t.clock.ms += 3_600_000;
     expect(await t.mailer.dispatchDue()).toEqual([{ status: "suppressed" }]);
     expect(await t.mailer.send({ ...message, idempotencyKey: "other" })).toEqual({ status: "suppressed" });
@@ -233,11 +265,174 @@ describe("Resend mailer", () => {
       isSuppressed: async () => {
         throw new Error("db down");
       },
-      suppress: async () => {},
     };
     const t = setup([], { suppression });
     expect(await t.mailer.send(message)).toMatchObject({ status: "deferred", code: "suppression_unavailable" });
     expect(t.requests).toHaveLength(0);
+  });
+
+  it("asks the suppression list again before every attempt", async () => {
+    const t = setup([error(429, "rate_limit_exceeded")]);
+    t.during.wait = async () => t.suppression.suppress(ADDRESS, "complaint");
+    expect(await t.mailer.send(message)).toEqual({ status: "suppressed" });
+    expect(t.requests).toHaveLength(1);
+
+    const limited = setup([], { rateLimiter: { reserve: async () => 500 } });
+    limited.during.wait = async () => limited.suppression.suppress(ADDRESS, "complaint");
+    expect(await limited.mailer.send(message)).toEqual({ status: "suppressed" });
+    expect(limited.requests).toHaveLength(0);
+  });
+
+  it.each([
+    ["while it is queued", (t: ReturnType<typeof setup>) => t.suppression.suppress(ADDRESS, "complaint"), async () => {}],
+    ["during a wait", () => {}, async (t: ReturnType<typeof setup>) => t.suppression.suppress(ADDRESS, "complaint")],
+  ])("a complaint %s does not hide that an earlier attempt may have arrived", async (_, queued, waiting) => {
+    const t = setup(["network", { status: 500 }]);
+    await t.mailer.send(message);
+    queued(t);
+    t.during.wait = () => waiting(t);
+    t.clock.ms += 3_600_000;
+    expect(await t.mailer.dispatchDue()).toEqual([{ status: "suppressed" }]);
+    // The provider may still hold the first email under this key, so the limit counts from there.
+    expect(await t.outbox.state(message.idempotencyKey, t.clock.ms)).toEqual({ state: "suppressed", uncertainSinceMs: T0 });
+    t.clock.ms = T0 + 23 * 3_600_000 + 1;
+    const corrected = { ...message, to: "new@example.com" };
+    expect(await t.mailer.send(corrected)).toEqual({ status: "failed", code: "outcome_unknown" });
+  });
+
+  describe("the lease", () => {
+    it("a lost lease reports what the new owner stored, never its own answer", async () => {
+      const t = setup();
+      t.during.request = async () => {
+        t.clock.ms += 121_000;
+        const thief = await t.outbox.claimNext(t.clock.ms, 120_000);
+        await t.outbox.settle(message.idempotencyKey, thief!.leaseToken, { state: "failed", code: "theirs" });
+      };
+      expect(await t.mailer.send(message)).toEqual({ status: "failed", code: "theirs" });
+      expect(t.logs).toEqual([expect.objectContaining({ status: "failed", code: "lease_lost", httpStatus: 200 })]);
+
+      const busy = setup();
+      busy.during.request = async () => {
+        busy.clock.ms += 121_000;
+        await busy.outbox.claimNext(busy.clock.ms, 120_000);
+      };
+      expect(await busy.mailer.send(message)).toEqual({ status: "in_progress" });
+    });
+
+    it("lasts for the slowest delivery", async () => {
+      const t = setup(Array.from({ length: 4 }, () => ({ status: 500 })));
+      const others: unknown[] = [];
+      t.during.request = async () => {
+        t.clock.ms += 10_000;
+        others.push(await t.outbox.claimNext(t.clock.ms, 120_000));
+      };
+      expect((await t.mailer.send(message)).status).toBe("deferred");
+      expect(others).toEqual([null, null, null, null]);
+    });
+
+    it("starts no request that could outlive it", async () => {
+      const t = setup([{ status: 500 }]);
+      t.during.wait = async () => void (t.clock.ms += 100_000);
+      expect(await t.mailer.send(message)).toMatchObject({ status: "deferred", code: "lease_running_out" });
+      expect(t.requests).toHaveLength(1);
+    });
+
+    it("a claim that nobody finished counts as a possible delivery from its start", async () => {
+      const t = setup();
+      const mail = { ...message, tags: [], to: "a@example.com" };
+      await t.outbox.enqueue(mail, "digest", T0);
+      await t.outbox.claim(mail.idempotencyKey, T0 + 1000, 120_000);
+      const next = await t.outbox.claim(mail.idempotencyKey, T0 + 200_000, 120_000);
+      expect(next).toMatchObject({ uncertainSinceMs: T0 + 1000, attempt: 2 });
+      t.clock.ms = T0 + 1000 + 23 * 3_600_000 + 1;
+      expect(await t.mailer.dispatchDue()).toEqual([{ status: "failed", code: "outcome_unknown" }]);
+      expect(t.requests).toHaveLength(0);
+    });
+
+    it.each(["enqueue", "claim", "claimNext", "settle"] as const)(
+      "a crash before or after %s ends in exactly one email",
+      async (step) => {
+        for (const when of ["before", "after"]) {
+          const outbox = new InMemoryMailOutbox();
+          let armed = step !== "claimNext";
+          const crashing = new Proxy(outbox, {
+            get(target, name) {
+              const method = (target as any)[name].bind(target);
+              return async (...args: unknown[]) => {
+                if (name !== step || !armed) return method(...args);
+                armed = false;
+                if (when === "after") await method(...args);
+                throw new Error("the process died");
+              };
+            },
+          }) as MailOutboxPort;
+          const t = setup([], { outbox: crashing });
+          await t.mailer.send(message).catch(() => {});
+          if (step === "claimNext") {
+            armed = true;
+            await t.mailer.dispatchDue().catch(() => {});
+          }
+          // The caller retries its own event, and the job runs once the dead worker's lease is over.
+          await t.mailer.send(message);
+          t.clock.ms += 120_000;
+          await t.mailer.dispatchDue();
+          expect((await t.mailer.send(message)).status).toBe("already_sent");
+          // Resend delivers one email per key, so a repeated request with the same key is not a second email.
+          expect(new Set(t.requests.map((r) => r.headers["idempotency-key"]))).toEqual(new Set([message.idempotencyKey]));
+          expect(new Set(t.requests.map((r) => JSON.stringify(r.body))).size).toBe(1);
+        }
+      },
+    );
+  });
+
+  it("delivers a whole queue in one run, up to the limit", async () => {
+    const t = setup();
+    for (let i = 0; i < 60; i++) {
+      await t.outbox.enqueue({ ...message, to: "a@example.com", tags: [], idempotencyKey: `k${i}` }, "d", T0);
+    }
+    expect(await t.mailer.dispatchDue()).toHaveLength(50);
+    expect(await t.mailer.dispatchDue(3)).toHaveLength(3);
+    expect(await t.mailer.dispatchDue()).toHaveLength(7);
+  });
+
+  describe("the rate limit", () => {
+    it("stays under Resend's 10 requests a second for the whole team", async () => {
+      expect(DEFAULT_SENDS_PER_SECOND).toBe(2);
+      const t = setup();
+      const at: number[] = [];
+      t.during.request = async () => void at.push(t.clock.ms - T0);
+      for (let i = 0; i < 4; i++) await t.mailer.send({ ...message, idempotencyKey: `k${i}` });
+      expect(at).toEqual([0, 500, 1000, 1500]);
+    });
+
+    it("leaves mail in the outbox instead of holding the caller for long, or when the limiter fails", async () => {
+      for (const reserve of [async () => null, () => Promise.reject(new Error("down"))]) {
+        const t = setup([], { rateLimiter: { reserve } });
+        expect(await t.mailer.send(message)).toMatchObject({ status: "deferred", code: "rate_limited" });
+        expect(t.requests).toHaveLength(0);
+      }
+    });
+
+    it("takes no slot it will not use", async () => {
+      const limiter = new InProcessMailRateLimiter(1);
+      expect(await limiter.reserve(T0, 1500)).toBe(0);
+      expect(await limiter.reserve(T0, 1500)).toBe(1000);
+      expect(await limiter.reserve(T0, 1500)).toBeNull();
+      expect(await limiter.reserve(T0 + 500, 1500)).toBe(1500);
+      expect(await limiter.reserve(T0 + 60_000, 0)).toBe(0);
+      for (const bad of [0, -1, Number.NaN]) expect(() => new InProcessMailRateLimiter(bad)).toThrow(/sendsPerSecond/);
+    });
+  });
+
+  it("takes the longest key and tag that Resend allows, and nothing longer", async () => {
+    const t = setup();
+    const long = "k".repeat(256);
+    const tags = [{ name: long, value: long }];
+    expect((await t.mailer.send({ ...message, idempotencyKey: long, tags })).status).toBe("sent");
+    expect(t.requests[0]).toMatchObject({ headers: { "idempotency-key": long }, body: { tags: expect.arrayContaining(tags) } });
+    for (const over of [{ idempotencyKey: `${long}k` }, { tags: [{ name: "a", value: `${long}k` }] }, { tags: [{ name: `${long}k`, value: "a" }] }]) {
+      await expect(t.mailer.send({ ...message, ...over })).rejects.toMatchObject({ name: "MailInvalidError" });
+    }
   });
 
   it.each([
@@ -283,7 +478,7 @@ describe("Resend mailer", () => {
       const t = setup(replies);
       const results = [await t.mailer.send(message), await t.mailer.send(message)];
       results.push(await t.mailer.send({ ...message, subject: "Other" }));
-      await t.suppression.suppress(ADDRESS, "hard_bounce");
+      t.suppression.suppress(ADDRESS, "hard_bounce");
       results.push(await t.mailer.send({ ...message, idempotencyKey: "second" }));
       t.clock.ms += 24 * 3_600_000;
       results.push(...(await t.mailer.dispatchDue()));

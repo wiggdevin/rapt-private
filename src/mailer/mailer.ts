@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { MailClaim, MailOutboxPort, MailOutcome } from "./outbox.js";
+import { InProcessMailRateLimiter, type MailRateLimiterPort } from "./rate-limit.js";
 import type { MailSuppressionPort } from "./suppression.js";
 import {
   mailDigest,
@@ -17,8 +18,10 @@ const MAX_HTTP_TRIES = 4;
 const HTTP_TIMEOUT_MS = 10_000;
 /** A longer Retry-After goes to the outbox instead of holding the caller. */
 const MAX_IN_PROCESS_WAIT_MS = 8_000;
-/** Longer than the worst case of one delivery: 4 timeouts plus 3 waits is 64 s. */
+/** Longer than the worst case of one delivery: 4 timeouts, 3 waits and 4 rate limit waits is 96 s. */
 const LEASE_MS = 120_000;
+/** No request starts later than this into a lease, so it ends before another worker may take the row. */
+const LAST_START_MS = LEASE_MS - 2 * HTTP_TIMEOUT_MS;
 /** Long enough to outlast a wrong key or a used-up quota. Uncertain sends stop much earlier, see below. */
 const MAX_AGE_MS = 7 * 24 * 3_600_000;
 /** Resend forgets an idempotency key after 24 h. Past that, repeating an uncertain send could deliver it twice. */
@@ -34,6 +37,8 @@ export interface MailerOptions {
   replyTo?: string;
   outbox: MailOutboxPort;
   suppression: MailSuppressionPort;
+  /** Default: `DEFAULT_SENDS_PER_SECOND` for this process. */
+  rateLimiter?: MailRateLimiterPort;
   log?: MailLogSink;
   fetch?: typeof fetch;
   now?: () => number;
@@ -41,11 +46,19 @@ export interface MailerOptions {
   random?: () => number;
 }
 
+/** `accepted: "unknown"` means the provider may have taken the email although we did not see it. */
+interface Transient {
+  kind: "transient";
+  code: string;
+  httpStatus?: number;
+  accepted: "no" | "unknown";
+  retryAfterMs?: number;
+}
+
 type Delivery =
   | { kind: "sent"; providerId: string }
   | { kind: "permanent"; code: string; httpStatus: number }
-  /** `accepted: "unknown"` means the provider may have taken the email although we did not see it. */
-  | { kind: "transient"; code: string; httpStatus?: number; accepted: "no" | "unknown"; retryAfterMs?: number };
+  | Transient;
 
 /**
  * Sends transactional email through Resend, at most once per idempotency key.
@@ -59,9 +72,11 @@ export class ResendMailer {
 
   /** `#`, not `private`: it holds the API key and must stay out of `console.log` and `JSON.stringify`. */
   readonly #options: MailerOptions;
+  private readonly rateLimiter: MailRateLimiterPort;
 
   constructor(options: MailerOptions) {
     this.#options = options;
+    this.rateLimiter = options.rateLimiter ?? new InProcessMailRateLimiter();
     if (!options.apiKey) throw new Error("RESEND_API_KEY is empty");
     const domain = options.fromDomain.toLowerCase();
     const sender = normalizeMailAddress(`${options.fromLocalPart}@${domain}`);
@@ -120,17 +135,13 @@ export class ResendMailer {
       return this.settle(claim, { state: "failed", code: "expired_in_outbox" });
     }
 
-    let suppressed: boolean;
-    try {
-      suppressed = await this.#options.suppression.isSuppressed(mail.to);
-    } catch {
-      // Not knowing is treated as "do not send yet".
-      return this.defer(claim, { kind: "transient", code: "suppression_unavailable", accepted: "no" }, null);
-    }
-    if (suppressed) return this.settle(claim, { state: "suppressed" });
-
-    let uncertainSinceMs: number | null = null;
+    let uncertainSinceMs = claim.uncertainSinceMs;
     for (let attempt = 1; ; attempt++) {
+      // After every wait and right before the request, because a complaint can arrive while we wait.
+      const go = await this.clearToSend(mail, startedMs);
+      if (go === "suppressed") return this.settle(claim, { state: "suppressed", uncertainSinceMs });
+      if (go !== "yes") return this.defer(claim, { kind: "transient", code: go, accepted: "no" }, uncertainSinceMs);
+
       const delivery = await this.post(mail);
       if (delivery.kind === "sent") return this.settle(claim, { state: "sent", providerId: delivery.providerId }, 200);
       if (delivery.kind === "permanent") {
@@ -142,8 +153,30 @@ export class ResendMailer {
         return this.defer(claim, delivery, uncertainSinceMs);
       }
       this.log(mail.template, mail.idempotencyKey, "retrying", delivery.code, delivery.httpStatus);
-      await (this.#options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(waitMs);
+      await this.sleep(waitMs);
     }
+  }
+
+  /** Every other answer is the code to defer with. Not knowing counts as "do not send yet". */
+  private async clearToSend(
+    mail: QueuedMail,
+    startedMs: number,
+  ): Promise<"yes" | "suppressed" | "rate_limited" | "suppression_unavailable" | "lease_running_out"> {
+    const waitMs = await this.rateLimiter.reserve(this.now(), MAX_IN_PROCESS_WAIT_MS).catch(() => null);
+    if (waitMs === null) return "rate_limited";
+    if (waitMs > 0) await this.sleep(waitMs);
+    let suppressed: boolean;
+    try {
+      suppressed = await this.#options.suppression.isSuppressed(mail.to);
+    } catch {
+      return "suppression_unavailable";
+    }
+    if (suppressed) return "suppressed";
+    return this.now() - startedMs > LAST_START_MS ? "lease_running_out" : "yes";
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return (this.#options.sleep ?? ((t: number) => new Promise<void>((r) => setTimeout(r, t))))(ms);
   }
 
   private async post(mail: QueuedMail): Promise<Delivery> {
@@ -184,7 +217,7 @@ export class ResendMailer {
 
   private defer(
     claim: MailClaim,
-    delivery: Extract<Delivery, { kind: "transient" }>,
+    delivery: Transient,
     uncertainSinceMs: number | null,
   ): Promise<MailResult> {
     const backoffMs = this.jitter(Math.min(60_000 * 2 ** (claim.attempt - 1), 6 * 3_600_000));
@@ -192,13 +225,19 @@ export class ResendMailer {
       state: "pending",
       code: delivery.code,
       retryAtMs: this.now() + (delivery.retryAfterMs ?? 0) + backoffMs,
-      uncertainSinceMs: claim.uncertainSinceMs ?? uncertainSinceMs,
+      uncertainSinceMs,
     };
     return this.settle(claim, outcome, delivery.httpStatus);
   }
 
   private async settle(claim: MailClaim, outcome: MailOutcome, httpStatus?: number): Promise<MailResult> {
-    await this.#options.outbox.settle(claim.mail.idempotencyKey, claim.leaseToken, outcome);
+    const { template, idempotencyKey: key } = claim.mail;
+    if (!(await this.#options.outbox.settle(key, claim.leaseToken, outcome))) {
+      // Another worker took over, so its result counts. What we saw was not stored and must not be reported.
+      const stored = await this.existing(key);
+      this.log(template, key, stored.status, "lease_lost", httpStatus);
+      return stored;
+    }
     const result: MailResult =
       outcome.state === "sent"
         ? { status: "sent", providerId: outcome.providerId }
@@ -207,7 +246,7 @@ export class ResendMailer {
           : outcome.state === "failed"
             ? { status: "failed", code: outcome.code }
             : { status: "deferred", code: outcome.code, retryAtMs: outcome.retryAtMs };
-    return this.report(claim.mail.template, claim.mail.idempotencyKey, result, httpStatus);
+    return this.report(template, key, result, httpStatus);
   }
 
   private report(template: string, key: string, result: MailResult, httpStatus?: number): MailResult {
@@ -243,12 +282,15 @@ export class ResendMailer {
 }
 
 /** Only rate limiting and server errors are repeated while the caller waits. */
-function retryableNow(delivery: Extract<Delivery, { kind: "transient" }>): boolean {
+function retryableNow(delivery: Transient): boolean {
   if (delivery.httpStatus === undefined) return false;
   return delivery.httpStatus >= 500 || (delivery.httpStatus === 429 && !delivery.code.endsWith("_quota_exceeded"));
 }
 
-/** Uses the status and Resend's error `name`. The provider's `message` can quote the address, so it is dropped. */
+/**
+ * Uses the status and Resend's error `name`, per https://resend.com/docs/api-reference/errors. The provider's
+ * `message` can quote the address, so it is matched in one case and never passed on.
+ */
 function classifyResendResponse(
   status: number,
   body: unknown,
@@ -275,6 +317,12 @@ function classifyResendResponse(
   // Another request with this key is still running, so the email may be on its way.
   if (code === "concurrent_idempotent_requests") {
     return { kind: "transient", code, httpStatus: status, accepted: "unknown" };
+  }
+  // "Retry the request after a short delay."
+  if (code === "resource_locked") return { kind: "transient", code, httpStatus: status, accepted: "no", ...wait };
+  // Some endpoints answer 400 instead of 401 for a bad key, with the name they also use for a bad field.
+  if (status === 400 && code === "validation_error" && /^API key is invalid/i.test(field("message") ?? "")) {
+    return { kind: "transient", code: "api_key_rejected", httpStatus: status, accepted: "no" };
   }
   // A bad key or an unverified domain is our fault, not the message's. Keep the mail until it is fixed.
   if (status === 401 || status === 403) return { kind: "transient", code, httpStatus: status, accepted: "no" };

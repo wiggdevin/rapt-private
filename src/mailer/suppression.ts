@@ -2,11 +2,10 @@ import { normalizeMailAddress } from "./types.js";
 
 export type MailSuppressionReason = "hard_bounce" | "complaint";
 
-/** Addresses we must not write to again. Callers pass normalised (trimmed, lower-case) addresses. */
+/** Addresses we must not write to again. They are added by `MailWebhookStorePort.record`. */
 export interface MailSuppressionPort {
+  /** Read from the primary: a complaint must stop the very next attempt. */
   isSuppressed(address: string): Promise<boolean>;
-  /** Must be idempotent. */
-  suppress(address: string, reason: MailSuppressionReason, nowMs: number): Promise<void>;
 }
 
 /** For tests and local runs. */
@@ -17,7 +16,7 @@ export class InMemoryMailSuppression implements MailSuppressionPort {
     return this.entries.has(normalizeMailAddress(address) ?? address);
   }
 
-  async suppress(address: string, reason: MailSuppressionReason): Promise<void> {
+  suppress(address: string, reason: MailSuppressionReason): void {
     this.entries.set(normalizeMailAddress(address) ?? address, reason);
   }
 }

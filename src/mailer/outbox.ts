@@ -16,7 +16,8 @@ export interface MailClaim {
 
 export type MailOutcome =
   | { state: "sent"; providerId: string }
-  | { state: "suppressed" }
+  /** The uncertainty stays: an earlier attempt may have reached the old address. */
+  | { state: "suppressed"; uncertainSinceMs: number | null }
   | { state: "failed"; code: string }
   | { state: "pending"; code: string; retryAtMs: number; uncertainSinceMs: number | null };
 
@@ -34,14 +35,15 @@ export type MailOutboxState = Exclude<MailOutcome, { state: "pending" }> | {
 export interface MailOutboxPort {
   /**
    * Stores the mail unless the key exists. `conflict`: the key exists with another digest. The one exception is a
-   * `suppressed` row: another digest replaces it as a new row (`created`), so a corrected address can be used.
+   * `suppressed` row: another digest replaces it as a new row (`created`), so a corrected address can be used. The
+   * new row keeps the old `uncertainSinceMs`, because the provider may still hold the first email under this key.
    */
   enqueue(mail: QueuedMail, digest: string, nowMs: number): Promise<"created" | "exists" | "conflict">;
   /** Leases this row if it is pending, due and not leased. */
   claim(key: string, nowMs: number, leaseMs: number): Promise<MailClaim | null>;
   /** Leases the oldest pending row that is due. */
   claimNext(nowMs: number, leaseMs: number): Promise<MailClaim | null>;
-  /** Ends the lease. Ignored (false) if another worker holds the row now. Final states must erase the mail. */
+  /** Ends the lease. Changes nothing and returns false if this lease is no longer the row's. Final states must erase the mail. */
   settle(key: string, leaseToken: string, outcome: MailOutcome): Promise<boolean>;
   state(key: string, nowMs: number): Promise<MailOutboxState | null>;
 }
@@ -50,7 +52,7 @@ interface Row {
   digest: string;
   enqueuedAtMs: number;
   mail: QueuedMail | null;
-  outcome: MailOutcome | { state: "pending"; code: null; retryAtMs: number; uncertainSinceMs: null };
+  outcome: MailOutcome | { state: "pending"; code: null; retryAtMs: number; uncertainSinceMs: number | null };
   attempts: number;
   lease: { token: string; expiresAtMs: number } | null;
 }
@@ -63,11 +65,12 @@ export class InMemoryMailOutbox implements MailOutboxPort {
     const row = this.rows.get(mail.idempotencyKey);
     if (row?.digest === digest) return "exists";
     if (row && row.outcome.state !== "suppressed") return "conflict";
+    const uncertainSinceMs = row?.outcome.state === "suppressed" ? row.outcome.uncertainSinceMs : null;
     this.rows.set(mail.idempotencyKey, {
       digest,
       enqueuedAtMs: nowMs,
       mail,
-      outcome: { state: "pending", code: null, retryAtMs: nowMs, uncertainSinceMs: null },
+      outcome: { state: "pending", code: null, retryAtMs: nowMs, uncertainSinceMs },
       attempts: 0,
       lease: null,
     });

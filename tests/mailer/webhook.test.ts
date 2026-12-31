@@ -2,9 +2,10 @@ import { createHmac, randomBytes } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { InMemoryMailSuppression } from "../../src/mailer/suppression.js";
 import {
-  InMemoryMailReplay,
+  InMemoryMailWebhookStore,
   ResendWebhookHandler,
   verifySvixSignature,
+  type MailWebhookRecord,
   type SvixHeaders,
 } from "../../src/mailer/webhook.js";
 
@@ -26,10 +27,14 @@ describe("Resend webhook", () => {
   let clock: { ms: number };
   let suppression: InMemoryMailSuppression;
   let handler: ResendWebhookHandler;
+  let records: MailWebhookRecord[];
   beforeEach(() => {
     clock = { ms: T0 };
     suppression = new InMemoryMailSuppression();
-    handler = new ResendWebhookHandler({ secret, suppression, replay: new InMemoryMailReplay(), now: () => clock.ms });
+    records = [];
+    const memory = new InMemoryMailWebhookStore(suppression);
+    const store = { record: async (entry: MailWebhookRecord) => (records.push(entry), memory.record(entry)) };
+    handler = new ResendWebhookHandler({ secret, store, now: () => clock.ms });
   });
 
   it("accepts the example Svix publishes", () => {
@@ -53,7 +58,10 @@ describe("Resend webhook", () => {
     expect(await suppression.isSuppressed("pat@example.com")).toBe(true);
 
     const complaint = event("email.complained", { to: ["Sam <sam@example.com>"] });
-    await handler.handle(complaint, sign(complaint, "msg_2"));
+    expect(await handler.handle(complaint, sign(complaint, "msg_2"))).toEqual({
+      status: "handled",
+      event: { type: "complained", providerId: "abc-1" },
+    });
     expect(await suppression.isSuppressed("sam@example.com")).toBe(true);
   });
 
@@ -112,19 +120,57 @@ describe("Resend webhook", () => {
     expect(result.status).toBe("handled");
   });
 
-  it("processes the event again when storing the suppression failed", async () => {
-    let fail = true;
-    const flaky = {
-      isSuppressed: suppression.isSuppressed.bind(suppression),
-      suppress: async (address: string, reason: "hard_bounce" | "complaint") => {
-        if (fail) throw new Error("db down");
-        await suppression.suppress(address, reason);
+  it("hands the store one complete record: the event, its suppressions and when it may go", async () => {
+    await handler.handle(hardBounce, sign(hardBounce));
+    expect(records).toEqual([
+      {
+        eventId: "msg_1",
+        nowMs: T0,
+        expiresAtMs: T0 + 7 * 24 * 3_600_000,
+        event: { type: "bounced", providerId: "abc-1", permanent: true },
+        suppress: { addresses: ["pat@example.com"], reason: "hard_bounce" },
+      },
+    ]);
+    const delivered = event("email.delivered");
+    await handler.handle(delivered, sign(delivered, "msg_2"));
+    expect(records[1]).toMatchObject({ event: { type: "delivered", providerId: "abc-1" }, suppress: null });
+    await handler.handle('{"type":"contact.created"}', sign('{"type":"contact.created"}', "msg_3"));
+    expect(records).toHaveLength(2);
+  });
+
+  it("returns the stored event for a repeat, because the first caller may have died before using it", async () => {
+    const first = await handler.handle(hardBounce, sign(hardBounce));
+    expect(await handler.handle(hardBounce, sign(hardBounce))).toEqual({ ...first, status: "duplicate" });
+    // The stored one counts, whatever the repeat says.
+    const other = event("email.delivered", { email_id: "other" });
+    expect(await handler.handle(other, sign(other))).toEqual({ ...first, status: "duplicate" });
+  });
+
+  it.each(["before", "after"])("a crash %s the commit leaves exactly one stored event", async (when) => {
+    const memory = new InMemoryMailWebhookStore(suppression);
+    const commits: boolean[] = [];
+    let crash = true;
+    const store = {
+      record: async (entry: MailWebhookRecord) => {
+        const dies = crash;
+        crash = false;
+        if (dies && when === "before") throw new Error("db down");
+        const result = await memory.record(entry);
+        commits.push(result.recorded);
+        if (dies) throw new Error("connection lost");
+        return result;
       },
     };
-    const h = new ResendWebhookHandler({ secret, suppression: flaky, replay: new InMemoryMailReplay(), now: () => T0 });
-    await expect(h.handle(hardBounce, sign(hardBounce))).rejects.toThrow("db down");
-    fail = false;
-    expect((await h.handle(hardBounce, sign(hardBounce))).status).toBe("handled");
+    const h = new ResendWebhookHandler({ secret, store, now: () => T0 });
+    await expect(h.handle(hardBounce, sign(hardBounce))).rejects.not.toHaveProperty("code");
+    // Both or neither: never an event without its suppression.
+    expect(await suppression.isSuppressed("pat@example.com")).toBe(when === "after");
+    for (let i = 0; i < 2; i++) {
+      expect(await h.handle(hardBounce, sign(hardBounce))).toMatchObject({
+        event: { type: "bounced", providerId: "abc-1", permanent: true },
+      });
+    }
+    expect(commits.filter(Boolean)).toHaveLength(1);
     expect(await suppression.isSuppressed("pat@example.com")).toBe(true);
   });
 
@@ -134,7 +180,7 @@ describe("Resend webhook", () => {
     }
     for (const weak of ["", "whsec_", "whsec_AAAA", "plain"]) {
       expect(
-        () => new ResendWebhookHandler({ secret: weak, suppression, replay: new InMemoryMailReplay() }),
+        () => new ResendWebhookHandler({ secret: weak, store: new InMemoryMailWebhookStore(suppression) }),
       ).toThrow(/RESEND_WEBHOOK_SECRET/);
     }
   });

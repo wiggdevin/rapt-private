@@ -1,10 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import type { MailSuppressionPort } from "./suppression.js";
+import type { InMemoryMailSuppression, MailSuppressionReason } from "./suppression.js";
 import { normalizeMailAddress } from "./types.js";
 
 const TOLERANCE_S = 5 * 60;
-/** Longer than the provider keeps retrying one event. */
+/** Resend keeps retrying one event for about 28 hours: https://resend.com/docs/webhooks/retries-and-replays */
 const REPLAY_RETENTION_MS = 7 * 24 * 3_600_000;
 
 export type MailWebhookRefusal = "missing_header" | "stale_timestamp" | "bad_signature" | "malformed_event";
@@ -64,39 +64,56 @@ export type MailWebhookEvent =
   | { type: "bounced"; providerId: string; permanent: boolean }
   | { type: "complained"; providerId: string };
 
-/** Remembers handled `svix-id` values. */
-export interface MailReplayPort {
-  wasHandled(eventId: string, nowMs: number): Promise<boolean>;
-  markHandled(eventId: string, expiresAtMs: number): Promise<void>;
+export interface MailWebhookRecord {
+  /** `svix-id`: the same for every repeat of one event. */
+  eventId: string;
+  nowMs: number;
+  /** The row may be deleted after this. */
+  expiresAtMs: number;
+  event: MailWebhookEvent;
+  /** Normalised addresses to stop writing to, or null. */
+  suppress: { addresses: readonly string[]; reason: MailSuppressionReason } | null;
+}
+
+export interface MailWebhookStorePort {
+  /**
+   * In ONE transaction: insert the event under its unique id, and add the suppressions. If the id is there already,
+   * change nothing and return the event stored under it. Commit before returning; throw if the commit is not certain.
+   */
+  record(entry: MailWebhookRecord): Promise<{ recorded: boolean; event: MailWebhookEvent }>;
 }
 
 /** For tests and local runs. */
-export class InMemoryMailReplay implements MailReplayPort {
-  private readonly seen = new Map<string, number>();
+export class InMemoryMailWebhookStore implements MailWebhookStorePort {
+  private readonly events = new Map<string, { event: MailWebhookEvent; expiresAtMs: number }>();
 
-  async wasHandled(eventId: string, nowMs: number): Promise<boolean> {
-    return (this.seen.get(eventId) ?? 0) > nowMs;
-  }
+  constructor(private readonly suppression: InMemoryMailSuppression) {}
 
-  async markHandled(eventId: string, expiresAtMs: number): Promise<void> {
-    this.seen.set(eventId, expiresAtMs);
+  async record(entry: MailWebhookRecord): Promise<{ recorded: boolean; event: MailWebhookEvent }> {
+    const known = this.events.get(entry.eventId);
+    if (known && known.expiresAtMs > entry.nowMs) return { recorded: false, event: known.event };
+    for (const address of entry.suppress?.addresses ?? []) {
+      this.suppression.suppress(address, entry.suppress?.reason ?? "complaint");
+    }
+    this.events.set(entry.eventId, { event: entry.event, expiresAtMs: entry.expiresAtMs });
+    return { recorded: true, event: entry.event };
   }
 }
 
 export type MailWebhookResult =
-  /**
-   * `event` has no address. Match it to an outbox row by `providerId`. Two copies that arrive at the same moment can
-   * both be `handled`, so whatever you do with it must be safe to repeat.
-   */
+  /** Stored now. `event` has no address: match it to an outbox row by `providerId`. */
   | { status: "handled"; event: MailWebhookEvent }
-  | { status: "duplicate" }
+  /**
+   * Stored earlier. The process may have died right after storing it, so act on `event` here too, in a way that is
+   * safe to repeat.
+   */
+  | { status: "duplicate"; event: MailWebhookEvent }
   /** Signed, but a type we do not act on. */
   | { status: "ignored" };
 
 export interface ResendWebhookOptions {
   secret: string;
-  suppression: MailSuppressionPort;
-  replay: MailReplayPort;
+  store: MailWebhookStorePort;
   now?: () => number;
 }
 
@@ -114,28 +131,26 @@ export class ResendWebhookHandler {
 
   /**
    * `rawBody` must be the body exactly as received. Throws `MailWebhookError` for anything unproven. Any other error
-   * means a port failed: answer 500 so the provider sends the event again.
+   * means the store failed: answer 500 so the provider sends the event again.
    */
   async handle(rawBody: string, headers: SvixHeaders): Promise<MailWebhookResult> {
     const nowMs = this.now();
     verifySvixSignature(rawBody, headers, this.#options.secret, nowMs);
-    const eventId = headers.id ?? "";
-    if (await this.#options.replay.wasHandled(eventId, nowMs)) return { status: "duplicate" };
-
     const parsed = parseEvent(rawBody);
-    if (parsed) {
-      const reason = suppressionReason(parsed.event);
-      if (reason) {
-        for (const address of parsed.recipients) await this.#options.suppression.suppress(address, reason, nowMs);
-      }
-    }
-    // Marked last: a crash before this line repeats an idempotent write instead of losing a suppression.
-    await this.#options.replay.markHandled(eventId, nowMs + REPLAY_RETENTION_MS);
-    return parsed ? { status: "handled", event: parsed.event } : { status: "ignored" };
+    if (!parsed) return { status: "ignored" };
+    const reason = suppressionReason(parsed.event);
+    const { recorded, event } = await this.#options.store.record({
+      eventId: headers.id ?? "",
+      nowMs,
+      expiresAtMs: nowMs + REPLAY_RETENTION_MS,
+      event: parsed.event,
+      suppress: reason && { addresses: parsed.recipients, reason },
+    });
+    return { status: recorded ? "handled" : "duplicate", event };
   }
 }
 
-function suppressionReason(event: MailWebhookEvent): "hard_bounce" | "complaint" | null {
+function suppressionReason(event: MailWebhookEvent): MailSuppressionReason | null {
   if (event.type === "complained") return "complaint";
   return event.type === "bounced" && event.permanent ? "hard_bounce" : null;
 }
