@@ -570,6 +570,19 @@ describeWithDatabase("pooled client", (t) => {
         expect((await fragile.db.execute(sql`select n from fragile`)).rows).toEqual([]);
         expect((await fragile.health()).ok).toBe(true);
       }
+      // At ROLLBACK, after a statement that failed. That connection is given up, with the transaction it has open.
+      const pid = async () => (await fragile.db.execute(sql`select pg_backend_pid() as pid`)).rows[0]?.["pid"];
+      const before = await pid();
+      const failed = fragile.withTransaction(async (tx) => {
+        await tx.execute(sql`insert into fragile values (4)`);
+        [queries, failAt] = [0, 2];
+        await tx.execute(sql`select 1 / 0`);
+      });
+      await expect(failed).rejects.toMatchObject({ sqlState: "22012" });
+      expect(queries).toBe(2);
+      expect(await pid()).not.toBe(before);
+      expect((await fragile.db.execute(sql`select n from fragile`)).rows).toEqual([]);
+      expect((await fragile.health()).ok).toBe(true);
     } finally {
       await fragile.close(1_000);
     }
