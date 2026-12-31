@@ -287,8 +287,8 @@ describe("card delivered", () => {
     expect(email.text).not.toMatch(/your package|you received|has arrived\./i);
   });
 
-  it("refuses a delivery time that is not a timestamp", () => {
-    expect([...new Set(refusedPaths(() => delivered({ deliveredAt: "yesterday" })))]).toEqual(["deliveredAt"]);
+  it("refuses a delivery time that is not a timestamp, even one Date can read", () => {
+    expect([...new Set(refusedPaths(() => delivered({ deliveredAt: "January 16, 2027" })))]).toEqual(["deliveredAt"]);
   });
 
   it("works with no delivery time and no name", () => {
@@ -366,9 +366,9 @@ describe("deletion request received", () => {
   });
 
   it("refuses times that are not timestamps, and a copy the email has no row for", () => {
-    // A time that cannot be parsed fails more than one rule, so a path can repeat.
+    // Date can read this, so only the timestamp rule stops it. A path can repeat.
     for (const key of ["requestedAt", "internalPrefixEmptyVerifiedAt"]) {
-      expect([...new Set(refusedPaths(() => deletionRequest({ [key]: "yesterday" })))]).toEqual([key]);
+      expect([...new Set(refusedPaths(() => deletionRequest({ [key]: "January 20, 2027 20:00 UTC" })))]).toEqual([key]);
     }
     expect(
       refusedPaths(() =>
