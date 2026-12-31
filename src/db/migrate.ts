@@ -34,6 +34,10 @@ export async function runMigrations(
   const client = new pg.Client({ ...connection, application_name: "rapt-plane-c-migrate", connectionTimeoutMillis: 10_000 });
   // An idle disconnect would otherwise crash the process; the next query reports it.
   client.on("error", () => {});
+  // A migration can go on after something it could not do; whoever runs it has to know.
+  client.on("notice", (notice) => {
+    if (notice.severity === "WARNING") options.log?.(`warning: ${notice.message}`);
+  });
   await client.connect();
   const applied: string[] = [];
   try {
@@ -64,12 +68,13 @@ function timeoutsFrom(options: Partial<Timeouts>): Timeouts {
 async function applyNext(client: pg.Client, migrations: MigrationFile[], timeouts: Timeouts): Promise<string | null> {
   const { lockWaitMs, statementTimeoutMs, idleTimeoutMs } = timeouts;
   // One round trip, so no transaction is ever open without its limits. The statement limit is above
-  // the lock wait until the lock is held.
+  // the lock wait until the lock is held. With the string setting, Postgres reads the file as lex() does.
   const open: pg.QueryConfig & { query_timeout: number } = {
     text: `begin;
       set local lock_timeout = ${lockWaitMs};
       set local statement_timeout = ${lockWaitMs + 5_000};
       set local idle_in_transaction_session_timeout = ${idleTimeoutMs};
+      set local standard_conforming_strings = on;
       set local search_path = public`,
     query_timeout: OPEN_TIMEOUT_MS,
   };

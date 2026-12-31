@@ -237,6 +237,19 @@ describeWithDatabase(
       await expect(runMigrations(t.connection(), { [name]: 0 })).rejects.toThrow(`${name} must be`);
     });
 
+    it("passes on a warning, and reads backslashes in strings the way the check does", async () => {
+      await t.sql.query(`alter database ${t.name} set standard_conforming_strings = off`);
+      try {
+        const lines: string[] = [];
+        const next = extra(files.length, "do $$ begin raise notice 'quiet'; raise warning 'not done'; end $$; create table slash as select '\\' as v; select ';';", "warn");
+        await runMigrations(t.connection(), { migrations: [...files, next], log: (line) => lines.push(line) });
+        expect(lines).toEqual(["warning: not done", `applied ${next.tag}`]);
+        expect((await t.sql.query("select v from slash")).rows).toEqual([{ v: "\\" }]);
+      } finally {
+        await t.sql.query(`alter database ${t.name} reset standard_conforming_strings; drop table if exists slash; delete from rapt_migrations.applied where tag like '%_extra'`);
+      }
+    });
+
     it("runs every migration with statement, lock and idle limits", async () => {
       const sql = `create table limits as select name, setting::int as ms from pg_settings
         where name in ('statement_timeout', 'lock_timeout', 'idle_in_transaction_session_timeout')`;
