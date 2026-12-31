@@ -18,6 +18,7 @@ const tableNames = Object.values<unknown>(schema)
 /** What rapt_app may do with a whole table that is not of the class `deletable`. */
 const rights: Record<string, string> = {
   audit_log: "INSERT,SELECT",
+  auth_users: "INSERT,SELECT", // and UPDATE of everything but the id and when it was made
   delete_orders: "INSERT,SELECT",
   deletion_incidents: "INSERT,SELECT",
   deletion_receipt_revisions: "INSERT,SELECT",
@@ -145,9 +146,10 @@ describeWithDatabase("shared rules", (t) => {
     await denied("select nextval('audit_log_id_seq')");
   });
 
-  it("a function that runs as the owner uses nothing that somebody else put into the public schema", async () => {
-    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where prosecdef and pronamespace = 'public'::regnamespace order by 1");
-    expect(rows).toEqual(["rapt_generated_id", "rapt_outdate_sweeps"].map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
+  it("a function that runs as the owner or guards the sign-in tables uses nothing that somebody else put into the public schema", async () => {
+    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname like 'rapt\\_auth\\_%') and pronamespace = 'public'::regnamespace order by 1");
+    const names = ["rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit", "rapt_generated_id", "rapt_outdate_sweeps"];
+    expect(rows).toEqual(names.map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
     // It fits the call in rapt_generated_id better than the real one, which takes a regclass.
     await q("create function public.nextval(text) returns bigint language sql as 'select 900000::bigint'");
     const connection = t.open({ max: 1 }); // One that has not run the trigger yet, and so has no plan of it.
