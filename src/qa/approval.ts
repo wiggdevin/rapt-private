@@ -91,7 +91,10 @@ export type QaAssetDisposition =
   | "awaiting_review"
   | "needs_reupload"
   | "blocked"
-  /** An approval that no longer meets the policy, or rows that contradict each other. Do not print. */
+  /**
+   * An approval that no longer meets the policy, a result measured against another print area or blur
+   * reference (the service checks that), or rows that contradict each other. Do not print.
+   */
   | "needs_reevaluation";
 
 /**

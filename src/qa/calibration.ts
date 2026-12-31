@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { QaConfigSchema, qaConfigVersion, qaContentHash, type QaConfig, type QaThresholds } from "./config.js";
+import { qaChangedPrintSettings } from "./measured-against.js";
 import { ruleOnValidQa } from "./rules.js";
 import {
   QA_DECISION_VERSION,
@@ -61,17 +62,12 @@ export interface QaCalibrationReport {
 
 /**
  * Whether a composite was measured on a face of this configuration, with every setting it has now.
- * vendorVerified is left out: it says who confirmed the numbers and changes none of them. A setting
- * that is added to the print area and not to the measurements makes every composite fail here.
+ * vendorVerified may differ: it says who confirmed the numbers and changes none of them.
  */
-function measuredAsConfigured({ print, qr }: QaMeasurements, { products }: QaConfig): boolean {
-  if (!print) return true; // a customer image has no product
-  const product = Object.hasOwn(products, print.sku) ? products[print.sku] : undefined;
-  const area = product && Object.hasOwn(product, print.printArea) ? product[print.printArea] : undefined;
-  if (!area) return false;
-  const { vendorVerified: _, ...settings } = area;
-  const measured: Record<string, unknown> = { ...print, qrCodes: qr?.requiredCount };
-  return Object.entries(settings).every(([name, value]) => measured[name] === value);
+function measuredAsConfigured(measurements: QaMeasurements, config: QaConfig): boolean {
+  if (measurements.assetKind !== "print_composite") return true; // a customer image has no product
+  const changed = qaChangedPrintSettings(measurements, config);
+  return changed !== null && changed.every((name) => name === "vendorVerified");
 }
 
 /**
@@ -264,7 +260,7 @@ const MAX_SWEEP_POINTS = 10_000;
  */
 export function sweepQaThresholds(
   records: readonly QaCalibrationRecord[],
-  config: QaConfig,
+  rawConfig: QaConfig,
   assetKind: QaAssetKind,
   grid: Partial<Record<QaThresholdName, readonly number[]>>,
 ): QaSweepPoint[] {
@@ -274,7 +270,8 @@ export function sweepQaThresholds(
   let combinations: Partial<QaThresholds>[] = [{}];
   for (const [name, values] of axes) combinations = combinations.flatMap((c) => values.map((v) => ({ ...c, [name]: v })));
 
-  const subset = checkedCopies(records.filter((r) => r.measurements.assetKind === assetKind), QaConfigSchema.parse(config));
+  const config = QaConfigSchema.parse(rawConfig); // read once: the records are checked and judged under the same values
+  const subset = checkedCopies(records.filter((r) => r.measurements.assetKind === assetKind), config);
   const points: QaSweepPoint[] = [];
   for (const thresholds of combinations) {
     let candidate: QaConfig;
@@ -289,7 +286,8 @@ export function sweepQaThresholds(
 }
 
 /** One threshold at a time, from three steps tighter to three steps looser, for the report. */
-export function sweepEachQaThreshold(records: readonly QaCalibrationRecord[], config: QaConfig, assetKind: QaAssetKind): QaSweepPoint[] {
+export function sweepEachQaThreshold(records: readonly QaCalibrationRecord[], rawConfig: QaConfig, assetKind: QaAssetKind): QaSweepPoint[] {
+  const config = QaConfigSchema.parse(rawConfig); // read once, for every threshold
   return qaSweepableThresholds(assetKind).flatMap((name) => {
     const current = config.thresholds[assetKind][name];
     const step = QA_LOOSER_STEP[name]!;

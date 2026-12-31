@@ -23,6 +23,7 @@ import {
 import { QaDeadlineError, withQaDeadline } from "./deadline.js";
 import { decodeQaImage, inspectQaImage, type QaImageHeader, type QaRaster } from "./decode.js";
 import { measureQaPixels, measureQaRegions } from "./measure.js";
+import { qaChangedPrintSettings, qaPrintAreaOf } from "./measured-against.js";
 import {
   QaOrderStateSchema,
   VisionModelResultSchema,
@@ -115,7 +116,10 @@ export interface QaGateServiceDeps {
 }
 
 export interface QaEvaluation {
-  /** "needs_reevaluation": a stored approval that the policy no longer allows, or a damaged row. */
+  /**
+   * "needs_reevaluation": a stored approval that the policy no longer allows, any stored result that was
+   * measured against another print area or blur reference, or a damaged row.
+   */
   outcome: QaOutcome | "needs_reevaluation";
   reasonCodes: QaReasonCode[];
   /** The stored row, unchanged. Its own `outcome` is history; act on the one above. */
@@ -175,7 +179,8 @@ export class QaGateService {
   /**
    * Idempotent per (orderId, orderGeneration, assetSha256): a replay returns the stored decision
    * with its original config version, and makes sure an exception really is in the queue. An approval
-   * is checked against today's policy every time.
+   * is checked against today's policy every time, and every result against today's print area or blur
+   * reference.
    */
   async evaluate(rawInput: QaEvaluateInput): Promise<QaEvaluation> {
     const parsed = QaEvaluateInputSchema.safeParse(rawInput);
@@ -218,7 +223,7 @@ export class QaGateService {
         ? await this.persist(key, (options) => this.deps.exceptions.findByDecision(decision.decisionId, options))
         : null;
     if (!(await this.orderIsCurrent(key))) return "order_not_current"; // read last, so it is the freshest
-    if (!this.approvedByThisSetup(decision) || !this.measuredAtThisReference(decision)) return "needs_reevaluation";
+    if (!this.approvedByThisSetup(decision) || !this.measuredAsConfigured(decision)) return "needs_reevaluation";
     return qaAssetDisposition(decision, exception, this.policy);
   }
 
@@ -262,7 +267,7 @@ export class QaGateService {
       isConsistentQaDecision(decision) &&
       qaDecisionKey(decision) === qaDecisionKey(input) &&
       this.approvedByThisSetup(decision) &&
-      this.measuredAtThisReference(decision) &&
+      this.measuredAsConfigured(decision) &&
       (decision.outcome !== "auto_approve" || unmetQaApprovalConditions(decision, this.policy).length === 0);
     if (!trusted) return { outcome: "needs_reevaluation", reasonCodes: decision.reasonCodes, decision, replayed };
     if (decision.outcome === "exception") await this.persist(input, (options) => this.deps.exceptions.enqueue(decision, options));
@@ -287,12 +292,15 @@ export class QaGateService {
   }
 
   /**
-   * The blur score of a photo means something only next to the size it was scaled to. So no result that
-   * was measured at another size is used again, whatever it was and whoever approved it. A composite is
-   * scaled to its own print size instead. The row may not have been validated yet.
+   * A result means something only next to what it was measured against: the blur reference for a photo,
+   * the print area for a composite. So nothing that was measured against other values is used again,
+   * whatever the result was and whoever approved it. Both kinds need the exact value, because a person
+   * can approve a row that contradicts itself. The row may not have been validated yet.
    */
-  private measuredAtThisReference({ assetKind, measurements }: QaDecisionRecord): boolean {
-    return assetKind === "print_composite" || measurements?.blurReferenceLongSidePx === this.config.blurReferenceLongSidePx;
+  private measuredAsConfigured({ assetKind, measurements }: QaDecisionRecord): boolean {
+    const composite = assetKind === "print_composite";
+    if (measurements?.blurReferenceLongSidePx !== (composite ? null : this.config.blurReferenceLongSidePx)) return false;
+    return !composite || qaChangedPrintSettings(measurements, this.config)?.length === 0;
   }
 
   /** Reserves memory for the largest allowed file before the first byte is read, then gives back what is not needed. */
@@ -558,8 +566,7 @@ export class QaGateService {
 
   private printAreaFor(input: QaEvaluateInput): QaPrintArea | null {
     if (input.assetKind !== "print_composite") return null;
-    const product = Object.hasOwn(this.config.products, input.sku) ? this.config.products[input.sku] : undefined;
-    const area = product && Object.hasOwn(product, input.printArea) ? product[input.printArea] : undefined;
+    const area = qaPrintAreaOf(this.config, input.sku, input.printArea);
     if (!area) throw new QaGateError("unknown_print_area");
     return area;
   }

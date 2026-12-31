@@ -70,7 +70,7 @@ const mayPrint =
 | `printable` | Approved by the gate under today's policy, or by a person |
 | `awaiting_review` | In the exception queue |
 | `needs_reupload`, `blocked` | A person or the gate said no |
-| `needs_reevaluation` | An approval the policy no longer covers, a photo measured at another blur reference, a decision for another asset kind, or stored rows that are incomplete or contradict each other |
+| `needs_reevaluation` | An approval the policy no longer covers, any result measured against another print area or blur reference, a decision for another asset kind, or stored rows that are incomplete or contradict each other |
 | `not_evaluated` | No decision for this key |
 | `order_not_current` | The order is unknown, deleting, deleted or at another generation |
 
@@ -110,14 +110,20 @@ decision, unchanged and with its original thresholds and versions, and puts the 
 a crash lost it. Calling again with the same key but other inputs (another asset kind, SKU or region
 list) throws `idempotency_conflict`, so a photo's approval can never pass for a composite's.
 
-A new configuration does not re-judge old decisions, but an old approval counts only while the gate still
-runs the setup that made it and the evidence covers it. After that both `evaluate()` and `disposition()` answer `needs_reevaluation`.
-A changed `blurReferenceLongSidePx` goes further: no stored photo result counts any more, not even a rejection
-or an approval by a person. So review and print the photos that are waiting before you change it.
-**Alert on that answer: it is not in the exception queue.** The way out is to render the file again: other
-bytes have another SHA-256 and are judged from scratch, and the old row stays as history. A customer photo
-cannot be rendered again, so it needs a new upload. The same bytes cannot be judged twice in one order. Do
-not use `orderGeneration` for this, because it changes only when a deletion starts.
+A new configuration does not re-judge old decisions, but an old result may stop counting. Both `evaluate()`
+and `disposition()` then answer `needs_reevaluation`:
+
+- An **automatic approval** counts only while the gate still runs the setup that made it and the evidence covers it.
+- **Every** result, also a rejection or a decision by a person, counts only for what it was measured against:
+  the settings of its print area for a composite, `blurReferenceLongSidePx` for a photo. So review and print
+  what is waiting before you change either. Setting `vendorVerified` changes the print area too.
+
+**Alert on that answer: it adds nothing to the exception queue.** An exception that is already there stays
+there and can still be reviewed, but approving it does not make the asset printable while the setting
+differs. The way out is to render the file again: other bytes have another SHA-256 and are judged from
+scratch, and the old row stays as history. A customer photo cannot be rendered again, so it needs a new
+upload. The same bytes cannot be judged twice in one order. Do not use `orderGeneration` for this, because
+it changes only when a deletion starts.
 
 The expected QR payload is not part of the key, because no trace of it may be stored. If an order gets
 another card code, render the composite again and stop using the old file. Its old approval stays valid
@@ -150,34 +156,40 @@ These are `QaDecisionRecord`, `QaExceptionRecord` and `QaReviewEvent`. The rules
 ### Migration note for the database-backed stores
 
 `measurements` says what an asset was measured against. A store must keep these fields exactly as the gate
-wrote them, and the slice that adds the store must compare them with the current configuration:
+wrote them. On every `disposition()` and every replay the gate compares them with the current configuration:
 
 | Field in `measurements` | Set for | Compare with |
 |---|---|---|
 | `print.sku`, `print.printArea` | composite | The entry of that name in `products`. It must still exist |
 | `print.trimWidthIn`, `print.trimHeightIn`, `print.bleedIn`, `print.safeInsetIn`, `print.minQrModuleIn` | composite | The setting of the same name in that entry |
-| `print.requiredDpi`, `print.rejectBelowDpi` | composite | The same |
+| `print.requiredDpi`, `print.rejectBelowDpi`, `print.vendorVerified` | composite | The same |
 | `qr.requiredCount` | composite | `qrCodes` in that entry |
 | `blurReferenceLongSidePx` | photo | The setting of the same name in the configuration |
+| `blurReferenceLongSidePx` | composite | Must be `null` |
 
-`print.vendorVerified` must be kept too, because the approval policy reads it. It changes no measurement.
-All of these are in the `measurements` jsonb. If you copy a size into a column of its own, use `numeric` or
-`double precision`: `real` rounds 0.013, and the comparison is exact.
+All of these are in the `measurements` jsonb. The comparison is exact, so a store that rounds a value gets
+`needs_reevaluation` for every row it returns. `real` rounds 0.013: if you copy a size into a column of its
+own, use `numeric` or `double precision`.
 
-What the gate itself does today when a stored value differs from the current product template:
+What the gate does when any of these values differs, whether the configuration changed or the stored row did:
 
 | Stored row | `disposition()` | `evaluate()` again |
 |---|---|---|
 | Automatic approval | `needs_reevaluation` | `needs_reevaluation` |
-| Exception that a person approved | **`printable`** | `exception`, as stored |
-| Exception that waits for a person | `awaiting_review` | `exception`, as stored |
-| Rejection | `blocked` | `reject`, as stored |
-| Any of these, SKU or print area gone | the same as above | throws `unknown_print_area` |
+| Exception that waits, or that a person decided | `needs_reevaluation` | `needs_reevaluation` |
+| Rejection by the gate | `needs_reevaluation` | `needs_reevaluation` |
+| Any of these, SKU or print area no longer in `products` | `needs_reevaluation` | throws `unknown_print_area` |
 
-The first row works because `config_version` holds a hash of the whole configuration. The gate does not
-compare the template fields one by one. **So a composite that a person approved stays printable after its
-template changed.** Until that comparison exists, render such composites again when you change a template.
-Calibration does compare them, and refuses the record.
+Calibration compares the same values and refuses the record. Only `vendorVerified` may differ there.
+
+What the gate still does **not** detect:
+
+- A stored `print.sku` or `print.printArea` that was changed to another print area with the same settings.
+- A stored measurement that was changed, if the row still agrees with itself. Stored thresholds are the
+  same case and are on the checklist below.
+- Any other change of the configuration, such as a threshold, after a person decided or the gate rejected.
+  Those results still count, on purpose. Automatic approvals do not, because `config_version` holds a hash
+  of the whole configuration.
 
 A row in an older shape, without one of these fields, does not validate and answers `needs_reevaluation`.
 Never fill a missing field from today's configuration: that would claim a measurement nobody made. Make
@@ -234,7 +246,8 @@ approval by a person does not depend on the policy.
 To switch it on, for each asset kind:
 
 1. Close every item of the checklist above.
-2. Confirm the print template with the printer, then set `vendorVerified`.
+2. Confirm the print template with the printer, then set `vendorVerified`. That withdraws every stored result
+   of this print area, so review and print what is waiting first.
 3. Approve a vision vendor, including its deletion and no-training terms.
 4. Meet the [release qualification](#release-qualification) with that exact model and configuration.
 5. Make the evidence from the records of the held-out proofs. This throws if a record was measured by
@@ -275,14 +288,16 @@ DPI value is ignored, because only pixels over inches decide how a print looks.
 
 An image rejected on its pixels or its QR code is never sent to the model.
 
-Blur is measured after scaling to the reference size with a cubic B-spline. The spline softens a little at
-every scale, while a file of exactly the reference size is not filtered at all. So there is a step at that
-size, and **its height depends on the picture**: the finer the detail, the larger the step. In one test
-pattern of fine grain the score fell from 43.4 to 33.7 with one more pixel, across the limit of 40. There is
-no known upper bound. Two tests pin this, so that a change of the filter is noticed. For every other size,
-scores are lower than those of an unfiltered Laplacian, and the same limits are stricter. A box sample counts only
-if nothing outside the box can influence it. A box with fewer than 64 such samples is "not measured"
-and goes to a person.
+Blur is measured after scaling down to the reference size with a cubic B-spline. The spline also runs at 1:1,
+for a file of the reference size or smaller, so it softens every file. Scores are therefore lower than those
+of an unfiltered Laplacian, and the same limits are stricter. There is still a step at the reference size. At
+1:1 every output pixel sits on an input pixel; one pixel larger, most of them fall between two, and that
+softens more. **The height of the step depends on the picture**: the finer the detail, the larger the step.
+In one test pattern of fine grain the score fell from 43.4 to 33.7 with one more pixel, across the limit of
+40. There is no known upper bound. Two tests pin this, so that a change of the filter is noticed.
+
+A box sample counts only if nothing outside the box can influence it. A box with fewer than 64 such samples
+is "not measured" and goes to a person.
 
 ### QR codes
 
