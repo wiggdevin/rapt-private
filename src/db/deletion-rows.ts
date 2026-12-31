@@ -1,11 +1,21 @@
 import type {
+  DeletionIncident,
   DeletionReceiptRecord,
   ExternalCopyRecord,
   FencedOrderRecord,
   PromotionRecord,
   StagingGrantRecord,
+  SweepRecord,
 } from "../deletion/ports.js";
-import type { deletionReceiptRevisions, externalCopies, mediaPromotions, orderFences, stagingGrants } from "./schema.js";
+import type {
+  deletionIncidents,
+  deletionReceiptRevisions,
+  deletionSweeps,
+  externalCopies,
+  mediaPromotions,
+  orderFences,
+  stagingGrants,
+} from "./schema.js";
 
 export type FenceRow = typeof orderFences.$inferSelect;
 export type ReceiptRow = typeof deletionReceiptRevisions.$inferSelect;
@@ -17,9 +27,10 @@ export function orderOf(row: FenceRow, inFlightPromotions: number): FencedOrderR
     deletionState: row.deletionState,
     orderGeneration: row.orderGeneration,
     inFlightPromotions,
-    durableDeleteRecorded: false,
+    durableDeleteRecorded: row.durableDeleteRecordedAt !== null,
     ...(row.deletionStartedAt && { deletionStartedAtMs: row.deletionStartedAt.getTime() }),
     ...(row.horizonExpiresAt && { horizonExpiresAtMs: row.horizonExpiresAt.getTime() }),
+    ...(row.firstSweepDoneAt && { firstSweepDoneAtMs: row.firstSweepDoneAt.getTime() }),
   };
 }
 
@@ -43,6 +54,23 @@ export function copyOf(row: typeof externalCopies.$inferSelect): ExternalCopyRec
       confirmedBy !== null &&
       evidenceRef !== null && { confirmation: { confirmedBy, evidenceRef, recordedAtMs: confirmedAt.getTime() } }),
   };
+}
+
+export function sweepOf(row: typeof deletionSweeps.$inferSelect): SweepRecord {
+  const { seq, kind, leftovers, recordedAt, refusal } = row;
+  return {
+    seq,
+    kind,
+    horizonExpiresAtMs: row.horizonExpiresAt.getTime(),
+    beganAtMs: row.beganAt.getTime(),
+    ...(recordedAt &&
+      leftovers !== null && { result: { leftovers, recordedAtMs: recordedAt.getTime(), ...(refusal && { refusal }) } }),
+  };
+}
+
+export function incidentOf(row: typeof deletionIncidents.$inferSelect): DeletionIncident {
+  const { contradictsRevision, detectedAt, externalCopyIds, leftovers } = row;
+  return { contradictsRevision, detectedAtMs: detectedAt.getTime(), externalCopyIds, leftovers };
 }
 
 export function receiptOf(row: ReceiptRow): DeletionReceiptRecord {

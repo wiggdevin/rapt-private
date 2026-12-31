@@ -1,12 +1,12 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, check, index, integer, jsonb, pgTable, primaryKey, text } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
 import { DEFAULT_DELETION_HORIZON_LIMITS, type DeletionHorizonLimits } from "../../deletion/horizon.js";
-import { EXTERNAL_COPY_KINDS, type ExternalCopyStatus, type OrderDeletionState } from "../../deletion/ports.js";
-import { oneOf, pathSafeId, reasonCode, tstzMs } from "./columns.js";
+import { EXTERNAL_COPY_KINDS, type ExternalCopyStatus, type OrderDeletionState, type SweepResultRefusal } from "../../deletion/ports.js";
+import { hex64, oneOf, pathSafeId, reasonCode, tstzMs } from "./columns.js";
 
 /**
  * Where an order stands in its deletion. One row per order, and the row every step locks first. Only
- * `DeletionStore` writes these five tables; src/deletion/ports.ts has the rules.
+ * `PostgresDeletionStore` writes the tables in this file; src/deletion/ports.ts has the rules.
  */
 export const orderFences = pgTable(
   "order_fences",
@@ -18,6 +18,10 @@ export const orderFences = pgTable(
     horizonExpiresAt: tstzMs("horizon_expires_at"),
     /** When everything known to exist outside our storage had been declared. */
     externalCopiesClosedAt: tstzMs("external_copies_closed_at"),
+    durableDeleteRecordedAt: tstzMs("durable_delete_recorded_at"),
+    firstSweepDoneAt: tstzMs("first_sweep_done_at"),
+    /** Sweeps up to this number had begun when something was found. A clean result of theirs proves nothing. */
+    outdatedUpToSeq: integer("outdated_up_to_seq").notNull().default(0),
   },
   () => [
     check("order_fences_id_check", pathSafeId("order_id")),
@@ -27,6 +31,10 @@ export const orderFences = pgTable(
       sql`(deletion_state = 'ACTIVE') = (deletion_started_at is null) and (deletion_state = 'ACTIVE') = (horizon_expires_at is null)`,
     ),
     check("order_fences_closed_check", sql`deletion_state <> 'ACTIVE' or external_copies_closed_at is null`),
+    check(
+      "order_fences_progress_check",
+      sql`deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0)`,
+    ),
   ],
 );
 
@@ -131,5 +139,73 @@ export const deletionReceiptRevisions = pgTable(
       "deletion_receipt_revisions_correction_check",
       sql`num_nonnulls(corrects_revision, correction_opened_at) in (0, 2) and corrects_revision < revision`,
     ),
+  ],
+);
+
+/**
+ * Append-only. The answer of the ledger, which has the entry in both of its logs. No reference to `order_fences`: the
+ * ledger also takes an order that Plane C does not know. The hash is unique and the number is not, because a ledger that
+ * is built again may count from the start.
+ */
+export const deleteOrders = pgTable(
+  "delete_orders",
+  {
+    orderId: text("order_id").notNull(),
+    orderGeneration: integer("order_generation").notNull(),
+    ledgerSeq: bigint("ledger_seq", { mode: "number" }).notNull(),
+    headHash: text("head_hash").notNull(),
+    recordedAt: tstzMs("recorded_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orderId, t.orderGeneration] }),
+    unique("delete_orders_head_hash_key").on(t.headHash),
+    check("delete_orders_id_check", pathSafeId("order_id")),
+    check("delete_orders_numbers_check", sql`order_generation > 0 and ledger_seq > 0`),
+    check("delete_orders_hash_check", hex64("head_hash")),
+  ],
+);
+
+const RESULT_REFUSALS: SweepResultRefusal[] = ["horizon_moved", "horizon_not_passed", "older_than_a_finding", "clock_behind_receipt"];
+
+/** One row per ticket. Without a result the sweep is still running, or its process died. */
+export const deletionSweeps = pgTable(
+  "deletion_sweeps",
+  {
+    orderId: fencedOrderId(),
+    seq: integer("seq").notNull(),
+    kind: text("kind", { enum: ["first", "second"] }).notNull(),
+    horizonExpiresAt: tstzMs("horizon_expires_at").notNull(),
+    beganAt: tstzMs("began_at").notNull(),
+    recordedAt: tstzMs("recorded_at"),
+    leftovers: bigint("leftovers", { mode: "number" }),
+    refusal: text("refusal").$type<SweepResultRefusal>(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orderId, t.seq] }),
+    check("deletion_sweeps_kind_check", oneOf("kind", ["first", "second"])),
+    check("deletion_sweeps_result_check", sql`num_nonnulls(recorded_at, leftovers) in (0, 2) and leftovers >= 0`),
+    check("deletion_sweeps_refusal_check", sql`refusal is null or (leftovers is not distinct from 0 and ${oneOf("refusal", RESULT_REFUSALS)})`),
+  ],
+);
+
+/** Append-only. Something was found after a FINAL receipt had said that nothing was left. */
+export const deletionIncidents = pgTable(
+  "deletion_incidents",
+  {
+    id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    orderId: text("order_id").notNull(),
+    contradictsRevision: integer("contradicts_revision").notNull(),
+    detectedAt: tstzMs("detected_at").notNull(),
+    externalCopyIds: text("external_copy_ids").array().notNull(),
+    leftovers: bigint("leftovers", { mode: "number" }).notNull(),
+  },
+  (t) => [
+    index("deletion_incidents_order_idx").on(t.orderId),
+    foreignKey({
+      name: "deletion_incidents_revision_fk",
+      columns: [t.orderId, t.contradictsRevision],
+      foreignColumns: [deletionReceiptRevisions.orderId, deletionReceiptRevisions.revision],
+    }),
+    check("deletion_incidents_finding_check", sql`leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0)`),
   ],
 );
