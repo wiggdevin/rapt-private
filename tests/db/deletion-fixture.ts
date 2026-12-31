@@ -12,6 +12,8 @@ type Connection = pg.PoolClient & { processID: number; connection: { stream: { d
 
 /** Counts the pause points of one call and does something at one of them: before each statement, and after what commits. */
 export class PausePoints {
+  /** How often the store has looked for something: every statement, and every call to the ledger if there is one. */
+  lookups = 0;
   private passed = 0;
   private at = 0;
   private action: ((connection?: Connection) => Promise<void> | void) | undefined;
@@ -39,6 +41,7 @@ export class PausePoints {
       const send = client.query.bind(client) as Statement;
       let isInTransaction = false;
       const watched: Statement = async (...args) => {
+        this.lookups++;
         await this.pause(connection);
         const result = await send(...args);
         const text = typeof args[0] === "string" ? args[0] : "";
@@ -59,6 +62,7 @@ export class TestLedger {
 
   append(points?: PausePoints): AppendDeleteOrder {
     return async (orderId, generation) => {
+      if (points) points.lookups++;
       const entry = `${orderId}/${generation}`;
       const [first] = this.logs;
       const seq = first!.get(entry)?.seq ?? first!.size + 1;
@@ -148,6 +152,7 @@ export async function openHarness(
           points.disarm();
           return isCut;
         },
+        lookups: () => points.lookups,
         deleteOrderLogs: async (orderId) => ledger.generationsOf(orderId),
       };
     },
