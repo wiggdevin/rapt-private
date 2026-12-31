@@ -27,9 +27,15 @@ are reported as skipped; in CI that is an error.
   `CREATE INDEX CONCURRENTLY`, are not supported.
 - It refuses files that drop, truncate or delete data, a changed checksum, a changed order, and a
   database that is ahead of the checkout.
+- Those words are refused inside a quoted name or a string as well, on purpose: `EXECUTE` could run
+  the string. Reword it.
 - It refuses files that begin, commit or roll back a transaction, before it runs any of them. Such a
   file could be applied in part, or recorded without being applied. `ROLLBACK TO` a savepoint counts.
   `BEGIN ATOMIC` function bodies are refused too; write the body as a string (`AS $$ ... $$`).
+- A `COMMIT` inside a `DO` block is not found by that check. It is sent, Postgres refuses it (SQLSTATE
+  2D000), and the whole file is rolled back.
+- When the connection is lost during COMMIT, the message says that the result is unknown. Run it again:
+  the next run reads the history and applies the file only if it is missing.
 - It waits up to 5 minutes for another runner and at most 10 seconds for a table lock, so it cannot
   stall live traffic. Run it again. One statement may take 15 minutes, and a pause inside the
   transaction 1 minute. Do not raise these limits inside a migration file.

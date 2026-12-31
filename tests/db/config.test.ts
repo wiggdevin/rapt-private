@@ -32,7 +32,14 @@ describe("connection configuration", () => {
     expect(() => connectionConfigFromEnv("DATABASE_DIRECT_URL", {})).toThrow("DATABASE_DIRECT_URL is not set");
   });
 
+  it("decodes the user, the password and the database name", () => {
+    const [user, password, database] = ["a@b", "p@ss/w:rd%", "d b"];
+    const raw = `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@localhost/${encodeURIComponent(database)}`;
+    expect(connectionConfigFromEnv("DATABASE_URL", { DATABASE_URL: raw })).toMatchObject({ user, password, database });
+  });
+
   it("validates DATABASE_POOL_MAX", () => {
+    expect(poolMaxFromEnv({ DATABASE_POOL_MAX: "50" })).toBe(50);
     expect(poolMaxFromEnv({ DATABASE_POOL_MAX: "12" })).toBe(12);
     for (const bad of ["0", "51", "-1", "1.5", "ten"]) {
       expect(() => poolMaxFromEnv({ DATABASE_POOL_MAX: bad })).toThrow(/DATABASE_POOL_MAX/);

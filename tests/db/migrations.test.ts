@@ -1,7 +1,8 @@
+import net from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import pg from "pg";
 import { nextMigration, runMigrations } from "../../src/db/migrate.js";
 import {
@@ -15,12 +16,12 @@ import { describeWithDatabase } from "./support.js";
 
 const extra = (position: number, sql: string, checksum = "x"): MigrationFile => ({ position, tag: `000${position}_extra`, sql, checksum });
 
-/** Loads a migration folder that holds these files. `journal` lists the tags when it should differ from them. */
-function loadFolder(sql: Record<string, string>, journal: string[] = Object.keys(sql)): MigrationFile[] {
+/** Loads a migration folder that holds these files. `journal` lists the tags when it should differ from them, numbered from `firstIdx`. */
+function loadFolder(sql: Record<string, string>, journal: string[] = Object.keys(sql), firstIdx = 0): MigrationFile[] {
   const dir = mkdtempSync(join(tmpdir(), "rapt-migrations-"));
   try {
     mkdirSync(join(dir, "meta"));
-    writeFileSync(join(dir, "meta", "_journal.json"), JSON.stringify({ entries: journal.map((tag, idx) => ({ idx, tag })) }));
+    writeFileSync(join(dir, "meta", "_journal.json"), JSON.stringify({ entries: journal.map((tag, i) => ({ idx: firstIdx + i, tag })) }));
     for (const [tag, text] of Object.entries(sql)) writeFileSync(join(dir, `${tag}.sql`), text);
     return loadMigrations(dir);
   } finally {
@@ -53,7 +54,12 @@ describe("migration files", () => {
     ["drop table orders;", "DROP TABLE"],
     ['ALTER TABLE "orders" DROP COLUMN "status";', "DROP COLUMN"],
     ['alter table orders drop "status";', "DROP COLUMN"],
+    ["alter table orders drop статус;", "DROP COLUMN"],
+    ['alter table orders drop"status";', "DROP COLUMN"],
     ["truncate orders;", "TRUNCATE"],
+    ['TRUNCATE"orders";', "TRUNCATE"],
+    ["truncate заказы;", "TRUNCATE"],
+    ["merge into orders o using old on o.id = old.id when matched then delete;", "MERGE ... THEN DELETE"],
     ["delete from orders;", "DELETE"],
     ["create procedure p() language sql as $$ delete from orders $$;", "DELETE"],
     ["do $$ begin execute 'drop table orders'; end $$;", "DROP TABLE"],
@@ -68,6 +74,7 @@ describe("migration files", () => {
     "alter table orders alter column status drop default;",
     "create function f() returns trigger language plpgsql as $$ begin delete from x; end $$;",
     "-- drop table orders\nselect 1;",
+    'alter table orders add column "drop" integer, add column "truncate" integer;',
     "create trigger t before truncate on orders for each statement execute function f();",
   ])("allows: %s", (sql) => {
     expect(findDestructiveStatement(sql)).toBeNull();
@@ -134,6 +141,16 @@ describe("migration files", () => {
     expect(() => nextMigration(recorded, [file!])).toThrow(/history differs at position 0/);
   });
 
+  it("refuses a recorded migration at another position", () => {
+    const [file] = loadFolder(EXAMPLE);
+    const recorded = [{ position: 1, tag: file!.tag, checksum: file!.checksum }];
+    expect(() => nextMigration(recorded, [file!])).toThrow(/history differs at position 0/);
+  });
+
+  it("refuses a journal whose numbers do not start at 0", () => {
+    expect(() => loadFolder({ "0000_first": "select 1;" }, undefined, 1)).toThrow(/entry 0 is out of order/);
+  });
+
   it.each([
     ["drop table orders;", /would destroy data \(DROP TABLE\)/],
     ["select 1; commit;", /0000_bad\.sql contains COMMIT/],
@@ -193,6 +210,91 @@ describeWithDatabase("migration runner", (t) => {
       expect(rows).toEqual([]);
     },
   );
+
+  // The commit takes a moment, so that the connection can be cut while it runs.
+  const slowCommit = `create table piece (id int);
+    create function piece_slow() returns trigger language plpgsql as $$ begin perform pg_sleep(0.3); return null; end $$;
+    create constraint trigger piece_slow after insert on piece deferrable initially deferred for each row execute function piece_slow();
+    insert into piece values (1);`;
+
+  it.each(["while COMMIT runs", "after COMMIT is stored, before its answer arrives"])(
+    "calls the result unknown when the connection is lost %s",
+    async (when) => {
+      await migrate();
+      const all = [...files, extra(files.length, slowCommit)];
+      let sent = false;
+      const proxy = net.createServer((client) => {
+        const server = net.connect(Number(t.connection().port), String(t.connection().host));
+        for (const socket of [client, server]) socket.on("error", () => {});
+        client.on("data", (chunk) => {
+          sent ||= chunk.includes("commit\0");
+          server.write(chunk, () => {
+            if (sent && when === "while COMMIT runs") client.destroy();
+          });
+        });
+        server.on("data", (chunk) => (sent ? client.destroy() : client.write(chunk)));
+        client.on("close", () => server.end());
+      });
+      await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+      try {
+        const connection = { ...t.connection(), host: "127.0.0.1", port: (proxy.address() as net.AddressInfo).port };
+        const failure = await runMigrations(connection, { migrations: all }).catch((e: unknown) => e);
+        expect(sent).toBe(true);
+        expect(failure).toBeInstanceOf(MigrationError);
+        expect(String(failure)).toMatch(/0002_extra: .* result is unknown; run the migrations again/);
+        expect(String(failure)).not.toContain("rolled back");
+        // The next run waits for the lost one. Everything was stored, so it has nothing to do.
+        expect(await migrate({ migrations: all })).toEqual({ applied: [], alreadyApplied: all.length });
+        expect(await absent("public.piece")).toBe(false);
+      } finally {
+        proxy.close();
+        await t.sql.query("drop table if exists piece; drop function if exists piece_slow; delete from rapt_migrations.applied where tag like '%_extra'");
+      }
+    },
+  );
+
+  it("calls the result unknown when the server ends the connection during COMMIT, and applies the file next time", async () => {
+    await migrate();
+    const all = [...files, extra(files.length, slowCommit)];
+    const run = migrate({ migrations: all }).catch((e: unknown) => e);
+    try {
+      let ended = 0;
+      for (let i = 0; i < 100 && ended === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const { rowCount } = await t.sql.query(
+          "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and query = 'commit' and state = 'active'",
+        );
+        ended = rowCount ?? 0;
+      }
+      expect(ended).toBe(1);
+      expect(String(await run)).toContain("result is unknown; run the migrations again");
+      expect(await absent("public.piece")).toBe(true);
+      expect((await migrate({ migrations: all })).applied).toEqual(["0002_extra"]);
+    } finally {
+      await run;
+      await t.sql.query("drop table if exists piece; drop function if exists piece_slow; delete from rapt_migrations.applied where tag like '%_extra'");
+    }
+  });
+
+  it("still says rolled back when Postgres refuses the COMMIT", async () => {
+    const sql = "create table piece (id int unique deferrable initially deferred); insert into piece values (1), (1);";
+    await expect(migrate({ migrations: [...files, extra(files.length, sql)] })).rejects.toThrow(/failed and was rolled back \(SQLSTATE 23505/);
+    expect(await absent("public.piece")).toBe(true);
+  });
+
+  it("does not report a file as applied when COMMIT is answered with ROLLBACK", async () => {
+    await migrate();
+    const query = pg.Client.prototype.query as (...args: unknown[]) => unknown;
+    const spy = vi.spyOn(pg.Client.prototype, "query").mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+      return query.apply(this, args[0] === "commit" ? ["rollback"] : args);
+    } as never);
+    try {
+      await expect(migrate({ migrations: [...files, extra(files.length, "create table piece (id int);")] })).rejects.toThrow("0002_extra was rolled back");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await absent("public.piece")).toBe(true);
+  });
 
   it("cuts off a statement that runs too long, after waiting out the runner ahead of it", async () => {
     const slow = extra(files.length, "create table slow (id text); select pg_sleep(5);");
