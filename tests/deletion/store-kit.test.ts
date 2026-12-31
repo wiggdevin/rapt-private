@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { InMemoryDeletionStore } from "../../src/deletion/memory.js";
 import type { DurableDeletionStore, FencedOrderRecord } from "../../src/deletion/ports.js";
+import { COPY_CHECKS } from "./store-kit-copies.js";
 import { ORDER_CHECKS } from "./store-kit-orders.js";
 import { describeDeletionStore, runCheck, type DeletionStoreFixture } from "./store-kit.js";
 
@@ -76,7 +77,7 @@ function inMemory(open: OpenStore = (now) => new InMemoryDeletionStore(now)): ()
   };
 }
 
-const CHECKS = ORDER_CHECKS;
+const CHECKS = [...ORDER_CHECKS, ...COPY_CHECKS];
 
 describeDeletionStore("The in-memory store", inMemory(), CHECKS);
 
@@ -125,6 +126,15 @@ const FAULTY_STORES: Record<string, { store: typeof FaultyStore; failed: string 
       }
     },
     failed: "authorizeStagingGrant during the start of a deletion: ends as if one call had come after the other",
+  },
+  "registers a promotion after the deletion ended": {
+    store: class extends FaultyStore {
+      override registerPromotion(request: Parameters<DurableDeletionStore["registerPromotion"]>[0]) {
+        const own = structuredClone(request);
+        return this.decideLate(own.orderId, "order", () => super.registerPromotion(own));
+      }
+    },
+    failed: "registerPromotion during a whole deletion: ends as if one call had come after the other",
   },
   "leaves a print that it allowed out of the first receipt": {
     store: class extends FaultyStore {
