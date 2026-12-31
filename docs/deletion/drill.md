@@ -30,7 +30,11 @@ It needs no credentials of the print vendor and sends the vendor nothing.
 ## Requests, on stdin
 
 Every request has `op`, `orderId` (1 to 64 letters, digits, `-` and `_`) and `generation`, which is always 1,
-the generation before deletion. Only `delete` takes extra fields. All four operations accept retries.
+the generation before deletion. Only `delete` takes extra fields.
+
+Run the operations in order. Finish every `prepare` attempt before starting `begin`.
+Once `begin` commits, the script refuses `prepare`. If `prepare` fails or is interrupted,
+run `cleanup` with the same settings after the process stops, even if it returned no link.
 
 | `op` | What it does | `result` |
 |---|---|---|
@@ -69,7 +73,8 @@ A successful `cleanup` can return the following single line.
 Both counts are always present. `begin` sends nothing to the bucket and `cleanup` sends nothing to the database.
 
 On failure the exit code is 1 and stdout is empty. Diagnostics omit input values, storage keys, links and provider
-replies. A timeout can end the process without a diagnostic. The counts are lost.
+replies. The script reports `Out of time` at its 59-second deadline and `Unexpected error`
+for an uncaught exception or unhandled rejection. Failed operations return no counts on stdout.
 
 ## Reading the listing counts
 
@@ -95,7 +100,11 @@ upload link was issued.**
 - `objects_and_versions_absent`: a new client lists all media prefixes of the order and finds no object and no
   unfinished upload. R2 keeps no versions. See [the fence](fence.md) for versioned stores. Before the first sweep
   the listing must include the exact artwork object and its bytes must match the prepared digest. A retry can find
-  it gone after a sweep started. Any remaining artwork must still match. Both sweeps need accepted clean results.
+  it gone once a sweep ticket exists. A ticket shows that a sweep began. It does not say who removed
+  the artwork or whether the sweep completed. Both sweeps still need accepted clean results.
+  If a listed object disappears before the download, the script reports `The listed artwork is missing`.
+  Different bytes at the artwork key block `delete` until `cleanup` removes them. Cleanup alone
+  cannot supply the initial proof that the artwork existed.
 - `receipt_provisional_while_vendor_outstanding`: the step to FINAL was tried after everything else that it needs was
   there. The closed copy list must contain exactly the requested outstanding print ticket. Receipt history must be
   nonempty and PROVISIONAL throughout. Every retry must supply the original ledger entry and vendor order.

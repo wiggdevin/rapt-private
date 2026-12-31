@@ -1,9 +1,18 @@
+import { writeSync } from "node:fs";
 import { text } from "node:stream/consumers";
 import { sql } from "drizzle-orm";
 import { PlaneCDatabase } from "../db/client.js";
 import { PostgresDeletionStore } from "../db/deletion-store.js";
 import { runMigrations } from "../db/migrate.js";
 import { DeletionDrillError, describeDrillError, runDeletionDrill, type OpenDrillStore } from "../deletion/drill.js";
+
+function stop(reason: "Unexpected error" | "Out of time"): never {
+  try { writeSync(2, `Deletion drill failed: ${reason}\n`); }
+  finally { process.exit(1); }
+}
+
+process.on("uncaughtException", () => stop("Unexpected error"));
+process.on("unhandledRejection", () => stop("Unexpected error"));
 
 const openStore: OpenDrillStore = async (env, { op, deleteOrder }) => {
   const { PGHOST: host, PGPORT: port, PGDATABASE: database, PGUSER: user } = env;
@@ -24,10 +33,13 @@ const openStore: OpenDrillStore = async (env, { op, deleteOrder }) => {
     async bind(orderId, location, artworkSha256) {
       // Job-local drill metadata only. A conflicting prepare must never replace the first binding.
       if (op === "prepare") {
-        await db.execute(sql`create table if not exists drill_deletion_runs (
-          order_id text primary key, location text not null, artwork_sha256 text not null,
-          ticket text, listing jsonb
-        )`);
+        await client.withTransaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('drill_deletion_runs', 0))`);
+          await tx.execute(sql`create table if not exists drill_deletion_runs (
+            order_id text primary key, location text not null, artwork_sha256 text not null,
+            ticket text, listing jsonb
+          )`);
+        });
         await db.execute(sql`insert into drill_deletion_runs (order_id, location, artwork_sha256)
           values (${orderId}, ${location}, ${artworkSha256}) on conflict do nothing`);
       }
@@ -50,7 +62,7 @@ const openStore: OpenDrillStore = async (env, { op, deleteOrder }) => {
 };
 
 // The coordinator also enforces a deadline and a 64 KiB pipe limit.
-const deadline = setTimeout(() => process.exit(1), 59_000);
+const deadline = setTimeout(() => stop("Out of time"), 59_000);
 try {
   const answer = await runDeletionDrill(await text(process.stdin), { env: process.env, openStore });
   const output = JSON.stringify(answer);
