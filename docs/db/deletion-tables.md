@@ -1,8 +1,8 @@
 # The deletion tables
 
-Eight tables hold where an order stands in its deletion, what it had allowed, its sweeps, and its receipts. The rules of the store
-that writes them are in [`src/deletion/ports.ts`](../../src/deletion/ports.ts). The columns are described in
-[`src/db/schema/deletion.ts`](../../src/db/schema/deletion.ts).
+Eight tables hold where an order stands in its deletion, what it had allowed, its sweeps, and its receipts. The rules
+of the store that writes them are in [`src/deletion/ports.ts`](../../src/deletion/ports.ts). The columns are described
+in [`src/db/schema/deletion.ts`](../../src/db/schema/deletion.ts).
 
 ## What the database refuses by itself
 

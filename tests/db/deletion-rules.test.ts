@@ -283,7 +283,8 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
 
   it("a step of the deletion is marked as done only when its proof is there", async () => {
     await active("m1");
-    await refuse("order_fences_progress_check", fence("m1", "outdated_up_to_seq = 1"));
+    await refuse("fence_outdated", fence("m1", "outdated_up_to_seq = 1"));
+    await refuse("order_fences_progress_check", "insert into order_fences (order_id, outdated_up_to_seq) values ('m0', 1)");
     await q(fence("m1", DELETING));
     await refuse("fence_delete_order", fence("m1", DURABLE));
     await q(...deleteOrder("m1", 1));
