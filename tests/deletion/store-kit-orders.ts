@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { resolveHorizonLimits } from "../../src/deletion/horizon.js";
+import { MAX_TIMESTAMP_MS, resolveHorizonLimits } from "../../src/deletion/horizon.js";
 import {
   checksOf,
   HORIZON_MS,
@@ -112,6 +112,19 @@ const RULES: readonly StoreCheck[] = [
       expect(await other.grants()).toEqual(Array(2).fill({ generation: 1, expiresAtMs, limits: LIMITS }));
       await expect(order.grant({ ...LIMITS, maxTokenLifeSeconds: 0 })).rejects.toThrow();
       expect(await other.grants()).toHaveLength(2);
+    },
+  },
+  {
+    name: "a grant that could not settle before the year 10000 is not given, so it cannot block the deletion",
+    async run(fixture) {
+      const { order } = await preparedOrder(fixture, [create]);
+      const restMs = HORIZON_MS - LIMITS.maxJobRuntimeSeconds * 1000;
+      const longest = Math.floor((MAX_TIMESTAMP_MS - restMs - fixture.clock.nowMs()) / 1000);
+      await expect(order.grant({ ...LIMITS, maxJobRuntimeSeconds: longest + 1 })).rejects.toThrow();
+      expect(await order.grants()).toEqual([]);
+      expect(await order.grant({ ...LIMITS, maxJobRuntimeSeconds: longest })).toMatchObject({ ok: true });
+      const horizonExpiresAtMs = fixture.clock.nowMs() + restMs + longest * 1000;
+      expect(await order.begin()).toMatchObject({ deletionState: "DELETING", horizonExpiresAtMs });
     },
   },
   {

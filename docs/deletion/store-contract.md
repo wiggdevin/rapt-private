@@ -74,7 +74,8 @@ early, declare the copy again under a new id. After a FINAL receipt that opens a
 
 The kit checks these too. `ports.ts` does not state them, or only by example:
 
-- An order id has 1 to 64 letters, digits, `_` or `-`. The id of a promotion or a copy, `confirmedBy` and `evidenceRef`
+- An order id has 1 to 64 letters, digits, `_` or `-`. Check that it is a string before the lookup: a database would
+  find the order `"12345"` for the number 12345. The id of a promotion or a copy, `confirmedBy` and `evidenceRef`
   have 1 to 120 letters, digits, `_`, `.`, `:` or `-`. Anything else throws.
 - A generation that is not exactly the current number, such as `null` or the text `"1"`, is refused as
   `stale_generation`. Do not let the database convert it.
