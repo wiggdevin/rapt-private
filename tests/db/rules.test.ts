@@ -24,6 +24,7 @@ const rights: Record<string, string> = {
   deletion_incidents: "INSERT,SELECT",
   deletion_receipt_revisions: "INSERT,SELECT",
   deletion_sweeps: "INSERT,SELECT", // and UPDATE of the result
+  disputes: "INSERT,SELECT", // and UPDATE of what a later report can change
   external_copies: "INSERT,SELECT", // and UPDATE of the confirmation
   inventory_movements: "INSERT,SELECT",
   inventory_reservations: "INSERT,SELECT,UPDATE",
@@ -32,7 +33,12 @@ const rights: Record<string, string> = {
   order_items: "DELETE,INSERT,SELECT", // and UPDATE of the quantity, the price and whether it is personalized
   order_recipients: "DELETE,INSERT,SELECT", // and UPDATE of everything but the order and the times
   orders: "INSERT,SELECT", // and UPDATE of what no trigger works out and nothing refers to
+  payment_restrictions: "INSERT,SELECT",
+  payments: "INSERT,SELECT",
+  pending_restrictions: "DELETE,INSERT,SELECT",
   print_inventory: "DELETE,INSERT,SELECT", // and UPDATE of the columns that no trigger maintains
+  refund_totals: "INSERT,SELECT",
+  refunds: "INSERT,SELECT", // and UPDATE of what a later report can change
   staging_grants: "INSERT,SELECT",
 };
 
@@ -153,9 +159,10 @@ describeWithDatabase("shared rules", (t) => {
     await denied("select nextval('audit_log_id_seq')");
   });
 
-  it("a function that runs as the owner or guards the sign-in, inventory or order tables uses nothing that somebody else put into the public schema", async () => {
-    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders)_') and pronamespace = 'public'::regnamespace order by 1");
-    const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp", "rapt_orders_audit", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_need_active", "rapt_orders_recipient_guard", "rapt_outdate_sweeps"];
+  it("a function that runs as the owner or guards the sign-in, inventory, order or payment tables uses nothing that somebody else put into the public schema", async () => {
+    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders|payments)_') and pronamespace = 'public'::regnamespace order by 1");
+    const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp", "rapt_orders_audit", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_may_play_or_print", "rapt_orders_need_active", "rapt_orders_recipient_guard", "rapt_outdate_sweeps",
+      "rapt_payments_audit", "rapt_payments_created", "rapt_payments_guard", "rapt_payments_handover", "rapt_payments_lock", "rapt_payments_order_paid", "rapt_payments_pay_order", "rapt_payments_report"];;
     expect(rows).toEqual(names.map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
     // It fits the call in rapt_generated_id better than the real one, which takes a regclass.
     await q("create function public.nextval(text) returns bigint language sql as 'select 900000::bigint'");

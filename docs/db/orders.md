@@ -55,9 +55,10 @@ log and Stripe all take. `newId("ord")` gives one.
 | `canceled` | `refunded`, if it was paid |
 | `payment_failed`, `refunded` | Nothing. A new attempt is a new order |
 
-Every other step is refused with `orders_status_transition`. `paid` needs a line (`orders_paid_needs_lines`) and a total
-above 0 (`orders_paid_check`), and the database sets `paid_at`. An order that is not ACTIVE cannot become `paid`,
-`generating`, `qa_flagged` or `printing`. It can still be stopped, shipped and delivered.
+Every other step is refused with `orders_status_transition`. An order becomes `paid` only when its payment is stored
+(`orders_paid_needs_payment`). That needs a line (`orders_paid_needs_lines`) and a total above 0 (`orders_paid_check`), and
+the database sets `paid_at`. An order that is not ACTIVE cannot become `paid`, `generating`, `qa_flagged` or `printing`. It
+can still be stopped, shipped and delivered.
 
 When the order becomes DELETED, a trigger on `order_fences` deletes its recipient in the same transaction. The order and
 its lines stay, and so does the customer.
@@ -69,9 +70,8 @@ two writers of the same order take turns, and a payment or the start of a deleti
 it, never in between. These writes need `READ COMMITTED`. Removing a recipient locks only its own row: an order that has
 come far enough for that does not go back.
 
-- **Paying:** compare the amount in the update itself, `… set status = 'paid' where id = $1 and total_cents = $2`. An update
-  that waited for a change of the lines looks at the total again. Make the payment a statement of its own. The condition
-  sees the total from before its statement, so a change of the lines in the same statement (`with … update`) would pass it.
+- **Paying:** insert the payment, see [payments](payments.md). It compares the amount with the total after it has locked
+  the order. The lines cannot change by then, because the checkout page is open.
 - **Several rows of one order in one transaction:** lock the order first, with
   `select from orders where id = $1 for no key update`. An update or delete of a line or of a recipient locks that row
   before the order. Without the first lock, two such transactions can deadlock.
@@ -101,13 +101,12 @@ errors that it throws, never those of the driver.
 ## Left to later slices
 
 - **Checkout.** It checks that the email is one and that the address is complete. The database refuses only an empty or
-  blank email, recipient name or first address line. City and postal code may be empty, because not every country has them.
-- **Payments, refunds, disputes and restrictions.** Nothing here proves that money came in: `paid` is what the
-  application says. That slice has to hold that the payment has the currency and the total of its order and came through
-  the saved checkout session, and it stores the request that was sent to Stripe. It also has to turn shipping, tax and
-  discount into the lines of the checkout page, which add up to the total there. A `mark_paid` that comes late, for an order
-  that is `payment_failed` or final in another way, must become a reason for a review, so that a person sees the
-  money. It must not be tried again and again against `orders_status_transition`.
+  blank email, recipient name or first address line. For that it knows ASCII white space only, and checkout does the full
+  check. City and postal code may be empty, because not every country has them.
+- **The Stripe adapter.** It stores the request that was sent to Stripe, and turns shipping, tax and discount into the
+  lines of the checkout page, which add up to the total there. A `mark_paid` that comes late, for an order that is
+  `payment_failed` or final in another way, must become a reason for a review, so that a person sees the money. It must
+  not be tried again and again against `payments_order_waits`.
 - **Print jobs.** While a vendor works on an order, its address must not change. Until then `printing` allows it.
 - **Erasure of a customer.** There is no column for it yet, and an email cannot be empty.
 - **Editions.** `edition_id` refers to the edition of the SKU, not to a table of editions.
