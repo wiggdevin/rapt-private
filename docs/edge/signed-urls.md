@@ -60,8 +60,9 @@ There is none yet.
 ```
 
 `mediaLinkScope(bucket)` returns it. It has no `https://` and no port. A host without a path matches nothing there. The
-signer takes the same entries as `allowedHosts` and does not start unless one of them is exactly this scope. A wider one
-would also let through uploads that nobody has checked.
+signer takes the same entries as `allowedHosts` and does not start unless one of them is exactly this scope. It does not
+look for wider entries next to it, such as the whole bucket. Keep those out yourself: they would also let through uploads
+that nobody has checked.
 
 The entry covers every finished file of every order, not only print files, because both are under `orders/<order>/`. A
 narrower one needs print files under a prefix of their own.
@@ -70,9 +71,10 @@ Signed links work [only on this host](https://developers.cloudflare.com/r2/api/s
 
 ## In a drill
 
-`signMediaLink(location, request, timestampMs)` makes the same link with the same limits, but **does not ask whether the
-order is ACTIVE**, so it is not for the files of real orders. `location` may have a `keyPrefix` such as `drills/42/`. The
-entry for the coordinator is then `mediaLinkScope(location)` too, and ends in `drills/42/orders/`.
+`signMediaLinkUnchecked(location, request, timestampMs)` makes the same link with the same limits, but **it does not ask
+whether the order is ACTIVE, and it does not look at `allowedHosts`**. So it is not for the files of real orders. Those have
+no key prefix, and it throws unless `location` has a `keyPrefix` such as `drills/42/`. The entry for the coordinator is
+`mediaLinkScope(location)` here too, and ends in `drills/42/orders/`. Nothing checks that it is there.
 
 ## What a deletion does to links
 
@@ -84,9 +86,17 @@ entry for the coordinator is then `mediaLinkScope(location)` too, and ends in `d
 
 - **A link cannot be taken back.** Until the sweep removes the file, everyone who holds the link can still read it.
 - **The deletion must be told to outwait print links.** Its default horizon is 1,660 seconds. That covers playback links
-  (300 seconds), but not print links. Where print links are signed, configure a horizon of at least 172,830,000 ms: 48 hours
-  plus 30 seconds for the clocks. Keep a longer one if there is one. The store does not know about these links, so nothing
-  checks this. The horizon does not delay the first sweep, which removes the file at once.
+  (300 seconds), but not print links. Where print links are signed, configure a horizon of at least
+
+  ```text
+  (MEDIA_LINK_MAX_SECONDS.print + clockSkewSeconds + transactionDelaySeconds) * 1000
+  ```
+
+  milliseconds, with the last two as in the deletion limits of the store. With the defaults that is
+  (172,800 + 30 + 10) * 1000 = 172,840,000 ms. The delay counts because a link can still be signed while the start of the
+  deletion is not yet committed. If a limit grows, this must too: a configured horizon gets nothing added to it. Keep a
+  longer one if there is one. The store does not know about these links, so nothing checks this. The horizon does not delay
+  the first sweep, which removes the file at once.
 - A download that is already running may still finish. We have not measured this.
 - What was downloaded stays where it is. For print, that is the vendor's copy, which the deletion tracks on its own.
 - If a file is written again under the same key before the link expires, the link reads it. The fence must prevent that,

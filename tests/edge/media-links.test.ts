@@ -8,7 +8,8 @@ import {
   MEDIA_LINK_MIN_SECONDS,
   mediaLinkScope,
   MediaLinkSigner,
-  signMediaLink,
+  signMediaLinkUnchecked,
+  type MediaLinkRequest,
   type MediaLinkSignerOptions,
   type MediaLinkUse,
 } from "../../src/edge/media-links.js";
@@ -17,6 +18,7 @@ import { ACCOUNT, Clock, CREDENTIALS, FakeR2 } from "./support.js";
 
 const BUCKET = "media-test";
 const LOCATION = { accountId: ACCOUNT, bucket: BUCKET, credentials: CREDENTIALS };
+const DRILL = { ...LOCATION, keyPrefix: "drills/42/" };
 const SCOPE = `${ACCOUNT}.r2.cloudflarestorage.com/${BUCKET}/orders/`;
 const HOUR_MS = 3_600_000;
 const HORIZON_MS = 1_660_000;
@@ -131,9 +133,10 @@ describe("links to private media", () => {
     expect(await signer.sign({ ...PLAY, use, expiresInSeconds: max })).toEqual(longest);
     const short = await signer.sign({ ...PLAY, use, expiresInSeconds: min });
     expect(short.expiresAtMs).toBe(signedAt + min * 1000);
-    for (const expiresInSeconds of [max + 1, min - 1, 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "60" as never]) {
+    const refused = [max + 1, min - 1, 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "60", null] as never[];
+    for (const expiresInSeconds of refused) {
       await expect(signer.sign({ ...PLAY, use, expiresInSeconds })).rejects.toMatchObject({ code: "invalid_expiry" });
-      expect(() => signMediaLink(LOCATION, { ...PLAY, use, expiresInSeconds }, clock.ms)).toThrow(/invalid_expiry/);
+      expect(() => signMediaLinkUnchecked(DRILL, { ...PLAY, use, expiresInSeconds }, clock.ms)).toThrow(/invalid_expiry/);
     }
     clock.ms = short.expiresAtMs;
     expect(await open(short.url)).toEqual([403, "ExpiredRequest"]);
@@ -157,7 +160,7 @@ describe("links to private media", () => {
     async (use) => {
       const request = { ...PLAY, use: use as never };
       await expect(signer.sign(request)).rejects.toMatchObject({ code: "invalid_use" });
-      expect(() => signMediaLink(LOCATION, request, clock.ms)).toThrow(/invalid_use/);
+      expect(() => signMediaLinkUnchecked(DRILL, request, clock.ms)).toThrow(/invalid_use/);
     },
   );
 
@@ -222,7 +225,7 @@ describe("links to private media", () => {
   describe("reads the order before and after signing", () => {
     const ACTIVE = "ACTIVE";
     /** A signer whose store gives one answer per read, and that counts how often the secret was used. */
-    const scripted = (...answers: Array<string | null | Error>) => {
+    const scripted = (...answers: unknown[]) => {
       const seen = { reads: 0, signatures: 0, signaturesAtRead: [] as number[] };
       const signed = newSigner({
         credentials: {
@@ -251,11 +254,17 @@ describe("links to private media", () => {
       expect(seen).toEqual({ reads: 2, signatures: 1, signaturesAtRead: [0, 1] });
     });
 
-    it.each([
+    /** Whatever is not exactly ACTIVE is refused, also what no store should say. */
+    const refusals: Array<[state: unknown, code: string]> = [
       ["DELETING", "order_not_active"],
       ["DELETED", "order_not_active"],
+      ["PENDING", "order_not_active"],
+      ["active", "order_not_active"],
+      [["ACTIVE"], "order_not_active"],
       [null, "order_not_found"],
-    ])("computes no signature when the first read says %s", async (state, code) => {
+    ];
+
+    it.each(refusals)("computes no signature when the first read says %j", async (state, code) => {
       const { seen, run } = scripted(state, ACTIVE);
       const error = await thrownBy(run);
       expect(error).toMatchObject({ code });
@@ -263,11 +272,7 @@ describe("links to private media", () => {
       expectNothingPrivate(error);
     });
 
-    it.each([
-      ["DELETING", "order_not_active"],
-      ["DELETED", "order_not_active"],
-      [null, "order_not_found"],
-    ])("withholds the signed link when the second read says %s", async (state, code) => {
+    it.each(refusals)("withholds the signed link when the second read says %j", async (state, code) => {
       const { seen, run } = scripted(ACTIVE, state);
       const error = await thrownBy(run);
       expect(error).toMatchObject({ code, message: `Media link refused: ${code}` });
@@ -277,7 +282,7 @@ describe("links to private media", () => {
 
     it.each([0, 1])("passes on nothing of a store error at read %i", async (failing) => {
       const adapter = Object.assign(new Error("connect postgres://app:hunter2@db"), { detail: "jo@example.com" });
-      const answers: Array<string | Error> = [ACTIVE, ACTIVE];
+      const answers: unknown[] = [ACTIVE, ACTIVE];
       answers[failing] = adapter;
       const error = await thrownBy(scripted(...answers).run);
       expect(error.message).toBe("The order store could not be read");
@@ -295,7 +300,7 @@ describe("links to private media", () => {
     [{ expiresInSeconds: 0 }, "invalid_expiry"],
   ])("a refusal of %o shows only its code, from both functions", async (over, code) => {
     const request = { ...PLAY, ...(over as object) };
-    for (const run of [() => signer.sign(request), () => signMediaLink(LOCATION, request, clock.ms)]) {
+    for (const run of [() => signer.sign(request), () => signMediaLinkUnchecked(DRILL, request, clock.ms)]) {
       const error = await thrownBy(run);
       expect(error.message).toBe(`Media link refused: ${code}`);
       expectNothingPrivate(error);
@@ -381,19 +386,90 @@ describe("links to private media", () => {
   });
 
   it("signs for a drill under its own folder, with the same limits and without asking for an order", async () => {
-    const drill = { ...LOCATION, keyPrefix: "drills/42/" };
     store(`/${BUCKET}/drills/42/orders/ord-9/print.png`, "the artwork");
     const request = { orderId: "ord-9", filename: "print.png", use: "print" } as const;
-    const link = signMediaLink(drill, request, clock.ms);
+    const link = signMediaLinkUnchecked(DRILL, request, clock.ms);
     expect(await open(link.url)).toEqual([200, "the artwork"]);
     expect(link.expiresAtMs).toBe(clock.ms + 48 * HOUR_MS);
-    expect(coordinatorPermits(mediaLinkScope(drill), link.url)).toBe(true);
+    expect(coordinatorPermits(mediaLinkScope(DRILL), link.url)).toBe(true);
     expect(coordinatorPermits(SCOPE, link.url)).toBe(false);
     const unnamed = { ...request, use: undefined, expiresInSeconds: 301 };
-    expect(() => signMediaLink(drill, unnamed, clock.ms)).toThrow(/invalid_expiry/);
-    for (const keyPrefix of ["drills/42", "/drills/", "../", "a//", "%2e/"]) {
-      expect(() => signMediaLink({ ...drill, keyPrefix }, request, clock.ms)).toThrow(/key prefix/);
+    expect(() => signMediaLinkUnchecked(DRILL, unnamed, clock.ms)).toThrow(/invalid_expiry/);
+    for (const keyPrefix of ["drills/42", "/drills/", "../", "a//", "%2e/", "", undefined as never]) {
+      expect(() => signMediaLinkUnchecked({ ...DRILL, keyPrefix }, request, clock.ms)).toThrow(/key prefix/);
     }
+  });
+
+  describe("signs only what it has checked", () => {
+    /** Gives `first` once and `later` after that, and counts. */
+    const changing = <T extends object>(first: T, later: T) => {
+      const reads: Record<string, number> = {};
+      const target = { ...first };
+      for (const key of Object.keys(first) as Array<keyof T & string>) {
+        reads[key] = 0;
+        Object.defineProperty(target, key, { enumerable: true, get: () => (reads[key]!++ === 0 ? first : later)[key] });
+      }
+      return { target, reads };
+    };
+
+    it("reads each field of a request once", async () => {
+      const first = { ...PLAY, use: "playback", expiresInSeconds: 60 } as const;
+      const later = { orderId: "ord-2", filename: "other.mp4", use: "print", expiresInSeconds: 172_800 } as const;
+      await orders.createActiveOrder("ord-2");
+      const once = { orderId: 1, filename: 1, use: 1, expiresInSeconds: 1 };
+      const checked = changing<MediaLinkRequest>(first, later);
+      expect(await signer.sign(checked.target)).toEqual(await signer.sign(first));
+      expect(checked.reads).toEqual(once);
+      const unchecked = changing<MediaLinkRequest>(first, later);
+      expect(signMediaLinkUnchecked(DRILL, unchecked.target, clock.ms)).toEqual(
+        signMediaLinkUnchecked(DRILL, first, clock.ms),
+      );
+      expect(unchecked.reads).toEqual(once);
+    });
+
+    it("reads each part of the place once", async () => {
+      const first = { accountId: ACCOUNT, bucket: BUCKET, keyPrefix: "drills/42/" };
+      const later = { accountId: "someoneelse", bucket: "other-bucket", keyPrefix: "staging/" };
+      const wanted = signMediaLinkUnchecked(DRILL, PLAY, clock.ms);
+      const drill = Object.assign(changing(first, later).target, { credentials: CREDENTIALS });
+      expect(signMediaLinkUnchecked(drill, PLAY, clock.ms)).toEqual(wanted);
+      const options = Object.assign(changing(first, later).target, {
+        credentials: CREDENTIALS,
+        orders,
+        allowedHosts: [mediaLinkScope(DRILL)],
+        now: clock.now,
+      });
+      expect(await new MediaLinkSigner(options).sign(PLAY)).toEqual(wanted);
+    });
+
+    it.each<[string, Partial<MediaLinkSignerOptions>]>([
+      ["account", { accountId: "someoneelse" }],
+      ["bucket", { bucket: "other-bucket" }],
+      ["key prefix", { keyPrefix: "staging/" }],
+      ["credentials", { credentials: { accessKeyId: "other", secretAccessKey: "other" } }],
+      ["order store", { orders: { getOrder: async () => null } }],
+      ["clock", { now: () => 0 }],
+    ])("a signer keeps its %s when the caller changes the options later", async (_name, change) => {
+      const options: MediaLinkSignerOptions = { ...LOCATION, orders, allowedHosts: [SCOPE], now: clock.now };
+      const made = new MediaLinkSigner(options);
+      Object.assign(options, change);
+      expect(await made.sign(PLAY)).toEqual(await signer.sign(PLAY));
+    });
+
+    it.each([
+      ["accountId", "The account id"],
+      ["bucket", "The bucket name"],
+      ["keyPrefix", "The key prefix"],
+    ] as const)("takes %s as plain text only", (field, name) => {
+      const text = DRILL[field];
+      for (const value of [[text], new String(text), { toString: (): string => text }]) {
+        const place = { ...DRILL, [field]: value as never };
+        const message = `${name} is not plain text`;
+        expect(() => mediaLinkScope(place)).toThrow(message);
+        expect(() => newSigner({ ...place, allowedHosts: [mediaLinkScope(DRILL)] })).toThrow(message);
+        expect(() => signMediaLinkUnchecked(place, PLAY, clock.ms)).toThrow(message);
+      }
+    });
   });
 
   it("keeps the secret out of links and out of a dump of the signer", async () => {
@@ -412,7 +488,12 @@ describe("links to private media", () => {
     };
     expect(loadMediaBucket(env)).toEqual(LOCATION);
     expect(loadMediaBucket({ ...env, R2_BUCKET_EDGE: undefined })).toEqual(LOCATION);
-    expect(() => loadMediaBucket({ ...env, R2_BUCKET_MEDIA: " " })).toThrow(/^Missing environment: R2_BUCKET_MEDIA$/);
+    for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_MEDIA"]) {
+      for (const missing of [undefined, " "]) {
+        const error = await thrownBy(() => loadMediaBucket({ ...env, [name]: missing }));
+        expect(error.message).toBe(`Missing environment: ${name}`);
+      }
+    }
     // The same address as the bucket client uses.
     const client = new R2ObjectStore({ ...loadMediaBucket(env), fetch: r2.fetch as typeof fetch, now: clock.now });
     expect(new TextDecoder().decode((await client.get("orders/ord-1/final.mp4"))?.body)).toBe("the film");

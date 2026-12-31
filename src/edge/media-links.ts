@@ -56,18 +56,30 @@ export interface MediaLink {
 /**
  * The one place that links from this bucket can point to, as `<host>/<bucket>/orders/`. It is written the way the
  * coordinator's `PRINT_ASSET_ALLOWED_HOSTS` wants an entry: a host with a path prefix. There, a host alone matches nothing.
+ * Reads each field once.
  */
 export function mediaLinkScope({ accountId, bucket, keyPrefix = "" }: Omit<MediaLocation, "credentials">): string {
+  // The patterns below turn their argument into text, and an object can give another text each time.
+  if (typeof accountId !== "string") throw new Error("The account id is not plain text");
+  if (typeof bucket !== "string") throw new Error("The bucket name is not plain text");
+  if (typeof keyPrefix !== "string") throw new Error("The key prefix is not plain text");
   if (!/^(?:[A-Za-z0-9_-]+\/)*$/.test(keyPrefix)) throw new Error("The key prefix is not a list of folders");
   return `${r2Host(accountId)}/${assertBucketName(bucket)}/${keyPrefix}orders/`;
 }
 
 /**
- * Signs a link that reads one finished file, `orders/<order>/<filename>`. It does NOT ask whether the order is ACTIVE:
- * for the files of real orders use `MediaLinkSigner`. A drill without orders can use this one.
+ * Only for a drill, which has files below a key prefix and no orders. It checks the request, but NOT whether the order is
+ * ACTIVE and NOT whether `allowedHosts` covers the link. The files of real orders have no key prefix, so without one it
+ * throws: use `MediaLinkSigner` for them.
  */
-export function signMediaLink(location: MediaLocation, request: MediaLinkRequest, timestampMs: number): MediaLink {
-  return signChecked(location, checkRequest(request), timestampMs);
+export function signMediaLinkUnchecked(
+  location: MediaLocation & { keyPrefix: string },
+  request: MediaLinkRequest,
+  timestampMs: number,
+): MediaLink {
+  const { accountId, bucket, keyPrefix, credentials } = location;
+  if (!keyPrefix) throw new Error("An unchecked link needs a key prefix");
+  return signChecked(mediaLinkScope({ accountId, bucket, keyPrefix }), credentials, checkRequest(request), timestampMs);
 }
 
 interface CheckedRequest {
@@ -85,7 +97,7 @@ function checkRequest(request: MediaLinkRequest): CheckedRequest {
   if (typeof use !== "string" || !Object.hasOwn(MEDIA_LINK_MAX_SECONDS, use)) {
     throw new MediaLinkRefusedError("invalid_use");
   }
-  const seconds = expiresInSeconds ?? MEDIA_LINK_MAX_SECONDS[use];
+  const seconds = expiresInSeconds === undefined ? MEDIA_LINK_MAX_SECONDS[use] : expiresInSeconds;
   if (
     !Number.isSafeInteger(seconds) ||
     seconds < MEDIA_LINK_MIN_SECONDS[use] ||
@@ -96,14 +108,20 @@ function checkRequest(request: MediaLinkRequest): CheckedRequest {
   return { orderId, filename, seconds };
 }
 
-function signChecked(location: MediaLocation, request: CheckedRequest, timestampMs: number): MediaLink {
+/** `scope` comes from `mediaLinkScope`. */
+function signChecked(
+  scope: string,
+  credentials: R2Location["credentials"],
+  request: CheckedRequest,
+  timestampMs: number,
+): MediaLink {
   const { orderId, filename, seconds } = request;
-  const [host = "", ...folders] = `${mediaLinkScope(location)}${orderId}/${filename}`.split("/");
+  const [host = "", ...folders] = `${scope}${orderId}/${filename}`.split("/");
   return {
     method: "GET",
     url: presignUrl(
       { method: "GET", path: `/${folders.join("/")}`, headers: { host } },
-      { credentials: location.credentials, region: R2_REGION, timestampMs },
+      { credentials, region: R2_REGION, timestampMs },
       seconds,
     ),
     // The signed time has no fraction of a second.
@@ -116,7 +134,7 @@ export interface MediaLinkSignerOptions extends MediaLocation {
   orders: Pick<DeletionAuthorizationStore, "getOrder">;
   /**
    * The same entries as in `PRINT_ASSET_ALLOWED_HOSTS`. One must be exactly `mediaLinkScope` of this bucket, or no signer
-   * is made: a wider entry would also let uploads through that nobody has checked.
+   * is made. The others are not judged: keep out a wider one, which would also let uploads through that nobody has checked.
    */
   allowedHosts: readonly string[];
   now?: () => number;
@@ -129,25 +147,32 @@ export interface MediaLinkSignerOptions extends MediaLocation {
  * receipt or an email. The caller must first check that the requester may see the order: this class only knows its state.
  */
 export class MediaLinkSigner {
-  /** `#`, not `private`: it holds the credentials and must stay out of `console.log` and `JSON.stringify`. */
-  readonly #options: MediaLinkSignerOptions;
+  // `#`, not `private`: the credentials must stay out of `console.log` and `JSON.stringify`.
+  /** Fixed when `allowedHosts` is checked, so that no later change of the options can move the links. */
+  readonly #scope: string;
+  readonly #credentials: R2Location["credentials"];
+  readonly #orders: MediaLinkSignerOptions["orders"];
+  readonly #now: () => number;
 
   constructor(options: MediaLinkSignerOptions) {
-    const scope = mediaLinkScope(options);
-    if (!options.allowedHosts.some((entry) => normalizeEntry(entry) === normalizeEntry(scope))) {
+    this.#scope = mediaLinkScope(options);
+    const wanted = normalizeEntry(this.#scope);
+    if (!options.allowedHosts.some((entry) => normalizeEntry(entry) === wanted)) {
       throw new Error("allowedHosts has no entry for exactly the finished files of this media bucket");
     }
-    this.#options = { ...options };
+    this.#credentials = options.credentials;
+    this.#orders = options.orders;
+    this.#now = options.now ?? Date.now;
   }
 
   async sign(request: MediaLinkRequest): Promise<MediaLink> {
     const checked = checkRequest(request);
     // Before the order is read, so that a slow read makes the link shorter and never longer.
-    const timestampMs = (this.#options.now ?? Date.now)();
+    const timestampMs = this.#now();
     // Before signing, so that no link ever exists for an order that is not ACTIVE. After it, for a deletion that began
     // in between.
     await this.#requireActive(checked.orderId);
-    const link = signChecked(this.#options, checked, timestampMs);
+    const link = signChecked(this.#scope, this.#credentials, checked, timestampMs);
     await this.#requireActive(checked.orderId);
     return link;
   }
@@ -155,7 +180,7 @@ export class MediaLinkSigner {
   async #requireActive(orderId: string): Promise<void> {
     let state: OrderDeletionState | undefined;
     try {
-      state = (await this.#options.orders.getOrder(orderId))?.deletionState;
+      state = (await this.#orders.getOrder(orderId))?.deletionState;
     } catch {
       // The adapter's error may hold a connection string or customer data, so nothing of it goes on, not even as `cause`.
       throw new Error("The order store could not be read");
