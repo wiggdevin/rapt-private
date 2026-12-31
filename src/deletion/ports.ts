@@ -6,17 +6,24 @@ export type OrderDeletionState = "ACTIVE" | "DELETING" | "DELETED";
 /** Where a copy outside our storage can be. */
 export const EXTERNAL_COPY_KINDS = ["ai_vendor", "downloaded_print_composite", "print_vendor"] as const;
 export type ExternalCopyKind = (typeof EXTERNAL_COPY_KINDS)[number];
+export type ExternalCopyStatus = "not_applicable" | "outstanding" | "confirmed";
+export type ExternalCopiesState = Record<ExternalCopyKind, ExternalCopyStatus>;
 
+/** Never changes again once the order is DELETED. Later sweeps are in their own history. */
 export interface FencedOrderRecord {
   orderId: string;
   deletionState: OrderDeletionState;
   orderGeneration: number;
   /** Copies from staging to final that were registered and not yet released. */
   inFlightPromotions: number;
+  /** False on a DELETING order means DELETE_ORDER is requested but not yet known to be durable. */
+  durableDeleteRecorded: boolean;
   /** Store clock, at the DELETING transition. */
   deletionStartedAtMs?: number;
   /** The second sweep may not begin before this. It can move later, never earlier. */
   horizonExpiresAtMs?: number;
+  /** When the first sweep was recorded as clean. A second sweep can only begin after that. */
+  firstSweepDoneAtMs?: number;
 }
 
 /** An upload link that was allowed, with the limits that applied to it then. Kept for good. */
@@ -52,7 +59,7 @@ export interface ExternalCopyRecord extends ExternalCopyId {
 
 export interface ExternalCopyList {
   copies: ExternalCopyRecord[];
-  /** When everything known had been declared. No receipt may be FINAL while this is null. */
+  /** When everything known had been declared. No second sweep begins, and so no receipt is FINAL, while this is null. */
   closedAtMs: number | null;
 }
 
@@ -107,7 +114,7 @@ export interface DeletionAuthorizationStore {
   declareExternalCopies(request: { orderId: string; copies: readonly ExternalCopyId[] }): Promise<ExternalCopyList>;
   /**
    * Adds the last known copies and closes the list, in the same step. Not for an ACTIVE order, which can still allow
-   * copies. A copy declared later is still added, as outstanding.
+   * copies. A copy declared later is still added, as outstanding. After a FINAL receipt it opens a correction.
    */
   closeExternalCopies(request: { orderId: string; copies: readonly ExternalCopyId[] }): Promise<ExternalCopyList>;
   /** Confirms exactly this copy. Repeating it returns the first confirmation. Throws for an unknown copy. */
@@ -117,9 +124,102 @@ export interface DeletionAuthorizationStore {
   listExternalCopies(orderId: string): Promise<ExternalCopyList>;
 
   /**
-   * ACTIVE -> DELETING, generation + 1, the start time and the horizon: all or nothing. The horizon ends at the latest
-   * of `horizonMs` after the start and the moment at which each grant ever given out has settled under its own limits.
+   * ACTIVE -> DELETING, generation + 1, the start time, the horizon, the DELETE_ORDER request and receipt revision 1:
+   * all or nothing. The horizon ends at the latest of `horizonMs` after the start and the moment at which each grant ever given out has settled under its own limits.
    * On a DELETING order only a later end of the horizon has an effect. On a DELETED order nothing has.
    */
   beginDeletion(request: { orderId: string; horizonMs: number }): Promise<FencedOrderRecord>;
 }
+
+/**
+ * One revision of the receipt, with exactly the fields the deletion email accepts. A revision never changes and is
+ * never deleted. The highest one is current. Every time in it is a time of this revision, except the verification time
+ * and `correctionOpenedAt`, which may come from an earlier one.
+ */
+export interface DeletionReceiptRecord {
+  /** The same for all revisions. */
+  receiptId: string;
+  orderId: string;
+  orderGeneration: number;
+  revision: number;
+  status: "PROVISIONAL" | "FINAL";
+  /** When a second sweep first found our storage empty. Null before that, and after media was found again. */
+  internalPrefixEmptyVerifiedAt: string | null;
+  horizonSatisfied: boolean;
+  externalCopies: ExternalCopiesState;
+  issuedAt: string;
+  finalizedAt?: string;
+  /** On every revision from the one that contradicts a FINAL revision up to the next FINAL one: the number of the former. */
+  correctsRevision?: number;
+  correctionOpenedAt?: string;
+}
+
+/** Something was found after a FINAL receipt had said that nothing was left. */
+export interface DeletionIncident {
+  contradictsRevision: number;
+  detectedAtMs: number;
+  /** Empty if the finding is media in our own storage. */
+  externalCopyIds: string[];
+  /** Number of files a sweep found in our own storage. */
+  leftovers: number;
+}
+
+/** `first` empties our storage when the deletion starts. `second` proves, after the horizon, that it stayed empty. */
+export type SweepKind = "first" | "second";
+
+export interface SweepTicket {
+  seq: number;
+  kind: SweepKind;
+  /** The horizon this ticket belongs to. If the order's horizon has moved since, the ticket proves nothing. */
+  horizonExpiresAtMs: number;
+}
+
+export type SweepRefusal =
+  | "first_sweep_done"
+  | "first_sweep_missing"
+  | "delete_order_not_durable"
+  | "external_copies_not_closed"
+  | "horizon_not_passed"
+  | "promotions_in_flight";
+export type SweepDecision = { ok: true; ticket: SweepTicket } | { ok: false; reason: SweepRefusal };
+
+/** Why a result proves nothing. After `ticket_already_used` nothing was recorded either. */
+export type SweepResultRefusal = "ticket_already_used" | "horizon_moved" | "horizon_not_passed" | "older_than_a_finding";
+export type SweepResultDecision =
+  | { ok: true; receipt: DeletionReceiptRecord }
+  | { ok: false; reason: SweepResultRefusal };
+
+export interface SweepRecord extends SweepTicket {
+  beganAtMs: number;
+  /** Absent while the sweep runs, and for good if its process died. */
+  result?: { leftovers: number; recordedAtMs: number; refusal?: SweepResultRefusal };
+}
+
+/** The sweeps of an order that is being deleted, and the receipts they lead to. The same rules apply as above. */
+export interface DeletionSweepStore {
+  /** Writes DELETE_ORDER to both durable logs. Idempotent for one order and generation. */
+  recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void>;
+  /** Only after `recordDurableDeleteOrder` succeeded. */
+  markDurableDeleteRecorded(orderId: string): Promise<void>;
+  /**
+   * Call it before the first delete or list of the sweep. Throws for an ACTIVE order. A refusal leaves nothing behind.
+   * A second sweep needs a clean first one, a durable DELETE_ORDER, a closed list of external copies, a passed horizon
+   * and no promotion in flight. It can be repeated on a DELETED order.
+   */
+  beginSweep(request: { orderId: string; kind: SweepKind }): Promise<SweepDecision>;
+  /**
+   * Uses the ticket up. `leftovers` counts what was still listed at the end of the sweep; the listing must be complete.
+   *
+   * Leftovers always count, even on a ticket whose horizon has moved. From then on, no sweep that had already begun can
+   * prove anything. A clean second sweep makes the order DELETED, and it is the only thing that can make a receipt FINAL.
+   */
+  recordSweep(request: { orderId: string; seq: number; leftovers: number }): Promise<SweepResultDecision>;
+  listSweeps(orderId: string): Promise<SweepRecord[]>;
+  /** The current revision, or null before the deletion started. */
+  getReceipt(orderId: string): Promise<DeletionReceiptRecord | null>;
+  /** All revisions, the first one first. */
+  listReceiptRevisions(orderId: string): Promise<DeletionReceiptRecord[]>;
+  listIncidents(orderId: string): Promise<DeletionIncident[]>;
+}
+
+export interface DurableDeletionStore extends DeletionAuthorizationStore, DeletionSweepStore {}

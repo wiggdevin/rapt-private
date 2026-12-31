@@ -6,9 +6,12 @@ import {
   type DeletionHorizonLimits,
 } from "./horizon.js";
 import { assertFencedOrderId } from "./keys.js";
+import { firstReceiptRevision, nextReceiptRevision } from "./receipts.js";
 import {
   EXTERNAL_COPY_KINDS,
-  type DeletionAuthorizationStore,
+  type DeletionIncident,
+  type DeletionReceiptRecord,
+  type DurableDeletionStore,
   type ExternalCopyConfirmation,
   type ExternalCopyId,
   type ExternalCopyList,
@@ -19,6 +22,12 @@ import {
   type PromotionRecord,
   type StagingGrantDecision,
   type StagingGrantRecord,
+  type SweepDecision,
+  type SweepKind,
+  type SweepRecord,
+  type SweepRefusal,
+  type SweepResultDecision,
+  type SweepResultRefusal,
 } from "./ports.js";
 
 interface OrderRow {
@@ -27,16 +36,24 @@ interface OrderRow {
   promotions: Map<string, PromotionRecord>;
   externalCopies: Map<string, ExternalCopyRecord>;
   externalCopiesClosedAtMs: number | null;
+  sweeps: SweepRecord[];
+  /** Sweeps up to this number had begun when something was found. A clean result of theirs proves nothing. */
+  outdatedUpToSeq: number;
+  /** Append-only. Revision n is at index n - 1. */
+  receipts: DeletionReceiptRecord[];
+  incidents: DeletionIncident[];
 }
 
 /**
  * Reference implementation of the store. Each method body runs without an `await`, which is what makes it one atomic
  * step here, and does everything that can throw before its first write.
  */
-export class InMemoryDeletionStore implements DeletionAuthorizationStore {
+export class InMemoryDeletionStore implements DurableDeletionStore {
   private readonly rows = new Map<string, OrderRow>();
   /** Which order each external copy belongs to. An id is never used twice, not even by two orders. */
   private readonly externalCopyOwners = new Map<string, string>();
+
+  readonly durableDeleteLog: Array<{ orderId: string; orderGeneration: number }> = [];
 
   constructor(private readonly now: () => Date = () => new Date()) {}
 
@@ -50,11 +67,15 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
     let row = this.rows.get(orderId);
     if (!row) {
       row = {
-        order: { orderId, deletionState: "ACTIVE", orderGeneration: 1 },
+        order: { orderId, deletionState: "ACTIVE", orderGeneration: 1, durableDeleteRecorded: false },
         grants: [],
         promotions: new Map(),
         externalCopies: new Map(),
         externalCopiesClosedAtMs: null,
+        sweeps: [],
+        outdatedUpToSeq: 0,
+        receipts: [],
+        incidents: [],
       };
       this.rows.set(orderId, row);
     }
@@ -151,7 +172,11 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
     assertReference(evidenceRef, "evidence reference");
     const copy = this.mustFind(orderId).externalCopies.get(copyId);
     if (!copy) throw new Error(`Unknown external copy for order ${orderId}`);
-    copy.confirmation ??= { confirmedBy, evidenceRef, recordedAtMs: this.nowMs() };
+    if (!copy.confirmation) {
+      const nowMs = this.nowMs();
+      copy.confirmation = { confirmedBy, evidenceRef, recordedAtMs: nowMs };
+      this.reviseReceipt(this.mustFind(orderId), nowMs);
+    }
     return structuredClone(copy);
   }
 
@@ -168,14 +193,110 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
       (latest, grant) => Math.max(latest, grantSettledAtMs(startedAtMs, grant)),
       Math.max(order.horizonExpiresAtMs ?? 0, deadlineAfter(startedAtMs, request.horizonMs)),
     );
+    if (order.deletionState === "DELETING") {
+      row.order = { ...order, horizonExpiresAtMs };
+      return orderOf(row);
+    }
     row.order = {
       ...order,
       deletionState: "DELETING",
-      orderGeneration: order.deletionState === "ACTIVE" ? order.orderGeneration + 1 : order.orderGeneration,
+      orderGeneration: order.orderGeneration + 1,
       deletionStartedAtMs: startedAtMs,
       horizonExpiresAtMs,
     };
+    row.receipts.push(firstReceiptRevision(orderOf(row), row.externalCopies.values(), startedAtMs));
     return orderOf(row);
+  }
+
+  async recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void> {
+    if (!this.isDeleteOrderDurable(orderId, orderGeneration)) this.durableDeleteLog.push({ orderId, orderGeneration });
+  }
+
+  async markDurableDeleteRecorded(orderId: string): Promise<void> {
+    const row = this.mustFind(orderId);
+    if (row.order.deletionState === "ACTIVE") throw new Error(`Order ${orderId} is not being deleted`);
+    if (!this.isDeleteOrderDurable(orderId, row.order.orderGeneration)) {
+      throw new Error(`DELETE_ORDER for order ${orderId} is not in the durable log`);
+    }
+    if (!row.order.durableDeleteRecorded) row.order = { ...row.order, durableDeleteRecorded: true };
+  }
+
+  async beginSweep(request: { orderId: string; kind: SweepKind }): Promise<SweepDecision> {
+    const { orderId, kind } = request;
+    const row = this.mustFind(orderId);
+    const { horizonExpiresAtMs } = row.order;
+    if (horizonExpiresAtMs === undefined) throw new Error(`Order ${orderId} is ACTIVE; refusing to sweep its media`);
+    const beganAtMs = this.nowMs();
+    const reason = kind === "first" ? firstSweepRefusal(row) : secondSweepRefusal(row, horizonExpiresAtMs, beganAtMs);
+    if (reason) return { ok: false, reason };
+    const ticket = { seq: row.sweeps.length + 1, kind, horizonExpiresAtMs };
+    row.sweeps.push({ ...ticket, beganAtMs });
+    return { ok: true, ticket };
+  }
+
+  async recordSweep(request: { orderId: string; seq: number; leftovers: number }): Promise<SweepResultDecision> {
+    const { orderId, seq, leftovers } = request;
+    const row = this.mustFind(orderId);
+    const sweep = row.sweeps.find((known) => known.seq === seq);
+    if (!sweep) throw new Error(`Unknown sweep ${seq} for order ${orderId}`);
+    if (!Number.isSafeInteger(leftovers) || leftovers < 0) throw new Error("Invalid leftovers count");
+    if (sweep.result) return { ok: false, reason: "ticket_already_used" };
+    const nowMs = this.nowMs();
+
+    if (leftovers > 0) {
+      sweep.result = { leftovers, recordedAtMs: nowMs };
+      row.outdatedUpToSeq = row.sweeps.length;
+      this.reviseReceipt(row, nowMs, "dirty", { externalCopyIds: [], leftovers });
+      return { ok: true, receipt: currentReceipt(row) };
+    }
+    const reason = cleanResultRefusal(row, sweep, nowMs);
+    sweep.result = { leftovers, recordedAtMs: nowMs, ...(reason ? { refusal: reason } : {}) };
+    if (reason) return { ok: false, reason };
+    if (sweep.kind === "first") {
+      row.order = { firstSweepDoneAtMs: nowMs, ...row.order };
+    } else {
+      if (row.order.deletionState !== "DELETED") row.order = { ...row.order, deletionState: "DELETED" };
+      this.reviseReceipt(row, nowMs, "clean");
+    }
+    return { ok: true, receipt: currentReceipt(row) };
+  }
+
+  async listSweeps(orderId: string): Promise<SweepRecord[]> {
+    return structuredClone(this.rows.get(orderId)?.sweeps ?? []);
+  }
+
+  async getReceipt(orderId: string): Promise<DeletionReceiptRecord | null> {
+    return structuredClone(this.rows.get(orderId)?.receipts.at(-1) ?? null);
+  }
+
+  async listReceiptRevisions(orderId: string): Promise<DeletionReceiptRecord[]> {
+    return structuredClone(this.rows.get(orderId)?.receipts ?? []);
+  }
+
+  async listIncidents(orderId: string): Promise<DeletionIncident[]> {
+    return structuredClone(this.rows.get(orderId)?.incidents ?? []);
+  }
+
+  /** Appends a revision if there is something new to say, and an incident if a FINAL one had said that nothing was left. */
+  private reviseReceipt(
+    row: OrderRow,
+    nowMs: number,
+    secondSweep?: "clean" | "dirty",
+    found?: Pick<DeletionIncident, "externalCopyIds" | "leftovers">,
+  ): void {
+    const current = row.receipts.at(-1);
+    if (!current) return;
+    const contradicted = row.receipts.filter((receipt) => receipt.status === "FINAL").at(-1);
+    if (found && contradicted) {
+      row.incidents.push({ contradictsRevision: contradicted.revision, detectedAtMs: nowMs, ...found });
+      row.outdatedUpToSeq = row.sweeps.length;
+    }
+    const next = nextReceiptRevision(current, row.externalCopies.values(), nowMs, secondSweep);
+    if (next) row.receipts.push(next);
+  }
+
+  private isDeleteOrderDurable(orderId: string, orderGeneration: number): boolean {
+    return this.durableDeleteLog.some((entry) => entry.orderId === orderId && entry.orderGeneration === orderGeneration);
   }
 
   private nowMs(): number {
@@ -208,11 +329,14 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
   }
 
   private addExternalCopies(row: OrderRow, copies: readonly ExternalCopyId[], registeredAtMs: number): void {
+    const externalCopyIds: string[] = [];
     for (const { copyId, kind } of copies) {
       if (row.externalCopies.has(copyId)) continue;
       row.externalCopies.set(copyId, { copyId, kind, registeredAtMs });
       this.externalCopyOwners.set(copyId, row.order.orderId);
+      externalCopyIds.push(copyId);
     }
+    if (externalCopyIds.length > 0) this.reviseReceipt(row, registeredAtMs, undefined, { externalCopyIds, leftovers: 0 });
   }
 }
 
@@ -221,6 +345,31 @@ function refusal(row: OrderRow | undefined, generation?: number): FenceRefusal |
   if (row.order.deletionState !== "ACTIVE") return `order_state_${row.order.deletionState}`;
   if (generation !== undefined && generation !== row.order.orderGeneration) return "stale_generation";
   return null;
+}
+
+function firstSweepRefusal(row: OrderRow): SweepRefusal | null {
+  return row.order.firstSweepDoneAtMs === undefined ? null : "first_sweep_done";
+}
+
+function secondSweepRefusal(row: OrderRow, horizonExpiresAtMs: number, nowMs: number): SweepRefusal | null {
+  if (row.order.firstSweepDoneAtMs === undefined) return "first_sweep_missing";
+  if (!row.order.durableDeleteRecorded) return "delete_order_not_durable";
+  if (row.externalCopiesClosedAtMs === null) return "external_copies_not_closed";
+  if (nowMs < horizonExpiresAtMs) return "horizon_not_passed";
+  if (row.promotions.size > 0) return "promotions_in_flight";
+  return null;
+}
+
+function cleanResultRefusal(row: OrderRow, sweep: SweepRecord, nowMs: number): SweepResultRefusal | null {
+  if (sweep.horizonExpiresAtMs !== row.order.horizonExpiresAtMs) return "horizon_moved";
+  // The clock went back since the sweep began, so it may have begun too early.
+  if (sweep.kind === "second" && nowMs < sweep.horizonExpiresAtMs) return "horizon_not_passed";
+  if (sweep.seq <= row.outdatedUpToSeq) return "older_than_a_finding";
+  return null;
+}
+
+function currentReceipt(row: OrderRow): DeletionReceiptRecord {
+  return structuredClone(row.receipts.at(-1)!);
 }
 
 /** Ids and references end up in logs and receipts, so free text is refused. The value is not repeated in the error. */
