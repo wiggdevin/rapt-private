@@ -14,6 +14,9 @@ export const createdAtColumn = () => tstz("created_at").notNull().defaultNow();
 /** Kept current by the `touch_updated_at` trigger, not by callers. */
 export const updatedAtColumn = () => tstz("updated_at").notNull().defaultNow();
 
+/** Refuses text that is empty or only white space. */
+export const filled = (...columns: [string, ...string[]]): SQL => sql.raw(columns.map((c) => `${c} ~ '[^[:space:]]'`).join(" and "));
+
 /** `column in ('a','b')` for CHECK constraints. Values are literals from this repo, never input. */
 export function oneOf(column: string, values: readonly string[]): SQL {
   return sql.raw(`"${column}" in (${values.map((v) => `'${v}'`).join(", ")})`);
