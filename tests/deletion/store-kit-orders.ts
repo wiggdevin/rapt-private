@@ -190,7 +190,7 @@ const RULES: readonly StoreCheck[] = [
         if (state === "DELETING") await order.begin();
         const before = await other.look();
         const logs = other.comparable(await other.logs());
-        for (const ms of [NaN, -1, 0.5, Infinity, Number.MAX_SAFE_INTEGER, overflow]) {
+        for (const ms of [NaN, -1, 0.5, Infinity, Number.MAX_SAFE_INTEGER, overflow, null, "3000"] as number[]) {
           await expect(order.begin(ms), `${state}, ${ms} ms`).rejects.toThrow();
           expect(await other.look()).toEqual(before);
           expect(other.comparable(await other.logs())).toEqual(logs);

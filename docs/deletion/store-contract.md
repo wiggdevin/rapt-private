@@ -68,7 +68,7 @@ early, declare the copy again under a new id. After a FINAL receipt that opens a
    method what a repeat does. Never answer with a refusal when the commit is in doubt.
 6. **Readers see whole steps.** Nothing is visible before the commit. Whoever sees DELETING also finds revision 1.
 7. **History only grows.** Grants, receipt revisions and incidents are never changed or deleted. A confirmation and the
-   result of a sweep are written once. Set `firstSweepDoneAtMs` only when a `first` sweep reports a clean result for
+   result of a sweep are written once. Set `firstSweepDoneAtMs` when a clean result of a `first` sweep is accepted for
    the first time. Later results keep that time (use `COALESCE` on Postgres). Released promotion ids and external copy
    ids stay used up.
 

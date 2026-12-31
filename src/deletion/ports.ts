@@ -22,7 +22,7 @@ export interface FencedOrderRecord {
   deletionStartedAtMs?: number;
   /** The second sweep may not begin before this. It can move later, never earlier. */
   horizonExpiresAtMs?: number;
-  /** Set once, when a `first` sweep first reports a clean result. Only then may a second sweep begin. */
+  /** Set when a clean result of a `first` sweep is accepted for the first time. Only then may a second sweep begin. */
   firstSweepDoneAtMs?: number;
 }
 

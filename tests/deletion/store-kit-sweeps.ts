@@ -12,6 +12,7 @@ import {
   checksOf,
   cutOff,
   HORIZON_MS,
+  LIMITS,
   newOrder,
   newOrderId,
   preparedOrder,
@@ -365,6 +366,36 @@ const RULES: readonly StoreCheck[] = [
     },
   },
   {
+    name: "a second sweep waits for the last grant to settle, even with a shorter requested horizon",
+    async run(fixture) {
+      for (const several of [false, true]) {
+        const { order, other } = await preparedOrder(fixture, [create]);
+        expect(await order.grant()).toMatchObject({ ok: true });
+        if (several) {
+          // The longer transfer settles last, even though another grant allows a longer job.
+          const transfer = { ...LIMITS, maxUploadTransferSeconds: LIMITS.maxUploadTransferSeconds + 60 };
+          const job = { ...LIMITS, maxJobRuntimeSeconds: LIMITS.maxJobRuntimeSeconds + 30 };
+          expect(await order.grant(transfer)).toMatchObject({ ok: true });
+          expect(await order.grant(job)).toMatchObject({ ok: true });
+        }
+        const wait = HORIZON_MS + (several ? 60_000 : 0);
+        const horizonExpiresAtMs = fixture.clock.nowMs() + wait;
+        expect(await order.begin(3_000)).toMatchObject({ horizonExpiresAtMs });
+        await order.log();
+        await order.mark();
+        await order.ticket("first");
+        await accepted(order, order.record(1));
+        await order.close();
+        await order.advance(wait - 1);
+        const before = await other.look();
+        expect(await order.ticket("second")).toEqual(refused("horizon_not_passed"));
+        expect(await other.look()).toEqual(before);
+        await order.advance(1);
+        expect(await order.ticket("second")).toMatchObject({ ok: true, ticket: { kind: "second", horizonExpiresAtMs } });
+      }
+    },
+  },
+  {
     name: "releasing one promotion twice leaves the other in flight and blocks FINAL",
     async run(fixture) {
       const { order, other } = await preparedOrder(fixture, [create]);
@@ -385,29 +416,81 @@ const RULES: readonly StoreCheck[] = [
     },
   },
   {
+    name: "a repeated or unknown release cannot let a second sweep past an active promotion",
+    async run(fixture) {
+      const cases = [
+        { release: "repeat", state: "ACTIVE" },
+        { release: "unknown", state: "ACTIVE" },
+        { release: "unknown", state: "DELETING" },
+      ];
+      for (const { release, state } of cases) {
+        const { order, other } = await preparedOrder(fixture, [create]);
+        expect(await order.promote()).toEqual({ ok: true });
+        const first = await other.promotions();
+        if (release === "repeat") {
+          expect(await order.promote("p2", "b.png")).toEqual({ ok: true });
+          await order.release("p2");
+        }
+        if (state === "ACTIVE") await other.release("p2");
+        for (const step of ready.slice(1)) await step(order);
+        if (state === "DELETING") await other.release("p2");
+        expect(await order.promotions(), release).toEqual(first);
+        expect(await order.order(), release).toMatchObject({ inFlightPromotions: 1 });
+        expect(await order.ticket("second"), release).toEqual(refused("promotions_in_flight"));
+        expect(await status(other)).toBe("PROVISIONAL");
+        await order.release();
+        await accepted(order, sweep(order));
+        expect(await status(other)).toBe("FINAL");
+      }
+    },
+  },
+  {
     name: "first sweep leftovers outdate open sweeps and reopen FINAL",
     async run(fixture) {
-      for (const afterFinal of [false, true]) {
+      for (const state of ["deleting", "final", "outstanding", "correction"]) {
         const { order, other } = await preparedOrder(fixture, started);
         // Leave two first sweeps running when a third finishes clean.
         for (let i = 0; i < 3; i++) expect(await order.ticket("first")).toMatchObject({ ok: true });
         await accepted(order, order.record(1));
-        await order.close();
+        await order.close(state === "outstanding" ? ["c1"] : []);
         await order.advance(HORIZON_MS);
-        if (afterFinal) await accepted(order, sweep(order));
-        expect(await status(other)).toBe(afterFinal ? "FINAL" : "PROVISIONAL");
+        if (state !== "deleting") {
+          await accepted(order, sweep(order));
+          expect(await other.order()).toMatchObject({ deletionState: "DELETED" });
+          expect(await other.receipt()).toMatchObject({
+            status: state === "outstanding" ? "PROVISIONAL" : "FINAL",
+            internalPrefixEmptyVerifiedAt: iso(fixture.clock.nowMs()),
+          });
+        }
         const revision = (await other.receipt())!.revision;
+        const incidents: DeletionIncident[] = [];
+        if (state === "correction") {
+          await order.declare(["late"]);
+          incidents.push({
+            contradictsRevision: revision,
+            detectedAtMs: fixture.clock.nowMs(),
+            externalCopyIds: [order.id("late")],
+            leftovers: 0,
+          });
+          await order.confirm("late");
+          expect(await other.receipt()).toMatchObject({ status: "PROVISIONAL", correctsRevision: revision });
+        }
+        expect(await status(other)).toBe(state === "final" ? "FINAL" : "PROVISIONAL");
+        // In a correction this ticket began after the earlier finding. Only the new leftovers can outdate it.
         const open = await newTicket(order);
         await order.advance(1);
         await accepted(order, order.record(2, 3));
         expect(await other.receipt()).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
-        const incident = {
-          contradictsRevision: revision,
-          detectedAtMs: fixture.clock.nowMs(),
-          externalCopyIds: [],
-          leftovers: 3,
-        };
-        expect(await other.incidents()).toEqual(afterFinal ? [incident] : []);
+        if (state === "final" || state === "correction") {
+          incidents.push({
+            contradictsRevision: revision,
+            detectedAtMs: fixture.clock.nowMs(),
+            externalCopyIds: [],
+            leftovers: 3,
+          });
+        }
+        expect((await other.incidents()).sort((a, b) => a.detectedAtMs - b.detectedAtMs)).toEqual(incidents);
+        if (state === "outstanding") await order.confirm();
         expect(await order.record(open)).toEqual(refused("older_than_a_finding"));
         expect(await order.record(3)).toEqual(refused("older_than_a_finding"));
         expect(await status(other)).toBe("PROVISIONAL");
@@ -419,17 +502,20 @@ const RULES: readonly StoreCheck[] = [
   {
     name: "a clean second sweep waits for the clock to catch up to an ACTIVE confirmation",
     async run(fixture) {
-      const { order, other } = await preparedOrder(fixture, [create, (o) => o.print()]);
-      await order.advance(HORIZON_MS + 1);
-      const confirmed = fixture.clock.nowMs();
-      expect(await order.confirm()).toMatchObject({ confirmation: { recordedAtMs: confirmed } });
-      await order.advance(-HORIZON_MS - 1);
-      for (const step of ready.slice(1)) await step(order);
-      await refusedAndRecorded(fixture, order, await newTicket(order), "clock_behind_receipt");
-      expect(await status(other)).toBe("PROVISIONAL");
-      await order.advance(1);
-      await accepted(order, sweep(order));
-      expect(await other.receipt()).toMatchObject({ status: "FINAL", finalizedAt: iso(confirmed) });
+      for (const elapsed of [0, 1]) {
+        const { order, other } = await preparedOrder(fixture, [create, (o) => o.print()]);
+        // Register the copy either at the deletion start or one millisecond earlier.
+        await order.advance(elapsed + HORIZON_MS + 1);
+        const confirmed = fixture.clock.nowMs();
+        expect(await order.confirm()).toMatchObject({ confirmation: { recordedAtMs: confirmed } });
+        await order.advance(-HORIZON_MS - 1);
+        for (const step of ready.slice(1)) await step(order);
+        await refusedAndRecorded(fixture, order, await newTicket(order), "clock_behind_receipt");
+        expect(await status(other)).toBe("PROVISIONAL");
+        await order.advance(1);
+        await accepted(order, sweep(order));
+        expect(await other.receipt()).toMatchObject({ status: "FINAL", finalizedAt: iso(confirmed) });
+      }
     },
   },
   {
@@ -455,15 +541,18 @@ const RULES: readonly StoreCheck[] = [
     name: "an incident names a new copy only once per batch after FINAL",
     async run(fixture) {
       for (const method of ["declare", "close"] as const) {
-        const { order, other } = await preparedOrder(fixture, final);
-        const contradictsRevision = (await other.receipt())!.revision;
-        await order[method](["late", "late"]);
-        const externalCopyIds = [order.id("late")];
-        expect(await other.incidents()).toEqual([
-          { contradictsRevision, detectedAtMs: fixture.clock.nowMs(), externalCopyIds, leftovers: 0 },
-        ]);
-        expect((await other.copies()).copies.map(({ copyId }) => copyId)).toEqual(externalCopyIds);
-        expect(await status(other)).toBe("PROVISIONAL");
+        for (const batch of [["late", "late"], ["a", "b", "a"]]) {
+          const { order, other } = await preparedOrder(fixture, final);
+          const contradictsRevision = (await other.receipt())!.revision;
+          await order[method](batch);
+          const externalCopyIds = [...new Set(batch)].map(order.id).sort();
+          const expected = { contradictsRevision, detectedAtMs: fixture.clock.nowMs(), externalCopyIds, leftovers: 0 };
+          const incidents = await other.incidents();
+          for (const incident of incidents) incident.externalCopyIds.sort();
+          expect(incidents).toEqual([expected]);
+          expect((await other.copies()).copies.map(({ copyId }) => copyId).sort()).toEqual(externalCopyIds);
+          expect(await status(other)).toBe("PROVISIONAL");
+        }
       }
     },
   },
