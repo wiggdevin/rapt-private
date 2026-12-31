@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, ne, sql } from "drizzle-orm";
 import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "../db/client.js";
 import { newId } from "../db/ids.js";
@@ -54,6 +54,22 @@ export async function findInviteUser(db: PlaneCQueryable, token: string): Promis
       ),
     );
   return row ?? null;
+}
+
+/** True when a recovery or a new bootstrap has issued another invite, so that the database refuses passkeys from this one. */
+export async function isInviteReplaced(db: PlaneCQueryable, token: string, userId: string): Promise<boolean> {
+  const rows = await db
+    .select({ id: authEnrollmentInvites.id })
+    .from(authEnrollmentInvites)
+    .where(
+      and(
+        eq(authEnrollmentInvites.userId, userId),
+        ne(authEnrollmentInvites.tokenSha256, inviteTokenDigest(token)),
+        isNull(authEnrollmentInvites.createdBy),
+        isNull(authEnrollmentInvites.consumedAt),
+      ),
+    );
+  return rows.length > 0;
 }
 
 /** Spends an invite. One UPDATE, so exactly one of several concurrent attempts gets true. */

@@ -222,6 +222,22 @@ describeWithDatabase("sessions and enrolment", (test) => {
     expect(await count("auth_passkeys", userId)).toBe(0);
   });
 
+  it("refuses a passkey when a recovery replaced its invite while it was being checked", async () => {
+    const { userId, invite, browser } = await person();
+    const result = await during(
+      `create function test_recover() returns trigger language plpgsql as $$ begin
+         insert into auth_enrollment_invites (id, token_sha256, user_id, expires_at) values ('inv_recovery', repeat('a', 64), new.user_id, now() + interval '30 minutes');
+         return new; end $$;
+       create trigger test_recover after update on auth_enrollment_invites for each row execute function test_recover()`,
+      "drop function test_recover() cascade",
+      () => browser.enroll(invite),
+    );
+    expect(result).toMatchObject({ status: 403, body: { error: "invite_invalid" } });
+    expect(await count("auth_passkeys", userId)).toBe(0);
+    const { rows } = await test.sql.query("select outcome, reason_code from audit_log where action = 'auth.enroll_passkey' order by id desc limit 1");
+    expect(rows).toEqual([{ outcome: "denied", reason_code: "invite_invalid" }]);
+  });
+
   it("reports a sign-out as failed when the session survives it", async () => {
     const { userId, browser } = await signedIn();
     const result = await during(

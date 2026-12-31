@@ -68,7 +68,8 @@ sign in again and repeat the request.
 **What this guarantees.** The check locks the user row and the session row until your transaction ends.
 If the sign-out, removal, role change or disabling committed first, your transaction is refused. If your
 transaction got there first, the other one waits for it and takes effect right after. Every operation in
-`src/auth` that acts for a signed-in person does this. A handler that relies on the snapshot
+`src/auth` that manages people or decides on a publication does this. Signing out does not need it, because it
+only takes access away. A handler that relies on the snapshot
 alone has no such guarantee: it can still finish after the person's access has ended.
 
 Then run the agent drill in its test:

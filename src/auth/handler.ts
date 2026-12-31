@@ -6,7 +6,7 @@ import { authSessions, authUsers } from "../db/schema.js";
 import { ApprovalError, beginApproval, denyPublication, finishApproval, withdrawApproval, type ApprovalErrorCode } from "./approvals.js";
 import { AUTH_BASE_PATH, ENROLLMENT_HEADER, type BetterAuthInstance } from "./better-auth.js";
 import type { AuthConfig } from "./config.js";
-import { findInviteUser } from "./enrollment.js";
+import { findInviteUser, isInviteReplaced } from "./enrollment.js";
 import { assertConsoleBrowser, auditDenial, type Guard } from "./guard.js";
 import { AccessDeniedError, deniedResponse, json, type Handler, type HumanPrincipal } from "./principal.js";
 import { clientKey, isExhausted, withinRateLimit, type RateLimit } from "./rate-limit.js";
@@ -183,6 +183,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
         if (!upstream.ok) {
           const [now] = await database.db.select({ disabledAt: authUsers.disabledAt }).from(authUsers).where(eq(authUsers.id, user.id));
           if (now?.disabledAt) throw new AccessDeniedError("account_disabled");
+          if (await isInviteReplaced(database.db, request.headers.get(ENROLLMENT_HEADER) ?? "", user.id)) throw new AccessDeniedError("invite_invalid");
           if (upstream.status >= 500) throw new Error("the passkey was not stored");
           throw new AccessDeniedError("ceremony_failed");
         }
