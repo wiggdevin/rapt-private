@@ -287,6 +287,56 @@ describeWithDatabase("payments", (t) => {
       for (const change of ["update refund_totals set refunded_cents = 0", "delete from refund_totals"]) await refuse("append_only", change);
     });
 
+    it("that is older still adds a missing id, and may not name another payment", async () => {
+      const said = { refunds: { status: "failed" }, disputes: { status: "won", reason: "general" } };
+      const late = { refunds: { status: "late" }, disputes: { status: "late", reason: "late" } };
+      for (const [name, make] of Object.entries(tables)) {
+        const table = name as keyof typeof tables;
+        const id = key[table];
+        const kind = table.slice(0, -1);
+        const write = {
+          update: (row: Row) => {
+            const names = Object.keys(row);
+            return q(`update ${table} set ${names.map((column, i) => `${column} = $${i + 1}`).join(", ")} where ${id} = $${names.indexOf(id) + 1}`, Object.values(row));
+          },
+          upsert: (row: Row) => {
+            const names = Object.keys(row);
+            const set = names.filter((column) => column !== id).map((column) => `${column} = excluded.${column}`);
+            return q(`insert into ${table} (${names.join(", ")}) values (${names.map((_, i) => `$${i + 1}`).join(", ")}) on conflict (${id}) do update set ${set.join(", ")}`, Object.values(row));
+          },
+        };
+        for (const [how, report] of Object.entries(write)) {
+          for (const known of ["intent", "charge"] as const) {
+            const label = `${table} ${how} ${known}`;
+            const [intent, charge] = [uid("pi"), uid("ch")];
+            const half = known === "intent" ? ([intent, null] as const) : ([null, charge] as const);
+            const rest = known === "intent" ? ([null, charge] as const) : ([intent, null] as const);
+            const first = make(...half, said[table]);
+            await insert(t.sql, table, first);
+            const stored = async () => (await q(`select * from ${table} where ${id} = $1`, [first[id]])).rows[0] as Row;
+            // One second older than the stored one, with another value in every column.
+            const older = (pi: string | null, ch: string | null) =>
+              report({ ...first, ...late[table], amount_cents: 1, currency: "EUR", occurred_at: "2026-01-01T00:00:09Z", stripe_payment_intent_id: pi, stripe_charge_id: ch });
+            const before = await stored();
+            expect((await older(...half)).rowCount, label).toBe(0);
+            await expectRefused(known === "intent" ? older("pi_other", charge) : older(intent, "ch_other"), "write_once");
+            expect(await stored(), label).toEqual(before);
+            expect((await older(...rest)).rowCount, label).toBe(1);
+            const after = { ...before, stripe_payment_intent_id: intent, stripe_charge_id: charge, updated_at: expect.any(Date) };
+            expect(await stored(), label).toEqual(after);
+            expect((await older(intent, charge)).rowCount, label).toBe(0);
+            for (const other of [["pi_other", null], [null, "ch_other"]] as const) await expectRefused(older(...other), "write_once");
+            expect(await stored(), label).toEqual(after);
+            const details = { payment_id: intent, amount_cents: 900, currency: "USD", ...said[table] };
+            expect(await auditOf(first[id] as string), label).toEqual([
+              { action: `${kind}.add`, target_type: kind, details: { ...details, payment_id: half[0] ?? charge } },
+              { action: `${kind}.change`, target_type: kind, details },
+            ]);
+          }
+        }
+      }
+    });
+
     it("needs ids, a currency, an amount and a time that can be read", async () => {
       const wrong: Array<[string, Row]> = [["amount_check", { amount_cents: -1 }], ["currency_check", { currency: "usd" }], ["reference_check", { stripe_payment_intent_id: null, stripe_charge_id: null }], ["reference_check", { stripe_charge_id: "a@example.test" }], ["times_check", { occurred_at: "infinity" }], ["times_check", { occurred_at: "1969-12-31" }]];
       for (const [rule, change] of [...wrong, ["id_check", { stripe_refund_id: "Jamie Example" }], ["status_check", { status: "Jamie Example" }]] as typeof wrong) await refuseInsert(`refunds_${rule}`, "refunds", refund("pi_1", "ch_1", change));
@@ -424,7 +474,7 @@ describeWithDatabase("payments", (t) => {
       const make = { refunds: refund, disputes: dispute, refund_totals: total };
       const amount = { refunds: "amount_cents", disputes: "amount_cents", refund_totals: "refunded_cents" };
       const names = [["intent", "charge"], ["charge", "intent"], ["both", "both"], ["intent", "both"], ["both", "charge"]] as const;
-      const kinds = [["refunds", "refunds"], ["disputes", "disputes"], ["refund_totals", "refund_totals"], ["refunds", "disputes"], ["refund_totals", "refunds"]] as const;
+      const kinds = [["refunds", "refunds"], ["disputes", "disputes"], ["refund_totals", "refund_totals"], ["refunds", "disputes"], ["refund_totals", "refunds"], ["disputes", "refund_totals"]] as const;
       for (const [one, other] of kinds) {
         for (const named of names) {
           const { intent, charge } = await seedPaid();
@@ -512,30 +562,73 @@ describeWithDatabase("payments", (t) => {
     });
 
     it("lock ids and payments in the same order, whatever the order they are named in", async () => {
-      const [a, b] = [await seedPaid(), await seedPaid()];
-      // Two ids without a payment, and two payments that one refund names together.
+      const sorted = async (ids: string[], seed: number) =>
+        (await q("select id from unnest($1::text[]) id order by hashtextextended(id, $2)", [ids, seed])).rows.map((row) => row.id as string);
+      // Two payments of which the one that was stored later has the lower lock, so that a plain scan finds them the wrong way round.
+      let [a, b] = [await seedPaid(), await seedPaid()];
+      while ((await sorted([a.id, b.id], 1))[0] === a.id) [a, b] = [b, await seedPaid()];
+      // Enough ids without a payment that they do not come in the right order by chance.
+      const unknown = Array.from({ length: 8 }, (_, n) => `pi_unknown_${n}`);
       const cases = [
-        { seed: 0, of: { pi_x: "pi_x", ch_y: "ch_y" } as Record<string, string> },
-        { seed: 1, of: { [a.id]: a.intent, [b.id]: b.intent } as Record<string, string> },
+        { seed: 0, of: Object.fromEntries(unknown.map((id) => [id, id])) },
+        { seed: 1, of: { [a.id]: a.intent, [b.id]: b.intent } },
       ];
       for (const { seed, of } of cases) {
-        const key = `hashtextextended($1, ${seed})`;
-        const { rows } = await q("select id from unnest($1::text[]) id order by hashtextextended(id, $2)", [Object.keys(of), seed]);
-        const [lower, higher] = rows.map((row) => row.id as string) as [string, string];
-        for (const named of [[lower, higher], [higher, lower]] as const) {
+        const [lowest, ...others] = (await sorted(Object.keys(of), seed)) as [string, ...string[]];
+        const free = async () => (await q(`select distinct pg_try_advisory_xact_lock(hashtextextended(id, ${seed})) as free from unnest($1::text[]) id`, [others])).rows;
+        const names = [lowest, ...others].map((id) => of[id]!);
+        for (const named of [names, [...names].reverse()]) {
           await both(async (first, second, waits) => {
-            await insert(first, "refunds", refund(of[lower]!, null));
-            const stored = insert(second, "refunds", refund(of[named[0]]!, of[named[1]]!));
+            await insert(first, "refunds", refund(of[lowest]!, null));
+            await second.query("set local enable_sort = off"); // The order may not depend on how the ids are made distinct.
+            const locked = second.query("select rapt_payments_lock(variadic $1::text[])", [named]);
             await waits(second);
-            // It waits for the lower one without the other one in its hands.
-            expect((await q(`select pg_try_advisory_xact_lock(${key}) as free`, [higher])).rows).toEqual([{ free: true }]);
+            // It waits for the lowest one with none of the others in its hands.
+            expect(await free()).toEqual([{ free: true }]);
             await first.query("commit");
-            await stored;
-            expect((await q(`select pg_try_advisory_xact_lock(${key}) as free`, [higher])).rows).toEqual([{ free: false }]);
+            await locked;
+            expect(await free()).toEqual([{ free: false }]);
             await second.query("commit");
           });
         }
       }
+    });
+
+    it("take turns also when a report only adds an id to its refund or dispute", async () => {
+      for (const [table, id, make] of [["refunds", "stripe_refund_id", refund], ["disputes", "stripe_dispute_id", dispute]] as const) {
+        for (const occurred of ["2026-01-01T00:00:09Z", "2026-01-01T00:00:11Z"]) {
+          const { intent, charge } = await seedPaid();
+          const row = make(null, charge);
+          await insert(t.sql, table, row);
+          await both(async (first, second, waits) => {
+            await first.query(`update ${table} set stripe_payment_intent_id = $2, occurred_at = $3 where ${id} = $1`, [row[id], intent, occurred]);
+            const stored = insert(second, table, make(intent, null));
+            await waits(second);
+            await first.query("commit");
+            await stored;
+          });
+        }
+      }
+    });
+
+    it("can store the same refund when both have locked every id of it first", async () => {
+      // One report adds the charge and the other one the payment intent, while no payment is stored.
+      const [intent, charge] = [uid("pi"), uid("ch")];
+      const row = refund(intent, null);
+      await insert(t.sql, "refunds", row);
+      const report = async (client: pg.Client, pi: string | null, ch: string | null) =>
+        client.query("insert into refunds (stripe_refund_id, stripe_payment_intent_id, stripe_charge_id, amount_cents, currency, status, occurred_at) values ($1, $2, $3, 900, 'USD', 'failed', now()) on conflict (stripe_refund_id) do update set stripe_payment_intent_id = excluded.stripe_payment_intent_id, stripe_charge_id = excluded.stripe_charge_id, status = excluded.status, occurred_at = excluded.occurred_at", [row["stripe_refund_id"], pi, ch]);
+      await both(async (first, second, waits) => {
+        await first.query("select rapt_payments_lock($1, $2)", [intent, charge]);
+        const locked = second.query("select rapt_payments_lock($1, $2)", [charge, intent]);
+        await waits(second);
+        await report(first, null, charge);
+        await first.query("commit");
+        await locked;
+        await report(second, intent, null);
+        await second.query("commit");
+      });
+      expect((await q("select stripe_payment_intent_id as intent, stripe_charge_id as charge from refunds where stripe_refund_id = $1", [row["stripe_refund_id"]])).rows).toEqual([{ intent, charge }]);
     });
 
     it("lock an id before a payment", async () => {

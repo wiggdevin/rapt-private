@@ -40,7 +40,7 @@ email and address. Read an event in the Stripe Dashboard by its id if you need t
 ## May this card play or print?
 
 Ask `OrderCommands.mayPlayOrPrint(orderId)`. It is yes when the order was paid, it has not been canceled
-since, its deletion has not started, and no restriction names its payment intent or its charge. It counts
+or refunded since, its deletion has not started, and no restriction names its payment intent or its charge. It counts
 both kinds of restriction:
 
 - **Pending**, written with the inbox row. It covers the time until the event is processed, however
@@ -297,8 +297,8 @@ Those are built with this adapter. The rules of the tables are in [payments](../
 | Inserting the payment makes the order `paid`. An order has one payment, set once | `mark_paid` inserts it and never updates the status. A second payment gets `paid_by_another_payment` |
 | An order that is `payment_failed` or `canceled`, or whose deletion has started, takes no payment. `payment_failed` stays that way | Makes `payable` false, and rejects a `mark_paid` that still comes with a review reason, so that a person sees the money |
 | `refunds` and `disputes` keep whatever was reported, also above the payment and after a final status. Set aside are the rows without a payment or against it | Returns the review. Keeps such rows out of the books |
-| `occurred_at` is when Stripe created the event. An older report changes nothing | Compares two of the same second with `refundSupersedes` or `disputeSupersedes` before it writes |
-| A refund or dispute row keeps the ids it has. Another one is refused with `write_once` | Compares them first, and returns `payment_reference_conflict` |
+| `occurred_at` is when Stripe created the event. An older report can only add a missing id | Compares with `refundSupersedes` or `disputeSupersedes` before it writes. The number of rows does not say whether the status was taken |
+| A refund or dispute row keeps the ids it has. Another one is refused with `write_once`, also in an older report | Compares them first, before the times, and returns `payment_reference_conflict` |
 | `refund_totals` has a row per event | Takes the highest that fits |
 | Refunds and disputes write no restriction | `withdraw_playback` has written it before |
 

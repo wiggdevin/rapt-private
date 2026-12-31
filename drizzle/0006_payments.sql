@@ -188,14 +188,24 @@ create trigger orders_paid_needs_payment before update on orders
 -- the application (`refundSupersedes`, `disputeSupersedes`).
 create function rapt_payments_report() returns trigger
 language plpgsql set search_path = pg_catalog, pg_temp as $$
+declare
+  late record;
 begin
   if tg_op = 'UPDATE' then
-    if new.occurred_at < old.occurred_at then
-      return null; -- An older report that comes late changes nothing.
-    end if;
     -- A report can leave out an id that an earlier one had.
     new.stripe_payment_intent_id := coalesce(new.stripe_payment_intent_id, old.stripe_payment_intent_id);
     new.stripe_charge_id := coalesce(new.stripe_charge_id, old.stripe_charge_id);
+    -- An older report that comes late counts for its ids only: it can add one, and `write_once` refuses another one.
+    if new.occurred_at < old.occurred_at then
+      late := new;
+      new := old;
+      if (late.stripe_payment_intent_id, late.stripe_charge_id)
+         is not distinct from (old.stripe_payment_intent_id, old.stripe_charge_id) then
+        return null;
+      end if;
+      new.stripe_payment_intent_id := late.stripe_payment_intent_id;
+      new.stripe_charge_id := late.stripe_charge_id;
+    end if;
   end if;
   perform public.rapt_payments_lock(new.stripe_payment_intent_id, new.stripe_charge_id);
   return new;

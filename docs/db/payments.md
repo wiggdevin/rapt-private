@@ -55,10 +55,15 @@ command without them. Nothing here changes the order, and no refund or dispute
 writes or removes a restriction.
 
 - **A newer report** updates the row, `on conflict (stripe_refund_id) do update`. `occurred_at` is when Stripe created the
-  event. An update with an earlier one changes nothing and counts 0 rows. For two reports of the same second, compare
-  with `refundSupersedes` or `disputeSupersedes` first.
+  event. For two reports of the same second, compare with `refundSupersedes` or `disputeSupersedes` first.
+- **An older report** counts for its ids only. One that was missing is added, and everything else stays as it was. If it
+  adds none, nothing changes and the update counts 0 rows.
 - **An id that a report leaves out** stays as it was. One that was missing can be added. Another one is refused with
-  `write_once`: the same refund now names another payment, which is for a person to look at.
+  `write_once`, also in an older report: the same refund now names another payment, which is for a person to look at.
+- **What the count says.** 0 rows: the report was older, does not contradict the stored ids and brought no new one. A plain
+  `update` also counts 0 when there is no such row.
+  1 row does not say that its status was taken, because an older report may have added an id. For that, compare with
+  `refundSupersedes` or `disputeSupersedes`, or read the row again.
 - **Set aside** are the rows whose payment is not there, or that contradict it. Look for the payment by
   `stripe_payment_intent_id = … or stripe_charge_id = …`. The row is in its books only if neither id differs from that of
   the payment, where a null does not differ, and if `refundFits` agrees.
@@ -77,9 +82,14 @@ its payment that is being written, and the payment for its refund. These writes 
   stripe_charge_id = …`, and the rows with the payment intent **or** the charge of that payment row. One id is enough for
   the lock once the payment is stored. It is never enough for the sum: a refund that names only the other id would be
   missing. If there is no payment row, there is no sum yet. Whoever stores the payment locks both ids and adds up then.
-- **The order of locks** is ids, payment, order, fence. A transaction that locks an order first and then writes here can deadlock.
-  So can two reports of the same refund or dispute, one by a plain `update`, which locks the row before the payment, and one
-  by an insert. Calling `rapt_payments_lock` first avoids both. `PlaneCDatabase.withTransaction` repeats a deadlock.
+- **The order of locks** is ids, payment, order, fence. A transaction that locks an order first and then writes here can
+  deadlock. So can two reports of the same refund or dispute:
+  - One by a plain `update`, which locks the row before the payment, and one by an insert.
+  - Two by `on conflict do update`, when one of them adds an id and no stored payment has both ids. Each locks the ids that
+    it names, then the row, and then the ids that only the row has.
+
+  Calling `rapt_payments_lock` first, with every id of the report and of the stored row, avoids all of these.
+  `PlaneCDatabase.withTransaction` repeats a deadlock.
 - A restriction and a payment can commit at the same moment without seeing each other. Both are then stored, and the next
   question gets a no.
 
@@ -97,7 +107,8 @@ changes nothing leaves none.
 
 `details` holds what there is of `order_id`, `event_id`, `payment_id`, `kind` (the `hold`), `status`, `from_status`, `reason`,
 `amount_cents` and `currency`. A value that the audit log does not take, such as an id of more than 128 characters, is
-left out, so that the log never stops a restriction or a refund.
+left out, so that the log never stops a restriction or a refund. `payment_id` is the payment intent, otherwise the charge.
+So a report that only adds the charge leaves a `.change` that does not show it. The row does.
 
 ## Left to later slices
 
