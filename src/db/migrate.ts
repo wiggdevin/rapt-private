@@ -3,10 +3,16 @@ import { pathToFileURL } from "node:url";
 import pg from "pg";
 import { connectionConfigFromEnv } from "./config.js";
 import { DatabaseConfigError, safeDbError } from "./errors.js";
-import { loadMigrations, MigrationError, type MigrationFile } from "./migrations.js";
+import { loadMigrations, MigrationError, refuseTransactionControl, type MigrationFile } from "./migrations.js";
 
 /** Any constant shared by every runner. Transaction-scoped, so a crash or a pooler cannot strand it. */
 const LOCK_KEY = 7_242_026_123;
+
+/** A migration may rewrite a large table, but nothing here runs without a limit. */
+const DEFAULT_TIMEOUTS = { lockWaitMs: 300_000, statementTimeoutMs: 900_000, idleTimeoutMs: 60_000 };
+/** Client-side limit for the one statement sent before the server-side limits exist. */
+const OPEN_TIMEOUT_MS = 10_000;
+type Timeouts = typeof DEFAULT_TIMEOUTS;
 
 export interface MigrationResult {
   applied: string[];
@@ -20,9 +26,11 @@ export interface MigrationResult {
  */
 export async function runMigrations(
   connection: pg.ClientConfig,
-  options: { migrations?: MigrationFile[]; log?: (line: string) => void; lockWaitMs?: number } = {},
+  options: { migrations?: MigrationFile[]; log?: (line: string) => void } & Partial<Timeouts> = {},
 ): Promise<MigrationResult> {
   const migrations = options.migrations ?? loadMigrations();
+  for (const file of migrations) refuseTransactionControl(file.tag, file.sql);
+  const timeouts = timeoutsFrom(options);
   const client = new pg.Client({ ...connection, application_name: "rapt-plane-c-migrate", connectionTimeoutMillis: 10_000 });
   // An idle disconnect would otherwise crash the process; the next query reports it.
   client.on("error", () => {});
@@ -30,7 +38,7 @@ export async function runMigrations(
   const applied: string[] = [];
   try {
     for (;;) {
-      const tag = await applyNext(client, migrations, options.lockWaitMs ?? 300_000);
+      const tag = await applyNext(client, migrations, timeouts);
       if (tag === null) return { applied, alreadyApplied: migrations.length - applied.length };
       applied.push(tag);
       options.log?.(`applied ${tag}`);
@@ -40,14 +48,36 @@ export async function runMigrations(
   }
 }
 
-async function applyNext(client: pg.Client, migrations: MigrationFile[], lockWaitMs: number): Promise<string | null> {
-  await client.query("begin");
+/** Postgres reads 0 as no limit, so only whole positive milliseconds pass. */
+function timeoutsFrom(options: Partial<Timeouts>): Timeouts {
+  const timeouts = { ...DEFAULT_TIMEOUTS };
+  for (const name of Object.keys(timeouts) as Array<keyof Timeouts>) {
+    const value = options[name] ?? timeouts[name];
+    if (!Number.isInteger(value) || value < 1 || value > 2_000_000_000) {
+      throw new MigrationError(`${name} must be a whole number of milliseconds, at least 1`);
+    }
+    timeouts[name] = value;
+  }
+  return timeouts;
+}
+
+async function applyNext(client: pg.Client, migrations: MigrationFile[], timeouts: Timeouts): Promise<string | null> {
+  const { lockWaitMs, statementTimeoutMs, idleTimeoutMs } = timeouts;
+  // One round trip, so no transaction is ever open without its limits. The statement limit is above
+  // the lock wait until the lock is held.
+  const open: pg.QueryConfig & { query_timeout: number } = {
+    text: `begin;
+      set local lock_timeout = ${lockWaitMs};
+      set local statement_timeout = ${lockWaitMs + 5_000};
+      set local idle_in_transaction_session_timeout = ${idleTimeoutMs};
+      set local search_path = public`,
+    query_timeout: OPEN_TIMEOUT_MS,
+  };
+  await client.query(open);
   let current: string | null = null;
   try {
-    await client.query("select set_config('lock_timeout', $1, true), set_config('search_path', 'public', true)", [
-      String(lockWaitMs),
-    ]);
     await client.query("select pg_advisory_xact_lock($1)", [LOCK_KEY]);
+    await client.query("select set_config('statement_timeout', $1, true)", [String(statementTimeoutMs)]);
     await client.query("create schema if not exists rapt_migrations");
     await client.query(`create table if not exists rapt_migrations.applied (
       position integer primary key,

@@ -1,11 +1,18 @@
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getTableConfig, PgTable, pgTable, text } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
-import { findSchemaDrift } from "../../src/db/check.js";
-import { runMigrations } from "../../src/db/migrate.js";
-import { findDestructiveStatement, loadMigrations, type MigrationFile } from "../../src/db/migrations.js";
+import pg from "pg";
+import { catalogServer, findCatalogDrift, findSchemaDrift } from "../../src/db/check.js";
+import { nextMigration, runMigrations } from "../../src/db/migrate.js";
+import {
+  findDestructiveStatement,
+  loadMigrations,
+  MIGRATIONS_DIR,
+  refuseTransactionControl,
+  type MigrationFile,
+} from "../../src/db/migrations.js";
 import * as schema from "../../src/db/schema.js";
 import { describeWithDatabase } from "./support.js";
 
@@ -28,6 +35,7 @@ describe("schema and migration files", () => {
     ['alter table orders drop "status";', "DROP COLUMN"],
     ["truncate orders;", "TRUNCATE"],
     ["delete from orders;", "DELETE"],
+    ["create procedure p() language sql as $$ delete from orders $$;", "DELETE"],
     ["do $$ begin execute 'drop table orders'; end $$;", "DROP TABLE"],
     ["drop function f cascade;", "DROP ... CASCADE"],
     ["alter table t alter column c type integer using 0;", "ALTER COLUMN TYPE ... USING"],
@@ -43,6 +51,77 @@ describe("schema and migration files", () => {
     "create trigger t before truncate on orders for each statement execute function f();",
   ])("allows: %s", (sql) => {
     expect(findDestructiveStatement(sql)).toBeNull();
+  });
+
+  it("says why the catalog comparison is skipped, and does not skip it in CI", () => {
+    expect(catalogServer({})).toEqual({ skipped: "DATABASE_URL is not set" });
+    expect(catalogServer({ DATABASE_URL: "postgres://u@db.example.com/x" })).toEqual({ skipped: "DATABASE_URL is not a local server" });
+    expect(catalogServer({ DATABASE_URL: "postgres://u@127.0.0.1/x", CI: "true" })).toHaveProperty("server.database", "x");
+    expect(() => catalogServer({ CI: "true" })).toThrow(/may not be skipped/);
+  });
+
+  it.each([
+    ["CREATE TABLE piece (id int); COMMIT; SELECT 1/0;", "COMMIT"],
+    ["CREATE TABLE piece (id int); ROLLBACK;", "ROLLBACK"],
+    ["begin;", "BEGIN"],
+    ["Start Transaction isolation level serializable;", "START TRANSACTION"],
+    ["select 1;\n--> statement-breakpoint\nEND", "END"],
+    ["abort work;", "ABORT"],
+    ["rollback transaction and chain;", "ROLLBACK"],
+    ["savepoint a; create table piece (id int); rollback to a;", "ROLLBACK"],
+    ["prepare transaction 'x';", "PREPARE TRANSACTION"],
+    ["commit prepared 'x';", "COMMIT"],
+    ["rollback prepared 'x';", "ROLLBACK"],
+    ["/* a /* nested */ comment */ commit;", "COMMIT"],
+    ["select 'a\\'; commit; --';", "COMMIT"],
+    ["select E'a\\''; commit;", "COMMIT"],
+    ['select 1 as "a;"; commit;', "COMMIT"],
+    ["select $a$ $b$ ; $a$; commit;", "COMMIT"],
+    ["select 1 as a$x$; commit; select 1 as b$x$;", "COMMIT"],
+    ["create function f() returns int language sql begin atomic select case when true then 1 end; end; commit;", "COMMIT"],
+    ["create function f(begin int) returns int language sql return 1; commit;", "COMMIT"],
+  ])("refuses transaction control: %s", (sql, keyword) => {
+    expect(() => refuseTransactionControl("0009_x", sql)).toThrow(`0009_x.sql contains ${keyword};`);
+  });
+
+  it.each([
+    "savepoint a; release savepoint a;",
+    "do $$ begin perform 1; end $$;",
+    "create function f() returns int language plpgsql as $f$ begin return 1; end; $f$;",
+    "select case when true then 1\nend;",
+    "create or replace function f() returns int language sql begin atomic select 1; select case when true then 2 end as end; end;",
+    "select 'it''s; commit;', E'\\'; commit;', \"; commit;\";",
+    "-- commit;\n/* /* */ commit; */ select 1;",
+    "prepare p as select 1;",
+    "create rule r as on insert to t do also (select 1; select 2);",
+  ])("leaves the transaction alone: %s", (sql) => {
+    expect(() => refuseTransactionControl("0009_x", sql)).not.toThrow();
+  });
+
+  it("does not let a string that looks like a comment hide destructive SQL", () => {
+    expect(findDestructiveStatement("select '/*'; drop table orders; select '*/';")).toBe("DROP TABLE");
+    expect(findDestructiveStatement("do $$ begin -- drop table orders\n null; end $$;")).toBeNull();
+  });
+
+  it("refuses a recorded migration under another name, even with the same content", () => {
+    const [file] = loadMigrations();
+    const recorded = [{ position: 0, tag: "0000_renamed", checksum: file!.checksum }];
+    expect(() => nextMigration(recorded, [file!])).toThrow(/history differs at position 0/);
+  });
+
+  it.each([
+    ["drop table orders;", /would destroy data \(DROP TABLE\)/],
+    ["select 1; commit;", /0000_bad\.sql contains COMMIT/],
+  ])("refuses a journaled file: %s", (sql, message) => {
+    const dir = mkdtempSync(join(tmpdir(), "rapt-migrations-"));
+    try {
+      mkdirSync(join(dir, "meta"));
+      writeFileSync(join(dir, "meta", "_journal.json"), JSON.stringify({ entries: [{ idx: 0, tag: "0000_bad" }] }));
+      writeFileSync(join(dir, "0000_bad.sql"), sql);
+      expect(() => loadMigrations(dir)).toThrow(message);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 
   it("refuses a SQL file that is not in the journal", () => {
@@ -100,6 +179,85 @@ describeWithDatabase(
       const { rows } = await t.sql.query("select to_regclass('public.half_done') as t");
       expect(rows[0]).toEqual({ t: null });
     });
+
+    const absent = async (table: string) => (await t.sql.query("select to_regclass($1) is null as absent", [table])).rows[0].absent;
+
+    it.each(["CREATE TABLE piece (id int); COMMIT; SELECT 1/0;", "CREATE TABLE piece (id int); ROLLBACK;"])(
+      "runs and records nothing of a file that controls the transaction: %s",
+      async (sql) => {
+        const bad = extra(files.length, sql);
+        await expect(runMigrations(t.connection(), { migrations: [...files, bad] })).rejects.toThrow(/contains (COMMIT|ROLLBACK)/);
+        expect(await absent("public.piece")).toBe(true);
+        const { rows } = await t.sql.query("select 1 from rapt_migrations.applied where tag = $1", [bad.tag]);
+        expect(rows).toEqual([]);
+      },
+    );
+
+    it("cuts off a statement that runs too long, after waiting out the runner ahead of it", async () => {
+      const slow = extra(files.length, "create table slow (id text); select pg_sleep(5);");
+      const holder = new pg.Client(t.connection());
+      await holder.connect();
+      try {
+        await holder.query("begin; select pg_advisory_xact_lock(7242026123)");
+        const run = runMigrations(t.connection(), { migrations: [...files, slow], statementTimeoutMs: 200 }).catch((e: Error) => e);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await holder.query("commit");
+        // 57014 from the file itself: the wait for the lock was longer than the statement limit.
+        expect(String(await run)).toContain(`${slow.tag} failed and was rolled back (SQLSTATE 57014)`);
+        expect(await absent("public.slow")).toBe(true);
+      } finally {
+        await holder.end();
+      }
+    });
+
+    it("gives up waiting for another runner", async () => {
+      const holder = new pg.Client(t.connection());
+      await holder.connect();
+      try {
+        await holder.query("begin; select pg_advisory_xact_lock(7242026123)");
+        await expect(runMigrations(t.connection(), { lockWaitMs: 100 })).rejects.toMatchObject({ code: "55P03" });
+      } finally {
+        await holder.end();
+      }
+    });
+
+    it.each(["lockWaitMs", "statementTimeoutMs", "idleTimeoutMs"])("refuses %s = 0, which would mean no limit", async (name) => {
+      await expect(runMigrations(t.connection(), { [name]: 0 })).rejects.toThrow(`${name} must be`);
+    });
+
+    it("runs every migration with statement, lock and idle limits", async () => {
+      const sql = `create table limits as select name, setting::int as ms from pg_settings
+        where name in ('statement_timeout', 'lock_timeout', 'idle_in_transaction_session_timeout')`;
+      await runMigrations(t.connection(), { migrations: [...files, extra(files.length, sql, "limits")] });
+      const { rows } = await t.sql.query("select name, ms from limits order by name");
+      expect(rows).toEqual([
+        { name: "idle_in_transaction_session_timeout", ms: 60_000 },
+        { name: "lock_timeout", ms: 10_000 },
+        { name: "statement_timeout", ms: 900_000 },
+      ]);
+      await t.sql.query("drop table limits; delete from rapt_migrations.applied where tag like '%_extra'");
+    });
+
+    it("finds no difference between the migrated catalog and the schema", async () => {
+      expect(await findCatalogDrift(t.connection())).toEqual([]);
+    }, 60_000);
+
+    it("reports a check that was changed only in SQL", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "rapt-migrations-"));
+      try {
+        cpSync(MIGRATIONS_DIR, dir, { recursive: true });
+        const file = join(dir, `${files[0]!.tag}.sql`);
+        const sql = readFileSync(file, "utf8");
+        expect(sql).toContain("CHECK (amount_cents > 0)");
+        writeFileSync(file, sql.replace("CHECK (amount_cents > 0)", "CHECK (amount_cents >= 0)"));
+        expect(await findSchemaDrift(schema, dir)).toEqual([]);
+        const drift = await findCatalogDrift(t.connection(), schema, dir);
+        expect(drift).toHaveLength(2);
+        for (const line of drift) expect(line).toContain("constraint refunds.refunds_amount_check");
+      } finally {
+        rmSync(dir, { recursive: true });
+      }
+    }, 60_000);
 
     it("applies a later migration on top of the existing history", async () => {
       const next = extra(files.length, "create table later (id text);", "later");
