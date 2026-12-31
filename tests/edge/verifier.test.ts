@@ -568,7 +568,7 @@ describe("edge verifier", () => {
     await checkCard({ ...w.options, rollback, keys: pin(w.signer, leaked), fetch: fetchForged });
     expect(stored).toMatchObject({ kid: "leaked", generation: 1000 });
     // Another tab, already without the leaked key, saw a newer head than this one gets.
-    stored = { kid: w.signer.kid, generation: 2, ledgerEpoch: 1, ledgerSeq: 11, digest: "x" };
+    stored = { kid: w.signer.kid, generation: 2, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" };
     expect((await checkCard({ ...w.options, rollback })).verdict).toEqual(no("rolled_back"));
   });
 
