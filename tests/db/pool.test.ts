@@ -538,6 +538,29 @@ describeWithDatabase("pooled client", (t) => {
     }
   });
 
+  it("steps before and after every query, and takes a step that throws for a lost connection", async () => {
+    let [steps, last] = [0, Infinity];
+    const watched = t.open({ max: 1, atStep: async () => { if (++steps >= last) throw new Error("lost"); } });
+    const add = async (id: string, breaksAt: number) => {
+      [steps, last] = [0, breaksAt];
+      const result = await watched.db.insert(people).values({ id, email: `${id}@example.test` }).then(() => null, (error: Error) => error);
+      const { rowCount } = await t.sql.query("select from people where id = $1", [id]);
+      return { result, steps, open: watched.stats().open, stored: rowCount === 1 };
+    };
+    try {
+      // BEGIN, the statement and COMMIT, two steps each.
+      expect(await add("step-0", Infinity)).toEqual({ result: null, steps: 6, open: 1, stored: true });
+      for (let step = 1; step <= 6; step++) {
+        const { result, ...rest } = await add(`step-${step}`, step);
+        // No further query, not even ROLLBACK, and the connection is gone. Only a lost reply to COMMIT leaves the row.
+        expect(rest).toEqual({ steps: step, open: 0, stored: step === 6 });
+        expect(result instanceof CommitOutcomeUnknownError).toBe(step >= 5);
+      }
+    } finally {
+      await watched.close(1_000);
+    }
+  });
+
   it("reports an unreachable server as unhealthy rather than throwing", async () => {
     const dead = new PlaneCDatabase({ host: "127.0.0.1", port: 1, user: "u", database: "d" }, { max: 1 });
     expect((await dead.health()).ok).toBe(false);

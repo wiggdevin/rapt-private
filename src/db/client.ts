@@ -12,7 +12,7 @@ import {
   sanitizeQueryError,
 } from "./errors.js";
 import { AdmissionGate } from "./gate.js";
-import { watchQueries } from "./on-query.js";
+import { watchQueries, type QueryWatch } from "./on-query.js";
 import * as schema from "./schema.js";
 
 /**
@@ -23,7 +23,7 @@ export type PlaneCQueryable = Omit<NodePgDatabase<typeof schema>, "transaction">
 /** Handle for work inside `withTransaction`. Helpers that must be atomic with their caller take this. */
 export type PlaneCTransaction = PlaneCQueryable & { readonly __transaction: true };
 
-export interface PlaneCDatabaseOptions {
+export interface PlaneCDatabaseOptions extends QueryWatch {
   /** Shown in pg_stat_activity. */
   applicationName?: string;
   max?: number;
@@ -36,8 +36,6 @@ export interface PlaneCDatabaseOptions {
   lockTimeoutMs?: number;
   /** Receives safe facts about a connection that died while idle. */
   onIdleError?: (info: { sqlState: string | null }) => void;
-  /** Called before every query that goes to the server. A single statement on `db` is three: BEGIN, itself, COMMIT. */
-  onQuery?: () => void;
 }
 
 export interface TransactionOptions {
@@ -198,7 +196,7 @@ export class PlaneCDatabase {
     });
     // Without a listener, an idle connection dropped by the pooler would crash the process.
     this.pool.on("error", (error) => options.onIdleError?.({ sqlState: safeDbError(error).sqlState }));
-    this.pool.on("connect", (client) => watchQueries(client, options.onQuery));
+    this.pool.on("connect", (client) => watchQueries(client, options));
     this.gate = new AdmissionGate(
       max,
       options.maxWaiting ?? DEFAULTS.maxWaiting,
