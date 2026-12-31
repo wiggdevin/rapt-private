@@ -221,6 +221,19 @@ describe("Resend webhook", () => {
     expect(await handler.handle(other, sign(other))).toEqual({ ...first, status: "duplicate" });
   });
 
+  it("still knows the first event when another one for the same address came in between", async () => {
+    const delivered = event("email.delivered", { email_id: "abc-2" });
+    const deliver = async (body: string, id: string) => (await handler.handle(body, sign(body, id))).status;
+    const statuses = [
+      await deliver(hardBounce, "msg_a"),
+      await deliver(delivered, "msg_b"),
+      await deliver(hardBounce, "msg_a"),
+    ];
+    expect(statuses).toEqual(["handled", "handled", "duplicate"]);
+    // No event lifts a suppression, so a delivery after the bounce does not either.
+    expect(await suppression.isSuppressed("pat@example.com")).toBe(true);
+  });
+
   it("gives and keeps copies, so a caller cannot change what the next repeat gets", async () => {
     const memory = new InMemoryMailWebhookStore(suppression);
     const event: MailWebhookEvent = { type: "bounced", providerId: "abc-1", permanent: true };

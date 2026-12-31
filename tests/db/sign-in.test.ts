@@ -139,6 +139,57 @@ describeWithDatabase("sign-in tables", (t) => {
     });
   });
 
+  it("takes an invite from an enabled owner with a passkey, and one that nobody issued only from the owner of the table", async () => {
+    const [owner, operator, person] = [await seedUser(t.sql, "owner"), await seedUser(t.sql, "operator"), await seedUser(t.sql, "operator")];
+    await seedPasskey(t.sql, operator);
+    const byApp = (createdBy: string | null) => {
+      const id = uid("inv");
+      return t.database.db.insert(schema.authEnrollmentInvites).values({ id, tokenSha256: sha256(id), userId: person, createdBy, expiresAt: new Date(Date.now() + 60_000) });
+    };
+    await expectRefused(byApp(null), "auth_enrollment_invites_operator_only");
+    // The invited person, an operator with a passkey, an owner without one.
+    for (const creator of [person, operator, owner]) await expectRefused(byApp(creator), "auth_enrollment_invites_creator");
+    await seedPasskey(t.sql, owner);
+    await byApp(owner);
+    await q("update auth_users set disabled_at = now() where id = $1", [owner]);
+    await expectRefused(byApp(owner), "auth_enrollment_invites_creator");
+    // On a managed host the operator owns the tables and is no superuser.
+    const role = uid("operator");
+    await q("begin");
+    try {
+      await q(`create role ${role} in role rapt_app`);
+      await q(`grant usage, create on schema public to ${role}`);
+      await q("savepoint member");
+      await q(`set local role ${role}`);
+      await expectRefused(seedInvite(t.sql, person), "auth_enrollment_invites_operator_only");
+      await q("rollback to member");
+      for (const table of ["auth_users", "auth_passkeys", "auth_enrollment_invites"]) await q(`alter table ${table} owner to ${role}`);
+      await q(`set local role ${role}`);
+      await seedInvite(t.sql, person);
+    } finally {
+      await q("rollback");
+    }
+  });
+
+  it("refuses an invite whose creator is losing access at that moment", async () => {
+    const [owner, person] = [await seedUser(t.sql, "owner"), await seedUser(t.sql, "operator")];
+    await seedPasskey(t.sql, owner);
+    await other(async (recovery) => {
+      await recovery.query("select 1 from auth_users where id = $1 for no key update", [owner]);
+      await recovery.query("delete from auth_passkeys where user_id = $1", [owner]);
+      const late = new pg.Client(t.connection());
+      await late.connect();
+      try {
+        const stored = expectRefused(seedInvite(late, person, { created_by: owner }), "auth_enrollment_invites_creator");
+        await waitsForLock(late);
+        await recovery.query("commit");
+        await stored;
+      } finally {
+        await late.end();
+      }
+    });
+  });
+
   it("keeps an invite to its person and time, and never takes back that it was spent, cancelled or used", async () => {
     const [person, somebody] = [await seedUser(t.sql, "operator"), await seedUser(t.sql, "operator")];
     const set = (id: string, change: string): [string, unknown[]] => [`update auth_enrollment_invites set ${change} where id = $1`, [id]];
@@ -163,7 +214,9 @@ describeWithDatabase("sign-in tables", (t) => {
     await refuse("auth_enrollment_invites_final", ...set(first, "cancelled_at = null"));
     // A used one is not cancelled by the next.
     const { credentialId } = await seedPasskey(t.sql, somebody);
-    await seedInvite(t.sql, somebody, { created_by: person });
+    const owner = await seedUser(t.sql, "owner");
+    await seedPasskey(t.sql, owner);
+    await seedInvite(t.sql, somebody, { created_by: owner });
     const used = await q("select id, cancelled_at from auth_enrollment_invites where credential_id = $1", [credentialId]);
     expect(used.rows).toEqual([{ id: expect.any(String), cancelled_at: null }]);
     await refuse("auth_enrollment_invites_final", ...set(used.rows[0].id, "enrolled_at = null"));

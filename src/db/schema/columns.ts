@@ -3,6 +3,8 @@ import { timestamp } from "drizzle-orm/pg-core";
 
 /** `timestamptz` column. Every time in Plane C is stored with a zone. */
 export const tstz = (name: string) => timestamp(name, { withTimezone: true });
+/** The same in whole milliseconds, for times that code compares: a JavaScript date holds no more. */
+export const tstzMs = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
 export const createdAtColumn = () => tstz("created_at").notNull().defaultNow();
 /** Kept current by the `touch_updated_at` trigger, not by callers. */
 export const updatedAtColumn = () => tstz("updated_at").notNull().defaultNow();

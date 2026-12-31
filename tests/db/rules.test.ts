@@ -17,9 +17,17 @@ const tableNames = Object.values<unknown>(schema)
 /** What rapt_app may do with a whole table that is not of the class `deletable`. */
 const rights: Record<string, string> = {
   audit_log: "INSERT,SELECT",
+  delete_orders: "INSERT,SELECT",
+  deletion_incidents: "INSERT,SELECT",
+  deletion_receipt_revisions: "INSERT,SELECT",
+  deletion_sweeps: "INSERT,SELECT", // and UPDATE of the result
+  external_copies: "INSERT,SELECT", // and UPDATE of the confirmation
   inventory_movements: "INSERT,SELECT",
   inventory_reservations: "INSERT,SELECT,UPDATE",
+  media_promotions: "INSERT,SELECT", // and UPDATE of the release
+  order_fences: "INSERT,SELECT", // and UPDATE of everything but the id
   print_inventory: "DELETE,INSERT,SELECT", // and UPDATE of the columns that no trigger maintains
+  staging_grants: "INSERT,SELECT",
 };
 
 it("makes ids that are safe in a path and do not repeat", () => {

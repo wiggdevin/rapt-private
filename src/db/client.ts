@@ -373,9 +373,10 @@ export class PlaneCDatabase {
   }
 
   /**
-   * Refuses new work, lets running and queued work finish for up to `graceMs`, then closes every
-   * connection, which takes 2 seconds at most. `drained: false` means work was cut off: it was
-   * rolled back, unless it reports `CommitOutcomeUnknownError`. Idempotent.
+   * Refuses new work, lets running and queued work finish for up to `graceMs`, then closes the
+   * connections and waits 2 seconds at most for that. One that is still being opened is closed as
+   * soon as it opens. `drained: false` means work was cut off: it was rolled back, unless it reports
+   * `CommitOutcomeUnknownError`. Idempotent.
    */
   close(graceMs = 10_000): Promise<{ drained: boolean }> {
     this.closing ??= (async () => {

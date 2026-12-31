@@ -17,7 +17,8 @@ Import from `src/stripe/index.ts`. The package root still exports only `webhooks
 2. **Store.** The event goes into the inbox under its id. A refund or dispute also stores a **pending
    restriction**, in the same transaction. A second delivery of the same id adds nothing. But it does
    put the restriction back if that was ever lost, before it is acknowledged. The event as first stored
-   says if it needs one and for which payment, whatever the second delivery says.
+   says if it needs one and for which payment, whatever the second delivery says. Only if it named no
+   payment, or was of a type we ignored then, does a later delivery that names one set the restriction.
 3. **Acknowledge.** 200 goes back only after the store has committed. A refunded card is already off.
 4. **Process.** `StripeInboxProcessor.drain()` claims stored events and issues commands. Call it from
    `onStored` for speed and from a schedule (once a minute) so nothing waits on a lost call. Drains
@@ -30,7 +31,8 @@ Import from `src/stripe/index.ts`. The package root still exports only `webhooks
 | 413, 405 | Not a Stripe delivery | |
 | 500 `not_stored`, `unexpected_event_shape` | Genuine, but we could not keep it | Retries |
 
-Stripe retries for up to three days in live mode, and three times over a few hours in a sandbox.
+Stripe retries for up to three days in live mode, and three times over a few hours in a sandbox. An
+event that never arrives is found by the hourly [sweep](sweep.md).
 
 The inbox keeps ids, amounts and states. It never keeps the payload, which holds the buyer's name,
 email and address. Read an event in the Stripe Dashboard by its id if you need the rest.
@@ -185,14 +187,16 @@ closes. A page may exist all the same. Look for it in the Stripe Dashboard befor
   `apiVersionMatches: false`. Alert on it. The inbox keeps `pinned`, `other` or `missing`, not the
   version.
 - Event types: exactly `HANDLED_EVENT_TYPES` in `events.ts`.
-- API key: write access to Checkout Sessions and read access to PaymentIntents. Nothing more.
+- API key: write access to Checkout Sessions and read access to PaymentIntents. Nothing more. The
+  [sweep](sweep.md#the-client) has a key of its own.
 - Rotating the signing secret: roll it in Stripe with a delay, deploy the new one as `signingSecret`
   and the old one as `previousSigningSecret`, then remove the old one when Stripe has expired it.
 
 ## What the database adapter must guarantee
 
 The rules for each method are on the interfaces in `ports.ts`. This table is the contract for building
-them on Postgres.
+them on Postgres. The [conformance kit](conformance.md) runs against an adapter and tests nearly all of
+it. It says what it leaves out.
 
 | Area | Required behavior |
 |---|---|
@@ -251,14 +255,55 @@ How that maps to the ports:
 - **Timeouts.** Set statement, lock and idle-in-transaction timeouts below `callTimeoutMs`.
 - **To run a reviewed event again,** set it back to waiting in the `accounting` or `standard` lane.
 
+### Restriction lookups
+
+**A payment intent alone is not enough.** Stripe may leave it out of a refund or a dispute, and then the
+charge is all we have. So both restriction tables need `payment_intent_id` and `charge_id`, each nullable,
+with a check that at least one is set. Neither column may reference an order or a payment: the restriction
+can come first.
+
+| Who asks | Looks for | By |
+|---|---|---|
+| `mayPlayOrPrint` | Any pending or permanent restriction on the order's payment | Payment intent **or** charge. The order has both, because `mark_paid` always carries the charge |
+| `ensurePending`, `moveToAccounting`, a repeated `withdraw_playback` | The restriction this event has set | Event id, the unique key. The first two then compare both ids with those of the stored event |
+| `mark_paid` | Refunds and disputes kept aside for this payment | Payment intent **or** charge |
+| The refund and dispute commands | The order whose payment they are about | Payment intent **or** charge |
+| `mark_paid` | Another order with this payment | Payment intent **or** charge. Both are unique on the order |
+
+What a restriction can name:
+
+| Names | Comes from | Holds |
+|---|---|---|
+| Both ids | The usual refund or dispute | Every order with that intent or that charge. If they belong to two orders, both |
+| The charge only | A refund or dispute without a payment intent. A person gets `missing_payment_intent` as well | The order with that charge, also if it is paid later |
+| The payment intent only | A refund without a charge | The order with that intent, also if it is paid later |
+| Neither | An event like that is stored, but sets no restriction. A person gets `no_payment_reference` | Nothing |
+
+So put an index on each of the two columns in both restriction tables and in the table for the ones set
+aside. An `or` over two indexed columns uses both indexes.
+
+### Fitting it to the database pull request
+
 The inbox table is built with this adapter. The database pull request leaves it out on purpose. An order
-with the status `payment_failed` stays that way there, so make sure that `payable` is then false. If a
-`mark_paid` still comes for it, the trigger's error must not get out of `apply`: that would be retried
-for ever. Let the trigger allow it, as `InMemoryOrderCommands` does, or reject the command with a review
-reason, so that a person sees the money. The `refunds_within_payment` trigger refuses a refund that takes
-the sum above the payment. Then `apply` would fail and be retried for ever, and nobody would be asked.
-Relax the trigger for refunds that Stripe reported, or keep such a refund in the table for the ones set
-aside, and return the review.
+with the status `payment_failed` stays that way there, so make sure that `payable` is then false.
+
+These parts of it do not fit yet. Seen at its commit `e4ea318`:
+
+| There | Needed |
+|---|---|
+| `payment_restrictions.stripe_payment_intent_id` cannot be null, and there is no charge id | Both ids, as above. `rapt_order_block_reason` has to look by charge as well |
+| `payment_restrictions` has no event id. It is unique on intent, `kind` and `provider_ref` | The event id, unique where there is one. One refund has several events, and the handover looks for the restriction of its own |
+| `kind` is `refund` or `dispute` | `inquiry` too, or the review queue cannot put inquiries first |
+| An order cannot go from `payment_failed` to `paid` | If a `mark_paid` still comes for it, let it through, as `InMemoryOrderCommands` does, or reject the command with a review reason, so that a person sees the money |
+| `refunds_within_payment` refuses a refund that takes the sum above the payment | Relax it for refunds that Stripe reported, or keep such a refund in the table for the ones set aside. Return the review |
+| `refunds_transition` lets a succeeded refund change no more | Allow `failed`, `canceled` and `requires_action` after `succeeded`. A bank can send a refund back [for up to 30 days](https://docs.stripe.com/refunds) |
+| `disputes_transition` lets a decided dispute change no more | Take the newer status, or in the same second the one that `disputeSupersedes` picks |
+| An order can have several succeeded payments, because a customer can be charged twice | One payment that counts for the order, set once by `mark_paid`. `mayPlayOrPrint`, `rapt_order_block_reason` and the order's books go by that one alone. A second payment gets `paid_by_another_payment`. If you keep a row for it, its refund must not take the card off |
+| `refunds` and `disputes` have no time from Stripe, only `created_at` and `updated_at` | When Stripe created the event that the status comes from (`occurredAt`). `refundSupersedes` and `disputeSupersedes` compare it. Without it an older event that comes late wins |
+| The triggers `refunds_restrict` and `disputes_restrict` write restrictions without an event id | None of that for what Stripe reports: `withdraw_playback` has written the restriction of the event before its row comes in. A refund that we ask for ourselves has no event yet, so its restriction has no event id. `ensurePending` and `moveToAccounting` must not take it for the one of an event |
+
+A trigger that refuses what Stripe has reported makes `apply` fail. The event is then retried for ever, and
+nobody is asked.
 
 **Turning a card back on.** An owner does it with a reinstatement record, which the database pull request
 adds. `mayPlayOrPrint` then has to weigh that record against the restrictions it names. Do not delete the
@@ -331,6 +376,7 @@ in a test database, delete them.
 | `IntakeFailure` has no `errorName` | The same |
 | New: `PortError` with a `code`, and `FAILURE_CODES`. `receive()` and `CheckoutService.start()` throw it when a port fails, and never the adapter's own error. For the Stripe port, `start()` throws a new `StripeApiError` instead. An answer of the wrong type counts as a failure. The adapters are given copies | Catch both where you caught the adapter's error |
 | New: `storeEvent(inbox, event)` | Use it for an event that did not come from a webhook |
+| New: `StripeEventSweep` with the port `StripeEventsApi` | Run it every hour, with an API key of its own. See [the sweep](sweep.md) |
 | New: `CheckoutPage`, which is what `start()` already returned, and `StripeIdSchema` | Nothing |
 | `CheckoutService` needs the two new `save` methods. `invalid_order` also covers a total below $0.50 or above $999,999.99. `checkout_window_closed` now means that no page is open, and `session_mismatch` also covers a wrong expiry and a session that could not be tied to the order | See the table under "Checkout" |
 | `StripeHttpRequest.method` can be `GET`, and `body` can be null | Handle both in the HTTP client |

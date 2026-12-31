@@ -1,6 +1,6 @@
 # Inventory
 
-`drizzle/0002_inventory.sql` adds three tables.
+`drizzle/0004_inventory.sql` adds three tables.
 
 | Table | Class | Holds |
 |---|---|---|
