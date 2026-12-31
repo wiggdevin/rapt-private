@@ -92,6 +92,10 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     } finally {
       await late.close(1_000);
     }
+    // The generation is the current one, so only the state can refuse these.
+    for (const write of [grant, promotion]) await refuse("order_not_active", write, ["g1", 2]);
+    await seedDeleted("g1");
+    for (const write of [grant, promotion]) await refuse("order_not_active", write, ["g1", 2]);
   });
 
   it("the database gives the id of a grant, whatever the caller supplies", async () => {
@@ -227,6 +231,9 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     for (const claim of [VERIFIED, { horizon_satisfied: true }, { ...VERIFIED, horizon_satisfied: false }]) {
       await refuse("receipt_unproven", ...receipt({ ...first, ...claim }));
     }
+    await q("begin isolation level repeatable read");
+    await refuse("read_committed_required", ...receipt(first));
+    await q("rollback");
     await q(...receipt(first));
     for (const claim of [VERIFIED, { horizon_satisfied: true }, { ...VERIFIED, horizon_satisfied: false }]) {
       await refuse("receipt_unproven", ...receipt(claim));
@@ -263,12 +270,15 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     const of = (values: Record<string, unknown>) => receipt({ order_id: "e1", receipt_id: "del-e1-g2", ...values });
     await q(...of({ revision: 1, issued_at: "2027-01-01", ai_vendor: "outstanding" }));
     await seedDeleted("e1");
+    await refuse("fence_horizon", fence("e1", "horizon_expires_at = '2027-01-03'"));
     const final = { ...VERIFIED, status: "FINAL", issued_at: "2027-01-03", finalized_at: "2027-01-03", internal_prefix_empty_verified_at: "2027-01-03", ai_vendor: "confirmed" };
     await refuse("receipt_final", ...of(final));
     await refuse("receipt_unproven", ...of({ ...VERIFIED, ai_vendor: "outstanding", internal_prefix_empty_verified_at: "2026-12-31" }));
     await q("update external_copies set confirmed_at = now(), confirmed_by = 'v', evidence_ref = 'e' where copy_id = 'e1-c1'");
     await refuse("receipt_unproven", ...of({ ...final, internal_prefix_empty_verified_at: "2026-12-31" }));
     await q(...of(final));
+    const again = "2027-01-04";
+    await refuse("receipt_final", ...of({ ...final, revision: 3, issued_at: again, finalized_at: again, corrects_revision: 2, correction_opened_at: again }));
 
     const opened = "2027-02-01";
     const correction = { corrects_revision: 2, horizon_satisfied: true, issued_at: opened };
