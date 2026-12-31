@@ -92,6 +92,9 @@ There is no down migration. Write a new one that fixes the problem and ship it.
    migration only adds things, so add first and remove later.
    Never go back to a build without `0002_deletion_sweeps` once that migration is applied, and stop every such build
    before you apply it. It does not know incidents and sweeps, so it must not write to these tables.
+   Until its file commits, `0002_deletion_sweeps` blocks every use of `order_fences` and `deletion_receipt_revisions`,
+   whose rows it reads once for the new checks, and every write to `external_copies` and `media_promotions`. Nothing is
+   deployed yet, so these tables are empty.
 2. Write the forward fix, test it from empty and on a copy with the bad migration applied, and ship it.
 3. To retire a column, stop writing it, then stop reading it, and leave it in place. Removing data
    is a manual decision with a backup, outside this runner.
