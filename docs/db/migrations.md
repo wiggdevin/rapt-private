@@ -51,8 +51,9 @@ are reported as skipped; in CI that is an error.
   run it again. That limits the waiting for a lock, not the holding: a lock that was taken lasts until
   the file commits, so keep files that lock busy tables short. One statement may take 15 minutes, and a
   pause inside the transaction 1 minute. Do not raise these limits inside a migration file.
-- Errors show the SQLSTATE and constraint name, never row values. A code of your own that is not a
-  standard SQLSTATE is shown as unknown. Warnings are printed as the server sent them and can quote
+- Errors show the SQLSTATE and constraint name, never row values. A code of your own is
+  shown when it is five capital letters and digits with at least one digit, such as `Z1234`. Any other
+  code, such as `PTEST`, is shown as unknown. Warnings are printed as the server sent them and can quote
   values, so do not raise a warning with row values.
 
 ## Undoing a bad migration

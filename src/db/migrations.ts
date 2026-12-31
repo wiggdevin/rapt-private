@@ -66,6 +66,10 @@ function findDestructiveStatement(sql: string): string | null {
 }
 
 const DROPPABLE = new Set(["trigger", "function", "procedure", "index", "view", "policy", "rule"]);
+/** Stands where a string begins or ends, so that words on both sides of it are not neighbours. */
+const EDGE = "'";
+/** What stands before the first word of a statement. Nothing does at the start and after a semicolon. */
+const BEFORE_STATEMENT = new Set([undefined, EDGE, "begin", "then", "else", "loop"]);
 
 /**
  * Refuses by word and permits by exact sequence, so what this does not know is refused: a statement
@@ -97,8 +101,9 @@ function refusedAt(statement: string[], i: number): string | null {
 function mayDrop(statement: string[], i: number): boolean {
   const [next, afterNext] = [statement[i + 1] ?? "", statement[i + 2]];
   if (next === "constraint") return true;
-  // After ALTER TABLE t, all of these are ordinary column names.
-  if (DROPPABLE.has(next)) return !statement.slice(0, i).includes("alter");
+  // After ALTER TABLE t, all of these are ordinary column names. A semicolon in a string can hide the
+  // ALTER, so the DROP has to be the first word of its statement too.
+  if (DROPPABLE.has(next)) return BEFORE_STATEMENT.has(statement[i - 1]) && !statement.slice(0, i).includes("alter");
   if (["default", "identity", "expression"].includes(next) || (next === "not" && afterNext === "null")) {
     const start = statement[i - 2] === "column" ? i - 3 : i - 2;
     return statement[start] === "alter" && /^["a-z_\u0080-\uffff]/.test(statement[i - 1]!);
@@ -220,16 +225,14 @@ function statements(tokens: Token[]): Token[][] {
   return all;
 }
 
-/** Stands where a string begins or ends, so that words on both sides of it are not neighbours. */
-const EDGE = "'";
-
 /**
  * The words and symbols of the SQL in one row, without comments. A quoted name is one item that keeps its
  * quotes, so it never equals a keyword. The insides of DO bodies and of strings are included, because
  * EXECUTE can run a string. Bodies of CREATE FUNCTION are left out: they only run later, as triggers.
  *
  * A string can be a piece of a statement (`'" drop column "' || name`), so inside one its comments count,
- * and so does everything between double quotes that holds white space.
+ * and so does everything between double quotes that holds white space. The comments come after the string's
+ * own words, so that they do not separate two of them.
  */
 function searchableTokens(sql: string, inString = false): string[] {
   const tokens = lex(sql);
@@ -239,10 +242,14 @@ function searchableTokens(sql: string, inString = false): string[] {
       .flatMap((statement) => statement.filter((t, i) => t.kind === "body" && word(statement[i - 1]) === "as")),
   );
   const inside = (text: string, string: boolean) => [EDGE, ...searchableTokens(text, string), EDGE];
-  return tokens.flatMap((token): string[] => {
+  const comments: string[] = [];
+  const words = tokens.flatMap((token): string[] => {
     const { kind, text } = token;
     if (skipped.has(token)) return [EDGE];
-    if (kind === "gap") return inString && /^(--|\/\*)/.test(text) ? inside(text.slice(2), true) : [];
+    if (kind === "gap") {
+      if (inString && /^(--|\/\*)/.test(text)) comments.push(...inside(text.slice(2), true));
+      return [];
+    }
     if (kind === "body") {
       const tag = text.slice(0, text.indexOf("$", 1) + 1);
       return inside(text.slice(tag.length).replace(tag, ""), inString);
@@ -251,4 +258,5 @@ function searchableTokens(sql: string, inString = false): string[] {
     if (text.startsWith('"')) return inString && /\s/.test(text) ? inside(text.slice(1).replace(/"$/, ""), true) : [text];
     return inside(text.replace(/^e?'/i, "").replace(/'$/, ""), true);
   });
+  return [...words, ...comments];
 }
