@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
 import type { DurableDeletionStore, ExternalCopyKind, FencedOrderRecord, SweepKind } from "../../src/deletion/ports.js";
+import { deletionReceiptSchema, isoTimestamp } from "../../src/emails/schemas.js";
 
 /**
  * What a store has to bring to be checked. The kit only calls the methods of `DurableDeletionStore`, and never looks
@@ -35,6 +36,11 @@ export interface DeletionStoreFixture {
    * means that `call` has fewer points, and ended normally.
    */
   cut(call: () => Promise<void>, point: number): Promise<boolean>;
+  /**
+   * How often `store` has looked for something up to now, in its database or in the logs. On SQL, count the statements in
+   * the function that has the pause points, and the calls to the logs.
+   */
+  lookups(): number;
   /** For each durable log, the generations of the DELETE_ORDER entries it has for this order. Read from the logs. */
   deleteOrderLogs(orderId: string): Promise<number[][]>;
   dispose?(): Promise<void>;
@@ -96,14 +102,18 @@ export async function runCheck(open: () => Promise<DeletionStoreFixture>, run: S
 export type OrderCalls = ReturnType<typeof callsFor>;
 
 /** An order id that no other check uses, also in a database that is not emptied. */
+export const newOrderId = () => `kit-${randomUUID()}`;
+
+/** The ids of promotions and copies begin with `prefix`, so they can be well formed also when the order id is not. */
 export function newOrder(
   fixture: DeletionStoreFixture,
-  orderId = `kit-${randomUUID()}`,
+  orderId = newOrderId(),
   tickets: number[] = [],
+  prefix = orderId,
 ): { order: OrderCalls; other: OrderCalls } {
   return {
-    order: callsFor(fixture, fixture.store, orderId, tickets),
-    other: callsFor(fixture, fixture.other, orderId, tickets),
+    order: callsFor(fixture, fixture.store, orderId, tickets, prefix),
+    other: callsFor(fixture, fixture.other, orderId, tickets, prefix),
   };
 }
 
@@ -113,12 +123,18 @@ export async function preparedOrder(fixture: DeletionStoreFixture, steps: readon
   return both;
 }
 
-/** The calls of one order in short form. Ids of promotions and copies get the order id in front. */
-function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, orderId: string, tickets: number[]) {
+/** The calls of one order in short form. */
+function callsFor(
+  fixture: DeletionStoreFixture,
+  store: DurableDeletionStore,
+  orderId: string,
+  tickets: number[],
+  prefix: string,
+) {
   const startMs = fixture.clock.nowMs();
   /** The generation that the last call of `promote` or `print` named. */
   const named: { generation?: number } = {};
-  const id = (name: string) => `${orderId}-${name}`;
+  const id = (name: string) => `${prefix}-${name}`;
   const copiesOf = (names: readonly string[], kind: ExternalCopyKind) =>
     names.map((name) => ({ copyId: id(name), kind }));
   const reads = {
@@ -214,7 +230,27 @@ async function use<Result>(pending: Promise<Result>): Promise<Result> {
   const result = await pending;
   const copy = structuredClone(result);
   spoil(result);
-  return copy;
+  return asTheEmailTakesIt(copy);
+}
+
+/**
+ * The schema of the deletion email decides which times and which `receiptId` a store may give. Only a time that it takes
+ * is then written in one notation, so that the same instant is equal in all of them.
+ */
+function asTheEmailTakesIt<T>(value: T): T {
+  if (typeof value !== "object" || value === null) return value;
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== "string") {
+      asTheEmailTakesIt(entry);
+    } else if (key === "receiptId") {
+      const issues = deletionReceiptSchema.safeParse({ receiptId: entry }).error?.issues ?? [];
+      expect(issues.filter(({ path }) => path[0] === key), `the email refuses receiptId ${entry}`).toEqual([]);
+    } else if (key.endsWith("At")) {
+      expect(isoTimestamp.safeParse(entry).success, `the email takes ${key} ${entry}`).toBe(true);
+      Reflect.set(value, key, new Date(entry).toISOString());
+    }
+  }
+  return value;
 }
 
 function spoil(value: unknown): void {
