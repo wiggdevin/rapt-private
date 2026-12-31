@@ -240,7 +240,11 @@ async function deleteOrder(
   const key = finalPrefixFor(orderId) + ARTWORK_FILENAME;
   const present = listed.some(item => item.kind === "object" && item.key === key);
   assertThat(present || hasSweep, "There is no artwork to delete");
-  if (present) assertThat((await media.digest(key)) === digest, "The artwork has changed");
+  if (present) {
+    const actual = await media.digest(key);
+    assertThat(actual !== null, "The listed artwork is missing");
+    assertThat(actual === digest, "The artwork has changed");
+  }
 
   // Also on a repeat, so the store refuses another ledger entry or vendor ticket for this deletion.
   await store.recordDurableDeleteOrder(orderId, order.orderGeneration);
