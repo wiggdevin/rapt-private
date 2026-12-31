@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import { copyOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf } from "../../src/db/deletion-rows.js";
-import { DEFAULT_DELETION_HORIZON_LIMITS } from "../../src/deletion/horizon.js";
+import { copyOf, deleteOrderOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf } from "../../src/db/deletion-rows.js";
+import { DEFAULT_DELETION_HORIZON_LIMITS, MAX_DELETION_LIMITS_SUM_SECONDS } from "../../src/deletion/horizon.js";
 import { describeWithDatabase } from "./support.js";
 
 const at = (day: number) => new Date(Date.UTC(2027, 0, day));
@@ -24,8 +24,9 @@ const promotion: Parameters<typeof promotionOf>[0] = { orderId: "o1", promotionI
 const released = { ...promotion, orderGeneration: null, finalKey: null, registeredAt: null, releasedAt: at(1) };
 const open: Parameters<typeof copyOf>[0] = { copyId: "c1", orderId: "o1", kind: "ai_vendor", registeredAt: at(1), confirmedAt: null, confirmedBy: null, evidenceRef: null };
 const confirmed = { ...open, confirmedAt: at(2), confirmedBy: "v", evidenceRef: "e" };
-const running: Parameters<typeof sweepOf>[0] = { orderId: "o1", seq: 1, kind: "first", horizonExpiresAt: at(2), beganAt: at(1), recordedAt: null, leftovers: null, refusal: null };
-const clean = { ...running, recordedAt: at(3), leftovers: 0 };
+const running: Parameters<typeof sweepOf>[0] = { orderId: "o1", seq: 1, kind: "first", horizonExpiresAt: at(2), beganAt: at(1), recordedAt: null, leftovers: null, refusal: null, confirmedCopies: null };
+const clean = { ...running, recordedAt: at(3), leftovers: 0, confirmedCopies: 0 };
+const deleteOrder: Parameters<typeof deleteOrderOf>[0] = { orderId: "o1", orderGeneration: 2, ledgerSeq: 7, headHash: "a".repeat(64), recordedAt: at(1) };
 const incident: Parameters<typeof incidentOf>[0] = { id: 1, orderId: "o1", contradictsRevision: 2, detectedAt: at(5), externalCopyIds: ["c1"], leftovers: 0 };
 const first: Parameters<typeof receiptOf>[0] = {
   orderId: "o1",
@@ -63,6 +64,7 @@ it("reads every kind of row that the tables take", () => {
   expect(promotionOf(released)).toBeNull();
   expect(copyOf(open)).toEqual({ copyId: "c1", kind: "ai_vendor", registeredAtMs: at(1).getTime() });
   expect(copyOf(confirmed)).toMatchObject({ confirmation: { confirmedBy: "v", evidenceRef: "e", recordedAtMs: at(2).getTime() } });
+  expect(deleteOrderOf(deleteOrder)).toEqual({ ledgerSeq: 7, headHash: "a".repeat(64) });
   expect(sweepOf(running)).not.toHaveProperty("result");
   expect(sweepOf(clean)).toMatchObject({ result: { leftovers: 0, recordedAtMs: at(3).getTime() } });
   expect(sweepOf({ ...clean, refusal: "horizon_moved" })).toMatchObject({ result: { refusal: "horizon_moved" } });
@@ -74,6 +76,7 @@ it("reads every kind of row that the tables take", () => {
 
 /** The rule that a row breaks, and how to read that row. `as never` stands for what the column types already exclude. */
 const DAMAGED: Array<[rule: string, what: string, read: () => unknown]> = [
+  ["order_fences_id_check", "an order id with a slash", () => orderOf({ ...deleting, orderId: "o/1" }, 0)],
   ["order_fences_state_check", "an unknown state", () => orderOf({ ...deleting, deletionState: "GONE" as never }, 0)],
   ["order_fences_started_check", "a deletion without a start", () => orderOf({ ...deleting, deletionStartedAt: null }, 0)],
   ["order_fences_started_check", "a deletion without a horizon", () => orderOf({ ...deleting, horizonExpiresAt: null }, 0)],
@@ -83,24 +86,38 @@ const DAMAGED: Array<[rule: string, what: string, read: () => unknown]> = [
   ["order_fences_progress_check", "an ACTIVE order with a first sweep", () => orderOf({ ...active, firstSweepDoneAt: at(1) }, 0)],
   ["order_fences_progress_check", "an ACTIVE order with outdated sweeps", () => orderOf({ ...active, outdatedUpToSeq: 1 }, 0)],
   ["order_fences_horizon_check", "a horizon before the start", () => orderOf({ ...deleting, deletionStartedAt: at(3) }, 0)],
+  ["staging_grants_limits_check", "limits that no deletion could wait for", () => grantOf({ ...grant, limits: { ...grant.limits, maxJobRuntimeSeconds: MAX_DELETION_LIMITS_SUM_SECONDS } })],
+  ["staging_grants_limits_check", "a limit that is missing", () => grantOf({ ...grant, limits: { ...grant.limits, clockSkewSeconds: undefined as never } })],
+  ["staging_grants_expires_check", "an expiry in the last year there is", () => grantOf({ ...grant, expiresAt: new Date(Date.UTC(9999, 0, 1)) })],
+  ["media_promotions_id_check", "free text for a promotion id", () => promotionOf({ ...promotion, promotionId: "p 1" })],
   ["media_promotions_registered_check", "a final key without a registration time", () => promotionOf({ ...promotion, registeredAt: null })],
   ["media_promotions_registered_check", "a registration without a final key", () => promotionOf({ ...promotion, finalKey: null })],
   ["media_promotions_registered_check", "a registration without a generation", () => promotionOf({ ...promotion, orderGeneration: null })],
   ["media_promotions_registered_check", "neither a registration nor a release", () => promotionOf({ ...released, releasedAt: null })],
   ["media_promotions_key_check", "a final key of another order", () => promotionOf({ ...promotion, finalKey: "orders/o2/a.png" })],
+  ["external_copies_id_check", "free text for a copy id", () => copyOf({ ...open, copyId: "c 1" })],
+  ["external_copies_confirmed_by_check", "free text for who confirmed", () => copyOf({ ...confirmed, confirmedBy: "a b" })],
+  ["external_copies_evidence_check", "free text for the evidence", () => copyOf({ ...confirmed, evidenceRef: "a b" })],
   ["external_copies_kind_check", "an unknown kind of copy", () => copyOf({ ...open, kind: "fax" as never })],
   ["external_copies_confirmed_check", "a confirmation without who", () => copyOf({ ...confirmed, confirmedBy: null })],
   ["external_copies_confirmed_check", "a confirmation without evidence", () => copyOf({ ...confirmed, evidenceRef: null })],
   ["external_copies_confirmed_check", "a confirmation without a time", () => copyOf({ ...confirmed, confirmedAt: null })],
+  ["delete_orders_id_check", "a DELETE_ORDER for no order id", () => deleteOrderOf({ ...deleteOrder, orderId: "" })],
+  ["delete_orders_numbers_check", "a ledger number below one", () => deleteOrderOf({ ...deleteOrder, ledgerSeq: 0 })],
+  ["delete_orders_numbers_check", "a generation below one", () => deleteOrderOf({ ...deleteOrder, orderGeneration: 0 })],
+  ["delete_orders_hash_check", "a hash that is not one", () => deleteOrderOf({ ...deleteOrder, headHash: "a".repeat(63) })],
   ["deletion_sweeps_kind_check", "an unknown kind of sweep", () => sweepOf({ ...running, kind: "third" as never })],
   ["deletion_sweeps_result_check", "a result without a count", () => sweepOf({ ...clean, leftovers: null })],
   ["deletion_sweeps_result_check", "a result without a time", () => sweepOf({ ...clean, recordedAt: null })],
+  ["deletion_sweeps_result_check", "a result without the confirmed copies", () => sweepOf({ ...clean, confirmedCopies: null })],
   ["deletion_sweeps_result_check", "a count below zero", () => sweepOf({ ...clean, leftovers: -1 })],
   ["deletion_sweeps_refusal_check", "a refusal without a result", () => sweepOf({ ...running, refusal: "horizon_moved" })],
   ["deletion_sweeps_refusal_check", "a refused finding", () => sweepOf({ ...clean, leftovers: 1, refusal: "horizon_moved" })],
   ["deletion_sweeps_refusal_check", "an unknown refusal", () => sweepOf({ ...clean, refusal: "bored" as never })],
   ["deletion_incidents_finding_check", "an incident without a finding", () => incidentOf({ ...incident, externalCopyIds: [] })],
+  ["deletion_incidents_finding_check", "an incident with a copy that has no id", () => incidentOf({ ...incident, externalCopyIds: ["c1", null as never] })],
   ["deletion_incidents_finding_check", "an incident with a count below zero", () => incidentOf({ ...incident, leftovers: -1 })],
+  ["deletion_receipt_revisions_receipt_id_check", "free text for a receipt id", () => receiptOf({ ...first, receiptId: "a b" })],
   ["deletion_receipt_revisions_status_check", "an unknown status", () => receiptOf({ ...first, status: "DRAFT" as never })],
   ["deletion_receipt_revisions_ai_vendor_check", "an unknown state of the first kind", () => receiptOf({ ...first, aiVendor: "lost" as never })],
   ["deletion_receipt_revisions_downloaded_print_composite_check", "an unknown state of the second kind", () => receiptOf({ ...first, downloadedPrintComposite: "lost" as never })],
@@ -127,6 +144,7 @@ it("refuses a time that is not one, in every column", () => {
     [grant, grantOf],
     [{ ...promotion, releasedAt: at(2) }, promotionOf],
     [confirmed, copyOf],
+    [deleteOrder, deleteOrderOf],
     [clean, sweepOf],
     [incident, incidentOf],
     [corrected, receiptOf],
@@ -139,7 +157,7 @@ it("refuses a time that is not one, in every column", () => {
       expect(() => read({ ...row, [column]: NEVER } as never), column).toThrow("A stored time is not a usable timestamp");
     }
   }
-  expect(times).toBe(18);
+  expect(times).toBe(19);
 });
 
 it("refuses the limits of a grant that no deletion could wait for", () => {

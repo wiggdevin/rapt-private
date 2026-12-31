@@ -155,10 +155,16 @@ describeWithDatabase("a store on tables that have lost their rules", (t) => {
     await t.sql.query("update media_promotions set registered_at = null");
     await t.sql.query("update external_copies set confirmed_at = now(), confirmed_by = 'v'");
     const refused = (rule: string) => ({ message: `A stored row breaks ${rule}` });
-    await expect(store.listPromotions(orderId)).rejects.toMatchObject(refused("media_promotions_registered_check"));
+    for (const call of [
+      () => store.listPromotions(orderId),
+      () => store.registerPromotion({ orderId, generation: 1, promotionId: "p", finalKey: `orders/${orderId}/a.png` }),
+    ]) {
+      await expect(call()).rejects.toMatchObject(refused("media_promotions_registered_check"));
+    }
     for (const call of [
       () => store.listExternalCopies(orderId),
       () => store.authorizeExternalCopy({ orderId, generation: 1, copyId: "damaged-1", kind: "ai_vendor" }),
+      () => store.authorizeExternalCopy({ orderId, generation: 1, copyId: "damaged-1", kind: "print_vendor" }),
       () => store.beginDeletion({ orderId, horizonMs: 1 }),
     ]) {
       await expect(call()).rejects.toMatchObject(refused("external_copies_confirmed_check"));
@@ -176,5 +182,15 @@ describeWithDatabase("a store on tables that have lost their rules", (t) => {
     ]) {
       await expect(call()).rejects.toThrow("A stored time is not a usable timestamp");
     }
+
+    // The answer of the ledger, which the step after it relies on.
+    await store.createActiveOrder("answer");
+    await store.beginDeletion({ orderId: "answer", horizonMs: 1 });
+    await t.sql.query("alter table delete_orders drop constraint delete_orders_hash_check");
+    await t.sql.query("insert into delete_orders values ('answer', 2, 1, 'none', now())");
+    for (const call of [() => store.markDurableDeleteRecorded("answer"), () => store.recordDurableDeleteOrder("answer", 2)]) {
+      await expect(call()).rejects.toMatchObject(refused("delete_orders_hash_check"));
+    }
+    expect(await store.getOrder("answer")).toMatchObject({ durableDeleteRecorded: false });
   });
 });

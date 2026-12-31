@@ -293,7 +293,7 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     }
     expect(asked).toBe(0);
 
-    const unusable = [{ ledgerSeq: 0, headHash: hash }, { ledgerSeq: "7", headHash: hash }, { ledgerSeq: 7 }, { ledgerSeq: 7, headHash: hash.slice(1) }, { ledgerSeq: 7, headHash: [hash] }];
+    const unusable = [{ ledgerSeq: 0, headHash: hash }, { ledgerSeq: -1, headHash: hash }, { ledgerSeq: "7", headHash: hash }, { ledgerSeq: 7 }, { ledgerSeq: 7, headHash: hash.slice(1) }, { ledgerSeq: 7, headHash: [hash] }];
     for (answer of [new Error("no answer"), ...unusable]) {
       await expect(store.recordDurableDeleteOrder("led", 2)).rejects.toThrow(/no answer|no usable answer/);
       await expect(store.markDurableDeleteRecorded("led")).rejects.toThrow("is not in the durable log");
@@ -307,6 +307,20 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
       await expect(store.recordDurableDeleteOrder("led", 2)).rejects.toThrow("names another DELETE_ORDER entry");
     }
     expect(await stored()).toEqual([{ seq: 7, hash }]);
+
+    // One entry of the ledger is about one order.
+    answer = { ledgerSeq: 7, headHash: hash };
+    await expect(store.recordDurableDeleteOrder("led-2", 2)).rejects.toMatchObject({ constraint: "delete_orders_head_hash_key" });
+  });
+
+  it("refuses a sweep number that the column has no room for, before it looks for the sweep", async () => {
+    const { store, lookups } = await harness.open();
+    const before = lookups();
+    for (const seq of [0, -1, 1.5, 2 ** 31, NaN]) {
+      await expect(store.recordSweep({ orderId: "led", seq, leftovers: 0 })).rejects.toThrow("Invalid sweep number");
+    }
+    expect(lookups()).toBe(before);
+    await expect(store.recordSweep({ orderId: "led", seq: 2 ** 31 - 1, leftovers: 0 })).rejects.toThrow("Unknown sweep");
   });
 
   it("does not take DELETE_ORDER of another generation for the present one", async () => {

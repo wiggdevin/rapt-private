@@ -26,7 +26,7 @@ import type {
 import { firstReceiptRevision, nextReceiptRevision } from "../deletion/receipts.js";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "./client.js";
-import { checkFence, copyOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf, timeOf, type FenceRow } from "./deletion-rows.js";
+import { checkFence, copyOf, deleteOrderOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf, timeOf, type FenceRow } from "./deletion-rows.js";
 import {
   deleteOrders,
   deletionIncidents,
@@ -37,6 +37,7 @@ import {
   orderFences,
   stagingGrants,
 } from "./schema.js";
+import { HEX64 } from "./schema/columns.js";
 
 /**
  * Puts DELETE_ORDER into both durable logs of the ledger, and answers only when both have it. `headHash` is the hash of
@@ -122,7 +123,10 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       if (!isFinalKeyOf(finalKey, orderId)) throw new Error("The final key is not one of this order");
       const isThis = and(eq(mediaPromotions.orderId, orderId), eq(mediaPromotions.promotionId, promotionId));
       const [known] = await tx.select().from(mediaPromotions).where(isThis);
-      if (known) return known.releasedAt || known.finalKey !== finalKey ? { ok: false, reason: "id_already_used" } : { ok: true };
+      if (known) {
+        const isSame = promotionOf(known)?.finalKey === finalKey && !known.releasedAt;
+        return isSame ? { ok: true } : { ok: false, reason: "id_already_used" };
+      }
       const registeredAt = new Date(nowMs);
       await tx.insert(mediaPromotions).values({ orderId, promotionId, orderGeneration: generation, finalKey, registeredAt });
       return { ok: true };
@@ -165,7 +169,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       const [known] = await order.tx.select().from(externalCopies).where(eq(externalCopies.copyId, copyId));
       if (known) {
         // A confirmed copy is gone. Media that is sent again is another copy and needs its own id.
-        const isSame = known.orderId === orderId && known.kind === kind && !copyOf(known).confirmation;
+        const isSame = !copyOf(known).confirmation && known.orderId === orderId && known.kind === kind;
         return isSame ? { ok: true } : { ok: false, reason: "id_already_used" };
       }
       const [added] = await insertCopies(order, orderId, [copy]);
@@ -270,13 +274,13 @@ export class PostgresDeletionStore implements DurableDeletionStore {
     // Before the ledger is asked: it would keep an entry that the column has no room for.
     if (!isPositive(orderGeneration) || orderGeneration > MAX_INTEGER) throw new Error("Invalid order generation");
     const { ledgerSeq, headHash } = await this.appendDeleteOrder(orderId, orderGeneration);
-    if (!isPositive(ledgerSeq) || typeof headHash !== "string" || !/^[0-9a-f]{64}$/.test(headHash)) {
+    if (!isPositive(ledgerSeq) || typeof headHash !== "string" || !HEX64.test(headHash)) {
       throw new Error("The ledger gave no usable answer for DELETE_ORDER");
     }
     await this.database.withTransaction(async (tx) => {
       const target = [deleteOrders.orderId, deleteOrders.orderGeneration];
       await tx.insert(deleteOrders).values({ orderId, orderGeneration, ledgerSeq, headHash, recordedAt: clock }).onConflictDoNothing({ target });
-      const [stored] = await tx.select().from(deleteOrders).where(isDeleteOrder(orderId, orderGeneration));
+      const stored = await readDeleteOrder(tx, orderId, orderGeneration);
       if (stored?.ledgerSeq !== ledgerSeq || stored.headHash !== headHash) {
         throw new Error(`The ledger names another DELETE_ORDER entry for order ${orderId} than before`);
       }
@@ -286,7 +290,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   async markDurableDeleteRecorded(orderId: string): Promise<void> {
     await this.stepOnKnown(orderId, async ({ tx, fence, nowMs }) => {
       if (fence.deletionState === "ACTIVE") throw new Error(`Order ${orderId} is not being deleted`);
-      const [stored] = await tx.select().from(deleteOrders).where(isDeleteOrder(orderId, fence.orderGeneration));
+      const stored = await readDeleteOrder(tx, orderId, fence.orderGeneration);
       if (!stored) throw new Error(`DELETE_ORDER for order ${orderId} is not in the durable log`);
       if (!fence.durableDeleteRecordedAt) await updateFence(tx, orderId, { durableDeleteRecordedAt: new Date(nowMs) });
     });
@@ -313,7 +317,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   async recordSweep(request: { orderId: string; seq: number; leftovers: number }): Promise<SweepResultDecision> {
     const { orderId, seq, leftovers } = request;
     if (!Number.isSafeInteger(leftovers) || leftovers < 0) throw new Error("Invalid leftovers count");
-    if (!isPositive(seq)) throw new Error("Invalid sweep number");
+    if (!isPositive(seq) || seq > MAX_INTEGER) throw new Error("Invalid sweep number");
     return this.stepOnKnown(orderId, async (order) => {
       const { tx, fence, nowMs } = order;
       const isThis = and(eq(deletionSweeps.orderId, orderId), eq(deletionSweeps.seq, seq));
@@ -435,8 +439,6 @@ function cleanResultRefusal(
 /** Of the column type `integer`. */
 const MAX_INTEGER = 2 ** 31 - 1;
 const isPositive = (value: number) => Number.isSafeInteger(value) && value > 0;
-const isDeleteOrder = (orderId: string, orderGeneration: number) =>
-  and(eq(deleteOrders.orderId, orderId), eq(deleteOrders.orderGeneration, orderGeneration));
 
 async function updateFence(tx: PlaneCTransaction, orderId: string, changes: PgUpdateSetSource<typeof orderFences>): Promise<void> {
   await tx.update(orderFences).set(changes).where(eq(orderFences.orderId, orderId));
@@ -446,6 +448,12 @@ async function readOrder(db: PlaneCQueryable, orderId: string): Promise<FencedOr
   const fields = { fence: orderFences, inFlight: inFlightPromotions(orderId) };
   const [row] = await db.select(fields).from(orderFences).where(eq(orderFences.orderId, orderId));
   return row ? orderOf(row.fence, row.inFlight) : null;
+}
+
+async function readDeleteOrder(db: PlaneCQueryable, orderId: string, orderGeneration: number) {
+  const isThis = and(eq(deleteOrders.orderId, orderId), eq(deleteOrders.orderGeneration, orderGeneration));
+  const [row] = await db.select().from(deleteOrders).where(isThis);
+  return row ? deleteOrderOf(row) : null;
 }
 
 async function readGrants(db: PlaneCQueryable, orderId: string): Promise<StagingGrantRecord[]> {
