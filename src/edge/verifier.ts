@@ -20,9 +20,10 @@ export const EDGE_MAX_REUSE_S = 60;
 /** How far ahead of the clock `issued_at` may be. Expiry gets no allowance. */
 export const EDGE_MAX_CLOCK_SKEW_S = 120;
 export const EDGE_MAX_SHARD_BITS = 8;
+/** A longer shard is refused, whatever its digest. The publisher builds none. */
+export const EDGE_MAX_SHARD_BYTES = 4 * 1024 * 1024;
 const ENVELOPE_MEMBERS: readonly string[] = ["protected", "payload", "signature"];
 const MAX_HEAD_BYTES = 128 * 1024;
-const MAX_SHARD_BYTES = 4 * 1024 * 1024;
 
 /** An ES256 public key: the base64url `x` and `y` of its P-256 JWK. */
 export interface EdgePublicKey {
@@ -284,7 +285,7 @@ function compareToSeen(
 export async function verifyEdgeShard(
   bytes: Uint8Array,
   expectedSha256: string,
-  maxBytes = MAX_SHARD_BYTES,
+  maxBytes = EDGE_MAX_SHARD_BYTES,
 ): Promise<Result<EdgeShard>> {
   if (bytes.length > maxBytes) return fail("malformed");
   // The caller can change its buffer during the wait. Not `slice()`: some byte types share memory with it.
@@ -442,7 +443,7 @@ async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | n
   if (sha === undefined) return { verdict: unavailable("malformed") };
   let clockOffsetMs = at.latestMs - at.clockMs;
   const getShard = async (query: string): Promise<Result<EdgeShard>> => {
-    const got = await get(`${edgeShardKey(sha)}${query}`, "default", MAX_SHARD_BYTES);
+    const got = await get(`${edgeShardKey(sha)}${query}`, "default", EDGE_MAX_SHARD_BYTES);
     if (!got) return fail("network");
     // Its `Date` can show that the clock was further behind than the head's response did.
     const behindMs = got.at.latestMs - (at.clockMs + sinceMs(at, got.at.clockMs, got.at.timerMs));
