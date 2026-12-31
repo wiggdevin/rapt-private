@@ -1,0 +1,119 @@
+# Conformance kit for the Stripe ports
+
+`tests/stripe/conformance-kit.ts` checks that an implementation of `WebhookInbox` and `OrderCommands` keeps the
+promises in `ports.ts`. The in-memory ports pass it in `tests/stripe/conformance.test.ts`. The Postgres
+adapter has to pass the same list before it goes live.
+
+It needs no test framework. `STRIPE_PORT_CONFORMANCE` is a list of cases, each with a `name` and a
+`run` that throws. From another test file:
+
+```ts
+import { STRIPE_PORT_CONFORMANCE } from "../stripe/conformance-kit.js";
+
+it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(openStore), 120_000);
+```
+
+`openStore` returns a new, empty `StripeStore`. Every case opens at least one and closes it. The ones
+that let a worker die at every step open one per step, so make it quick: truncate the tables instead of
+creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in about a minute, and
+the slowest case in 10 to 20 seconds.
+
+## What the store has to offer
+
+| Member | On Postgres |
+|---|---|
+| `worker(atStep)` | The ports as a new process has them: a pool of its own, and nothing shared in memory |
+| `addOrder` | Insert an order that waits for its payment and has not been through checkout |
+| `closeOrder(orderId, why)` | What cancels an order, or starts its deletion. The order can be paid or not |
+| `elapse(ms)` | `update <inbox> set due_at = due_at - ms`. No test sleeps, and the database clock stays as it is |
+| `inboxRow` | Select lane, status, attempt, note and hold |
+| `holds(payment, stage)` | Select the kinds of restriction that name the payment intent or the charge |
+| `losePending(eventId)` | Delete the pending restriction of that event, as a bug or a repair by hand could |
+| `close` | End every pool that `worker` opened |
+
+**`atStep` is what makes the kit worth running.** Await it before every statement goes out and again when
+its reply is in, `begin` and `commit` included. The kit uses it to stop a worker at each of those points
+in turn, to hold it up there, and to look at the store from outside. If it throws, the connection broke:
+send nothing more on it, not even `rollback`, close it and let the error through. A process that died
+keeps throwing. If only one statement failed, the next call goes through on a new connection.
+
+```ts
+async function query(client: PoolClient, text: string, values?: unknown[]) {
+  await atStep(); // it breaks before the statement is sent
+  const result = await client.query(text, values);
+  await atStep(); // it is done, and the reply is lost
+  return result;
+}
+// Around the whole unit of work: if atStep threw, client.release(true) and no more statements.
+```
+
+An adapter that never calls it fails, so the cases cannot pass by accident.
+
+**"Not yet" is a fair answer.** An adapter may throw where it would have to wait for another worker, and the
+kit then tries again, as Stripe and the processor do. Only a withdrawal may not be put off by a payment.
+
+## What it checks
+
+- **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
+  dies and whichever statement fails. A repeat changes nothing, in any state, also when it arrives in the
+  middle of the first one. Every field comes back as it went in.
+- **Repairing.** If the restriction was lost, the next delivery sets it again, and if that fails at any
+  one statement, the one after it does, also if there is a permanent one of another event or for another
+  payment. The event as stored says for which payment. A repeat with the same id that names another
+  payment, none, or another type moves nothing, before the handover or after it, and holds no other card.
+  Only if the stored event names no payment does a later delivery decide, and then its restriction stays,
+  also once the event is finished. An event that is not stored cannot be repaired.
+- **Claiming.** Lanes, due times, order, limits, leases and retry delays. Two workers never get one
+  event. A worker that lost its lease can change nothing, not even after the event has moved on. An event
+  is never given up, however often it fails.
+- **Restricting.** Any one id is enough, and a missing id matches nothing. A refund that has the intent of
+  one payment and the charge of another holds both cards. Every event holds on its own, for as long as it
+  takes. A withdrawal is never turned away, and says so if it failed. A dispute that was won or a refund
+  that failed does not bring the card back. The card is off at every moment of the handover, also for a read
+  that the handover happens in the middle of. A read that fails is never a yes.
+- **Handing over.** An event moves on only if its own permanent restriction is in, for the same payment
+  intent and the same charge as in the stored event, whatever the worker hands in. A later withdrawal does
+  not take the place of the first. No pending restriction is left behind, even if a repeat and the handover
+  meet. If the handover dies or fails at any one statement, the card stays off and the next one finishes it.
+- **Arriving in any order.** All 24 orders of a payment, two refund events and a lost dispute end the
+  same. A card refunded before it was paid never plays. If a payment and a withdrawal meet, the
+  withdrawal does not wait and wins, whichever of them is held up.
+- **Paying.** A session cannot pay or fail an order that another one was saved for. An order is paid only
+  with its own price, if Stripe can charge it. A late failure does not undo a payment, not even one that it
+  meets. A payment intent, a charge and a session each count for one order, and an order for one of each,
+  also when two claims meet. A repeat with other facts is no repeat. An order that was canceled or is being
+  deleted is not paid and does not play, not even if that happens in the middle of its payment. A failed
+  payment for it is a duplicate: it does not open the order again and does not tie a session to it.
+- **Booking.** A refund that cannot belong to its payment, and a total from a charge that was not for this
+  payment, are left out, and a person is asked, again for a repeat. The refunds that do fit are booked all
+  the same. Refunds are added up by refund id, by their latest status, while they are successful. If they
+  come to more than the payment, they all stay on record and a person is asked, also when they came first,
+  and also for an order that was closed. A payment that is turned away leaves them aside for the right one.
+  A payment and its refund never miss each other, and neither do two refunds, even if each names the payment
+  by another id. So the locks on the payment intent, on the charge and on the order all have to be there.
+- **Crashing.** A payment, a refund and a dispute are stored as the intake does it, and the real
+  processor works them off. At every step in turn the process dies, or that one statement fails. What
+  Stripe saw no 2xx for is delivered again, and nothing is lost or done twice.
+
+## What it does not check
+
+- **What is in the books.** The ports have no way to read them, so the kit only sees that a refund counts
+  towards the sum. Disputes, the totals of `charge.refunded` and `getCheckoutOrder` are tested in
+  `tests/stripe` on the in-memory ports only. The Postgres adapter needs its own tests for them.
+- **Two later deliveries that name different payments, for an event that was stored without one.** The
+  first one counts, and the kit checks that it stays. It does not say if the card of the second goes off
+  too. With one restriction for each event it does not. Stripe does not send one id for two payments.
+- **A payment for an order whose payment failed before.** The adapter may take it or turn it away with a
+  reason. If it says that it took it, the card has to play.
+- **A statement that the database refuses while the connection lives**, such as after a lock timeout. The
+  kit can only break the connection. Let every error out of the unit of work. If an adapter catches one and
+  commits, Postgres rolls back and reports no error, so it would say `applied` for a withdrawal that is gone.
+  Test that with a lock timeout.
+- **The exact millisecond a lease ends.** A database clock does not stand still for a test.
+- **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
+- **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
+- **The ledger.** `withdraw_playback` counts as applied only once Log A, Witness B and the decision file
+  have it. The kit asks the port, and does not look behind it.
+- **How long rows are kept.** An event whose row was deleted is a new one to every adapter.
+- **An order that no session was saved for, and the books of a refund that names two payments.** The rules
+  for both are about to change. The kit gets these two cases once the new ones are in.
