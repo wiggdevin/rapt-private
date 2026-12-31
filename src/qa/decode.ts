@@ -203,10 +203,14 @@ export async function decodeQaImage(
       resolve({ ok: false, fault: "decode_resource_limit" });
       return;
     }
+    let finished = false;
+    /** Answers only once the thread is gone: the caller gives its memory reservation back after this. */
     const finish = (value: WorkerReply | { ok: false; fault: QaReasonCode }): void => {
+      if (finished) return; // terminating raises "exit" too
+      finished = true;
       clearTimeout(timer);
-      resolve(value);
-      void worker.terminate();
+      const answer = (): void => resolve(value);
+      worker.terminate().then(answer, answer);
     };
     const timer = setTimeout(() => finish({ ok: false, fault: "decode_timeout" }), limits.decodeTimeoutMs);
     worker.once("message", (message: WorkerReply) => finish(message));

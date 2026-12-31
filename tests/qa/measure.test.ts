@@ -195,7 +195,7 @@ describe("blur score across sizes", () => {
     const o = (y * image.widthPx + x) * 4;
     return [image.rgba[o]!, image.rgba[o + 1]!, image.rgba[o + 2]!];
   });
-  /** Largest ratio between neighbours. It was 9 for the review's picture; at exactly 1:1 about 1.16 remains. */
+  /** Ratios between neighbours. A picture with finer detail than these takes a larger step: see the tests below. */
   const steps = (values: number[]) => values.slice(1).map((v, i) => Math.max(v, values[i]!) / Math.min(v, values[i]!));
 
   it.each([
@@ -222,6 +222,32 @@ describe("blur score across sizes", () => {
   });
 });
 
+describe("blur score one pixel apart, at the limit", () => {
+  // Pinned on purpose: a file of exactly the reference size is not filtered and one a pixel larger is,
+  // so the same fine grain passes at one size and not at the next. A change of the filter shows up here.
+  const limit = QA_DEFAULT_CONFIG.thresholds.print_composite.minLaplacianVariance;
+  const grain = (w: number, h: number) => paint(w, h, (x, y) => {
+    const v = 120 + Math.round((hash2(x, y) / 99 - 0.5) * 16);
+    return [v, v, v];
+  });
+
+  it("print composite: 290 x 210 passes, 291 x 211 does not", () => {
+    const geometry = qaPrintGeometry({ ...area, requiredDpi: 40 }, "landscape");
+    const at = (d: number) => measureQaPixels(grain(290 + d, 210 + d), { geometry, blurReferenceLongSidePx: 1600 });
+    const [exact, larger] = [at(0), at(1)];
+    expect([exact, larger].map(({ blurPlane: { width, height } }) => [width, height])).toEqual([[290, 210], [290, 210]]);
+    const scores = [exact, larger].map((m) => m.pixels.laplacianVariance!);
+    expect(scores).toEqual([43.378725, 33.706263]);
+    expect(scores.map((v) => v >= limit)).toEqual([true, false]);
+  });
+
+  it("customer photo: 1600 x 200 passes, 1601 x 200 does not", () => {
+    const scores = [1600, 1601].map((w) => measureQaPixels(grain(w, 200), { geometry: null, blurReferenceLongSidePx: 1600 }).pixels.laplacianVariance!);
+    expect(scores).toEqual([43.454526, 38.469251]);
+    expect(scores.map((v) => v >= limit)).toEqual([true, false]);
+  });
+});
+
 describe("exact pixel limits", () => {
   const grey = (v: number): [number, number, number] => [v, v, v];
   /** Every other column has the first value. */
@@ -241,6 +267,11 @@ describe("exact pixel limits", () => {
   it("ends a flat band only where the content differs by more than 24", () => {
     const band = (d: number) => pixels(paint(W / 5, H / 5, (x, y) => grey(y < 30 ? 100 : 100 + d + (x % 2) * 30))).flatBandIn;
     expect([band(24), band(25)]).toEqual([0, 0.5]);
+  });
+
+  it("ends a flat band where 70 percent of the line changes", () => {
+    const image = paint(W / 5, H / 5, (x, y) => grey(y < 5 || x % 10 >= 7 ? 100 : 160));
+    expect(pixels(image).flatBandIn).toBeCloseTo(5 / 60, 5);
   });
 
   it("calls a tile empty below a spread of 3", () => {

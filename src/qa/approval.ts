@@ -1,89 +1,60 @@
 import { z } from "zod";
 import { qaContentHash } from "./config.js";
-import type { QaExceptionRecord } from "./ports.js";
+import { QaApprovalEvidenceSchema } from "./evidence.js";
+import { QaExceptionRecordSchema, type QaExceptionRecord } from "./ports.js";
 import { QA_REASONS } from "./reasons.js";
 import { decideQa, type QaRuling } from "./rules.js";
-import {
-  QA_DECISION_VERSION,
-  QaComponentNameSchema,
-  QaDecisionRecordSchema,
-  QaOpaqueIdSchema,
-  qaDecisionId,
-  type QaDecisionRecord,
-  type QaFinding,
-} from "./types.js";
+import { QA_DECISION_VERSION, QaDecisionRecordSchema, qaDecisionId, type QaDecisionRecord, type QaFinding, type QaMeasuredBy } from "./types.js";
 
 /**
- * What the gate may approve without a person. Everything is an exact match and nothing is allowed by
- * default. It is checked when an approval is made and again right before printing, so taking an entry
- * out stops approvals that were stored earlier. Approvals by a person do not depend on it.
+ * What the gate may approve without a person: exactly the combinations that an approved evidence
+ * record covers, and nothing by default. It is checked when an approval is made and again right before
+ * printing, so taking a record out stops approvals that were stored earlier. Approvals by a person do
+ * not depend on it.
  */
 export const QaApprovalPolicySchema = z
-  .object({
-    enabled: z.boolean(),
-    approvedVisionModels: z.array(
-      z
-        .object({
-          adapterId: QaComponentNameSchema,
-          adapterVersion: QaComponentNameSchema,
-          modelId: QaComponentNameSchema,
-          modelVersion: QaComponentNameSchema,
-        })
-        .strict(),
-    ),
-    approvedQrVerifiers: z.array(QaComponentNameSchema),
-    /** Full versions from `qaConfigVersion`, hash included. */
-    acceptedConfigVersions: z.array(z.string().min(1)),
-    acceptedDecisionVersions: z.array(z.number().int().positive()),
-  })
-  .strict();
+  .object({ enabled: z.boolean(), evidence: z.array(QaApprovalEvidenceSchema) })
+  .strict()
+  .refine((p) => !p.enabled || p.evidence.length > 0, { path: ["evidence"], message: "approval cannot be enabled without evidence" });
 export type QaApprovalPolicy = z.infer<typeof QaApprovalPolicySchema>;
 
 /** Off. Every asset that passes the checks goes to a person. */
-export const QA_DEFAULT_APPROVAL_POLICY: QaApprovalPolicy = {
-  enabled: false,
-  approvedVisionModels: [],
-  approvedQrVerifiers: [],
-  acceptedConfigVersions: [],
-  acceptedDecisionVersions: [],
-};
+export const QA_DEFAULT_APPROVAL_POLICY: QaApprovalPolicy = { enabled: false, evidence: [] };
 
-type Provenance = Pick<
-  QaDecisionRecord,
-  | "measurements"
-  | "configVersion"
-  | "decisionVersion"
-  | "visionAdapterId"
-  | "visionAdapterVersion"
-  | "visionModelId"
-  | "visionModelVersion"
-  | "qrVerifierId"
->;
+type Provenance = Pick<QaDecisionRecord, "measurements" | keyof QaMeasuredBy>;
 
-/** The policy conditions this record does not meet. Empty means the gate may approve it alone. */
-export function unmetQaApprovalConditions(record: Provenance, policy: QaApprovalPolicy): QaFinding[] {
+/**
+ * The policy conditions this record does not meet. Empty means the gate may approve it alone. The
+ * policy is validated here as well: one that is not valid, such as "enabled" without evidence, is off.
+ */
+export function unmetQaApprovalConditions(record: Provenance, rawPolicy: QaApprovalPolicy): QaFinding[] {
+  const parsed = QaApprovalPolicySchema.safeParse(rawPolicy);
+  const policy = parsed.success ? parsed.data : QA_DEFAULT_APPROVAL_POLICY;
   const unmet: QaFinding[] = [];
   const need = (ok: boolean, field: string, measured: QaFinding["measured"], threshold: QaFinding["threshold"]): void => {
     if (!ok) unmet.push({ code: "approval_not_qualified", field, measured, threshold });
   };
-  const { print, qr } = record.measurements;
+  const { assetKind, print, qr } = record.measurements;
+  const composite = assetKind === "print_composite";
+  // A card without a code needs no verifier. "Not checked" must never match "not covered".
+  const readsQr = composite && qr?.requiredCount !== 0;
+  const covered = policy.evidence.some(
+    (e) =>
+      e.assetKind === assetKind &&
+      e.configVersion === record.configVersion &&
+      e.decisionVersion === record.decisionVersion &&
+      e.visionAdapterId === record.visionAdapterId &&
+      e.visionAdapterVersion === record.visionAdapterVersion &&
+      e.visionModelId === record.visionModelId &&
+      e.visionModelVersion === record.visionModelVersion &&
+      (!readsQr || (record.qrVerifierId !== null && e.qrVerifierId === record.qrVerifierId)),
+  );
   const model = [record.visionAdapterId, record.visionAdapterVersion, record.visionModelId, record.visionModelVersion];
+  const binding = [assetKind, record.configVersion, `rules ${record.decisionVersion}`, model.map((name) => name ?? "none").join("/"), record.qrVerifierId ?? "no QR check"];
 
   need(policy.enabled, "approval.enabled", "off", "on");
-  need(policy.acceptedConfigVersions.includes(record.configVersion), "approval.configVersion", record.configVersion, "accepted");
-  need(policy.acceptedDecisionVersions.includes(record.decisionVersion), "approval.decisionVersion", record.decisionVersion, "accepted");
-  need(
-    policy.approvedVisionModels.some((m) => [m.adapterId, m.adapterVersion, m.modelId, m.modelVersion].every((name, i) => name === model[i])),
-    "approval.visionModel",
-    model.map((name) => name ?? "none").join("/"),
-    "approved",
-  );
-  if (record.measurements.assetKind === "print_composite") {
-    need(print?.vendorVerified === true, "approval.printTemplate", "provisional", "verified");
-    if (qr?.requiredCount !== 0) {
-      need(policy.approvedQrVerifiers.some((id) => id === record.qrVerifierId), "approval.qrVerifier", record.qrVerifierId, "approved");
-    }
-  }
+  need(covered, "approval.evidence", binding.join(", "), "covered by approved evidence");
+  if (composite) need(print?.vendorVerified === true, "approval.printTemplate", "provisional", "verified");
   return unmet;
 }
 
@@ -124,8 +95,8 @@ export type QaAssetDisposition =
   | "needs_reevaluation";
 
 /**
- * Pure half of `QaGateService.disposition()`, which fulfilment should call instead: that one loads
- * the rows itself and uses the current policy.
+ * Pure half of `QaGateService.disposition()` and not exported from the package: only the service
+ * also compares the asset kind and reads the state of the order.
  */
 export function qaAssetDisposition(
   decision: QaDecisionRecord,
@@ -137,15 +108,14 @@ export function qaAssetDisposition(
   if (decision.outcome === "auto_approve") {
     return unmetQaApprovalConditions(decision, policy).length === 0 ? "printable" : "needs_reevaluation";
   }
-  if (!exception) return "awaiting_review";
+  if (exception === null) return "awaiting_review";
+  // The whole row has to make sense, not only the fields read below: a missing value is not an approval.
+  if (!QaExceptionRecordSchema.safeParse(exception).success) return "needs_reevaluation";
   if (exception.decisionId !== decision.decisionId || qaContentHash(exception.decision) !== qaContentHash(decision)) return "needs_reevaluation";
-  if (exception.status !== "resolved") return exception.resolution === null ? "awaiting_review" : "needs_reevaluation";
+  if (exception.status !== "resolved") return "awaiting_review";
   switch (exception.resolution) {
-    case "approve": {
-      const signed = QaOpaqueIdSchema.safeParse(exception.resolvedBy).success && exception.resolvedAt !== null;
-      const allowed = decision.reasonCodes.every((code) => QA_REASONS[code].humanMayApprove);
-      return signed && allowed ? "printable" : "needs_reevaluation";
-    }
+    case "approve":
+      return decision.reasonCodes.every((code) => QA_REASONS[code].humanMayApprove) ? "printable" : "needs_reevaluation";
     case "request_reupload":
       return "needs_reupload";
     case "reject":

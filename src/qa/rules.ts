@@ -1,4 +1,4 @@
-import type { QaThresholds } from "./config.js";
+import { QaThresholdsSchema, type QaThresholds } from "./config.js";
 import { QA_REASONS, type QaReasonCode } from "./reasons.js";
 import { qaMeasurementProblems, type QaFinding, type QaMeasurements, type QaOutcome, type QaQrOutcome } from "./types.js";
 
@@ -175,9 +175,11 @@ export function qaRejectedByPixels(m: QaMeasurements, thresholds: QaThresholds):
 
 /**
  * Pure: the same measurements and thresholds always give the same ruling. Calibration, the service
- * and the check of a stored row all use this, so none of them can skip the consistency check.
+ * and the check of a stored row all rule this way, so none of them can skip the consistency check.
+ * Throws on thresholds that the configuration would refuse, such as a negative safe margin.
  */
-export function decideQa(m: QaMeasurements, thresholds: QaThresholds): QaRuling {
+export function decideQa(m: QaMeasurements, rawThresholds: QaThresholds): QaRuling {
+  const thresholds = QaThresholdsSchema.parse(rawThresholds);
   const out = new Findings();
   const problems = qaMeasurementProblems(m);
   if (problems.length > 0) {
@@ -187,7 +189,7 @@ export function decideQa(m: QaMeasurements, thresholds: QaThresholds): QaRuling 
   return ruleOnValidQa(m, thresholds);
 }
 
-/** For sweeps that rule on the same records many times. The records must have been validated once. */
+/** For calibration only, and not exported from the package. Measurements and thresholds must have been validated. */
 export function ruleOnValidQa(m: QaMeasurements, thresholds: QaThresholds): QaRuling {
   const out = new Findings();
   if (m.file.fault) {

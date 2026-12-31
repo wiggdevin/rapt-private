@@ -1,7 +1,16 @@
 import { z } from "zod";
 import type { QaReasonCode } from "./reasons.js";
 import type { QaRaster } from "./decode.js";
-import { QaBoxSchema, QaComponentNameSchema, type QaAssetKey, type QaAssetKind, type QaDecisionRecord, type QaOutcome } from "./types.js";
+import {
+  QaBoxSchema,
+  QaComponentNameSchema,
+  QaDecisionRecordSchema,
+  QaOpaqueIdSchema,
+  type QaAssetKey,
+  type QaAssetKind,
+  type QaDecisionRecord,
+  type QaOutcome,
+} from "./types.js";
 
 // ---------------------------------------------------------------- media
 
@@ -130,25 +139,63 @@ export interface QaDecisionStorePort {
   insertIfAbsent(record: QaDecisionRecord, options?: QaStoreOptions): Promise<QaDecisionRecord>;
 }
 
+/** As the deletion fence defines it: deleting an order raises its generation by one. */
+export const QaOrderStateSchema = z
+  .object({ state: z.enum(["ACTIVE", "DELETING", "DELETED"]), generation: z.number().int().positive() })
+  .strict();
+export type QaOrderState = z.infer<typeof QaOrderStateSchema>;
+
+export interface QaOrderStatePort {
+  /** A live read of the order row, never a cache or a replica. Null when there is no such order. */
+  read(orderId: string, options?: QaStoreOptions): Promise<QaOrderState | null>;
+}
+
 export type QaExceptionStatus = "open" | "claimed" | "resolved";
 export type QaResolution = "approve" | "reject" | "request_reupload";
 
-/** One row of `qa_exceptions`: the decision it belongs to plus the review state. */
-export interface QaExceptionRecord {
-  exceptionId: string;
-  /** Unique. Reason codes, findings and measured values live on the decision; never image bytes. */
-  decisionId: string;
-  decision: QaDecisionRecord;
-  status: QaExceptionStatus;
-  claimedBy: string | null;
-  claimedAt: string | null;
-  /** After this moment anyone may claim it, so an abandoned claim cannot strand an order. */
-  claimExpiresAt: string | null;
-  resolution: QaResolution | null;
-  resolvedBy: string | null;
-  resolvedAt: string | null;
-  createdAt: string;
-}
+const time = z.string().datetime();
+
+/**
+ * One row of `qa_exceptions`: the decision it belongs to plus the review state. Strict and complete,
+ * because this row alone can release a card: a reviewer may only have resolved what they had claimed,
+ * while that claim was live. All times are ISO 8601 in UTC and come from one clock.
+ */
+export const QaExceptionRecordSchema = z
+  .object({
+    exceptionId: z.string().min(1),
+    /** Unique. Reason codes, findings and measured values live on the decision; never image bytes. */
+    decisionId: z.string().min(1),
+    decision: QaDecisionRecordSchema,
+    status: z.enum(["open", "claimed", "resolved"]),
+    claimedBy: QaOpaqueIdSchema.nullable(),
+    claimedAt: time.nullable(),
+    /** After this moment anyone may claim it, so an abandoned claim cannot strand an order. */
+    claimExpiresAt: time.nullable(),
+    resolution: z.enum(["approve", "reject", "request_reupload"]).nullable(),
+    resolvedBy: QaOpaqueIdSchema.nullable(),
+    resolvedAt: time.nullable(),
+    createdAt: time,
+  })
+  .strict()
+  .superRefine((row, ctx) => {
+    const expect = (ok: boolean, field: keyof typeof row): void => {
+      if (!ok) ctx.addIssue({ code: "custom", path: [field], message: `does not fit a row that is ${row.status}` });
+    };
+    const claimed = row.status !== "open";
+    const resolved = row.status === "resolved";
+    for (const field of ["claimedBy", "claimedAt", "claimExpiresAt"] as const) expect((row[field] !== null) === claimed, field);
+    for (const field of ["resolution", "resolvedBy", "resolvedAt"] as const) expect((row[field] !== null) === resolved, field);
+    const at = (text: string | null): number => (text === null ? Number.NaN : Date.parse(text));
+    if (claimed) {
+      expect(at(row.createdAt) <= at(row.claimedAt), "claimedAt");
+      expect(at(row.claimedAt) < at(row.claimExpiresAt), "claimExpiresAt");
+    }
+    if (resolved) {
+      expect(row.resolvedBy === row.claimedBy, "resolvedBy");
+      expect(at(row.claimedAt) <= at(row.resolvedAt) && at(row.resolvedAt) < at(row.claimExpiresAt), "resolvedAt");
+    }
+  });
+export type QaExceptionRecord = z.infer<typeof QaExceptionRecordSchema>;
 
 export type QaReviewEventKind = "queued" | "claimed" | "claim_extended" | "claim_taken_over" | "resolved";
 
@@ -223,7 +270,7 @@ export interface QaLogEvent {
   reasonCodes?: readonly QaReasonCode[];
   configVersion?: string;
   durationMs?: number;
-  failure?: "busy" | "media_unavailable" | "media_origin_refused" | "idempotency_conflict" | "persistence_failed";
+  failure?: "busy" | "media_unavailable" | "media_origin_refused" | "idempotency_conflict" | "order_not_current" | "persistence_failed";
 }
 
 export type QaLogger = (event: QaLogEvent) => void;

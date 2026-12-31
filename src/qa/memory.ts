@@ -5,6 +5,8 @@ import {
   type QaDecisionStorePort,
   type QaExceptionFilter,
   type QaExceptionRecord,
+  type QaOrderState,
+  type QaOrderStatePort,
   type QaResolution,
   type QaReviewEvent,
 } from "./ports.js";
@@ -23,6 +25,20 @@ export class InMemoryQaDecisionStore implements QaDecisionStorePort {
     const key = qaDecisionKey(record);
     if (!this.rows.has(key)) this.rows.set(key, structuredClone(record));
     return structuredClone(this.rows.get(key)!);
+  }
+}
+
+/** In-memory order state for tests and local runs. An order that was never set does not exist. */
+export class InMemoryQaOrderState implements QaOrderStatePort {
+  private readonly orders = new Map<string, QaOrderState>();
+
+  set(orderId: string, order: QaOrderState): void {
+    this.orders.set(orderId, { ...order });
+  }
+
+  async read(orderId: string): Promise<QaOrderState | null> {
+    const order = this.orders.get(orderId);
+    return order ? { ...order } : null;
   }
 }
 

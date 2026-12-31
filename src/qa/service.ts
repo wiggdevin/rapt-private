@@ -24,12 +24,14 @@ import { QaDeadlineError, withQaDeadline } from "./deadline.js";
 import { decodeQaImage, inspectQaImage, type QaImageHeader, type QaRaster } from "./decode.js";
 import { measureQaPixels, measureQaRegions } from "./measure.js";
 import {
+  QaOrderStateSchema,
   VisionModelResultSchema,
   type ExceptionQueuePort,
   type MediaReadPort,
   type QaDecisionStorePort,
   type QaLogEvent,
   type QaLogger,
+  type QaOrderStatePort,
   type QaSignedUrlFetcher,
   type QaStoreOptions,
   type QaVisionCheck,
@@ -43,14 +45,14 @@ import type { QaReasonCode } from "./reasons.js";
 import { decideQa, qaRejectedByPixels } from "./rules.js";
 import {
   QA_DECISION_VERSION,
-  QaAssetKeySchema,
+  QaDispositionRequestSchema,
   QaComponentNameSchema,
   QaEvaluateInputSchema,
   qaDecisionId,
   qaDecisionKey,
-  type QaAssetKey,
   type QaBox,
   type QaDecisionRecord,
+  type QaDispositionRequest,
   type QaEvaluateInput,
   type QaMeasurements,
   type QaOutcome,
@@ -70,8 +72,10 @@ export type QaGateErrorCode =
   | "media_origin_refused"
   /** This order, generation and SHA-256 were already evaluated with different inputs. */
   | "idempotency_conflict"
+  /** The order is deleting, deleted, unknown or at another generation. No decision was stored. */
+  | "order_not_current"
   /**
-   * The decision or its exception row could not be written or read in time. The decision may already
+   * The order state, the decision or its exception row could not be read or written in time. The decision may already
    * be stored without its queue row: retry the job, which repairs that.
    */
   | "persistence_failed";
@@ -98,6 +102,8 @@ export interface QaGateServiceDeps {
   qr: { payloads: QrPayloadPort; verifier: QrVerifier } | null;
   decisions: QaDecisionStorePort;
   exceptions: ExceptionQueuePort;
+  /** Read when a decision is stored and again in `disposition()`. */
+  orderState: QaOrderStatePort;
   config?: QaConfig;
   /** Default: off, so nothing is approved without a person. */
   approvalPolicy?: QaApprovalPolicy;
@@ -117,6 +123,12 @@ export interface QaEvaluation {
   /** True when the row was already there. */
   replayed: boolean;
 }
+
+export type QaDispositionAnswer =
+  | QaAssetDisposition
+  | "not_evaluated"
+  /** The order is deleting, deleted, unknown or at another generation. Do not print. */
+  | "order_not_current";
 
 type Provenance = Pick<QaDecisionRecord, "visionAdapterId" | "visionAdapterVersion" | "visionModelId" | "visionModelVersion" | "qrVerifierId">;
 type Measured = { measurements: QaMeasurements; provenance: Provenance };
@@ -190,26 +202,30 @@ export class QaGateService {
   }
 
   /**
-   * The one question fulfilment asks, right before printing. Reads both rows from the stores and
-   * applies today's policy. Only "printable" may go to print, only for these exact bytes, and only
-   * while the order is still ACTIVE at that generation.
+   * The one question fulfilment asks, right before printing. Reads both rows and then the order from
+   * the stores, and applies today's policy. Only "printable" may go to print, and only these exact
+   * bytes. The answer can be out of date the moment it is given: it is not an authorization to print.
    */
-  async disposition(rawKey: QaAssetKey): Promise<QaAssetDisposition | "not_evaluated"> {
-    const parsed = QaAssetKeySchema.safeParse(rawKey);
+  async disposition(request: QaDispositionRequest): Promise<QaDispositionAnswer> {
+    const parsed = QaDispositionRequestSchema.safeParse(request);
     if (!parsed.success) throw new QaGateError("invalid_input", parsed.error.issues.map((i) => i.path.join(".") || "input").join(", "));
     const key = parsed.data;
     const decision = await this.persist(key, (options) => this.deps.decisions.find(key, options));
     if (!decision) return "not_evaluated";
-    if (qaDecisionKey(decision) !== qaDecisionKey(key)) return "needs_reevaluation";
+    if (qaDecisionKey(decision) !== qaDecisionKey(key) || decision.assetKind !== key.assetKind) return "needs_reevaluation";
     const exception =
       decision.outcome === "exception"
         ? await this.persist(key, (options) => this.deps.exceptions.findByDecision(decision.decisionId, options))
         : null;
+    if (!(await this.orderIsCurrent(key))) return "order_not_current"; // read last, so it is the freshest
+    if (!this.approvedByThisSetup(decision)) return "needs_reevaluation";
     return qaAssetDisposition(decision, exception, this.policy);
   }
 
   private async evaluateOnce(input: QaEvaluateInput, area: QaPrintArea | null, fingerprint: string): Promise<QaEvaluation> {
     const startedAt = performance.now();
+    // First of all, so the photo of a deleted order is neither read nor sent to a model.
+    if (!(await this.orderIsCurrent(input))) throw this.fail(input, "order_not_current");
     const stored = await this.persist(input, (options) => this.deps.decisions.find(input, options));
     if (stored) {
       const evaluation = await this.publish(input, stored, fingerprint, true);
@@ -232,6 +248,7 @@ export class QaGateService {
       thresholds,
       decidedAt: this.now().toISOString(),
     };
+    if (!(await this.orderIsCurrent(input))) throw this.fail(input, "order_not_current"); // it may have changed meanwhile
     const winner = await this.persist(input, (options) => this.deps.decisions.insertIfAbsent(record, options));
     const evaluation = await this.publish(input, winner, fingerprint, false);
     this.log(input, { event: "qa_decision", ...summary(evaluation), durationMs: Math.round(performance.now() - startedAt) });
@@ -244,10 +261,28 @@ export class QaGateService {
     const trusted =
       isConsistentQaDecision(decision) &&
       qaDecisionKey(decision) === qaDecisionKey(input) &&
+      this.approvedByThisSetup(decision) &&
       (decision.outcome !== "auto_approve" || unmetQaApprovalConditions(decision, this.policy).length === 0);
     if (!trusted) return { outcome: "needs_reevaluation", reasonCodes: decision.reasonCodes, decision, replayed };
     if (decision.outcome === "exception") await this.persist(input, (options) => this.deps.exceptions.enqueue(decision, options));
     return { outcome: decision.outcome, reasonCodes: decision.reasonCodes, decision, replayed };
+  }
+
+  /**
+   * A stored approval counts only while the gate still runs what made it: the same configuration, rules,
+   * model adapter and QR verifier. Evidence for an older setup that was left in the policy does not
+   * extend it. The model's own id and version come with each answer, so evidence alone covers those.
+   */
+  private approvedByThisSetup(decision: QaDecisionRecord): boolean {
+    const { vision, qr } = this.deps;
+    return (
+      decision.outcome !== "auto_approve" ||
+      (decision.configVersion === this.configVersion &&
+        decision.decisionVersion === QA_DECISION_VERSION &&
+        decision.visionAdapterId === vision?.adapterId &&
+        decision.visionAdapterVersion === vision?.adapterVersion &&
+        (decision.qrVerifierId === null || decision.qrVerifierId === qr?.verifier.verifierId))
+    );
   }
 
   /** Reserves memory for the largest allowed file before the first byte is read, then gives back what is not needed. */
@@ -502,6 +537,14 @@ export class QaGateService {
     const area = product && Object.hasOwn(product, input.printArea) ? product[input.printArea] : undefined;
     if (!area) throw new QaGateError("unknown_print_area");
     return area;
+  }
+
+  /** ACTIVE at exactly this generation. An answer that makes no sense counts as a failed read. */
+  private async orderIsCurrent(ref: QaLogRef): Promise<boolean> {
+    const order = await this.persist(ref, async (options) =>
+      QaOrderStateSchema.nullable().parse(await this.deps.orderState.read(ref.orderId, options)),
+    );
+    return order?.state === "ACTIVE" && order.generation === ref.orderGeneration;
   }
 
   private async persist<T>(ref: QaLogRef, call: (options: QaStoreOptions) => Promise<T>): Promise<T> {

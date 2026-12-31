@@ -180,7 +180,12 @@ export type QaMeasurements = z.infer<typeof QaMeasurementsSchema>;
 export function qaMeasurementProblems(value: unknown): string[] {
   const parsed = QaMeasurementsSchema.safeParse(value);
   if (!parsed.success) return [...new Set(parsed.error.issues.map((i) => i.path.join(".") || "measurements"))];
-  const { assetKind, file, print, pixels, regions, vision, picturesPerson, expectedFaces, qr } = parsed.data;
+  return qaMeasurementContradictions(parsed.data);
+}
+
+/** The second half of {@link qaMeasurementProblems}, for values that already went through the schema. */
+export function qaMeasurementContradictions(measurements: QaMeasurements): string[] {
+  const { assetKind, file, print, pixels, regions, vision, picturesPerson, expectedFaces, qr } = measurements;
   const composite = assetKind === "print_composite";
   const problems: string[] = [];
   const expect = (ok: boolean, field: string): void => {
@@ -237,6 +242,22 @@ export const QA_DECISION_VERSION = 1;
 /** Name or version of an adapter or model, never free text. */
 export const QaComponentNameSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,80}$/);
 
+/** What produced a set of measurements: the configuration, the rules and the adapters that ran. */
+const measuredBy = {
+  /** Full version from `qaConfigVersion`, hash included. */
+  configVersion: z.string().min(1),
+  decisionVersion: z.number().int().positive(),
+  /** All four are null when the model did not run or gave no usable answer. */
+  visionAdapterId: QaComponentNameSchema.nullable(),
+  visionAdapterVersion: QaComponentNameSchema.nullable(),
+  visionModelId: QaComponentNameSchema.nullable(),
+  visionModelVersion: QaComponentNameSchema.nullable(),
+  /** Set when the QR codes were checked. */
+  qrVerifierId: QaComponentNameSchema.nullable(),
+};
+export const QaMeasuredBySchema = z.object(measuredBy).strict();
+export type QaMeasuredBy = z.infer<typeof QaMeasuredBySchema>;
+
 /** One row of `qa_decisions`. Unique on (orderId, orderGeneration, assetSha256). */
 export const QaDecisionRecordSchema = z
   .object({
@@ -250,14 +271,7 @@ export const QaDecisionRecordSchema = z
     findings: z.array(FindingSchema),
     measurements: QaMeasurementsSchema,
     thresholds: QaThresholdsSchema,
-    configVersion: z.string(),
-    decisionVersion: z.number().int().positive(),
-    visionAdapterId: QaComponentNameSchema.nullable(),
-    visionAdapterVersion: QaComponentNameSchema.nullable(),
-    visionModelId: QaComponentNameSchema.nullable(),
-    visionModelVersion: QaComponentNameSchema.nullable(),
-    /** Set when the QR codes were checked. */
-    qrVerifierId: QaComponentNameSchema.nullable(),
+    ...measuredBy,
     /** ISO 8601 UTC. */
     decidedAt: z.string(),
   })
@@ -269,7 +283,10 @@ export interface QaAssetKey {
   orderGeneration: number;
   assetSha256: string;
 }
-export const QaAssetKeySchema = z.object(key);
+
+/** What fulfilment asks about. Unknown fields are refused, so a misspelled condition cannot be lost. */
+export const QaDispositionRequestSchema = z.object({ ...key, assetKind: z.enum(QA_ASSET_KINDS) }).strict();
+export type QaDispositionRequest = z.infer<typeof QaDispositionRequestSchema>;
 
 export function qaDecisionKey(k: QaAssetKey): string {
   return `${k.orderId}:${k.orderGeneration}:${k.assetSha256}`;

@@ -87,4 +87,3 @@ it("compares payloads of any length", () => {
   expect(qrPayloadsEqual("a", "a")).toBe(true);
   for (const [a, b] of [["a", "b"], ["a", "aa"], ["", "a"], ["\u00e9", "e\u0301"]] as const) expect(qrPayloadsEqual(a, b)).toBe(false);
 });
-

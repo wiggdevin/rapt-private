@@ -1,7 +1,14 @@
 import { z } from "zod";
 import { QaConfigSchema, qaConfigVersion, qaContentHash, type QaConfig, type QaThresholds } from "./config.js";
 import { ruleOnValidQa } from "./rules.js";
-import { QaMeasurementsSchema, qaMeasurementProblems, type QaAssetKind, type QaMeasurements } from "./types.js";
+import {
+  QA_DECISION_VERSION,
+  QaMeasuredBySchema,
+  QaMeasurementsSchema,
+  qaMeasurementContradictions,
+  type QaAssetKind,
+  type QaMeasuredBy,
+} from "./types.js";
 
 /** One labelled example. "bad" means a person would not have mailed this card. */
 export const QaCalibrationRecordSchema = z
@@ -11,9 +18,25 @@ export const QaCalibrationRecordSchema = z
     label: z.enum(["good", "bad"]),
     /** Short slug naming the defect, for the report. Never a name or free text. */
     defect: z.string().regex(/^[a-z0-9_]{1,60}$/).optional(),
+    /** Required for a physical proof: the fields of the same name on the stored decision. */
+    measuredBy: QaMeasuredBySchema.optional(),
     measurements: QaMeasurementsSchema,
   })
-  .strict();
+  .strict()
+  .superRefine(({ source, measuredBy: by, measurements: { vision, qr } }, ctx) => {
+    const expect = (ok: boolean, ...path: string[]): void => {
+      if (!ok) ctx.addIssue({ code: "custom", path, message: "does not agree with the measurements" });
+    };
+    expect(by !== undefined || source === "synthetic", "measuredBy");
+    if (!by) return;
+    const answered = vision.status === "ok";
+    for (const field of ["visionAdapterId", "visionAdapterVersion", "visionModelId", "visionModelVersion"] as const) {
+      expect((by[field] !== null) === answered, "measuredBy", field);
+    }
+    const outcomes = qr?.outcomes ?? [];
+    const ran = outcomes.some((o) => o !== "error");
+    expect(by.qrVerifierId !== null ? outcomes.length > 0 : !ran, "measuredBy", "qrVerifierId");
+  });
 export type QaCalibrationRecord = z.infer<typeof QaCalibrationRecordSchema>;
 
 export interface QaCalibrationReport {
@@ -35,22 +58,41 @@ export interface QaCalibrationReport {
   falseApprovedDefects: string[];
 }
 
-/** Records are often shared between sweeps, so each one is checked for contradictions only once. */
-const checked = new WeakSet<QaMeasurements>();
-function requireValid(measurements: QaMeasurements): void {
-  if (checked.has(measurements)) return;
-  const problems = qaMeasurementProblems(measurements);
-  if (problems.length > 0) throw new Error(`calibration record contradicts itself: ${problems.join(", ")}`);
-  checked.add(measurements);
+/**
+ * Checks every record and returns private copies, so nothing the caller does afterwards can change a
+ * record that already passed. Throws on the first one that is invalid, that contradicts itself, or
+ * whose product limits this configuration does not have: its result would say nothing about it.
+ */
+function checkedCopies(records: readonly QaCalibrationRecord[], config: QaConfig): QaCalibrationRecord[] {
+  const areas = Object.values(config.products).flatMap((product) => Object.values(product));
+  return records.map((record) => {
+    const parsed = QaCalibrationRecordSchema.safeParse(record);
+    if (!parsed.success) {
+      throw new Error(`calibration record is invalid: ${[...new Set(parsed.error.issues.map((i) => i.path.join(".") || "record"))].join(", ")}`);
+    }
+    const { print, qr } = parsed.data.measurements;
+    const problems = qaMeasurementContradictions(parsed.data.measurements);
+    if (problems.length > 0) throw new Error(`calibration record contradicts itself: ${problems.join(", ")}`);
+    const known =
+      !print ||
+      areas.some((a) => a.requiredDpi === print.requiredDpi && a.rejectBelowDpi === print.rejectBelowDpi && a.qrCodes === qr?.requiredCount);
+    if (!known) throw new Error("calibration record was measured under another product configuration");
+    return parsed.data;
+  });
 }
 
 /** Judges the checks alone. The approval policy is a separate switch and plays no part here. */
-export function evaluateQaCalibration(records: readonly QaCalibrationRecord[], config: QaConfig): QaCalibrationReport {
+export function evaluateQaCalibration(records: readonly QaCalibrationRecord[], rawConfig: QaConfig): QaCalibrationReport {
+  const config = QaConfigSchema.parse(rawConfig);
+  return tally(checkedCopies(records, config), config);
+}
+
+/** `records` must come from {@link checkedCopies}, with the same products as `config`. */
+function tally(records: readonly QaCalibrationRecord[], config: QaConfig): QaCalibrationReport {
   let bad = 0;
   let autoApproved = 0;
   const missed: string[] = [];
   for (const record of records) {
-    requireValid(record.measurements);
     const approved = ruleOnValidQa(record.measurements, config.thresholds[record.measurements.assetKind]).outcome === "auto_approve";
     if (approved) autoApproved++;
     if (record.label === "bad") {
@@ -67,13 +109,13 @@ export function evaluateQaCalibration(records: readonly QaCalibrationRecord[], c
     falseApproved: missed.length,
     autoApproveRate: records.length ? autoApproved / records.length : 0,
     falseApproveRate: bad ? missed.length / bad : 0,
-    falseApproveUpperBound95: upperBound95(missed.length, bad),
+    falseApproveUpperBound95: qaFalseApproveUpperBound95(missed.length, bad),
     falseApprovedDefects: [...new Set(missed)].sort(),
   };
 }
 
 /** Exact one-sided binomial (Clopper-Pearson) bound, found by bisection. */
-function upperBound95(misses: number, n: number): number {
+export function qaFalseApproveUpperBound95(misses: number, n: number): number {
   if (misses >= n) return 1; // also covers an empty set: no evidence, no claim
   const atMostMisses = (p: number): number => {
     let term = n * Math.log1p(-p);
@@ -108,13 +150,46 @@ export interface QaReleaseEvidence {
    * necessary, not sufficient: see "Release qualification" in docs/qa/README.md.
    */
   meetsBound: boolean;
+  /** What all counted proofs were measured by. A name is null when that step ran for none of them. */
+  measuredBy: QaMeasuredBy;
+  /** Hash over the counted proofs in any order, so an approval can be traced back to its records. */
+  recordsSha256: string;
 }
 
-export function qaReleaseEvidence(records: readonly QaCalibrationRecord[], config: QaConfig, assetKind: QaAssetKind): QaReleaseEvidence {
-  const ofKind = records.filter((r) => r.measurements.assetKind === assetKind);
-  const distinct = new Map(ofKind.filter((r) => r.source === "physical_proof").map((r) => [`${r.label} ${qaContentHash(r.measurements)}`, r]));
-  const report = evaluateQaCalibration([...distinct.values()], config);
-  return { assetKind, report, ignored: ofKind.length - distinct.size, meetsBound: report.falseApproveUpperBound95 < QA_RELEASE_MAX_FALSE_APPROVE };
+/**
+ * Throws instead of leaving records out when a proof was measured by another configuration, rules
+ * version, model or QR verifier than the rest: such a set cannot vouch for any of them.
+ */
+export function qaReleaseEvidence(records: readonly QaCalibrationRecord[], rawConfig: QaConfig, assetKind: QaAssetKind): QaReleaseEvidence {
+  const config = QaConfigSchema.parse(rawConfig);
+  const ofKind = checkedCopies(records.filter((r) => r.measurements.assetKind === assetKind), config);
+  const proofs = ofKind.filter((r) => r.source === "physical_proof");
+  const measuredBy: QaMeasuredBy = {
+    configVersion: qaConfigVersion(config),
+    decisionVersion: QA_DECISION_VERSION,
+    visionAdapterId: null,
+    visionAdapterVersion: null,
+    visionModelId: null,
+    visionModelVersion: null,
+    qrVerifierId: null,
+  };
+  for (const { measuredBy: by } of proofs) {
+    for (const [field, value] of Object.entries(by!) as [keyof QaMeasuredBy, never][]) {
+      if (value === null) continue; // that step did not run for this proof
+      if (measuredBy[field] === null) measuredBy[field] = value;
+      else if (measuredBy[field] !== value) throw new Error(`calibration record does not belong to this qualification: measuredBy.${field}`);
+    }
+  }
+  const distinct = new Map(proofs.map((r) => [`${r.label} ${qaContentHash(r.measurements)}`, r]));
+  const report = tally([...distinct.values()], config);
+  return {
+    assetKind,
+    report,
+    ignored: ofKind.length - distinct.size,
+    meetsBound: report.falseApproveUpperBound95 < QA_RELEASE_MAX_FALSE_APPROVE,
+    measuredBy,
+    recordsSha256: qaContentHash([...distinct.keys()].sort()),
+  };
 }
 
 export type QaThresholdName = keyof QaThresholds;
@@ -183,7 +258,7 @@ export function sweepQaThresholds(
   let combinations: Partial<QaThresholds>[] = [{}];
   for (const [name, values] of axes) combinations = combinations.flatMap((c) => values.map((v) => ({ ...c, [name]: v })));
 
-  const subset = records.filter((r) => r.measurements.assetKind === assetKind);
+  const subset = checkedCopies(records.filter((r) => r.measurements.assetKind === assetKind), QaConfigSchema.parse(config));
   const points: QaSweepPoint[] = [];
   for (const thresholds of combinations) {
     let candidate: QaConfig;
@@ -192,7 +267,7 @@ export function sweepQaThresholds(
     } catch {
       continue;
     }
-    points.push({ assetKind, thresholds, report: evaluateQaCalibration(subset, candidate) });
+    points.push({ assetKind, thresholds, report: tally(subset, candidate) });
   }
   return points.sort((a, b) => a.report.falseApproved - b.report.falseApproved || b.report.autoApproved - a.report.autoApproved);
 }

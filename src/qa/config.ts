@@ -52,7 +52,8 @@ export const QaThresholdsSchema = z
     maxHighlightClipFraction: fraction,
     maxDominantColorFraction: fraction,
     rejectAboveDominantColorFraction: fraction,
-    rejectBelowLumaStdDev: nonNegative,
+    /** 127.5 is the largest spread that luma can have. */
+    rejectBelowLumaStdDev: nonNegative.max(127.5),
     minFaceShortSideFraction: fraction,
     minModelConfidence: fraction,
   })
@@ -74,7 +75,7 @@ export const QaConfigSchema = z
     /** Human-readable label. The full version also carries a hash of every value below. */
     label: z.string().regex(/^[a-z0-9._-]{1,60}$/),
     /** SKU -> print area name -> geometry. The only place print sizes live. */
-    products: z.record(z.record(QaPrintAreaSchema)),
+    products: z.record(z.string(), z.record(z.string(), QaPrintAreaSchema)),
     limits: z.object({ print_composite: QaLimitsSchema, customer_image: QaLimitsSchema }).strict(),
     thresholds: z.object({ print_composite: QaThresholdsSchema, customer_image: QaThresholdsSchema }).strict(),
     /** Customer photos are scaled down to this long side before the blur check. */

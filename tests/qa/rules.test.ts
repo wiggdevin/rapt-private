@@ -163,7 +163,7 @@ describe("QR codes", () => {
     ["one payload short", { ...three, suppliedCount: 2, outcomes: [] }, "qr_count_mismatch"],
     ["one of three unreadable", { ...three, outcomes: ["verified", "unreadable", "verified"] }, "qr_unreadable"],
   ] as const)("%s escalates", (_name, change, code) => {
-    expect(withQrResult(change as Parameters<typeof withQrResult>[0])).toMatchObject({ outcome: "exception", reasonCodes: [code] });
+    expect(withQrResult(change as unknown as Parameters<typeof withQrResult>[0])).toMatchObject({ outcome: "exception", reasonCodes: [code] });
   });
 
   it("rejects when any code belongs to another card, and a person cannot approve it", () => {
@@ -253,11 +253,24 @@ describe("config", () => {
     ]) {
       expect(QaConfigSchema.safeParse(withThreshold(change)).success, JSON.stringify(change)).toBe(false);
     }
+    // At the edges: the two colour limits may be equal, and 127.5 is the largest spread an 8-bit picture can have.
+    expect(QaConfigSchema.safeParse(withThreshold({ maxDominantColorFraction: 0.85, rejectAboveDominantColorFraction: 0.85 })).success).toBe(true);
+    expect(QaConfigSchema.safeParse(withThreshold({ rejectBelowLumaStdDev: 127.5 })).success).toBe(true);
+    expect(QaConfigSchema.safeParse(withThreshold({ rejectBelowLumaStdDev: 128 })).success).toBe(false);
     const front = QA_DEFAULT_CONFIG.products["GLOBAL-GRE-MOH-7X5-BLA"]!.front!;
     const withArea = (change: object) => QaConfigSchema.safeParse({ ...QA_DEFAULT_CONFIG, products: { sku: { front: { ...front, ...change } } } }).success;
     expect(withArea({})).toBe(true);
     for (const change of [{ rejectBelowDpi: 301 }, { bleedIn: -0.1 }, { safeInsetIn: -0.1 }, { safeInsetIn: 2.5 }, { qrCodes: undefined }, { qrCodes: -1 }, { minQrModuleIn: 0 }]) {
       expect(withArea(change), JSON.stringify(change)).toBe(false);
+    }
+  });
+
+  it("decideQa refuses thresholds that are not valid instead of judging by them", () => {
+    const thresholds = QA_DEFAULT_CONFIG.thresholds.print_composite;
+    const m = goodMeasurements(P);
+    expect(decideQa(m, thresholds).outcome).toBe("auto_approve");
+    for (const change of [{ minSafeMarginIn: -1 }, { rejectBelowShortSidePx: thresholds.minShortSidePx + 1 }, { minTrackability: Number.NaN }, { minFaceBoxHeight: undefined }]) {
+      expect(() => decideQa(m, { ...thresholds, ...change } as typeof thresholds), JSON.stringify(change)).toThrow();
     }
   });
 

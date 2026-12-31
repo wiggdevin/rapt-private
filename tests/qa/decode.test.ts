@@ -1,7 +1,8 @@
+import { Worker } from "node:worker_threads";
 import { crc32, deflateSync } from "node:zlib";
 import jpegJs from "jpeg-js";
 import { PNG } from "pngjs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { QA_DEFAULT_CONFIG } from "../../src/qa/config.js";
 import { QA_DECODER_OPTIONS, decodeQaImage, inspectQaImage, type QaImageHeader } from "../../src/qa/decode.js";
 import { gradient, mosaic, sofOffset, toJpeg, toPng, withExifOrientation } from "./images.js";
@@ -177,6 +178,27 @@ describe("decoding", () => {
     const result = await decodeQaImage(bytes, inspected.header, { ...QA_DEFAULT_CONFIG, maxPixels });
     expect(result.ok || result.fault).toBe(true);
   }, 60_000); // encoding the test image is slow on a small CI runner
+
+  it("answers only after the worker thread has ended, on success and on a timeout", async () => {
+    const terminate = Worker.prototype.terminate;
+    let ended = 0;
+    vi.spyOn(Worker.prototype, "terminate").mockImplementation(async function (this: Worker) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const code = await terminate.call(this);
+      ended++;
+      return code;
+    });
+    try {
+      expect(await decode(png)).toBe("ok");
+      expect(ended).toBe(1);
+      expect(await decode(toJpeg(mosaic(1200, 900)), { decodeTimeoutMs: 1 })).toBe("decode_timeout");
+      expect(ended).toBe(2);
+      vi.mocked(Worker.prototype.terminate).mockRejectedValueOnce(new Error("already gone"));
+      expect(await decode(png)).toBe("ok");
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 
   it("stops at the time and memory limits", async () => {
     expect(await decode(toJpeg(mosaic(1200, 900)), { decodeTimeoutMs: 1 })).toBe("decode_timeout");

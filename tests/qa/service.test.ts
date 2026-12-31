@@ -3,15 +3,15 @@ import { readFileSync, readdirSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QaAdmission } from "../../src/qa/admission.js";
 import { QA_DEFAULT_CONFIG, QaConfigSchema, qaConfigVersion, type QaConfig } from "../../src/qa/config.js";
-import { InMemoryExceptionQueue, InMemoryQaDecisionStore } from "../../src/qa/memory.js";
-import type { MediaReadPort, QaLogEvent, QaMediaSource, QrVerifier, VisionModelPort } from "../../src/qa/ports.js";
+import { InMemoryExceptionQueue, InMemoryQaDecisionStore, InMemoryQaOrderState } from "../../src/qa/memory.js";
+import type { MediaReadPort, QaLogEvent, QaMediaSource, QaOrderState, QaOrderStatePort, QrVerifier, VisionModelPort } from "../../src/qa/ports.js";
 import { PixelQrVerifier } from "../../src/qa/qr.js";
 import { QaGateError, QaGateService, fetchQaSignedUrl, type QaGateServiceDeps } from "../../src/qa/service.js";
 import { FakeVisionModel, goodVisionResult } from "../../src/qa/testing.js";
 import type { QaEvaluateInput } from "../../src/qa/types.js";
 import type { QaRaster } from "../../src/qa/decode.js";
 import { flat, mosaic, overlay, sha256, toJpeg, toPng, withExifOrientation, withQr } from "./images.js";
-import { testPolicy } from "./records.js";
+import { evidenceFor, testPolicy } from "./records.js";
 
 const SKU = "GLOBAL-GRE-MOH-7X5-BLA";
 /** Same rules at 40 dpi, so most tests decode a 290 x 210 image instead of a 2175 x 1575 one. */
@@ -79,6 +79,8 @@ function setup(bytes: Uint8Array, over: Partial<QaGateServiceDeps> = {}) {
   const vision = new FakeVisionModel();
   const decisions = new InMemoryQaDecisionStore();
   const exceptions = new InMemoryExceptionQueue();
+  const orderState = new InMemoryQaOrderState();
+  for (let i = 0; i < 10; i++) orderState.set(`ord-${i}`, { state: "ACTIVE", generation: 1 });
   const deps: QaGateServiceDeps = {
     media,
     mediaOrigins: ["https://media.invalid"],
@@ -86,12 +88,13 @@ function setup(bytes: Uint8Array, over: Partial<QaGateServiceDeps> = {}) {
     qr: qrWith(CARD_KEY),
     decisions,
     exceptions,
+    orderState,
     config: SMALL,
     approvalPolicy: testPolicy(over.config ?? SMALL),
     logger: (e) => void logs.push(e),
     ...over,
   };
-  return { service: new QaGateService(deps), media, vision, decisions, exceptions, logs, deps };
+  return { service: new QaGateService(deps), media, vision, decisions, exceptions, orderState, logs, deps };
 }
 const gateError = (code: string) => expect.objectContaining({ name: "QaGateError", code });
 const never = () => new Promise<never>(() => {});
@@ -342,6 +345,15 @@ describe("QR codes", () => {
     expect(asked).toHaveLength(1);
   });
 
+  it("tells the verifier the resolution of the crop it gets, not that of the file", async () => {
+    // 200 dpi. With its margin the box covers all 1450 pixels, so the crop is averaged down by two.
+    const bytes = toPng(mosaic(1450, 1050));
+    const asked: number[] = [];
+    const verifier = { verifierId: "qr-0.7.2-pixel-v1", verify: async ({ image, pixelsPerInch }: { image: QaRaster; pixelsPerInch: number }) => (asked.push(image.widthPx, pixelsPerInch), "verified" as const) };
+    await run({ qr: { ...qrWith(CARD_KEY), verifier } }, { criticalRegions: [{ kind: "qr", box: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 } }] }, bytes);
+    expect(asked).toEqual([725, 100]);
+  });
+
   it("stores and logs the result only, never the payload or a hash of it", async () => {
     const wrong = toPng(withQr(mosaic(290, 210), "TEST-CARD-KEY-0002", QR_AT).image);
     for (const [bytes, qr] of [[good, qrWith(CARD_KEY)], [wrong, qrWith(CARD_KEY)], [good, answering(() => { throw new Error(CARD_KEY); })]] as const) {
@@ -493,12 +505,12 @@ describe("stores that hang", () => {
   it("disposition() is bounded as well", async () => {
     const { service, decisions } = setup(good, { config: IMPATIENT });
     vi.spyOn(decisions, "find").mockImplementation(never);
-    await expect(service.disposition({ orderId: "ord-1", orderGeneration: 1, assetSha256: sha256(good) })).rejects.toEqual(gateError("persistence_failed"));
+    await expect(service.disposition({ orderId: "ord-1", orderGeneration: 1, assetSha256: sha256(good), assetKind: "print_composite" })).rejects.toEqual(gateError("persistence_failed"));
   });
 });
 
 describe("approval policy", () => {
-  const KEY = { orderId: "ord-1", orderGeneration: 1, assetSha256: sha256(good) };
+  const KEY = { orderId: "ord-1", orderGeneration: 1, assetSha256: sha256(good), assetKind: "print_composite" as const };
   const approvedBy = async (service: QaGateService, exceptions: InMemoryExceptionQueue) => {
     const [row] = await exceptions.list();
     await exceptions.claim(row!.exceptionId, "rev-1");
@@ -543,9 +555,11 @@ describe("approval policy", () => {
     }
     expect(await decisions.find(KEY)).toEqual(first.decision); // history is kept as it was
 
-    // The way out: a new order generation is judged from scratch.
-    const later = new QaGateService({ ...deps, config: stricter, approvalPolicy: testPolicy(stricter) });
-    expect(await later.evaluate(composite(good, { orderGeneration: 2 }))).toMatchObject({ outcome: "exception", replayed: false });
+    // The way out: render the file again. Other bytes are another asset and are judged from scratch.
+    const again = toJpeg(withCode.image);
+    const media = new FakeMedia(() => ({ kind: "stream", stream: chunks(again) }));
+    const later = new QaGateService({ ...deps, media, config: stricter, approvalPolicy: testPolicy(stricter) });
+    expect(await later.evaluate(composite(again))).toMatchObject({ outcome: "exception", replayed: false });
   });
 
   it("does not trust a stored approval that contradicts itself", async () => {
@@ -559,6 +573,10 @@ describe("approval policy", () => {
       (r: typeof row) => (r.decisionVersion = 99),
       (r: typeof row) => (r.configVersion = "unknown"),
       (r: typeof row) => (r.assetSha256 = "b".repeat(64)),
+      (r: typeof row) => (r.visionModelVersion = "test-2"),
+      (r: typeof row) => (r.visionModelId = null),
+      (r: typeof row) => (r.qrVerifierId = "another"),
+      (r: typeof row) => (r.qrVerifierId = null),
     ]) {
       const damaged = structuredClone(row);
       damage(damaged);
@@ -568,10 +586,169 @@ describe("approval policy", () => {
     }
   });
 
+  it("counts a stored approval only while the setup that made it is running, whatever evidence is left", async () => {
+    const { service, deps, decisions } = setup(good);
+    const { decision } = await service.evaluate(composite(good));
+    const edited = structuredClone(SMALL);
+    edited.label = "test-2";
+    const model = (adapterId: string, adapterVersion: string) => ({ adapterId, adapterVersion, analyze: async () => goodVisionResult() });
+    const again: [boolean, Partial<QaGateServiceDeps>][] = [
+      [true, { vision: model("fake-adapter", "test-1") }],
+      [false, { vision: model("fake-adapter", "test-2") }],
+      [false, { vision: model("other-adapter", "test-1") }],
+      [false, { vision: null }],
+      [false, { qr: { ...deps.qr!, verifier: { verifierId: "other", verify: async () => "verified" } } }],
+      [false, { qr: null }],
+      [false, { config: edited, approvalPolicy: testPolicy(SMALL, edited) }],
+    ];
+    for (const [counts, over] of again) {
+      const later = new QaGateService({ ...deps, ...over });
+      expect(await later.disposition(KEY)).toBe(counts ? "printable" : "needs_reevaluation");
+      expect((await later.evaluate(composite(good))).outcome).toBe(counts ? "auto_approve" : "needs_reevaluation");
+    }
+    // Rules of another version cannot be worked out again, so evidence for them does not help either.
+    vi.spyOn(decisions, "find").mockResolvedValue({ ...decision, decisionVersion: 2 });
+    const approvalPolicy = { enabled: true, evidence: [evidenceFor(SMALL, "print_composite", { decisionVersion: 2 })] };
+    const later = new QaGateService({ ...deps, approvalPolicy });
+    expect(await later.disposition(KEY)).toBe("needs_reevaluation");
+    expect((await later.evaluate(composite(good))).outcome).toBe("needs_reevaluation");
+  });
+
+  it("does not take a valid row that belongs to another order", async () => {
+    const { service, decisions } = setup(good);
+    const { decision: own } = await service.evaluate(composite(good));
+    const { decision: foreign } = await service.evaluate(composite(good, { orderId: "ord-2" }));
+    expect(foreign.outcome).toBe("auto_approve");
+    vi.spyOn(decisions, "find").mockResolvedValue({ ...foreign, inputFingerprint: own.inputFingerprint });
+    expect(await service.disposition(KEY)).toBe("needs_reevaluation");
+    expect(await service.evaluate(composite(good))).toMatchObject({ outcome: "needs_reevaluation", replayed: true });
+  });
+
+  it("cannot be switched on without evidence, and evidence for photos does not release a composite", async () => {
+    for (const evidence of [[], [evidenceFor(SMALL, "print_composite", { badProofs: 0 })]]) {
+      expect(() => setup(good, { approvalPolicy: { enabled: true, evidence } })).toThrow("evidence");
+    }
+    const approvalPolicy = { enabled: true, evidence: [evidenceFor(SMALL, "customer_image")] };
+    const { service } = setup(good, { approvalPolicy });
+    expect(await service.evaluate(composite(good))).toMatchObject({
+      outcome: "exception",
+      reasonCodes: ["approval_not_qualified"],
+      decision: { findings: [{ field: "approval.evidence" }] },
+    });
+    expect((await setup(good, { approvalPolicy }).service.evaluate(photo(good))).outcome).toBe("auto_approve");
+    const composites = { enabled: true, evidence: [evidenceFor(SMALL, "print_composite")] };
+    expect((await setup(good, { approvalPolicy: composites }).service.evaluate(photo(good))).reasonCodes).toEqual(["approval_not_qualified"]);
+  });
+
+  it("answers only for the asset kind that was asked about", async () => {
+    const asPhoto = { ...KEY, assetKind: "customer_image" as const };
+    const one = setup(good);
+    await one.service.evaluate(photo(good));
+    expect(await one.service.disposition(asPhoto)).toBe("printable");
+    expect(await one.service.disposition(KEY)).toBe("needs_reevaluation");
+    const other = setup(good, { approvalPolicy: undefined });
+    await other.service.evaluate(composite(good));
+    expect(await approvedBy(other.service, other.exceptions)).toBe("printable");
+    expect(await other.service.disposition(asPhoto)).toBe("needs_reevaluation");
+  });
+
+  it("refuses a request with a missing or an unknown field instead of ignoring it", async () => {
+    const { service } = setup(good);
+    await service.evaluate(composite(good));
+    const { assetKind: _, ...withoutKind } = KEY;
+    for (const bad of [withoutKind, { ...KEY, assetKind: "poster" }, { ...KEY, printArea: "back" }, { ...KEY, orderGeneration: "1" }]) {
+      await expect(service.disposition(bad as typeof KEY)).rejects.toEqual(gateError("invalid_input"));
+    }
+  });
+
   it("refuses bad keys, and adapters without a usable name", async () => {
     await expect(setup(good).service.disposition({ ...KEY, orderId: "jane@example.com" })).rejects.toEqual(gateError("invalid_input"));
     const nameless = Object.assign(new FakeVisionModel(), { adapterId: "" });
     expect(() => setup(good, { vision: nameless })).toThrow();
+  });
+});
+
+describe("order state", () => {
+  const KEY = { orderId: "ord-1", orderGeneration: 1, assetSha256: sha256(good), assetKind: "print_composite" as const };
+  const notCurrent = expect.objectContaining({ code: "order_not_current", retryable: false });
+  const states: [string, QaOrderState | null][] = [
+    ["deleting", { state: "DELETING", generation: 2 }],
+    ["deleting, generation not raised yet", { state: "DELETING", generation: 1 }],
+    ["deleted", { state: "DELETED", generation: 1 }],
+    ["at a later generation", { state: "ACTIVE", generation: 2 }],
+    ["unknown", null],
+  ];
+  const fixed = (order: unknown): QaOrderStatePort => ({ read: async () => order as QaOrderState | null });
+
+  it.each(states)("%s: nothing is read, sent to a model, stored or queued", async (_name, order) => {
+    const { service, media, vision, decisions, exceptions, logs } = setup(good, { orderState: fixed(order) });
+    await expect(service.evaluate(composite(good))).rejects.toEqual(notCurrent);
+    expect([media.reads, vision.requests.length]).toEqual([0, 0]);
+    expect(await decisions.find(KEY)).toBeNull();
+    expect(await exceptions.list()).toEqual([]);
+    expect(logs).toMatchObject([{ event: "qa_failure", failure: "order_not_current" }]);
+  });
+
+  it.each(states)("%s: neither the gate's approval nor a person's still prints", async (_name, order) => {
+    const byGate = setup(good);
+    await byGate.service.evaluate(composite(good));
+    const byPerson = setup(good, { approvalPolicy: undefined });
+    await byPerson.service.evaluate(composite(good));
+    const [row] = await byPerson.exceptions.list();
+    await byPerson.exceptions.claim(row!.exceptionId, "rev-1");
+    await byPerson.exceptions.resolve(row!.exceptionId, "rev-1", "approve");
+    for (const { service, deps } of [byGate, byPerson]) {
+      expect(await service.disposition(KEY)).toBe("printable");
+      const later = new QaGateService({ ...deps, orderState: fixed(order) });
+      expect(await later.disposition(KEY)).toBe("order_not_current");
+      await expect(later.evaluate(composite(good))).rejects.toEqual(notCurrent); // a replay does not report it either
+    }
+  });
+
+  it("an order that starts deleting while the model works gets no decision", async () => {
+    for (const approve of [true, false]) {
+      const orderState = new InMemoryQaOrderState();
+      orderState.set("ord-1", { state: "ACTIVE", generation: 1 });
+      const vision = new FakeVisionModel(() => {
+        orderState.set("ord-1", { state: "DELETING", generation: 2 });
+        return goodVisionResult();
+      });
+      const { service, decisions, exceptions } = setup(good, { orderState, vision, ...(!approve && { approvalPolicy: undefined }) });
+      await expect(service.evaluate(composite(good))).rejects.toEqual(notCurrent);
+      expect(vision.requests).toHaveLength(1);
+      expect(await decisions.find(KEY)).toBeNull();
+      expect(await exceptions.list()).toEqual([]);
+      expect(await service.disposition(KEY)).toBe("not_evaluated");
+    }
+  });
+
+  it("disposition() reads the order after the rows, so a deletion in between is seen", async () => {
+    const { service, decisions, exceptions, orderState } = setup(good, { approvalPolicy: undefined });
+    await service.evaluate(composite(good));
+    const [row] = await exceptions.list();
+    await exceptions.claim(row!.exceptionId, "rev-1");
+    const resolved = await exceptions.resolve(row!.exceptionId, "rev-1", "approve");
+    expect(await decisions.find(KEY)).not.toBeNull();
+    vi.spyOn(exceptions, "findByDecision").mockImplementation(async () => {
+      orderState.set("ord-1", { state: "DELETING", generation: 2 });
+      return resolved;
+    });
+    expect(await service.disposition(KEY)).toBe("order_not_current");
+  });
+
+  it("an order state that fails, hangs or makes no sense stops everything and can be retried", async () => {
+    const { service, deps } = setup(good, { config: IMPATIENT });
+    await service.evaluate(composite(good));
+    const failing: QaOrderStatePort[] = [
+      { read: () => Promise.reject(new Error("down")) }, { read: () => never() }, fixed(undefined), fixed("ACTIVE"),
+      fixed({ state: "active", generation: 1 }), fixed({ state: "ACTIVE" }), fixed({ state: "ACTIVE", generation: 1, deletedAt: "x" }),
+    ];
+    const failed = expect.objectContaining({ code: "persistence_failed", retryable: true });
+    for (const orderState of failing) {
+      const later = new QaGateService({ ...deps, orderState });
+      await expect(later.disposition(KEY)).rejects.toEqual(failed);
+      await expect(later.evaluate(composite(good))).rejects.toEqual(failed);
+    }
   });
 });
 
@@ -586,8 +763,9 @@ describe("idempotency", () => {
     const stricter = structuredClone(SMALL);
     stricter.thresholds.print_composite.minLaplacianVariance = 1e9;
     const later = new QaGateService({ ...deps, config: stricter, approvalPolicy: testPolicy(SMALL, stricter) });
-    expect(await later.evaluate(composite(good))).toEqual({ ...first, replayed: true });
-    expect((await later.evaluate(composite(good, { orderGeneration: 2 }))).reasonCodes).toEqual(["image_blurry"]);
+    // The row stays as it was, but an approval by another configuration does not count any more.
+    expect(await later.evaluate(composite(good))).toEqual({ ...first, outcome: "needs_reevaluation", replayed: true });
+    expect((await later.evaluate(composite(good, { orderId: "ord-2" }))).reasonCodes).toEqual(["image_blurry"]);
   });
 
   it("shares one evaluation between simultaneous calls", async () => {
@@ -603,8 +781,8 @@ describe("idempotency", () => {
     const one = setup(good);
     const other = new QaGateService({ ...one.deps, vision: null });
     const [a, b] = await Promise.all([one.service.evaluate(composite(good)), other.evaluate(composite(good))]);
-    expect(b).toEqual(a);
-    expect(await one.exceptions.list()).toHaveLength(a!.outcome === "exception" ? 1 : 0);
+    expect(b!.decision).toEqual(a!.decision);
+    expect(await one.exceptions.list()).toHaveLength(a!.decision.outcome === "exception" ? 1 : 0);
   });
 
   it("will not reuse a customer-photo decision to approve the same bytes as a composite", async () => {
