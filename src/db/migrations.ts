@@ -69,7 +69,13 @@ export function findDestructiveStatement(sql: string): string | null {
  * transaction could be applied in part, or recorded without being applied.
  */
 export function refuseTransactionControl(tag: string, sql: string): void {
-  for (const statement of statements(lex(sql))) {
+  const tokens = lex(sql);
+  // The semicolons in such a body do not end the statement. Refusing it keeps every COMMIT visible.
+  const code = tokens.filter((token) => token.kind !== "gap").map(word);
+  if (code.some((text, i) => text === "atomic" && code[i - 1] === "begin")) {
+    throw new MigrationError(`${tag}.sql contains BEGIN ATOMIC; write the function body as a string (AS $$ ... $$)`);
+  }
+  for (const statement of statements(tokens)) {
     const keyword = transactionControl(statement.slice(0, 2).map(word));
     if (keyword) throw new MigrationError(`${tag}.sql contains ${keyword}; the runner owns the transaction of each file`);
   }
@@ -104,9 +110,15 @@ interface Token {
 }
 
 const TOKEN =
-  /(\s+|--[^\r\n]*)|(\/\*)|([eE]'(?:\\[\s\S]|''|[^'\\])*'?|'(?:''|[^'])*'?|"(?:""|[^"])*"?)|(\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$)|([A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*)|([\s\S])/y;
+  /([ \t\n\r\f\v]+|--[^\r\n]*)|(\/\*)|([eE]'(?:\\[\s\S]|''|[^'\\])*'?|'(?:''|[^'])*'?|"(?:""|[^"])*"?)|(\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$)|([A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*)|([\s\S])/y;
 
-/** Just enough of the Postgres lexer to tell SQL from the inside of strings and comments. */
+/** A string goes on after a line break, and an E'' string then still has its backslash escapes. */
+const E_CONTINUED = /[ \t\f\v]*(?:--[^\r\n]*)?[\r\n](?:[ \t\n\r\f\v]|--[^\r\n]*[\r\n])*'(?:\\[\s\S]|''|[^'\\])*'?/y;
+
+/**
+ * Just enough of the Postgres lexer to tell SQL from the inside of strings and comments. Only the six
+ * ASCII characters above are white space to Postgres; any character beyond ASCII is part of a name.
+ */
 function lex(sql: string): Token[] {
   const tokens: Token[] = [];
   for (let at = 0; at < sql.length; ) {
@@ -114,6 +126,9 @@ function lex(sql: string): Token[] {
     const [text, gap, comment, quoted, tag, name] = TOKEN.exec(sql)!;
     let end = at + text.length;
     if (comment) end = commentEnd(sql, at);
+    if (quoted && /^e/i.test(quoted)) {
+      for (E_CONTINUED.lastIndex = end; E_CONTINUED.test(sql); ) end = E_CONTINUED.lastIndex;
+    }
     if (tag) {
       const close = sql.indexOf(tag, end);
       end = close < 0 ? sql.length : close + tag.length;
@@ -139,33 +154,24 @@ function commentEnd(sql: string, start: number): number {
 
 const word = (token: Token | undefined): string => (token?.kind === "word" ? token.text.toLowerCase() : (token?.text ?? ""));
 
-/** True when the statement is CREATE [OR REPLACE] of one of these kinds. */
-const creates = (statement: Token[], kinds: string): boolean =>
-  new RegExp(`^create (or replace )?(${kinds}) `).test(statement.slice(0, 4).map(word).join(" ") + " ");
+const createsFunction = (statement: Token[]): boolean =>
+  /^create (or replace )?function /.test(statement.slice(0, 4).map(word).join(" ") + " ");
 
-/**
- * Top-level statements, without gaps. A semicolon inside parentheses or inside the BEGIN ATOMIC ...
- * END body of a function does not end one.
- */
+/** Top-level statements, without gaps. A semicolon inside parentheses (CREATE RULE) does not end one. */
 function statements(tokens: Token[]): Token[][] {
   const all: Token[][] = [];
   let current: Token[] = [];
   let parens = 0;
-  let blocks = 0;
   for (const token of tokens) {
     if (token.kind === "gap") continue;
     const text = word(token);
-    const previous = word(current.at(-1));
-    if (text === ";" && parens === 0 && blocks === 0) {
+    if (text === ";" && parens === 0) {
       all.push(current);
       current = [];
       continue;
     }
     if (text === "(") parens++;
     else if (text === ")") parens--;
-    else if (text === "atomic" && previous === "begin" && creates(current, "function|procedure")) blocks++;
-    // After AS or a dot these two are only names.
-    else if (blocks > 0 && previous !== "as" && previous !== ".") blocks += text === "case" ? 1 : text === "end" ? -1 : 0;
     current.push(token);
   }
   all.push(current);
@@ -177,7 +183,7 @@ function searchableSql(sql: string): string {
   const tokens = lex(sql);
   const skipped = new Set(
     statements(tokens)
-      .filter((statement) => creates(statement, "function"))
+      .filter((statement) => createsFunction(statement))
       .flatMap((statement) => statement.filter((t, i) => t.kind === "body" && word(statement[i - 1]) === "as")),
   );
   return tokens

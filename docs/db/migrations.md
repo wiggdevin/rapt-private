@@ -36,6 +36,7 @@ refuses to run if one changed.
   database that is ahead of the checkout.
 - It refuses files that begin, commit or roll back a transaction, before it runs any of them. Such a
   file could be applied in part, or recorded without being applied. `ROLLBACK TO` a savepoint counts.
+  `BEGIN ATOMIC` function bodies are refused too; write the body as a string (`AS $$ ... $$`).
 - It waits up to 5 minutes for another runner and at most 10 seconds for a table lock, so it cannot
   stall live traffic. Run it again. One statement may take 15 minutes, and a pause inside the
   transaction 1 minute. Do not raise these limits inside a migration file.
