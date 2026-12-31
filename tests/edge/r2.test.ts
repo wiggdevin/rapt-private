@@ -107,7 +107,8 @@ describe("R2 object store", () => {
     expect(url).toBe(`https://${HOST}/edge-test/v2/some%20key.json`);
     expect(init).toMatchObject({ method: "GET", redirect: "error" });
     expect(init.body).toBeUndefined();
-    const { authorization, ...sent } = init.headers;
+    const { authorization, "accept-encoding": encoding, ...sent } = init.headers;
+    expect(encoding).toBe("identity");
     expect(sent).toEqual({ "x-amz-content-sha256": sha(""), "x-amz-date": "20270110T120000Z" });
     expect(authorization).toBe(expectedAuthorization(url, "GET", sent, new Uint8Array()));
   });
@@ -151,7 +152,8 @@ describe("R2 object store", () => {
     expect(url).toBe(`https://${HOST}/edge-test/v2/some%20key.json`);
     const { method, headers, body: sent } = init;
     expect({ method, sent }).toEqual({ method: "PUT", sent: body });
-    const { authorization, ...rest } = headers;
+    const { authorization, "accept-encoding": encoding, ...rest } = headers;
+    expect(encoding).toBe("identity");
     expect(rest).toEqual({
       "content-type": "application/json",
       "cache-control": "public, max-age=0",
