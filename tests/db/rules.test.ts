@@ -6,6 +6,7 @@ import { writeAudit } from "../../src/db/audit.js";
 import { newId } from "../../src/db/ids.js";
 import { loadMigrations } from "../../src/db/migrations.js";
 import * as schema from "../../src/db/schema.js";
+import { auditLog } from "../../src/db/schema/audit.js";
 import { catalogDrift } from "./catalog.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
 
@@ -74,18 +75,36 @@ describeWithDatabase("shared rules", (t) => {
     expect((await q("select 1 from audit_log where action = 'test.ids'")).rowCount).toBe(5);
   });
 
-  it("audit log: the database gives the id, also when the caller tries to choose it", async () => {
-    const chosen = "insert into audit_log (id, actor_kind, action, outcome) overriding system value values (900000, 'anonymous', 'test.id', 'denied')";
-    // One connection has drawn no number yet, the other one has.
-    const fresh = t.open({ max: 1 });
+  it("audit log: the database gives the id, whatever the caller supplies", async () => {
+    const connection = t.open({ max: 1 });
+    const insert = async (client: Pick<typeof connection.db, "execute">, statement: string) =>
+      (await client.execute(statement)).rows.map(({ id }) => Number(id))[0]!;
+    const plain = "insert into audit_log (actor_kind, action, outcome) values ('anonymous', 'test.id', 'denied') returning id";
+    const chosen = (id: number) =>
+      plain.replace("(actor_kind", "(id, actor_kind").replace("values (", `overriding system value values (${id}, `);
     try {
-      await expectRefused(fresh.db.execute(chosen), "generated_id");
-      await fresh.db.execute(chosen.replace("(id, ", "(").replace("overriding system value ", "").replace("900000, ", ""));
-      await expectRefused(fresh.db.execute(chosen), "generated_id");
+      // On a connection that has drawn no number yet, a future number and one that is in use.
+      const first = await insert(connection.db, chosen(900_000));
+      expect(first).toBeLessThan(1_000);
+      const second = await insert(connection.db, chosen(first));
+      expect(second).toBeGreaterThan(first);
+      // The number that this connection drew last, in a transaction that was rolled back.
+      let drawn = 0;
+      await expect(connection.withTransaction(async (tx) => {
+        drawn = await insert(tx, plain);
+        throw new Error("rolled back");
+      })).rejects.toThrow("rolled back");
+      expect(await insert(connection.db, chosen(drawn))).toBeGreaterThan(drawn);
+      // An insert by Drizzle gets the number that is stored.
+      const entry = { actorKind: "anonymous", action: "test.returned", outcome: "denied" } as const;
+      const [row] = await connection.db.insert(auditLog).values(entry).returning({ id: auditLog.id });
+      expect((await q("select id::int from audit_log where action = 'test.returned'")).rows).toEqual([row]);
     } finally {
-      await fresh.close(1_000);
+      await connection.close(1_000);
     }
-    await expectRefused(app(chosen), "generated_id");
+    // For the owner as well.
+    const { rows: owned } = await q(chosen(900_000));
+    expect(Number(owned[0].id)).toBeLessThan(1_000);
     const many = "insert into audit_log (actor_kind, action, outcome) select 'anonymous', 'test.many', 'denied' from generate_series(1, 50) n order by n desc returning id";
     const { rows } = await app(many);
     expect(new Set(rows.map(({ id }) => id)).size).toBe(50);
