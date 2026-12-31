@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { MAX_TIMESTAMP_MS, resolveHorizonLimits } from "../../src/deletion/horizon.js";
+import { grantSettledAtMs, MAX_TIMESTAMP_MS, resolveHorizonLimits } from "../../src/deletion/horizon.js";
 import { InMemoryDeletionStore } from "../../src/deletion/memory.js";
-import type { ExternalCopyId, ExternalCopyKind } from "../../src/deletion/ports.js";
+import { EXTERNAL_COPY_KINDS, type ExternalCopyId, type ExternalCopyKind } from "../../src/deletion/ports.js";
 
 const ORDER = "ord_1";
 const LIMITS = resolveHorizonLimits();
@@ -134,6 +134,18 @@ describe("upload grants and the horizon", () => {
     expect((await begin()).horizonExpiresAtMs).toBe(3_660_000);
   });
 
+  it("reads the limits of a grant once and by name, and refuses an unknown one", () => {
+    const { maxTokenLifeSeconds: _, ...others } = LIMITS;
+    let reads = 0;
+    const counted = Object.defineProperty({ ...others }, "maxTokenLifeSeconds", {
+      get: () => (++reads === 1 ? 3_600 : 1),
+    }) as typeof LIMITS;
+    expect(grantSettledAtMs(0, { expiresAtMs: 0, limits: counted })).toBe(5_140_000);
+    expect(reads).toBe(1);
+    const misspelled = { ...LIMITS, maxJobRuntimeSecond: 1 };
+    expect(() => grantSettledAtMs(0, { expiresAtMs: 0, limits: misspelled })).toThrow("Unknown deletion limit");
+  });
+
   it("uses the horizon of the fence when that is the longer one", async () => {
     await grant();
     expect((await begin(HORIZON_MS + 1)).horizonExpiresAtMs).toBe(HORIZON_MS + 1);
@@ -230,6 +242,10 @@ describe("external copies", () => {
     await expect(confirm("c2")).rejects.toThrow("Unknown external copy");
     await declare([{ copyId: "c2", kind: "ai_vendor" }]);
     expect((await store.listExternalCopies(ORDER)).copies.some((copy) => copy.confirmation)).toBe(false);
+  });
+
+  it("have a fixed list of kinds", () => {
+    expect(() => (EXTERNAL_COPY_KINDS as unknown as string[]).push("other")).toThrow(TypeError);
   });
 
   it("refuse an old generation, an unknown kind and free text as a reference", async () => {

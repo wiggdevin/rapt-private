@@ -200,7 +200,7 @@ describe("what a failing adapter says stays with the adapter", () => {
     "turns everything %s can throw at checkout into a known code",
     async (method) => {
       for (const [, thrown, failure] of forged) {
-        const h = harness();
+        const h = harness({ checkedOut: false });
         const orders = Object.assign(Object.create(h.orders) as OrderCommands, {
           [method]: () => Promise.reject(thrown()),
         });
@@ -219,7 +219,7 @@ describe("what a failing adapter says stays with the adapter", () => {
 
   it("turns everything Stripe's adapter can throw at checkout into one of our own errors", async () => {
     const start = async (thrown: unknown): Promise<unknown> => {
-      const h = harness();
+      const h = harness({ checkedOut: false });
       const stripe = { createCheckoutSession: () => Promise.reject(thrown) };
       const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, orders: h.orders, stripe, clock: h.clock });
       return checkout.start(ORDER_ID).catch((reason: unknown) => reason);
@@ -239,6 +239,9 @@ describe("what a failing adapter says stays with the adapter", () => {
     const unknown = await start(new CheckoutError(MARKER as CheckoutErrorCode));
     expect(unknown).toMatchObject({ name: "StripeApiError", kind: "unavailable" });
   });
+
+  /** An order that no page was opened for yet. */
+  const newBuyer = (): Harness => harness({ checkedOut: false });
 
   /** Starts checkout with some methods replaced, and gives back what it failed with, if it did. */
   const startWith = (h: Harness, orders: object, stripe: object = {}): Promise<unknown> =>
@@ -307,16 +310,16 @@ describe("what a failing adapter says stays with the adapter", () => {
   it.each(forged)("turns %s, thrown while checkout reads an answer, into our own error", async (_, make, code) => {
     const read = new Set<string>();
     for (const { name, good: goodAnswer, replace } of answers) {
-      const good = await goodAnswer(harness());
+      const good = await goodAnswer(newBuyer());
       if (!good) throw new Error(`no ${name}`);
-      expect(await startWith(harness(), ...replace(good))).toBeNull();
+      expect(await startWith(newBuyer(), ...replace(good))).toBeNull();
 
       let thrown: unknown;
       const trap = (): never => {
         throw (thrown = make());
       };
       for (const [path, answer] of trapped(good, trap)) {
-        const h = harness();
+        const h = newBuyer();
         const error = await startWith(h, ...replace(answer));
         read.add(`${name}: ${path}`);
         expect(error).not.toBe(thrown);
@@ -351,7 +354,7 @@ describe("what a failing adapter says stays with the adapter", () => {
 
   it("turns an answer of the wrong type at checkout into a known code", async () => {
     const createdAt = Object.defineProperty(new Date(), "getTime", { value: () => fails });
-    const stored = await harness().orders.getCheckoutOrder(ORDER_ID);
+    const stored = await newBuyer().orders.getCheckoutOrder(ORDER_ID);
     for (const orders of [
       { getCheckoutOrder: async () => ({ ...stored, createdAt: MARKER }) },
       { getCheckoutOrder: async () => ({ ...stored, createdAt: new Date(Number.NaN) }) },
@@ -364,12 +367,12 @@ describe("what a failing adapter says stays with the adapter", () => {
       { saveCheckoutSession: async () => undefined },
       { saveCheckoutSession: async () => MARKER },
     ]) {
-      const error = await startWith(harness(), orders);
+      const error = await startWith(newBuyer(), orders);
       expect(error).toMatchObject({ name: "PortError", code: "port_failed" });
       expect(dump(error)).not.toContain(MARKER);
     }
     for (const answer of [undefined, MARKER, { id: MARKER }]) {
-      const error = await startWith(harness(), {}, { createCheckoutSession: async () => answer });
+      const error = await startWith(newBuyer(), {}, { createCheckoutSession: async () => answer });
       // Stripe may have opened a page all the same.
       expect(error).toMatchObject({ name: "StripeApiError", kind: "unavailable" });
       expect(dump(error)).not.toContain(MARKER);
@@ -454,7 +457,7 @@ describe("what a failing adapter says stays with the adapter", () => {
         }
         return result;
       };
-    const h = harness();
+    const h = newBuyer();
     const { saveCheckoutRequest, saveCheckoutSession } = h.orders;
     const orders = {
       saveCheckoutRequest: spoiling(h.orders, saveCheckoutRequest),
@@ -564,7 +567,7 @@ describe("what a failing adapter says stays with the adapter", () => {
   });
 
   it("keeps checkout errors clean", async () => {
-    const h = harness();
+    const h = harness({ checkedOut: false });
     const checkout = new CheckoutService({
       config: CHECKOUT_CONFIG,
       orders: h.orders,

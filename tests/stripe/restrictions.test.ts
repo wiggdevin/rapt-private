@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   InMemoryRestrictions,
   restrictionOf,
+  contradicts,
   samePayment,
   sameRestriction,
   StripeInboxProcessor,
@@ -87,6 +88,8 @@ describe("a card is off from the moment the refund is acknowledged", () => {
     ["charge.refunded", charge()],
     ["charge.dispute.created", dispute()],
     ["charge.dispute.created", dispute({ status: "warning_needs_response" })],
+    ["charge.dispute.updated", dispute({ status: "under_review" })],
+    ["charge.dispute.updated", dispute({ status: "warning_under_review" })],
     ["charge.dispute.closed", dispute({ status: "won" })],
   ])("before anything has processed a %s", async (type, object) => {
     const h = harness();
@@ -204,6 +207,7 @@ describe("a card is off from the moment the refund is acknowledged", () => {
     ["charge.refunded", charge(), "refund"],
     ["charge.dispute.created", dispute({ status: "warning_needs_response" }), "inquiry"],
     ["charge.dispute.created", dispute(), "dispute"],
+    ["charge.dispute.updated", dispute({ status: "warning_under_review" }), "inquiry"],
     ["charge.dispute.closed", dispute({ status: "won" }), "dispute"],
   ] as const;
 
@@ -592,6 +596,8 @@ describe("a card is off from the moment the refund is acknowledged", () => {
 describe("refunds and disputes that name only a charge", () => {
   const byCharge = [
     ["refund.created", refund({ payment_intent: null })],
+    // Left out altogether, which says no more than null does.
+    ["refund.updated", refund({ payment_intent: undefined })],
     ["charge.refunded", charge({ payment_intent: null })],
     ["charge.dispute.created", dispute({ payment_intent: null })],
     ["charge.dispute.closed", dispute({ payment_intent: null, status: "won" })],
@@ -641,6 +647,19 @@ describe("refunds and disputes that name only a charge", () => {
     expect(samePayment(ids(null, "ch_2"), ids("pi_1", "ch_1"))).toBe(false);
   });
 
+  it("contradict a payment when either id is another one, and not when one is missing", () => {
+    const ids = (paymentIntentId: string | null, chargeId: string | null) => ({ paymentIntentId, chargeId });
+    const payment = ids("pi_1", "ch_1");
+    for (const other of [ids("pi_1", "ch_2"), ids("pi_2", "ch_1"), ids("pi_2", "ch_2"), ids(null, "ch_2")]) {
+      expect(contradicts(other, payment)).toBe(true);
+      expect(contradicts(payment, other)).toBe(true);
+    }
+    for (const other of [payment, ids("pi_1", null), ids(null, "ch_1"), ids(null, null)]) {
+      expect(contradicts(other, payment)).toBe(false);
+      expect(contradicts(payment, other)).toBe(false);
+    }
+  });
+
   it("are the same restriction only with the same event and both ids", () => {
     const all = ["evt_1", "evt_2"].flatMap((eventId) =>
       ["pi_1", "pi_2", null].flatMap((paymentIntentId) =>
@@ -677,13 +696,27 @@ describe("refunds and disputes that are only partly readable", () => {
     expect(await h.playable()).toBe(false);
   });
 
-  it("hold the card by charge when the payment intent is unreadable, and the other way round", async () => {
-    for (const object of [refund({ payment_intent: { id: PAYMENT_ID } }), refund({ charge: { id: CHARGE_ID } })]) {
-      const h = harness();
-      await h.deliver(paid());
-      await h.processor.drain();
-      expect((await h.deliver(stripeEvent("refund.updated", object))).status).toBe(200);
-      expect(await h.playable()).toBe(false);
+  it.each([
+    ["refund total", "charge.refunded", charge, "id"],
+    ["refund", "refund.updated", refund, "charge"],
+    ["dispute", "charge.dispute.updated", dispute, "charge"],
+  ] as const)("hold the card by one id when the other in a %s is unreadable, and book nothing", async (...row) => {
+    const [, type, of, chargeField] = row;
+    // Neither an id nor the word that there is none. So each may be the name of another payment.
+    for (const unreadable of [{}, { id: null }, { id: "ch 200" }, { object: "charge", charge: "ch_200" }, [], 7, ""]) {
+      for (const field of ["payment_intent", chargeField]) {
+        const h = harness();
+        await h.deliver(paid());
+        await h.processor.drain();
+        const event = stripeEvent(type, of({ [field]: unreadable }));
+        expect(await h.deliver(event)).toEqual({ status: 200, code: "stored" });
+        expect(await h.playable()).toBe(false);
+        expect((await h.processor.drain()).needsReview).toMatchObject([
+          { eventId: event.id, reason: "unreadable_details" },
+        ]);
+        expect(h.kinds()).toEqual(["mark_paid", "withdraw_playback"]);
+        expect(await h.playable()).toBe(false);
+      }
     }
   });
 
@@ -691,6 +724,7 @@ describe("refunds and disputes that are only partly readable", () => {
     for (const object of [
       refund({ payment_intent: 1, charge: 2 }),
       refund({ payment_intent: null, charge: 2 }),
+      refund({ payment_intent: null, charge: { object: "charge" } }),
       refund({ payment_intent: undefined, charge: null }),
     ]) {
       const h = harness();

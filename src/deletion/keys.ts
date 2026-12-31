@@ -22,26 +22,31 @@ export function temporaryPrefixFor(orderId: string): string {
   return prefixIn("tmp/", orderId);
 }
 
-/** Every place an order's media may be. */
-export const MEDIA_ROOTS = ["orders/", "staging/", "tmp/"] as const;
+/** Every place an order's media may be. Frozen: another root could make one order's sweep reach another order. */
+export const MEDIA_ROOTS = Object.freeze(["orders/", "staging/", "tmp/"] as const);
 
 export function mediaPrefixesFor(orderId: string): string[] {
   return MEDIA_ROOTS.map((root) => prefixIn(root, orderId));
 }
 
+/** True for exactly the keys that `stagingKeyFor` builds for this order and generation. */
 export function isStagingKeyOf(key: string, orderId: string, generation: number): boolean {
   if (!isPositiveInteger(generation)) return false;
   const prefix = `${stagingPrefixFor(orderId)}${generation}/`;
-  return key.startsWith(prefix) && /^[1-9]\d*$/.test(key.slice(prefix.length));
+  const attempt = key.slice(prefix.length);
+  return key.startsWith(prefix) && /^[1-9]\d*$/.test(attempt) && isPositiveInteger(Number(attempt));
 }
 
 export function isFinalFilename(name: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name);
+  return typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name);
 }
 
-/** One exact ETag. `*` or a list would let `x-amz-copy-source-if-match` accept bytes that nobody verified. */
+/**
+ * One exact ETag in visible ASCII, so that a header can carry it. `*` or a list would let `x-amz-copy-source-if-match`
+ * accept bytes that nobody verified.
+ */
 export function isExactEtag(etag: unknown): etag is string {
-  return typeof etag === "string" && /^(?:"[^"*,\s]+"|[^"*,\s]+)$/.test(etag);
+  return typeof etag === "string" && /^("?)[!#-)+\x2d-~]+\1$/.test(etag);
 }
 
 function prefixIn(root: (typeof MEDIA_ROOTS)[number], orderId: string): string {
