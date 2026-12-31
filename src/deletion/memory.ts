@@ -66,13 +66,12 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async getOrder(orderId: string): Promise<FencedOrderRecord | null> {
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     return row ? orderOf(row) : null;
   }
 
   async createActiveOrder(orderId: string): Promise<FencedOrderRecord> {
-    assertFencedOrderId(orderId);
-    let row = this.rows.get(orderId);
+    let row = this.find(orderId);
     if (!row) {
       row = {
         order: { orderId, deletionState: "ACTIVE", orderGeneration: 1, durableDeleteRecorded: false },
@@ -98,7 +97,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     const { orderId, limits: givenLimits } = request;
     const limits = resolveHorizonLimits(givenLimits);
     const expiresAtMs = deadlineAfter(this.nowMs(), limits.maxTokenLifeSeconds * 1000);
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     const reason = stateRefusal(row);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
     const generation = row.order.orderGeneration;
@@ -107,7 +106,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async listStagingGrants(orderId: string): Promise<StagingGrantRecord[]> {
-    return structuredClone(this.rows.get(orderId)?.grants ?? []);
+    return structuredClone(this.find(orderId)?.grants ?? []);
   }
 
   async registerPromotion(request: {
@@ -119,7 +118,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     const { orderId, generation, promotionId, finalKey } = request;
     assertReference(promotionId, "promotion id");
     const registeredAtMs = this.nowMs();
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     const reason = refusal(row, generation);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
     if (!isFinalKeyOf(finalKey, orderId)) throw new Error("The final key is not one of this order");
@@ -133,14 +132,14 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
 
   async releasePromotion(orderId: string, promotionId: string): Promise<void> {
     assertReference(promotionId, "promotion id");
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     if (!row) return;
     row.releasedPromotionIds.add(promotionId);
     row.promotions.delete(promotionId);
   }
 
   async listPromotions(orderId: string): Promise<PromotionRecord[]> {
-    return structuredClone([...(this.rows.get(orderId)?.promotions.values() ?? [])]);
+    return structuredClone([...(this.find(orderId)?.promotions.values() ?? [])]);
   }
 
   async authorizeExternalCopy(
@@ -149,7 +148,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     const { orderId, generation, copyId, kind } = request;
     const copy = plainCopyId({ copyId, kind });
     const nowMs = this.nowMs();
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     const reason = refusal(row, generation);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
     // A confirmed copy is gone. Media that is sent again is another copy and needs its own id.
@@ -236,6 +235,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void> {
+    assertFencedOrderId(orderId);
     if (!this.isDeleteOrderDurable(orderId, orderGeneration)) this.deleteOrders.push({ orderId, orderGeneration });
   }
 
@@ -290,19 +290,19 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async listSweeps(orderId: string): Promise<SweepRecord[]> {
-    return structuredClone(this.rows.get(orderId)?.sweeps ?? []);
+    return structuredClone(this.find(orderId)?.sweeps ?? []);
   }
 
   async getReceipt(orderId: string): Promise<DeletionReceiptRecord | null> {
-    return structuredClone(this.rows.get(orderId)?.receipts.at(-1) ?? null);
+    return structuredClone(this.find(orderId)?.receipts.at(-1) ?? null);
   }
 
   async listReceiptRevisions(orderId: string): Promise<DeletionReceiptRecord[]> {
-    return structuredClone(this.rows.get(orderId)?.receipts ?? []);
+    return structuredClone(this.find(orderId)?.receipts ?? []);
   }
 
   async listIncidents(orderId: string): Promise<DeletionIncident[]> {
-    return structuredClone(this.rows.get(orderId)?.incidents ?? []);
+    return structuredClone(this.find(orderId)?.incidents ?? []);
   }
 
   /** Appends a revision if there is something new to say, and an incident if a FINAL one had said that nothing was left. */
@@ -331,8 +331,14 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     return assertTimestampMs(this.now().getTime(), "The store clock");
   }
 
+  /** The only lookup by an id that a caller gave. */
+  private find(orderId: string): OrderRow | undefined {
+    assertFencedOrderId(orderId);
+    return this.rows.get(orderId);
+  }
+
   private mustFind(orderId: string): OrderRow {
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     if (!row) throw new Error(`Unknown order ${orderId}`);
     return row;
   }

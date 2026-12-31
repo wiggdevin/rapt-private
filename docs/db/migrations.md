@@ -14,8 +14,9 @@ with `DATABASE_DIRECT_URL`.
 
 1. Edit `src/db/schema/*.ts`, and write the same change as the next SQL file. Add the file to the journal.
 2. For each new table, call `rapt_own_table('public.<table>', '<class>')` in the file that creates it. That
-   turns on row security and adds the policy, the grants and the triggers of its class. A table that no
-   migration names is not touched, and the application cannot use it.
+   turns on row security, takes every right on the table and its sequences away, also what the server's
+   default privileges gave, and adds the policy, the grants and the triggers of its class. A table that no
+   migration names is not touched, and the application cannot use it unless default privileges allow it.
 
    | Class | The application may |
    |---|---|
@@ -24,9 +25,13 @@ with `DATABASE_DIRECT_URL`.
    | `deletable` | read, insert, update and delete |
    | `derived` | read. Only triggers write it |
 
-3. For each `security definer` function, call `rapt_close_function('public.<name>(<types>)')`. It takes the
-   right to execute it from everybody. Grant it to `rapt_app` afterwards if the application calls it.
-4. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from
+   In a table with an identity column a trigger gives every new row the next number of the table's sequence, for
+   every role. A number that the insert supplies is replaced without an error, and `returning` gives the stored one.
+   An insert loses the number that the column's default had drawn, so there are gaps. To load rows with their old
+   ids, the owner disables that trigger first.
+   Call `rapt_close('function <name>(<types>)')` for a `security definer` function.
+
+3. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from
    the TypeScript schema, and compares their tables, columns, constraints and indexes. Triggers, functions,
    policies and grants are not in the schema, so they need tests of their own.
 
@@ -84,6 +89,8 @@ There is no down migration. Write a new one that fixes the problem and ship it.
 
 1. Deploy the previous application version if the new one is failing. This works when each
    migration only adds things, so add first and remove later.
+   Never go back to a build without `0002_deletion_sweeps` once that migration is applied, and stop every such build
+   before you apply it. It does not know incidents and sweeps, so it must not write to these tables.
 2. Write the forward fix, test it from empty and on a copy with the bad migration applied, and ship it.
 3. To retire a column, stop writing it, then stop reading it, and leave it in place. Removing data
    is a manual decision with a backup, outside this runner.

@@ -405,8 +405,18 @@ describe("single rules of the detector", () => {
 describe("a link field is held to its allow-list and carries no store address", () => {
   const byDefault: EmailSendConfig = { ...TEST_CONFIG, trackingHosts: undefined };
 
-  it.each(DEFAULT_TRACKING_HOSTS)("accepts a tracking link on %s by default", (host) => {
-    expect(() => shipped({ trackingUrl: `https://${host}/track?tracknum=TEST0000000001` }, byDefault)).not.toThrow();
+  // Written out, so that a change to the default list has to be made here as well.
+  const CARRIERS = ["tools.usps.com", "www.ups.com", "www.fedex.com", "www.dhl.com"];
+
+  it("knows these carriers by default and no others", () => {
+    expect(DEFAULT_TRACKING_HOSTS).toEqual(CARRIERS);
+  });
+
+  it.each(CARRIERS)("shows a tracking link on %s by default", (host) => {
+    const trackingUrl = `https://${host}/track?tracknum=TEST0000000001`;
+    const email = shipped({ trackingUrl }, byDefault);
+    expect(email.text).toContain(trackingUrl);
+    expect(email.html).toContain(trackingUrl);
   });
 
   it.each([

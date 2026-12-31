@@ -46,6 +46,8 @@ ALTER TABLE "deletion_sweeps" ADD CONSTRAINT "deletion_sweeps_order_id_order_fen
 --> statement-breakpoint
 ALTER TABLE "deletion_incidents" ADD CONSTRAINT "deletion_incidents_revision_fk" FOREIGN KEY ("order_id","contradicts_revision") REFERENCES "public"."deletion_receipt_revisions"("order_id","revision") ON DELETE no action ON UPDATE no action;
 --> statement-breakpoint
+ALTER TABLE "deletion_receipt_revisions" ADD CONSTRAINT "deletion_receipt_revisions_finalized_check" CHECK (finalized_at >= issued_at);
+--> statement-breakpoint
 CREATE INDEX "deletion_incidents_order_idx" ON "deletion_incidents" USING btree ("order_id");
 --> statement-breakpoint
 -- Whether a second sweep proved that our storage is empty: begun after the horizon that still holds, recorded
@@ -79,8 +81,9 @@ begin
     or (old.deletion_state = 'DELETED' and new.horizon_expires_at <> old.horizon_expires_at) then
     perform rapt_refuse('fence_horizon', 'the horizon only moves later, and not after DELETED');
   end if;
-  if new.outdated_up_to_seq < old.outdated_up_to_seq then
-    perform rapt_refuse('fence_outdated', 'a sweep that was outdated stays outdated');
+  if new.outdated_up_to_seq <> old.outdated_up_to_seq and new.outdated_up_to_seq not between old.outdated_up_to_seq
+    and (select coalesce(max(seq), 0) from deletion_sweeps where order_id = new.order_id) then
+    perform rapt_refuse('fence_outdated', 'an outdated sweep stays outdated, and one that has not begun cannot be');
   end if;
   if old.durable_delete_recorded_at is null and new.durable_delete_recorded_at is not null
     and not exists (select 1 from delete_orders where order_id = new.order_id and order_generation = new.order_generation) then
@@ -111,17 +114,38 @@ begin
     or new.horizon_expires_at is distinct from fence.horizon_expires_at or new.recorded_at is not null then
     perform rapt_refuse('sweep_begins', 'a sweep takes the next number and the horizon of its order, and has no result yet');
   end if;
+  if new.kind = 'second' and exists (select 1 from media_promotions where order_id = new.order_id and released_at is null) then
+    perform rapt_refuse('sweep_promotions', 'a second sweep begins when every promotion is released');
+  end if;
   return new;
 end $$;
 --> statement-breakpoint
-create function rapt_final_needs_proof() returns trigger
+-- What was found makes every sweep that had begun by then too old to prove anything. With the rights of the owner: the
+-- application may not write the number itself.
+create function rapt_outdate_sweeps() returns trigger
+language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+begin
+  perform rapt_require_read_committed();
+  perform 1 from order_fences where order_id = new.order_id for update;
+  update order_fences set outdated_up_to_seq = last_seq
+    from (select max(seq) as last_seq from deletion_sweeps where order_id = new.order_id) as sweeps
+    where order_id = new.order_id and outdated_up_to_seq < last_seq;
+  return null;
+end $$;
+--> statement-breakpoint
+create function rapt_receipt_proof() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 declare
   fence order_fences;
 begin
   select * into fence from order_fences where order_id = new.order_id for update;
-  if not rapt_has_clean_second_sweep(fence, new.internal_prefix_empty_verified_at) then
-    perform rapt_refuse('receipt_proof', 'FINAL needs the clean second sweep that was recorded at its verification time');
+  if new.status = 'FINAL' and (not rapt_has_clean_second_sweep(fence, new.internal_prefix_empty_verified_at)
+    or exists (select 1 from external_copies where order_id = new.order_id and confirmed_at > new.internal_prefix_empty_verified_at)) then
+    perform rapt_refuse('receipt_proof', 'FINAL needs a clean second sweep, recorded at its verification time and after every confirmation');
+  end if;
+  if new.corrects_revision is not null
+    and not exists (select 1 from deletion_incidents where order_id = new.order_id and contradicts_revision = new.corrects_revision) then
+    perform rapt_refuse('receipt_incident', 'a FINAL revision is corrected only after the incident that contradicts it is recorded');
   end if;
   return new;
 end $$;
@@ -136,18 +160,26 @@ create trigger deletion_sweeps_result_once before update on deletion_sweeps
 create trigger deletion_sweeps_write_once before update on deletion_sweeps
   for each row execute function rapt_write_once();
 --> statement-breakpoint
-create trigger deletion_receipt_revisions_proof before insert on deletion_receipt_revisions
-  for each row when (new.status = 'FINAL') execute function rapt_final_needs_proof();
+create trigger deletion_sweeps_outdate after update on deletion_sweeps
+  for each row when (new.leftovers > 0) execute function rapt_outdate_sweeps();
+--> statement-breakpoint
+create trigger deletion_incidents_outdate after insert on deletion_incidents
+  for each row execute function rapt_outdate_sweeps();
+--> statement-breakpoint
+-- Triggers fire in the order of their names, so this one comes after deletion_receipt_revisions_rules.
+create trigger deletion_receipt_revisions_sweeps before insert on deletion_receipt_revisions
+  for each row when (new.status = 'FINAL' or new.corrects_revision is not null) execute function rapt_receipt_proof();
 --> statement-breakpoint
 create or replace trigger order_fences_write_once before update on order_fences
   for each row execute function rapt_write_once('deletion_state', 'order_generation', 'horizon_expires_at', 'outdated_up_to_seq');
 --> statement-breakpoint
 select rapt_own_table('public.delete_orders', 'append_only'),
   rapt_own_table('public.deletion_sweeps', 'keep_rows'),
-  rapt_own_table('public.deletion_incidents', 'append_only');
+  rapt_own_table('public.deletion_incidents', 'append_only'),
+  rapt_close('function rapt_outdate_sweeps()');
 --> statement-breakpoint
 revoke update on deletion_sweeps from rapt_app;
 --> statement-breakpoint
 grant update (recorded_at, leftovers, refusal) on deletion_sweeps to rapt_app;
 --> statement-breakpoint
-grant update (durable_delete_recorded_at, first_sweep_done_at, outdated_up_to_seq) on order_fences to rapt_app;
+grant update (durable_delete_recorded_at, first_sweep_done_at) on order_fences to rapt_app;

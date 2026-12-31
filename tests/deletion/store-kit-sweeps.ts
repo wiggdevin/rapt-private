@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { expect } from "vitest";
 import {
   atEveryPoint,
@@ -177,6 +178,32 @@ const RULES: readonly StoreCheck[] = [
         for (const generations of complete) expect(generations.sort()).toEqual([1, 2]);
         return reached;
       });
+    },
+  },
+  {
+    name: "a number never stands for the order whose id has the same digits, in any method",
+    async run(fixture) {
+      const digits = randomInt(2 ** 47, 2 ** 48 - 1);
+      const tickets: number[] = [];
+      const { order } = newOrder(fixture, String(digits), tickets);
+      const { order: byNumber } = newOrder(fixture, digits as never, tickets);
+      const { orderId, id, named, comparable, advance, look, logs, ...methods } = byNumber;
+      const calls: Record<string, () => Promise<unknown>> = {
+        ...methods,
+        declare: () => byNumber.declare(["c2"]),
+        ticket: () => byNumber.ticket("first"),
+        record: () => byNumber.record(1),
+      };
+      for (const step of [create, (o: OrderCalls) => o.promote(), (o: OrderCalls) => o.print()]) await step(order);
+      // Each of the calls would do something in one of the two states, if it found the order.
+      for (const steps of [[], [...started.slice(1), (o: OrderCalls) => o.ticket("first")]]) {
+        for (const step of steps) await step(order);
+        const before = [await order.look(), await order.logs()];
+        for (const [name, call] of Object.entries(calls)) {
+          await expect(call(), name).rejects.toThrow();
+        }
+        expect([await order.look(), await order.logs()]).toEqual(before);
+      }
     },
   },
   {

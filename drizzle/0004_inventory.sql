@@ -67,21 +67,6 @@ CREATE UNIQUE INDEX "inventory_movements_idempotency_idx" ON "inventory_movement
 --> statement-breakpoint
 CREATE INDEX "inventory_movements_sku_idx" ON "inventory_movements" USING btree ("sku","created_at");
 --> statement-breakpoint
--- Closes a function that runs with its owner's rights to everybody. Postgres lets PUBLIC execute a new
--- function, and Supabase grants it to its REST roles by name. A migration calls this for each one it adds.
-create function rapt_close_function(f regprocedure) returns void
-language plpgsql set search_path = pg_catalog, public, pg_temp as $$
-declare
-  public_role text;
-begin
-  execute format('revoke all on function %s from public', f);
-  foreach public_role in array array['anon', 'authenticated', 'service_role'] loop
-    if exists (select 1 from pg_roles where rolname = public_role) then
-      execute format('revoke all on function %s from %I', f, public_role);
-    end if;
-  end loop;
-end $$;
---> statement-breakpoint
 -- Inventory: quantities change only through movements and reservations ------------------------
 -- rapt_app has no UPDATE on the two quantity columns (see the grants below). The two apply
 -- functions run as their owner instead, and nobody else may attach them to a table of their own.
@@ -117,7 +102,7 @@ begin
   return null;
 end $$;
 --> statement-breakpoint
-select rapt_close_function('public.rapt_apply_inventory_movement()');
+select rapt_close('function rapt_apply_inventory_movement()');
 --> statement-breakpoint
 create trigger inventory_movements_apply after insert on inventory_movements
   for each row execute function rapt_apply_inventory_movement();
@@ -158,7 +143,7 @@ begin
   return null;
 end $$;
 --> statement-breakpoint
-select rapt_close_function('public.rapt_apply_inventory_reservation()');
+select rapt_close('function rapt_apply_inventory_reservation()');
 --> statement-breakpoint
 create trigger inventory_reservations_apply after insert or update on inventory_reservations
   for each row execute function rapt_apply_inventory_reservation();
