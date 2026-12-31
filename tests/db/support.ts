@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe } from "vitest";
 import { PlaneCDatabase, type PlaneCDatabaseOptions } from "../../src/db/client.js";
 import { connectionConfigFromEnv, isLocalHost } from "../../src/db/config.js";
 import { violatesConstraint } from "../../src/db/errors.js";
+import { runMigrations } from "../../src/db/migrate.js";
 
 const configured = Boolean(process.env["DATABASE_URL"]);
 if (!configured && process.env["CI"]) {
@@ -36,12 +37,15 @@ export class TestDatabase {
   connection(): pg.ClientConfig {
     return { ...server(), database: this.name };
   }
-  async create(): Promise<void> {
+  async create(options: { migrate: boolean }): Promise<void> {
     // A fixed template and locale keeps ordering the same on every machine.
     await admin(`create database ${this.name} template template0 encoding 'UTF8' lc_collate 'C' lc_ctype 'C'`);
+    if (options.migrate) await runMigrations(this.connection());
     this.sql = new pg.Client(this.connection());
     await this.sql.connect();
-    this.database = this.open({ max: 5 });
+    // Runs as the application role, so a missing grant or policy fails the suite.
+    const role = options.migrate ? { options: "-c role=rapt_app" } : {};
+    this.database = new PlaneCDatabase({ ...this.connection(), ...role }, { max: 5 });
   }
   open(options: PlaneCDatabaseOptions): PlaneCDatabase {
     return new PlaneCDatabase(this.connection(), options);
@@ -53,15 +57,19 @@ export class TestDatabase {
   }
 }
 
-/** Suite with its own empty database. Without DATABASE_URL it is reported as skipped, with the reason. */
-export function describeWithDatabase(title: string, body: (test: TestDatabase) => void): void {
+/** Suite with its own migrated database, or an empty one with `migrate: false`. Without DATABASE_URL it is reported as skipped, with the reason. */
+export function describeWithDatabase(
+  title: string,
+  body: (test: TestDatabase) => void,
+  options: { migrate: boolean } = { migrate: true },
+): void {
   if (!configured) {
     describe.skip(`${title} [skipped: DATABASE_URL is not set]`, () => body(new TestDatabase()));
     return;
   }
   describe(title, () => {
     const test = new TestDatabase();
-    beforeAll(() => test.create(), 60_000);
+    beforeAll(() => test.create(options), 60_000);
     afterAll(() => test.destroy(), 60_000);
     body(test);
   });
