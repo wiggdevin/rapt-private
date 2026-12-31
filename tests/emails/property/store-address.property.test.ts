@@ -9,7 +9,19 @@ import { TEXT_FIELDS, URL_FIELDS } from "./fields.js";
 import type { Field } from "./fields.js";
 import { SUITE, forAll } from "./harness.js";
 import type { Source } from "./harness.js";
-import { CODE, IGNORABLES, LEADS, droppedSegment, percentEncode, plainCardLink, spellings } from "./links.js";
+import {
+  BARE_SPELLINGS,
+  CODE,
+  IGNORABLES,
+  LEADS,
+  NAMED_SPELLINGS,
+  UNSEEN_SPELLINGS,
+  droppedSegment,
+  namedReferenceHosts,
+  percentEncode,
+  plainCardLink,
+  spellings,
+} from "./links.js";
 
 const HOST = "raptcards.com";
 const REFUSALS = ["must not contain a card scan link", "must not name the store's web address"];
@@ -36,7 +48,7 @@ function write(s: Source, ch: string): string {
   if (style === 0) return percentEncode(spelled, s.between(1, 2), s.bool());
   if (style === 1) return `&#${point};`;
   if (style === 2) return `&#${s.pick(["x", "X"])}${"0".repeat(s.int(3))}${point.toString(16)};`;
-  if (style === 3) return ch === "." ? "&period;" : `&${ch}${s.pick(["opf", "scr", "fr"])};`;
+  if (style === 3) return `&${s.pick((NAMED_SPELLINGS[ch] as string).split(" "))};`;
   if (style === 4) return spelled + s.pick(IGNORABLES);
   return spelled;
 }
@@ -90,6 +102,47 @@ describe("free text never names the store", SUITE, () => {
       ([field, value]) => expectRefused(field, value),
       4000,
     );
+  });
+
+  it("with any character written as any named reference that shows it", () => {
+    for (const value of namedReferenceHosts()) {
+      expect(namesStoreHost(value), value).toBe(true);
+      for (const field of TEXT_FIELDS) if (value.length <= field.max) expectRefused(field, value);
+    }
+  });
+
+  it("with a named reference that HTML reads without its semicolon", () => {
+    for (const name of BARE_SPELLINGS.split(" ")) {
+      const letter = Object.keys(NAMED_SPELLINGS).find((ch) => NAMED_SPELLINGS[ch]?.split(" ").includes(name));
+      expect(letter, name).toBeDefined();
+      for (const field of TEXT_FIELDS) expectRefused(field, HOST.replace(letter as string, `&${name}`));
+    }
+  });
+
+  it("with a named reference that draws nothing inside the name", () => {
+    for (const name of UNSEEN_SPELLINGS.split(" ")) {
+      for (const field of TEXT_FIELDS) expectRefused(field, `rapt&${name};cards.com`);
+    }
+  });
+
+  it("when reading a reference sooner than needed would hide the name", () => {
+    const bare = BARE_SPELLINGS.split(" ");
+    const letterOf = (name: string): string =>
+      Object.keys(NAMED_SPELLINGS).find((ch) => NAMED_SPELLINGS[ch]?.split(" ").includes(name)) as string;
+    const values = [
+      // `&macr` needs no semicolon, and would take the `r` of the name with it.
+      "&macraptcards.com",
+      "go to &MACRAPTCARDS.COM today",
+      // Here the semicolon only appears once the percent encoding, or another reference, is read.
+      ...bare.map((name) => HOST.replace(letterOf(name), `%26${name}%253b`)),
+      "r&acirc&#x3b;ptcards.com",
+      // References to the punctuation that another reference is made of.
+      "raptcards&&num;46;com",
+      "&ropf&semi;aptcards.com",
+    ];
+    for (const value of values) {
+      for (const field of TEXT_FIELDS) if (value.length <= field.max) expectRefused(field, value);
+    }
   });
 
   it("behind any segment a path reader might stop at or split differently", () => {

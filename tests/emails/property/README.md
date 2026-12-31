@@ -8,7 +8,7 @@ and as the input.
 |---|---|
 | `store-address.property.test.ts` | Free text never names the store in any spelling; link fields carry no store address |
 | `scan-link.property.test.ts` | What `isScanLink` refuses, a seed list tried in every field, and near misses it lets through |
-| `parity.property.test.ts` | HTML body, text body and input agree for all four templates |
+| `parity.property.test.ts` | HTML body, text body and input agree for every template |
 | `links.ts`, `fields.ts`, `inputs.ts` | Generators |
 | `html.ts` | A strict reader for the rendered HTML |
 | `harness.ts` | Seeded generation and shrinking, with no new dependency |

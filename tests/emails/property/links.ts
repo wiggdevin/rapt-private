@@ -188,6 +188,49 @@ export function opensCardPage(link: string): boolean {
   return ["c", "e", "watch"].includes(decoded.toLowerCase());
 }
 
+/**
+ * The named references that HTML shows as a letter of the store's name, marks
+ * aside, or as its dot. Copied from the standard's list in the case it uses, so
+ * that the code under test is not its own witness.
+ */
+export const NAMED_SPELLINGS: Readonly<Record<string, string>> = {
+  r: "Racute Rcaron Rcedil Re Rfr Ropf Rscr racute rcaron rcedil real realine realpart reals rfr ropf rscr",
+  a:
+    "Aacute Abreve Acirc Afr Agrave Amacr Aogon Aopf Aring Ascr Atilde Auml aacute abreve acirc afr " +
+    "agrave amacr angst aogon aopf aring ascr atilde auml ordf",
+  p: "Pfr Popf Pscr pfr popf primes pscr",
+  t: "Tcaron Tcedil Tfr Topf Tscr tcaron tcedil tfr topf tscr",
+  c:
+    "Cacute Cayleys Ccaron Ccedil Ccirc Cdot Cfr Copf Cscr cacute ccaron ccedil ccirc cdot cfr complexes " +
+    "copf cscr",
+  d: "CapitalDifferentialD DD Dcaron Dfr DifferentialD Dopf Dscr dcaron dd dfr dopf dscr",
+  s: "Sacute Scaron Scedil Scirc Sfr Sopf Sscr circledS oS sacute scaron scedil scirc sfr sopf sscr",
+  o:
+    "Oacute Ocirc Odblac Ofr Ograve Omacr Oopf Oscr Otilde Ouml oacute ocirc odblac ofr ograve omacr oopf " +
+    "order orderof ordm oscr otilde ouml",
+  m: "Mellintrf Mfr Mopf Mscr mfr mopf mscr phmmat",
+  ".": "period",
+};
+
+/** Those among them that HTML also reads with no semicolon. */
+export const BARE_SPELLINGS =
+  "Aacute Acirc Agrave Aring Atilde Auml Ccedil Oacute Ocirc Ograve Otilde Ouml aacute acirc agrave " +
+  "aring atilde auml ccedil oacute ocirc ograve ordf ordm otilde ouml";
+
+/** The named references that draw nothing, so that one inside the name does not break it. */
+export const UNSEEN_SPELLINGS =
+  "ApplyFunction DotDot DownBreve InvisibleComma InvisibleTimes NegativeMediumSpace NegativeThickSpace " +
+  "NegativeThinSpace NegativeVeryThinSpace NewLine NoBreak Tab TripleDot ZeroWidthSpace af ic it lrm rlm shy " +
+  "tdot zwj zwnj";
+
+/** Every way to write the store's name with one character as a named reference. */
+export function namedReferenceHosts(): string[] {
+  const host = [..."raptcards.com"];
+  return host.flatMap((ch, at) =>
+    (NAMED_SPELLINGS[ch] as string).split(" ").map((name) => `${host.slice(0, at).join("")}&${name};${host.slice(at + 1).join("")}`),
+  );
+}
+
 /** A link that is not a card link: another host that looks like ours, or one of our own other pages. */
 export function nearMiss(s: Source): string {
   if (s.bool()) {

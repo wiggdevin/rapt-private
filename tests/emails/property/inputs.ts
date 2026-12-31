@@ -1,10 +1,17 @@
 /** Generators for valid input to each template, with every optional field sometimes present. */
+import { CARD_BRANDS, HELP_PATHS } from "../../../src/emails/index.js";
 import type {
+  CardDeliveredInput,
   CardShippedInput,
   DeletionReceiptInput,
+  DeletionRequestReceivedInput,
   EmailSendConfig,
   GiftReceivedInput,
+  OrderCancelledInput,
   OrderConfirmationInput,
+  PlaybackTurnedOffInput,
+  PrintDelayedInput,
+  RefundIssuedInput,
 } from "../../../src/emails/index.js";
 import type { Source } from "./harness.js";
 
@@ -106,11 +113,20 @@ export const siteUrl = (s: Source): string =>
   `https://${s.pick(["raptcards.com", "www.raptcards.com"])}/${s.pick(["", "help", "orders/1", "support"])}` +
   s.pick(["", "?ref=mail", "?a=1&b=2", "#top", "?q=%22x%22"]);
 
+/** The help link: the help page on one of our hosts, and nothing after it. */
+export const helpUrl = (s: Source): string =>
+  `https://${s.pick(["raptcards.com", "www.raptcards.com"])}${s.pick(HELP_PATHS)}`;
+
+const destination = (s: Source) => ({
+  brand: s.pick(CARD_BRANDS),
+  last4: Array.from({ length: 4 }, () => s.int(9)).join(""),
+});
+
 export function config(s: Source): EmailSendConfig {
   return {
     fromAddress: `${s.pick(["orders", "hello", "no-reply"])}@send.raptcards.com`,
     replyTo: s.pick(["help@example.com", "a.b+c@example.org", "o'brien@example.net"]),
-    helpUrl: siteUrl(s),
+    helpUrl: helpUrl(s),
     trackingHosts: TRACKING_HOSTS,
     ...(s.bool() ? { brandName: text(s, 60) } : {}),
     ...(s.bool() ? { siteUrl: siteUrl(s) } : {}),
@@ -199,7 +215,83 @@ export function deletionReceipt(s: Source): DeletionReceiptInput {
       amountCents: s.pick([paidCents, 1, 1 + s.int(paidCents - 1)]),
       paidCents,
       currency: s.pick(["USD", "usd"]),
-      destination: s.optional(() => text(s, 80)),
+      destination: s.optional(() => destination(s)),
     })),
+    // Revision 1 is always PROVISIONAL.
+    revision: s.optional(() => (final ? 2 : 1) + s.int(1000)),
   };
+}
+
+/** A receipt that replaces an earlier FINAL one. It carries no refund. */
+export function correctedDeletionReceipt(s: Source): DeletionReceiptInput {
+  const { refund: _refund, revision: _revision, ...data } = deletionReceipt(s);
+  const correctsRevision = 2 + s.int(1000);
+  // A new FINAL has a PROVISIONAL revision between it and the one it corrects.
+  const final = data.status === "FINAL";
+  const verified = Date.parse(data.internalPrefixEmptyVerifiedAt);
+  // A new FINAL is verified after the correction opened. An open one is opened
+  // after the earlier verification and no later than it is issued.
+  const opened = final
+    ? verified - s.int(1000) * 60_000
+    : verified + s.int((Date.parse(data.issuedAt) - verified) / 60_000) * 60_000;
+  return {
+    ...data,
+    revision: correctsRevision + (final ? 2 : 1) + s.int(1000),
+    correctsRevision,
+    correctionOpenedAt: when(s, opened),
+  };
+}
+
+export function refundIssued(s: Source): RefundIssuedInput {
+  const paidCents = 1 + s.int(99_999_999);
+  return {
+    orderId: opaqueId(s),
+    refundId: opaqueId(s),
+    customerName: s.optional(() => text(s, 120)),
+    refund: {
+      amountCents: s.pick([paidCents, 1, 1 + s.int(paidCents - 1)]),
+      paidCents,
+      currency: s.pick(["USD", "usd"]),
+      destination: s.optional(() => destination(s)),
+    },
+  };
+}
+
+export function orderCancelled(s: Source): OrderCancelledInput {
+  return {
+    orderId: opaqueId(s),
+    customerName: s.optional(() => text(s, 120)),
+    payment: s.pick(["not_charged", "being_returned"]),
+  };
+}
+
+export function printDelayed(s: Source): PrintDelayedInput {
+  return { orderId: opaqueId(s), customerName: s.optional(() => text(s, 120)) };
+}
+
+export function cardDelivered(s: Source): CardDeliveredInput {
+  return {
+    orderId: opaqueId(s),
+    customerName: s.optional(() => text(s, 120)),
+    deliveredAt: s.optional(() => when(s, instant(s))),
+  };
+}
+
+export function deletionRequestReceived(s: Source): DeletionRequestReceivedInput {
+  const requested = instant(s);
+  return {
+    orderId: opaqueId(s),
+    customerName: s.optional(() => text(s, 120)),
+    requestedAt: when(s, requested),
+    internalPrefixEmptyVerifiedAt: s.pick([undefined, null, when(s, requested + s.int(1000) * 60_000)]),
+    externalCopies: {
+      ai_vendor: s.pick(COPY),
+      downloaded_print_composite: s.pick(COPY),
+      print_vendor: s.pick(COPY),
+    },
+  };
+}
+
+export function playbackTurnedOff(s: Source): PlaybackTurnedOffInput {
+  return { orderId: opaqueId(s), notificationId: opaqueId(s), customerName: s.optional(() => text(s, 120)) };
 }

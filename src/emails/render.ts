@@ -8,23 +8,44 @@ import {
   DEFAULT_TRACKING_HOSTS,
   ENCODED_WORD,
   ENCODED_WORD_MESSAGE,
+  cardDeliveredSchema,
   cardShippedSchema,
   deletionReceiptSchema,
+  deletionRequestReceivedSchema,
   giftReceivedSchema,
+  helpPageUrl,
+  isoTimestamp,
+  operatorText,
+  orderCancelledSchema,
   orderConfirmationSchema,
+  playbackTurnedOffSchema,
+  printDelayedSchema,
   raptSiteUrl,
-  refuseStoreAddress,
+  refundIssuedSchema,
+  showsSomething,
 } from "./schemas.js";
 import type {
+  CardDeliveredInput,
   CardShippedInput,
   DeletionReceiptInput,
+  DeletionRequestReceivedInput,
   GiftReceivedInput,
+  OrderCancelledInput,
   OrderConfirmationInput,
+  PlaybackTurnedOffInput,
+  PrintDelayedInput,
+  RefundIssuedInput,
 } from "./schemas.js";
+import { cardDelivered } from "./templates/card-delivered.js";
 import { cardShipped } from "./templates/card-shipped.js";
 import { deletionReceipt } from "./templates/deletion-receipt.js";
+import { deletionRequestReceived } from "./templates/deletion-request-received.js";
 import { giftReceived } from "./templates/gift-received.js";
+import { orderCancelled } from "./templates/order-cancelled.js";
 import { orderConfirmation } from "./templates/order-confirmation.js";
+import { playbackTurnedOff } from "./templates/playback-turned-off.js";
+import { printDelayed } from "./templates/print-delayed.js";
+import { refundIssued } from "./templates/refund-issued.js";
 import type { TemplateContent, TemplateContext } from "./templates/types.js";
 
 /** The verified sending domain. Every From address must be on it. */
@@ -58,6 +79,12 @@ export interface EmailSendConfig {
    * carrier hosts when given. A link on any other host is left out of the email.
    */
   trackingHosts?: readonly string[];
+  /**
+   * Lets a corrected deletion receipt (one with `correctsRevision`) be rendered.
+   * Off unless set to `true`: whether customers are emailed a correction is the
+   * owner's decision.
+   */
+  allowCorrectedReceipts?: boolean;
 }
 
 const DEFAULT_BRAND_NAME = "Rapt Cards";
@@ -68,7 +95,13 @@ export type EmailRequest =
   | { template: "order_confirmation"; data: OrderConfirmationInput }
   | { template: "card_shipped"; data: CardShippedInput }
   | { template: "gift_received"; data: GiftReceivedInput }
-  | { template: "deletion_receipt"; data: DeletionReceiptInput };
+  | { template: "deletion_receipt"; data: DeletionReceiptInput }
+  | { template: "refund_issued"; data: RefundIssuedInput }
+  | { template: "order_cancelled"; data: OrderCancelledInput }
+  | { template: "print_delayed"; data: PrintDelayedInput }
+  | { template: "card_delivered"; data: CardDeliveredInput }
+  | { template: "deletion_request_received"; data: DeletionRequestReceivedInput }
+  | { template: "playback_turned_off"; data: PlaybackTurnedOffInput };
 
 export type EmailTemplateName = EmailRequest["template"];
 
@@ -77,6 +110,12 @@ export const EMAIL_TEMPLATE_NAMES: readonly EmailTemplateName[] = [
   "card_shipped",
   "gift_received",
   "deletion_receipt",
+  "refund_issued",
+  "order_cancelled",
+  "print_delayed",
+  "card_delivered",
+  "deletion_request_received",
+  "playback_turned_off",
 ];
 
 export interface RenderedEmail {
@@ -173,15 +212,16 @@ const configSchema = z
     replyTo: mailbox.refine((value) => !onSendingDomain(value), {
       message: `must not be on ${SENDING_DOMAIN}, which cannot receive mail`,
     }),
-    helpUrl: raptSiteUrl,
-    brandName: z.string().trim().min(1).max(60).pipe(z.string().superRefine(refuseStoreAddress)).default(DEFAULT_BRAND_NAME),
+    helpUrl: helpPageUrl,
+    brandName: operatorText(60).default(DEFAULT_BRAND_NAME),
     siteUrl: raptSiteUrl.default(DEFAULT_SITE_URL),
-    footerLine: z.string().trim().min(1).max(200).pipe(z.string().superRefine(refuseStoreAddress)).optional(),
+    footerLine: operatorText(200).optional(),
     trackingHosts: z
       .array(hostname)
       .min(1)
       .max(50)
       .default([...DEFAULT_TRACKING_HOSTS]),
+    allowCorrectedReceipts: z.boolean().default(false),
   })
   .strict();
 
@@ -189,6 +229,15 @@ function parse<S extends z.ZodTypeAny>(schema: S, value: unknown, what: string):
   const result = schema.safeParse(value);
   if (!result.success) throw new EmailValidationError(what, result.error);
   return result.data as z.output<S>;
+}
+
+function correctionsAreOff(): EmailValidationError {
+  const issue: z.ZodIssue = {
+    code: z.ZodIssueCode.custom,
+    path: ["correctsRevision"],
+    message: "corrected receipts are off: the send config does not set allowCorrectedReceipts",
+  };
+  return new EmailValidationError("deletion_receipt data", new z.ZodError([issue]));
 }
 
 /** A known carrier's host, on the default port. */
@@ -200,7 +249,7 @@ function isCarrierLink(trackingUrl: string, allowed: readonly string[]): boolean
 function buildContent(
   request: EmailRequest,
   ctx: TemplateContext,
-  trackingHosts: readonly string[],
+  config: z.output<typeof configSchema>,
 ): TemplateContent {
   switch (request.template) {
     case "order_confirmation":
@@ -208,13 +257,31 @@ function buildContent(
     case "card_shipped": {
       const { trackingUrl, ...data } = parse(cardShippedSchema, request.data, "card_shipped data");
       // A link elsewhere is left out, and the customer still hears that the card shipped.
-      const usable = trackingUrl !== undefined && isCarrierLink(trackingUrl, trackingHosts);
+      const usable = trackingUrl !== undefined && isCarrierLink(trackingUrl, config.trackingHosts);
       return cardShipped(usable ? { ...data, trackingUrl } : data, ctx);
     }
     case "gift_received":
       return giftReceived(parse(giftReceivedSchema, request.data, "gift_received data"), ctx);
-    case "deletion_receipt":
-      return deletionReceipt(parse(deletionReceiptSchema, request.data, "deletion_receipt data"), ctx);
+    case "deletion_receipt": {
+      const data = parse(deletionReceiptSchema, request.data, "deletion_receipt data");
+      if (data.correctsRevision !== undefined && !config.allowCorrectedReceipts) throw correctionsAreOff();
+      return deletionReceipt(data, ctx);
+    }
+    case "refund_issued":
+      return refundIssued(parse(refundIssuedSchema, request.data, "refund_issued data"), ctx);
+    case "order_cancelled":
+      return orderCancelled(parse(orderCancelledSchema, request.data, "order_cancelled data"), ctx);
+    case "print_delayed":
+      return printDelayed(parse(printDelayedSchema, request.data, "print_delayed data"), ctx);
+    case "card_delivered":
+      return cardDelivered(parse(cardDeliveredSchema, request.data, "card_delivered data"), ctx);
+    case "deletion_request_received":
+      return deletionRequestReceived(
+        parse(deletionRequestReceivedSchema, request.data, "deletion_request_received data"),
+        ctx,
+      );
+    case "playback_turned_off":
+      return playbackTurnedOff(parse(playbackTurnedOffSchema, request.data, "playback_turned_off data"), ctx);
     default: {
       const unknown: never = request;
       void unknown;
@@ -262,17 +329,50 @@ export interface FenceReceiptRecord {
   externalCopies: DeletionReceiptInput["externalCopies"];
   issuedAt: string;
   finalizedAt?: string;
+  revision?: number;
+  correctsRevision?: number;
+  correctionOpenedAt?: string;
 }
+
+/** What says which revision a receipt is. An extra may add these, never change them. */
+const REVISION_FIELDS = ["revision", "correctsRevision", "correctionOpenedAt"] as const;
+
+/** The same value, or the same instant written another way. */
+const agrees = (a: unknown, b: unknown): boolean => {
+  if (a === b) return true;
+  // Both must be timestamps the schema takes: Date.parse drops what is past a millisecond.
+  const first = isoTimestamp.safeParse(a);
+  const second = isoTimestamp.safeParse(b);
+  return first.success && second.success && Date.parse(first.data) === Date.parse(second.data);
+};
 
 /**
  * Checked conversion of a fence record into the renderer's input type.
- * Throws `EmailValidationError` if the record is not sendable.
+ * An extra that is undefined leaves what the record says.
+ * Throws `EmailValidationError` if the record is not sendable, or if an extra
+ * disagrees with the record about which revision this is.
  */
 export function toDeletionReceiptInput(
   record: FenceReceiptRecord,
-  extras: Pick<DeletionReceiptInput, "customerName" | "refund"> = {},
+  extras: Pick<
+    DeletionReceiptInput,
+    "customerName" | "refund" | "revision" | "correctsRevision" | "correctionOpenedAt"
+  > = {},
 ): DeletionReceiptInput {
-  return parse(deletionReceiptSchema, { ...record, ...extras }, "deletion_receipt data");
+  const added = extras ?? {};
+  const changed = REVISION_FIELDS.filter(
+    (field) => record[field] !== undefined && added[field] !== undefined && !agrees(record[field], added[field]),
+  );
+  if (changed.length > 0) {
+    const issues = changed.map((field) => ({
+      code: z.ZodIssueCode.custom,
+      path: [field],
+      message: "disagrees with the record",
+    }));
+    throw new EmailValidationError("deletion_receipt data", new z.ZodError(issues));
+  }
+  const given = Object.fromEntries(Object.entries(added).filter(([, value]) => value !== undefined));
+  return parse(deletionReceiptSchema, { ...record, ...given }, "deletion_receipt data");
 }
 
 /**
@@ -285,7 +385,7 @@ export function toDeletionReceiptInput(
 export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig): RenderedEmail {
   const config = parse(configSchema, sendConfig, "send config");
   const brandName = singleLine(config.brandName);
-  const content = buildContent(request, { brandName, helpUrl: config.helpUrl }, config.trackingHosts);
+  const content = buildContent(request, { brandName, helpUrl: config.helpUrl }, config);
 
   const fullSubject = singleLine(content.subject);
   const subject = fullSubject.length <= MAX_SUBJECT_LENGTH ? fullSubject : content.fallbackSubject;
@@ -303,7 +403,9 @@ export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig):
     footerLines,
   };
 
-  const displayName = brandName.replace(/[<>"\\,;:@]/g, "").trim() || DEFAULT_BRAND_NAME;
+  const cleaned = brandName.replace(/[<>"\\,;:@]/g, "").trim();
+  // Removing punctuation can leave only characters that draw nothing.
+  const displayName = showsSomething(cleaned) ? cleaned : DEFAULT_BRAND_NAME;
   const text = renderLayoutText(layout);
   assertNoScanLink(
     {

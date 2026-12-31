@@ -1,9 +1,15 @@
 import type {
+  CardDeliveredInput,
   CardShippedInput,
   DeletionReceiptInput,
+  DeletionRequestReceivedInput,
   EmailSendConfig,
   GiftReceivedInput,
+  OrderCancelledInput,
   OrderConfirmationInput,
+  PlaybackTurnedOffInput,
+  PrintDelayedInput,
+  RefundIssuedInput,
 } from "../../src/emails/index.js";
 
 /**
@@ -66,7 +72,7 @@ export const provisionalReceiptFixture: DeletionReceiptInput = {
     downloaded_print_composite: "not_applicable",
     print_vendor: "outstanding",
   },
-  refund: { amountCents: 3114, paidCents: 3114, currency: "USD", destination: "the card you paid with" },
+  refund: { amountCents: 3114, paidCents: 3114, currency: "USD", destination: { brand: "visa", last4: "4242" } },
 };
 
 export const finalReceiptFixture: DeletionReceiptInput = {
@@ -79,6 +85,48 @@ export const finalReceiptFixture: DeletionReceiptInput = {
     print_vendor: "confirmed",
   },
   refund: undefined,
+};
+
+export const refundIssuedFixture: RefundIssuedInput = {
+  orderId: "ord_test_1001",
+  refundId: "refund_test_0001",
+  customerName: "Sample Buyer",
+  refund: { amountCents: 1200, paidCents: 3114, currency: "USD" },
+};
+
+export const orderCancelledFixture: OrderCancelledInput = {
+  orderId: "ord_test_1001",
+  customerName: "Sample Buyer",
+  payment: "not_charged",
+};
+
+export const printDelayedFixture: PrintDelayedInput = {
+  orderId: "ord_test_1001",
+  customerName: "Sample Buyer",
+};
+
+export const cardDeliveredFixture: CardDeliveredInput = {
+  orderId: "ord_test_1001",
+  customerName: "Sample Buyer",
+  deliveredAt: "2027-01-16T18:20:00.000Z",
+};
+
+export const deletionRequestFixture: DeletionRequestReceivedInput = {
+  orderId: "ord_test_1001",
+  customerName: "Sample Buyer",
+  requestedAt: "2027-01-20T16:00:00.000Z",
+  internalPrefixEmptyVerifiedAt: null,
+  externalCopies: {
+    ai_vendor: "outstanding",
+    downloaded_print_composite: "not_applicable",
+    print_vendor: "outstanding",
+  },
+};
+
+export const playbackTurnedOffFixture: PlaybackTurnedOffInput = {
+  orderId: "ord_test_1001",
+  notificationId: "off_test_0001",
+  customerName: "Sample Buyer",
 };
 
 export const TEST_RECIPIENT = "buyer@example.com";

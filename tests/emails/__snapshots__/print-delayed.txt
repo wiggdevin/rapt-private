@@ -1,0 +1,17 @@
+Rapt Cards
+
+YOUR CARD IS TAKING LONGER
+
+Hi Sample Buyer,
+
+Your card needs to be printed again or checked by hand before it can ship.
+
+You do not need to do anything.
+
+Order number: ord_test_1001
+
+--
+You are receiving this email because you placed order ord_test_1001.
+This is a service message about your order, not marketing.
+Questions? Email help@example.com.
+Rapt Cards · https://raptcards.com/

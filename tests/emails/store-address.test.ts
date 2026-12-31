@@ -14,10 +14,16 @@ import {
 import type { EmailSendConfig } from "../../src/emails/index.js";
 import {
   TEST_CONFIG,
+  cardDeliveredFixture,
   cardShippedFixture,
+  deletionRequestFixture,
   giftReceivedFixture,
+  orderCancelledFixture,
   orderConfirmationFixture,
+  playbackTurnedOffFixture,
+  printDelayedFixture,
   provisionalReceiptFixture,
+  refundIssuedFixture,
 } from "./fixtures.js";
 
 const SCAN = "must not contain a card scan link";
@@ -47,8 +53,37 @@ const FREE_TEXT: Attempt[] = [
   ["cardName", (v) => gift({ cardName: v })],
   ["receipt customerName", (v) => receipt({ customerName: v })],
   [
-    "refund destination",
-    (v) => receipt({ refund: { amountCents: 100, paidCents: 100, currency: "USD", destination: v } }),
+    "refund_issued customerName",
+    (v) => renderEmail({ template: "refund_issued", data: { ...refundIssuedFixture, customerName: v } }, TEST_CONFIG),
+  ],
+  [
+    "order_cancelled customerName",
+    (v) =>
+      renderEmail({ template: "order_cancelled", data: { ...orderCancelledFixture, customerName: v } }, TEST_CONFIG),
+  ],
+  [
+    "print_delayed customerName",
+    (v) => renderEmail({ template: "print_delayed", data: { ...printDelayedFixture, customerName: v } }, TEST_CONFIG),
+  ],
+  [
+    "card_delivered customerName",
+    (v) => renderEmail({ template: "card_delivered", data: { ...cardDeliveredFixture, customerName: v } }, TEST_CONFIG),
+  ],
+  [
+    "deletion_request_received customerName",
+    (v) =>
+      renderEmail(
+        { template: "deletion_request_received", data: { ...deletionRequestFixture, customerName: v } },
+        TEST_CONFIG,
+      ),
+  ],
+  [
+    "playback_turned_off customerName",
+    (v) =>
+      renderEmail(
+        { template: "playback_turned_off", data: { ...playbackTurnedOffFixture, customerName: v } },
+        TEST_CONFIG,
+      ),
   ],
   ["brandName", (v) => gift({}, { ...TEST_CONFIG, brandName: v })],
   ["footerLine", (v) => gift({}, { ...TEST_CONFIG, footerLine: v })],
@@ -120,7 +155,11 @@ describe("free text never names the store's hostname", () => {
 
   it("refuses a hostname split over two lines of operator text", () => {
     for (const value of ["rapt\ncards.com", "raptcards\t.com", "raptcards.\r\ncom"]) {
-      expect(lettingThrough(FREE_TEXT.slice(-2), value)).toEqual([]);
+      expect(namesStoreHost(value)).toBe(true);
+      // Operator text is one line, like customer text, so this is refused before the address is looked for.
+      for (const [, render] of FREE_TEXT.slice(-2)) {
+        expect(refusal(() => render(value))).toEqual(["must be a single line without control characters"]);
+      }
     }
   });
 
@@ -428,8 +467,8 @@ describe("a link field is held to its allow-list and carries no store address", 
     "https://raptcards.com/help#contact",
     "https://raptcards.com/order-status/?session_id=cs_test_1",
     "https://raptcards.com/help?lang=e",
-  ])("still allows %s on our own host", (helpUrl) => {
-    expect(isScanLink(helpUrl)).toBe(false);
-    expect(() => gift({}, { ...TEST_CONFIG, helpUrl })).not.toThrow();
+  ])("still allows %s on our own host", (siteUrl) => {
+    expect(isScanLink(siteUrl)).toBe(false);
+    expect(() => gift({}, { ...TEST_CONFIG, siteUrl })).not.toThrow();
   });
 });
