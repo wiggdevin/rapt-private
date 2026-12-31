@@ -1,4 +1,4 @@
-import { EXTERNAL_COPY_KINDS, type ExternalCopyId } from "../deletion/ports.js";
+import { EXTERNAL_COPY_KINDS, type ExternalCopyId } from "./ports.js";
 
 /** Ids and references end up in logs and receipts, so free text is refused. The value is not repeated in the error. */
 export function assertReference(value: string, name: string): void {

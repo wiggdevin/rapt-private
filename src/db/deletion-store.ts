@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { assertTimestampMs, deadlineAfter, grantSettledAtMs, resolveHorizonLimits, type DeletionHorizonLimits } from "../deletion/horizon.js";
+import { assertReference, plainCopyId, plainCopyIds } from "../deletion/input.js";
 import { assertFencedOrderId, isFinalKeyOf } from "../deletion/keys.js";
 import type {
   DeletionIncident,
@@ -25,7 +26,6 @@ import type {
 import { firstReceiptRevision, nextReceiptRevision } from "../deletion/receipts.js";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "./client.js";
-import { assertReference, plainCopyId, plainCopyIds } from "./deletion-input.js";
 import { copyOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf, type FenceRow } from "./deletion-rows.js";
 import {
   deleteOrders,

@@ -88,3 +88,4 @@ store does.
 `tests/db/deletion-fixture.ts` holds or cuts the first connection before any statement and after COMMIT, and
 replaces `rapt_deletion_clock()` with a clock that the test moves. The same file gives the kit a store that commits
 after every statement, and expects the kit to reject it. `tests/db/deletion-rules.test.ts` tests the names above.
+`tests/db/deletion-store-more.test.ts` tests what the kit does not: the ledger, contested ids, and receipt revisions.

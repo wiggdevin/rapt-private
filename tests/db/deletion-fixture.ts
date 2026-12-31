@@ -10,7 +10,7 @@ type Statement = (...args: unknown[]) => Promise<unknown>;
 /** The parts of a pooled connection that the tests need and `pg` does not describe. */
 type Connection = pg.PoolClient & { processID: number; connection: { stream: { destroy(): void } } };
 
-/** Counts the pause points of one call and does something at one of them: before each statement, and after a commit. */
+/** Counts the pause points of one call and does something at one of them: before each statement, and after what commits. */
 export class PausePoints {
   private passed = 0;
   private at = 0;
@@ -37,11 +37,15 @@ export class PausePoints {
     pool.on("connect", (client) => {
       const connection = client as Connection;
       const send = client.query.bind(client) as Statement;
+      let isInTransaction = false;
       const watched: Statement = async (...args) => {
         await this.pause(connection);
         const result = await send(...args);
-        // The server has committed, and the answer has not reached the store yet.
-        if (args[0] === "commit") await this.pause(connection);
+        const text = typeof args[0] === "string" ? args[0] : "";
+        if (text.startsWith("begin")) isInTransaction = true;
+        if (["commit", "rollback"].includes(text)) isInTransaction = false;
+        // What was written is committed, and the answer has not reached the store yet.
+        if (!isInTransaction) await this.pause(connection);
         return result;
       };
       Object.assign(client, { query: watched });
