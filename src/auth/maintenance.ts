@@ -1,7 +1,8 @@
-import { lte, or, sql } from "drizzle-orm";
+import { and, lte, notLike, or, sql } from "drizzle-orm";
 import type { PlaneCDatabase } from "../db/client.js";
 import { authEnrollmentInvites, authRateLimits, authSessions, authVerifications } from "../db/schema.js";
 import { checkIdleMinutes, DEFAULT_IDLE_MINUTES } from "./config.js";
+import { closeRefusalWindows } from "./guard.js";
 
 /**
  * Whether a session has been used recently enough, noting this use at most once a minute. An idle one
@@ -35,5 +36,6 @@ export async function pruneExpiredAuthRows(database: PlaneCDatabase, idleMinutes
   await database.db.delete(authSessions).where(or(lte(authSessions.expiresAt, now), lte(authSessions.lastSeenAt, idleSince)));
   await database.db.delete(authVerifications).where(lte(authVerifications.expiresAt, now));
   await database.db.delete(authEnrollmentInvites).where(lte(authEnrollmentInvites.expiresAt, now));
-  await database.db.delete(authRateLimits).where(lte(authRateLimits.windowEndsAt, now));
+  await closeRefusalWindows(database);
+  await database.db.delete(authRateLimits).where(and(lte(authRateLimits.windowEndsAt, now), notLike(authRateLimits.key, "audit:denials:%")));
 }

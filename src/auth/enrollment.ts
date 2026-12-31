@@ -4,7 +4,7 @@ import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "../db/client.js";
 import { DatabaseUsageError } from "../db/errors.js";
 import { newId } from "../db/ids.js";
-import { auditLog, authEnrollmentInvites, authPasskeys, authSessions, authUsers } from "../db/schema.js";
+import { auditLog, authEnrollmentInvites, authPasskeys, authSessions, authUsers, consumedApprovals, publicationApprovals } from "../db/schema.js";
 import { assertPrincipalCurrent, type ConsoleRole, type HumanPrincipal } from "./principal.js";
 
 const INVITE_MINUTES = 30;
@@ -128,9 +128,10 @@ function wideningOptions({ maxSessionMinutes, idleMinutes }: Freshness = {}): Fr
   return { maxSessionMinutes, idleMinutes };
 }
 
-async function checkRestrictingOwner(tx: PlaneCTransaction, actor: HumanPrincipal, { idleMinutes }: IdleLimit): Promise<void> {
-  await lockPeople(tx);
-  await assertPrincipalCurrent(tx, actor, ["owner"], { maxSessionMinutes: null, idleMinutes });
+// Match the invite trigger, including when two owners act on each other.
+function lockActorAndTarget(tx: PlaneCTransaction, actorId: string, userId: string) {
+  return tx.select({ id: authUsers.id, disabledAt: authUsers.disabledAt }).from(authUsers)
+    .where(inArray(authUsers.id, [actorId, userId])).orderBy(authUsers.id).for("no key update");
 }
 
 /** There is no way in without an owner passkey, so the last one stays. */
@@ -189,34 +190,67 @@ async function createUser(
 export async function createEnrollmentInvite(database: PlaneCDatabase, actor: HumanPrincipal, userId: string, options?: Freshness): Promise<EnrollmentInvite> {
   const freshness = wideningOptions(options);
   return database.withTransaction(async (tx) => {
-    // Match the trigger's lock order, even for two owners inviting one another.
-    const people = await tx.select({ id: authUsers.id, disabledAt: authUsers.disabledAt }).from(authUsers)
-      .where(inArray(authUsers.id, [actor.userId, userId])).orderBy(authUsers.id).for("no key update");
+    const people = await lockActorAndTarget(tx, actor.userId, userId);
     await assertPrincipalCurrent(tx, actor, ["owner"], freshness);
     if (!people.some((person) => person.id === userId && person.disabledAt === null)) throw new Error("No such enabled user");
+    // Inserting a replacement cancels unfinished invites. Respect a recovery already in progress.
+    const [recovery] = await tx.select({ id: authEnrollmentInvites.id }).from(authEnrollmentInvites)
+      .where(and(
+        eq(authEnrollmentInvites.userId, userId),
+        isNull(authEnrollmentInvites.createdBy),
+        isNull(authEnrollmentInvites.consumedAt),
+        isNull(authEnrollmentInvites.cancelledAt),
+        gt(authEnrollmentInvites.expiresAt, sql`clock_timestamp()`),
+      )).limit(1);
+    if (recovery) throw new Error("An active recovery invite cannot be replaced by a console owner");
     const invite = await issueInvite(tx, userId, actor.userId);
     await writeAudit(tx, { actor: auditActor(actor), action: "auth.create_invite", outcome: "allowed", target: { type: "user", id: userId } });
     return invite;
   });
 }
 
+// The caller already holds the user lock. This fresh statement sees any spend that won.
+// Never lock proposed rows here. An approving transaction may hold one while waiting on the user.
+export async function withdrawUnspentApprovals(tx: PlaneCTransaction, revokedBy: string, approverId: string, credentialId?: string): Promise<number> {
+  const withdrawn = await tx
+    .update(publicationApprovals)
+    .set({ status: "revoked", revokedBy })
+    .where(
+      and(
+        eq(publicationApprovals.approverId, approverId),
+        eq(publicationApprovals.status, "approved"),
+        sql`not exists (select 1 from ${consumedApprovals} where ${consumedApprovals.approvalId} = ${publicationApprovals.approvalId})`,
+        ...(credentialId === undefined ? [] : [sql`${publicationApprovals.signature} ->> 'credentialId' = ${credentialId}`]),
+      ),
+    )
+    .returning({ id: publicationApprovals.approvalId });
+  return withdrawn.length;
+}
+
 /** End all sessions and passkeys and cancel unfinished invitations in both directions. */
 export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, userId: string, options: IdleLimit = {}): Promise<void> {
   return database.withTransaction(async (tx) => {
-    await checkRestrictingOwner(tx, actor, options);
+    await lockPeople(tx);
+    await lockActorAndTarget(tx, actor.userId, userId);
+    await assertPrincipalCurrent(tx, actor, ["owner"], { maxSessionMinutes: null, idleMinutes: options.idleMinutes });
     if (actor.userId === userId) throw new Error("An owner cannot disable their own account");
-    await tx.update(authUsers).set({ disabledAt: sql`now()` }).where(eq(authUsers.id, userId));
+    const disabled = await tx.update(authUsers).set({ disabledAt: sql`now()` })
+      .where(and(eq(authUsers.id, userId), isNull(authUsers.disabledAt)))
+      .returning({ id: authUsers.id });
+    if (!disabled.length) throw new Error("No such enabled user");
     await tx.delete(authSessions).where(eq(authSessions.userId, userId));
     await tx.delete(authPasskeys).where(eq(authPasskeys.userId, userId));
     await tx.update(authEnrollmentInvites).set({ cancelledAt: sql`clock_timestamp()` })
       .where(and(eq(authEnrollmentInvites.userId, userId), isNull(authEnrollmentInvites.cancelledAt), isNull(authEnrollmentInvites.enrolledAt)));
     await cancelInvitesFrom(tx, userId);
     await requireOwnerPasskeyLeft(tx);
+    const withdrawn = await withdrawUnspentApprovals(tx, actor.userId, userId);
     await writeAudit(tx, {
       actor: auditActor(actor),
       action: "auth.disable_user",
       outcome: "allowed",
       target: { type: "user", id: userId },
+      details: { withdrawn_approvals: withdrawn },
     });
   });
 }
@@ -227,23 +261,28 @@ export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, use
  */
 export function revokePasskey(database: PlaneCDatabase, actor: HumanPrincipal, passkeyId: string, options: IdleLimit = {}): Promise<void> {
   return database.withTransaction(async (tx) => {
-    await checkRestrictingOwner(tx, actor, options);
+    await lockPeople(tx);
     const [key] = await tx
-      .select({ userId: authPasskeys.userId })
+      .select({ userId: authPasskeys.userId, credentialId: authPasskeys.credentialID })
       .from(authPasskeys)
       .where(eq(authPasskeys.id, passkeyId));
+    await lockActorAndTarget(tx, actor.userId, key?.userId ?? actor.userId);
+    await assertPrincipalCurrent(tx, actor, ["owner"], { maxSessionMinutes: null, idleMinutes: options.idleMinutes });
     if (!key) throw new Error("No such passkey");
-    await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, key.userId)).for("no key update");
     await tx.delete(authSessions).where(eq(authSessions.userId, key.userId));
-    await tx.delete(authPasskeys).where(eq(authPasskeys.id, passkeyId));
+    const removed = await tx.delete(authPasskeys)
+      .where(and(eq(authPasskeys.id, passkeyId), eq(authPasskeys.userId, key.userId), eq(authPasskeys.credentialID, key.credentialId)))
+      .returning({ id: authPasskeys.id });
+    if (!removed.length) throw new Error("No such passkey");
     await requireOwnerPasskeyLeft(tx);
     await cancelInvitesFrom(tx, key.userId);
+    const withdrawn = await withdrawUnspentApprovals(tx, actor.userId, key.userId, key.credentialId);
     await writeAudit(tx, {
       actor: auditActor(actor),
       action: "auth.revoke_passkey",
       outcome: "allowed",
       target: { type: "user", id: key.userId },
-      details: { passkey_id: passkeyId },
+      details: { passkey_id: passkeyId, withdrawn_approvals: withdrawn },
     });
   });
 }

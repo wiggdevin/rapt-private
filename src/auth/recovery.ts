@@ -3,7 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase } from "../db/client.js";
 import { authPasskeys, authSessions, authUsers } from "../db/schema.js";
-import { cancelInvitesFrom, inviteTokenDigest, lockPeople, storeInvite } from "./enrollment.js";
+import { cancelInvitesFrom, inviteTokenDigest, lockPeople, storeInvite, withdrawUnspentApprovals } from "./enrollment.js";
 
 /*
  * For an owner who has lost every passkey. There is no HTTP route: it is run over a direct connection
@@ -17,6 +17,7 @@ export interface OwnerRecovery {
   expiresAt: Date;
   removedPasskeys: number;
   endedSessions: number;
+  withdrawnApprovals: number;
 }
 
 /** Run by the person being recovered, on their own machine. They pass on only `tokenSha256`. */
@@ -60,16 +61,17 @@ export async function recoverOwner(
     const sessions = await tx.delete(authSessions).where(eq(authSessions.userId, owner.id)).returning({ id: authSessions.id });
     const passkeys = await tx.delete(authPasskeys).where(eq(authPasskeys.userId, owner.id)).returning({ id: authPasskeys.id });
     await cancelInvitesFrom(tx, owner.id);
+    const withdrawnApprovals = await withdrawUnspentApprovals(tx, owner.id, owner.id);
     // The trigger cancels every unfinished invite to this person.
     const expiresAt = await storeInvite(tx, owner.id, inviteTokenSha256, null);
-    const counts = { removedPasskeys: passkeys.length, endedSessions: sessions.length };
+    const counts = { removedPasskeys: passkeys.length, endedSessions: sessions.length, withdrawnApprovals };
     await writeAudit(tx, {
       actor: { id: "recovery", kind: "system" },
       action: "auth.recover_owner",
       outcome: "allowed",
       target: { type: "user", id: owner.id },
       reasonCode: reason,
-      details: { removed_passkeys: counts.removedPasskeys, ended_sessions: counts.endedSessions },
+      details: { removed_passkeys: counts.removedPasskeys, ended_sessions: counts.endedSessions, withdrawn_approvals: withdrawnApprovals },
     });
     return { userId: owner.id, expiresAt, ...counts };
   });
