@@ -286,18 +286,18 @@ describe("Resend mailer", () => {
   it.each([
     ["while it is queued", (t: ReturnType<typeof setup>) => t.suppression.suppress(ADDRESS, "complaint"), async () => {}],
     ["during a wait", () => {}, async (t: ReturnType<typeof setup>) => t.suppression.suppress(ADDRESS, "complaint")],
-  ])("a complaint %s does not hide that an earlier attempt may have arrived", async (_, queued, waiting) => {
+  ])("a complaint %s does not hide that an earlier attempt may have arrived, so the key stays taken", async (_, queued, waiting) => {
     const t = setup(["network", { status: 500 }]);
     await t.mailer.send(message);
     queued(t);
     t.during.wait = () => waiting(t);
     t.clock.ms += 3_600_000;
     expect(await t.mailer.dispatchDue()).toEqual([{ status: "suppressed" }]);
-    // The provider may still hold the first email under this key, so the limit counts from there.
     expect(await t.outbox.state(message.idempotencyKey, t.clock.ms)).toEqual({ state: "suppressed", uncertainSinceMs: T0 });
-    t.clock.ms = T0 + 23 * 3_600_000 + 1;
+    // The provider answers 409 to another email under this key for 24 h, so it is not asked.
     const corrected = { ...message, to: "new@example.com" };
-    expect(await t.mailer.send(corrected)).toEqual({ status: "failed", code: "outcome_unknown" });
+    expect(await t.mailer.send(corrected)).toEqual({ status: "failed", code: "idempotency_key_reused" });
+    expect(await t.mailer.send({ ...corrected, idempotencyKey: `${message.idempotencyKey}/2` })).toMatchObject({ status: "sent" });
   });
 
   describe("the lease", () => {

@@ -23,7 +23,7 @@ const result = await mailer.send({ ...rendered, to });
 | `already_sent` | This key was sent before | Done |
 | `deferred` | Kept in the outbox until `retryAtMs` | Done. The job delivers it |
 | `in_progress` | Another worker holds it | Done |
-| `suppressed` | The address bounced or complained earlier | Ask the customer for another address, then `send` again with the **same** key |
+| `suppressed` | The address bounced or complained earlier | Ask the customer for another address, then `send` again with the **same** key. If that gives `failed: idempotency_key_reused`, an earlier attempt may have reached the old address: use a new key |
 | `failed` | Final. `code` says why | Alert |
 
 `send` throws only for a malformed message (`MailInvalidError`) or when the outbox itself fails.
@@ -33,9 +33,9 @@ const result = await mailer.send({ ...rendered, to });
 | Case | Rule |
 |---|---|
 | The same event is handled twice | One outbox row for each idempotency key, and Resend's `Idempotency-Key` as a second guard |
-| One key, two different emails | `failed: idempotency_key_reused`. Nothing is sent. Only a `suppressed` email can be replaced |
+| One key, two different emails | `failed: idempotency_key_reused`. Nothing is sent. Only a `suppressed` email with no uncertain attempt can be replaced |
 | Resend is slow, limited or down | 429 and 5xx: up to 4 tries, waiting at least `Retry-After` plus jitter. Then the outbox |
-| We send too fast | 2 requests a second for each process. Resend allows [10 for the whole team](https://resend.com/docs/api-reference/rate-limit), across all API keys. With more than four processes, pass a shared `rateLimiter` |
+| We send too fast | 2 requests a second for each `ResendMailer`. Resend allows [10 for the whole team](https://resend.com/docs/api-reference/rate-limit), across all API keys. With several mailers in one process, give them one `InProcessMailRateLimiter`. With more than four processes, pass a shared `rateLimiter` |
 | No reply, so we do not know if it was sent | Not repeated at once. The outbox repeats it with the same key |
 | Resend forgets a key [after 24 h](https://resend.com/docs/dashboard/emails/idempotency-keys) | An uncertain send is not repeated after 23 h: `failed: outcome_unknown` |
 | Quota used up | `deferred` without tries in between |
@@ -44,7 +44,7 @@ const result = await mailer.send({ ...rendered, to });
 | A worker dies while sending | Its lease ends after 2 minutes and another takes over with the same key |
 | A worker loses its lease while sending | It reports what the new owner stored, never its own `sent`. The log says `lease_lost` |
 | Address bounced or complained | Checked right before **every attempt**, after every wait. If the list cannot be read, the mail waits |
-| It is suppressed while an earlier attempt is still uncertain | The uncertainty stays with the key. A corrected address can use the key for 23 h after that attempt, then `failed: outcome_unknown` |
+| It is suppressed while an earlier attempt is still uncertain | Resend may hold the first email under this key and would answer 409 to another. So the key stays taken: `failed: idempotency_key_reused`. Send to the corrected address with a new key, such as `card_shipped/<shipment>/2` |
 | Someone spoofs the sender | The sender comes only from configuration. `from` and `replyTo` on a message are ignored |
 | Header injection, several recipients | One plain address. No control characters in the subject |
 | Personal data in logs | A log event has no field for it: template, short key hash, status, code. Resend's error text can quote the address, so it is dropped |
@@ -86,9 +86,9 @@ return `ignored`. The returned event has no address: match it by `providerId`.
 1. Implement `MailOutboxPort`, `MailSuppressionPort` and `MailWebhookStorePort` on Postgres. The in-memory versions forget
    everything on restart and are for tests only.
    - Outbox: unique idempotency key. Claim atomically (`FOR UPDATE SKIP LOCKED`) and set `uncertainSinceMs` in the same
-     statement if it is null. `settle` must compare the lease token. Final states erase address, subject and body.
-     `enqueue` replaces a `suppressed` row when the digest differs, and only then. The new row keeps the old
-     `uncertainSinceMs`.
+     statement if it is null. Return the value from **before** this claim, not what `RETURNING` gives: otherwise a mail
+     that was certainly not sent counts as uncertain and is given up after 23 h. `settle` must compare the lease token. Final states erase address, subject and body.
+     `enqueue` replaces a `suppressed` row when the digest differs and its `uncertainSinceMs` is null, and only then.
    - Suppression: read from the primary. A lagging replica would let one more email through after a complaint.
    - Webhook store: insert the event under its unique `eventId` and add the suppressions in **one** transaction. On a
      conflict, return the stored event. Throw if the commit is not certain.
@@ -101,7 +101,8 @@ return `ignored`. The returned event has no address: match it by `providerId`.
 4. Use one idempotency key for each real event, such as `card_shipped/<shipment>`. Never a random value for each call.
    `null` is refused.
 5. Do not put personal data in `template`, tags or idempotency keys. Resend stores them.
-6. Alert on `failed`, on `deferred` with a 401, 403 or quota code, and on `lease_lost` in the log.
+6. Alert on `failed`, on `deferred` with a 401, 403 or quota code, `api_key_rejected` or `suppression_unavailable`, and on
+   `lease_lost` in the log.
 
 Variables: `RESEND_API_KEY`, `RESEND_FROM_DOMAIN`, `RESEND_WEBHOOK_SECRET`.
 

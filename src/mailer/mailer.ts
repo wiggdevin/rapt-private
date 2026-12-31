@@ -37,7 +37,7 @@ export interface MailerOptions {
   replyTo?: string;
   outbox: MailOutboxPort;
   suppression: MailSuppressionPort;
-  /** Default: `DEFAULT_SENDS_PER_SECOND` for this process. */
+  /** Default: `DEFAULT_SENDS_PER_SECOND` for this mailer. Give all mailers in one process the same limiter. */
   rateLimiter?: MailRateLimiterPort;
   log?: MailLogSink;
   fetch?: typeof fetch;

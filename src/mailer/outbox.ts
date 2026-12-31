@@ -35,8 +35,9 @@ export type MailOutboxState = Exclude<MailOutcome, { state: "pending" }> | {
 export interface MailOutboxPort {
   /**
    * Stores the mail unless the key exists. `conflict`: the key exists with another digest. The one exception is a
-   * `suppressed` row: another digest replaces it as a new row (`created`), so a corrected address can be used. The
-   * new row keeps the old `uncertainSinceMs`, because the provider may still hold the first email under this key.
+   * `suppressed` row whose `uncertainSinceMs` is null: another digest replaces it as a new row (`created`), so a
+   * corrected address can be used. With an uncertain attempt the provider may hold the first email under this key, and
+   * it refuses another one, so that is a conflict too.
    */
   enqueue(mail: QueuedMail, digest: string, nowMs: number): Promise<"created" | "exists" | "conflict">;
   /** Leases this row if it is pending, due and not leased. */
@@ -64,13 +65,12 @@ export class InMemoryMailOutbox implements MailOutboxPort {
   async enqueue(mail: QueuedMail, digest: string, nowMs: number): Promise<"created" | "exists" | "conflict"> {
     const row = this.rows.get(mail.idempotencyKey);
     if (row?.digest === digest) return "exists";
-    if (row && row.outcome.state !== "suppressed") return "conflict";
-    const uncertainSinceMs = row?.outcome.state === "suppressed" ? row.outcome.uncertainSinceMs : null;
+    if (row && !(row.outcome.state === "suppressed" && row.outcome.uncertainSinceMs === null)) return "conflict";
     this.rows.set(mail.idempotencyKey, {
       digest,
       enqueuedAtMs: nowMs,
       mail,
-      outcome: { state: "pending", code: null, retryAtMs: nowMs, uncertainSinceMs },
+      outcome: { state: "pending", code: null, retryAtMs: nowMs, uncertainSinceMs: null },
       attempts: 0,
       lease: null,
     });

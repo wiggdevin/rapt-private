@@ -1,6 +1,6 @@
 /**
  * Resend allows 10 requests per second for a whole team, across all of its API keys
- * (https://resend.com/docs/api-reference/rate-limit). One process takes at most a fifth of that by default.
+ * (https://resend.com/docs/api-reference/rate-limit). One limiter takes at most a fifth of that by default.
  */
 export const DEFAULT_SENDS_PER_SECOND = 2;
 
@@ -12,7 +12,7 @@ export interface MailRateLimiterPort {
   reserve(nowMs: number, maxWaitMs: number): Promise<number | null>;
 }
 
-/** Evenly spaced slots for one process. */
+/** Evenly spaced slots for everything in one process that shares this object. */
 export class InProcessMailRateLimiter implements MailRateLimiterPort {
   private nextFreeMs = 0;
   private readonly spacingMs: number;
