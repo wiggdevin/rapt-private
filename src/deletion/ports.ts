@@ -192,6 +192,7 @@ export interface DeletionReceiptRecord {
    * adjusted. Null before that, and after media was found again. On a FINAL one it is the time of the sweep that made it.
    */
   internalPrefixEmptyVerifiedAt: string | null;
+  /** True from the first clean second sweep on, also after media was found again. */
   horizonSatisfied: boolean;
   externalCopies: ExternalCopiesState;
   issuedAt: string;
@@ -279,7 +280,8 @@ export interface DeletionSweepStore {
    * and nothing elsewhere can put media back into our storage.
    *
    * A clean second sweep is refused as `clock_behind_receipt` while the store's clock is behind the issue time of the
-   * current receipt. So a verification time is always the real one, and never before the correction that it closes.
+   * current receipt or the time of any confirmation, also of one that made no revision. So a verification time is always
+   * the real one, and never before a confirmation or before the correction that it closes.
    *
    * A repeat gives `ticket_already_used`. After a lost answer, `listSweeps` has the result and `getReceipt` the receipt.
    */
