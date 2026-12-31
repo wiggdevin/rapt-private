@@ -83,7 +83,8 @@ export const REVIEW_REASONS = [
   "missing_payment_intent",
   // The card is off, but the amounts or the status could not be read, so nothing was recorded.
   "unreadable_details",
-  // The card is off, but this refund cannot belong to the payment, so it was not recorded.
+  // The card is off, but this refund cannot belong to the payment, so it was not recorded. On a
+  // payment event it is about refunds that came first. Then check their sum as well.
   "refund_does_not_fit_payment",
   // The card is off. Each refund was recorded, but together they come to more than was paid.
   "refunds_exceed_payment",

@@ -8,7 +8,7 @@ import {
   type CheckoutCurrency,
 } from "./config.js";
 import { OrderIdSchema, type Money } from "./events.js";
-import { acrossPort, StripeApiError, stripeErrorKindOf } from "./failures.js";
+import { acrossPort, inspect, PortError, StripeApiError, stripeErrorKindOf } from "./failures.js";
 import { systemClock, type CheckoutOrder, type Clock, type OrderCommands, type StripeApi } from "./ports.js";
 
 /**
@@ -47,6 +47,13 @@ export interface CheckoutAttempt {
   request: CreateCheckoutSessionParams;
   /** Null until Stripe's answer has been saved. Then a page may or may not be open. */
   session: StripeCheckoutSession | null;
+}
+
+/** Where to send the buyer. */
+export interface CheckoutPage {
+  sessionId: string;
+  url: string;
+  expiresAt: Date;
 }
 
 export type CheckoutErrorCode =
@@ -137,7 +144,17 @@ export class CheckoutService {
    * for the same order. Do not make a new one, or the buyer could pay twice. The same goes for a
    * `PortError`, which means that our own store failed, perhaps after Stripe had opened the page.
    */
-  async start(orderId: string): Promise<{ sessionId: string; url: string; expiresAt: Date }> {
+  async start(orderId: string): Promise<CheckoutPage> {
+    try {
+      return await this.openOrFind(orderId);
+    } catch (error) {
+      if (error instanceof CheckoutError || error instanceof StripeApiError || error instanceof PortError) throw error;
+      // All that is left is a port that answered with something other than its type says.
+      throw new PortError("port_failed");
+    }
+  }
+
+  private async openOrFind(orderId: string): Promise<CheckoutPage> {
     if (!OrderIdSchema.safeParse(orderId).success) throw new CheckoutError("order_not_found");
     const order = await acrossPort(() => this.orders.getCheckoutOrder(orderId));
     if (!order) throw new CheckoutError("order_not_found");
@@ -183,7 +200,7 @@ export class CheckoutService {
     } catch (error) {
       // From `parseCheckoutSessionResponse`: Stripe answered, but not with a session we can use. A new
       // error, because the one we caught passed through the adapter.
-      if (error instanceof CheckoutError && error.code === "session_mismatch") {
+      if (inspect(() => error instanceof CheckoutError && error.code === "session_mismatch", false)) {
         throw new CheckoutError("session_mismatch", UNUSABLE_SESSION);
       }
       const kind = stripeErrorKindOf(error);

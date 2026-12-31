@@ -134,7 +134,9 @@ export interface OrderCommands {
    *   reports `refund_does_not_fit_payment` in `review` if it had to leave one out.
    * - If the successful refunds of a payment come to more than was paid (`refundsExceed`), record the
    *   refund and report `refunds_exceed_payment` in `review`. `mark_paid` does the same for refunds
-   *   that came first. Two refunds of one payment must not both miss the other.
+   *   that came first, unless it already has a refund to report that does not fit.
+   * - Two refunds of one payment at the same moment must not miss each other, and neither may a
+   *   refund or dispute and the `mark_paid` of its payment. Or it stays aside for good.
    * - A status older than the one on record is dropped (`refundSupersedes`, `disputeSupersedes`),
    *   and a refund total only grows.
    *
@@ -143,10 +145,11 @@ export interface OrderCommands {
    */
   apply(command: OrderCommand): Promise<CommandResult>;
   /**
-   * "May play" and "may print": the order is paid, and no restriction, pending or permanent, names
-   * its payment intent or its charge. Look at both kinds in one snapshot, or a restriction that is
-   * being handed over can be missed. Ask each time, right before the card is played, a grant is
-   * published or a print is handed over. Never store the answer.
+   * "May play" and "may print": the order was paid, it has not been canceled since and its deletion
+   * has not started, and no restriction, pending or permanent, names its payment intent or its
+   * charge. Look at both kinds in one snapshot, or a restriction that is being handed over can be
+   * missed. Ask each time, right before the card is played, a grant is published or a print is handed
+   * over. Never store the answer.
    */
   mayPlayOrPrint(orderId: string): Promise<boolean>;
   /** The order as priced on the server, or null if there is none. */

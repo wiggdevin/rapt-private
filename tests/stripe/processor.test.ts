@@ -10,6 +10,7 @@ import {
   StripeInboxProcessor,
   toInboxEvent,
   type ClaimedEvent,
+  type CommandResult,
   type HandledEvent,
   type InboxLane,
   type OrderCommand,
@@ -132,6 +133,7 @@ describe("payments", () => {
     ["unexpected_event_state", { status: "open" }],
     ["unexpected_event_state", { status: null }],
     ["unexpected_event_state", { status: "new_status" }],
+    ["unexpected_event_state", { status: "open", payment_status: "unpaid" }],
   ])("sends %s to a person instead of marking the order paid", async (reason, overrides) => {
     const h = harness();
     const event = completed(overrides);
@@ -217,6 +219,25 @@ describe("payments", () => {
     expect(await h.playable()).toBe(true);
   });
 
+  it.each([null, undefined, "", { id: CHARGE_ID }])("does not take %j for the name of a charge", async (answer) => {
+    const h = harness({ wrapStripe: () => ({ getChargeId: async () => answer as string }) });
+    const event = completed();
+    await h.deliver(event);
+    expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1 });
+    expect(h.inbox.get(event.id)?.note).toBe("port_failed");
+    expect(h.orders.applied).toEqual([]);
+  });
+
+  it("does not count a command as done when the answer does not say so", async () => {
+    for (const answer of [{}, { outcome: "ok" }, null]) {
+      const h = harness({ wrapOrders: () => ({ apply: async () => answer as CommandResult }) });
+      const events = [completed(), refunded()];
+      for (const event of events) await h.deliver(event);
+      expect(await h.processor.drain()).toMatchObject({ processed: 0, leaseLost: 0, retried: 2 });
+      expect(events.map(({ id }) => h.inbox.get(id)?.note)).toEqual(["port_failed", "port_failed"]);
+    }
+  });
+
   it("does not reopen an order that was closed while its payment page was open", async () => {
     const h = harness();
     h.orders.closeOrder(ORDER_ID);
@@ -278,6 +299,25 @@ describe("one payment, one order", () => {
     await h.deliver(forOrder(ORDER_ID));
     await h.deliver(forOrder("ord_200", { id: "cs_test_200", payment_intent: "pi_200" }));
     expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "payment_bound_to_another_order" }]);
+    expect(await h.playable("ord_200")).toBe(false);
+  });
+
+  it("does not let one payment intent pay two orders, even if Stripe names another charge", async () => {
+    const h = twoOrders();
+    await h.deliver(forOrder(ORDER_ID));
+    await h.processor.drain();
+    h.stripe.setCharge(PAYMENT_ID, "ch_200");
+    await h.deliver(forOrder("ord_200", { id: "cs_test_200" }));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "payment_bound_to_another_order" }]);
+    expect(await h.playable("ord_200")).toBe(false);
+  });
+
+  it("keeps a session whose payment failed to its order", async () => {
+    const h = twoOrders();
+    await h.deliver(asyncFailed());
+    await h.processor.drain();
+    await h.deliver(forOrder("ord_200"));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "session_bound_to_another_order" }]);
     expect(await h.playable("ord_200")).toBe(false);
   });
 
@@ -876,6 +916,34 @@ describe("crashes and retries", () => {
     expect(h.orders.applied).toEqual([]);
     const held = h.restrictions.holdsOn({ paymentIntentId: PAYMENT_ID, chargeId: CHARGE_ID }, "pending");
     expect(held).toEqual(event.facts.kind === "checkout_session" ? [] : ["refund"]);
+  });
+
+  it("refuses a row that has come to contradict itself by the time of the bookkeeping", async () => {
+    const h = harness({
+      wrapInbox: (inbox) =>
+        Object.assign(Object.create(inbox) as WebhookInbox, {
+          claim: async (request: Parameters<WebhookInbox["claim"]>[0]) =>
+            (await inbox.claim(request)).map((claimed) =>
+              request.lane === "accounting"
+                ? { ...claimed, event: { ...claimed.event, type: "refund.failed" } }
+                : claimed,
+            ),
+        }),
+    });
+    const event = refunded();
+    await h.deliver(event);
+    expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1 });
+    expect(h.inbox.get(event.id)).toMatchObject({ lane: "accounting", note: "stored_event_unreadable" });
+    expect(h.kinds()).toEqual(["withdraw_playback"]);
+  });
+
+  it("refuses a stored payment that does not say how its session ended", async () => {
+    const h = harness();
+    const event = toInboxEvent(completed()) as HandledEvent;
+    const { sessionStatus: _, ...facts } = event.facts as Extract<HandledEvent["facts"], { kind: "checkout_session" }>;
+    await h.inbox.insertIfNew({ ...event, facts: facts as HandledEvent["facts"] }, null);
+    expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1 });
+    expect(await h.playable()).toBe(false);
   });
 
   it("refuses a row that was claimed from a lane it does not belong in", async () => {

@@ -313,6 +313,13 @@ describe("what the inbox keeps", () => {
     expect(h.inbox.all()).toEqual([]);
   });
 
+  it.each([undefined, 7, "Complete!"])("refuses a checkout event whose session status is %s", async (status) => {
+    const h = harness();
+    const event = stripeEvent("checkout.session.completed", session({ status }));
+    expect(await h.deliver(event)).toEqual({ status: 500, code: "unexpected_event_shape" });
+    expect(h.inbox.all()).toEqual([]);
+  });
+
   it.each([18.99, -1, "1899", Number.MAX_SAFE_INTEGER + 1, null])("refuses %s as an amount", (amount) => {
     const refundEvent = toInboxEvent(stripeEvent("refund.updated", refund({ amount })));
     expect(refundEvent).toMatchObject({ facts: { chargeId: "ch_100", details: null } });

@@ -1,8 +1,15 @@
 import { z } from "zod";
-import { planEvent, REVIEW_REASONS, type ReviewReason } from "./commands.js";
-import { isConsistent, StripeFactsSchema, type HandledEvent, type InboxLane } from "./events.js";
+import { planEvent, REVIEW_REASONS, type OrderCommand, type ReviewReason } from "./commands.js";
+import { isConsistent, StripeFactsSchema, StripeIdSchema, type HandledEvent, type InboxLane } from "./events.js";
 import { acrossPort, failureCodeOf, PortError, type FailureCode } from "./failures.js";
-import type { ClaimedEvent, InboxOutcome, OrderCommands, StripeApi, WebhookInbox } from "./ports.js";
+import type {
+  ClaimedEvent,
+  CommandResult,
+  InboxOutcome,
+  OrderCommands,
+  StripeApi,
+  WebhookInbox,
+} from "./ports.js";
 import { restrictionOf, type HoldKind } from "./restrictions.js";
 
 const ProcessorOptionsSchema = z
@@ -184,7 +191,7 @@ export class StripeInboxProcessor {
   private async withdraw(claimed: ClaimedEvent): Promise<"withdrawn"> {
     const { withdraw } = planEvent(readStored(claimed));
     if (withdraw) {
-      const result = await this.call(() => this.orders.apply(withdraw));
+      const result = await this.apply(withdraw);
       // There is no valid reason to turn a withdrawal away, so keep trying.
       if (result.outcome === "rejected") throw new PortError("withdrawal_refused");
     }
@@ -198,14 +205,28 @@ export class StripeInboxProcessor {
     if (settle) {
       const command =
         settle.kind === "mark_paid"
-          ? { ...settle, chargeId: await this.call(() => this.stripe.getChargeId(settle.paymentIntentId)) }
+          ? { ...settle, chargeId: await this.chargeOf(settle.paymentIntentId) }
           : settle;
-      const result = await this.call(() => this.orders.apply(command));
+      const result = await this.apply(command);
       if (result.outcome === "rejected") reason = knownReason(result.reason);
       else if (result.review !== undefined) reason = knownReason(result.review);
     }
     if (reason === null) return { status: "processed" };
     return { status: "needs_review", reason, hold: restrictionOf(event)?.hold ?? null };
+  }
+
+  /** Without a real charge id, a dispute that names only the charge could not take the card off. */
+  private async chargeOf(paymentIntentId: string): Promise<string> {
+    const chargeId = StripeIdSchema.safeParse(await this.call(() => this.stripe.getChargeId(paymentIntentId)));
+    if (!chargeId.success) throw new PortError("port_failed");
+    return chargeId.data;
+  }
+
+  /** An answer that is none of the three does not say that anything was done. */
+  private async apply(command: OrderCommand): Promise<CommandResult> {
+    const result = await this.call(() => this.orders.apply(command));
+    if (!["applied", "duplicate", "rejected"].includes(result.outcome)) throw new PortError("port_failed");
+    return result;
   }
 
   private call<T>(work: () => Promise<T>): Promise<T> {

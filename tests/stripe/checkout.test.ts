@@ -191,6 +191,16 @@ describe("starting checkout", () => {
     expect(await codeOf(checkout.start(ORDER_ID))).toBe("checkout_window_closed");
   });
 
+  it("does not say that no page is open when Stripe knows the key", async () => {
+    const { orders, clock, stripe, checkout } = setup();
+    stripe.loseNextReply = true;
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("unavailable");
+    clock.advance(CLOSES_MS - 20 * 60 * SECOND);
+    const mismatch = { createCheckoutSession: () => Promise.reject(new StripeApiError("idempotency_mismatch")) };
+    const second = new CheckoutService({ config: CONFIG, orders, stripe: mismatch, clock });
+    expect(await codeOf(second.start(ORDER_ID))).toBe("idempotency_mismatch");
+  });
+
   it("passes on a refusal while a page could still be opened", async () => {
     const { orders, clock } = setup();
     const stripe = { createCheckoutSession: () => Promise.reject(new StripeApiError("rejected")) };
@@ -242,9 +252,16 @@ describe("starting checkout", () => {
 
   it("refuses an order that is missing or already paid", async () => {
     const { checkout, orders, calls } = setup();
+    const asked: string[] = [];
+    const getCheckoutOrder = orders.getCheckoutOrder.bind(orders);
+    orders.getCheckoutOrder = (id) => {
+      asked.push(id);
+      return getCheckoutOrder(id);
+    };
     for (const id of ["ord_missing", "", "../ord_100", "ord 100"]) {
       expect(await codeOf(checkout.start(id))).toBe("order_not_found");
     }
+    expect(asked).toEqual(["ord_missing"]);
     await orders.apply({
       kind: "mark_paid",
       commandId: "c1",

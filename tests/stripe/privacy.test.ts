@@ -63,7 +63,29 @@ const withMarker = (error: Error): Error => Object.assign(error, { cause: { row:
  * Our own error classes, thrown by an adapter. They are exported, so it can. The type checker stops
  * most of these, but nothing does at run time.
  */
+const unreadable = (error: Error, field: string): Error =>
+  Object.defineProperty(error, field, {
+    get: () => {
+      throw new Error(MARKER);
+    },
+  });
 const forged: [string, () => unknown, FailureCode][] = [
+  ["an unreadable port error", () => unreadable(new PortError("call_timeout"), "code"), "port_failed"],
+  ["an unreadable Stripe error", () => unreadable(new StripeApiError("rejected"), "kind"), "stripe_unavailable"],
+  ["an unreadable checkout error", () => unreadable(new CheckoutError("session_mismatch"), "code"), "port_failed"],
+  [
+    "something that throws when its class is asked for",
+    () =>
+      new Proxy(
+        {},
+        {
+          getPrototypeOf: () => {
+            throw new Error(MARKER);
+          },
+        },
+      ),
+    "port_failed",
+  ],
   ["a plain error", leaky, "port_failed"],
   ["a string", () => MARKER, "port_failed"],
   ["nothing", () => undefined, "port_failed"],
@@ -214,19 +236,49 @@ describe("what a failing adapter says stays with the adapter", () => {
     expect(unknown).toMatchObject({ name: "StripeApiError", kind: "unavailable" });
   });
 
-  it("says nothing of a clock that fails", async () => {
+  it("turns an answer of the wrong type at checkout into a known code", async () => {
     const h = harness();
-    const clock = {
-      now: () => {
-        throw leaky();
+    const stored = await h.orders.getCheckoutOrder(ORDER_ID);
+    const lines = {
+      get: () => {
+        throw new Error(MARKER);
       },
     };
-    const intake = new StripeWebhookIntake({ config: WEBHOOK_CONFIG, inbox: h.inbox, clock });
-    const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, orders: h.orders, stripe: h.stripe, clock });
-    for (const work of [intake.receive(Buffer.from("{}"), null), checkout.start(ORDER_ID)]) {
-      const error: unknown = await work.catch((reason: unknown) => reason);
+    const start = (orders: object, stripe: object = h.stripe): Promise<unknown> =>
+      new CheckoutService({
+        config: CHECKOUT_CONFIG,
+        orders: Object.assign(Object.create(h.orders) as OrderCommands, orders),
+        stripe: stripe as FakeStripeApi,
+        clock: h.clock,
+      })
+        .start(ORDER_ID)
+        .catch((reason: unknown) => reason);
+    for (const error of [
+      await start({ getCheckoutOrder: async () => ({ ...stored, createdAt: MARKER }) }),
+      await start({ getCheckoutOrder: async () => Object.defineProperty({ ...stored }, "lines", lines) }),
+      await start({ saveCheckoutRequest: async () => undefined }),
+      await start({}, { createCheckoutSession: async () => undefined }),
+    ]) {
       expect(error).toMatchObject({ name: "PortError", code: "port_failed" });
       expect(dump(error)).not.toContain(MARKER);
+    }
+  });
+
+  it("says nothing of a clock that fails", async () => {
+    for (const [, thrown, failure] of forged) {
+      const h = harness();
+      const clock = {
+        now: () => {
+          throw thrown();
+        },
+      };
+      const intake = new StripeWebhookIntake({ config: WEBHOOK_CONFIG, inbox: h.inbox, clock });
+      const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, orders: h.orders, stripe: h.stripe, clock });
+      for (const work of [intake.receive(Buffer.from("{}"), null), checkout.start(ORDER_ID)]) {
+        const error: unknown = await work.catch((reason: unknown) => reason);
+        expect(error).toMatchObject({ name: "PortError", code: failure });
+        expect(dump(error)).not.toContain(MARKER);
+      }
     }
   });
 

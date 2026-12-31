@@ -39,17 +39,28 @@ export class PortError extends Error {
   }
 }
 
+/** Looks at something an adapter threw. Looking can throw as well, and that says nothing we want to repeat. */
+export function inspect<T>(look: () => T, otherwise: T): T {
+  try {
+    return look();
+  } catch {
+    return otherwise;
+  }
+}
+
 /** Reads the kind through a fixed list, so an error that lies about its type still gives a known value. */
 export function stripeErrorKindOf(error: unknown): StripeApiErrorKind {
-  const kind = error instanceof StripeApiError ? error.kind : null;
+  const kind = inspect(() => (error instanceof StripeApiError ? error.kind : null), null);
   return kind === "idempotency_mismatch" || kind === "rejected" ? kind : "unavailable";
 }
 
 /** The fixed code for anything thrown. A code that is not on the list becomes `port_failed`. */
 export function failureCodeOf(error: unknown): FailureCode {
-  if (error instanceof PortError) return FAILURE_CODES.find((known) => known === error.code) ?? "port_failed";
-  if (error instanceof StripeApiError) return `stripe_${stripeErrorKindOf(error)}`;
-  return "port_failed";
+  return inspect((): FailureCode => {
+    if (error instanceof PortError) return FAILURE_CODES.find((known) => known === error.code) ?? "port_failed";
+    if (error instanceof StripeApiError) return `stripe_${stripeErrorKindOf(error)}`;
+    return "port_failed";
+  }, "port_failed");
 }
 
 /**

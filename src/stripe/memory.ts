@@ -140,11 +140,12 @@ export class InMemoryWebhookInbox implements WebhookInbox {
     if (!row) return false;
     const { eventId } = row.event;
     if (row.event.handled && restrictionOf(row.event) && !this.restrictions.isPermanent(eventId)) return false;
+    // The restriction first, as in `insertIfNew`: nothing after it can fail.
+    this.restrictions.dropPending(eventId);
     row.lane = "accounting";
     row.status = "waiting";
     row.dueAtMs = this.nowMs();
     row.note = null;
-    this.restrictions.dropPending(eventId);
     return true;
   }
 

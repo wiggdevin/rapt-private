@@ -274,8 +274,11 @@ describe("a card is off from the moment the refund is acknowledged", () => {
     },
   );
 
-  it("and is not handed over before the permanent restriction is really there", async () => {
-    let lying = true;
+  it.each([
+    ["a refund", refund()],
+    ["a refund that names only a charge", refund({ payment_intent: null })],
+  ])("and is not handed over before the permanent restriction of %s is really there", async (_, object) => {
+    let lying = false;
     const h = harness({
       wrapOrders: (orders) => ({
         apply: async (command) =>
@@ -283,17 +286,51 @@ describe("a card is off from the moment the refund is acknowledged", () => {
       }),
     });
     await h.deliver(paid());
-    const event = refunded();
-    await h.deliver(event);
-    expect(await h.processor.drain()).toMatchObject({ processed: 1, leaseLost: 1 });
-    expect(h.inbox.get(event.id)).toMatchObject({ lane: "restricting", status: "leased" });
-    expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual(["refund"]);
-    expect(await h.playable()).toBe(false);
-    lying = false;
-    h.clock.advance(60_000);
-    expect(await h.processor.drain()).toMatchObject({ processed: 1, leaseLost: 0 });
+    await h.processor.drain();
+    for (const earlier of [false, true]) {
+      // The second time round the payment has a permanent restriction, but from another event.
+      const event = stripeEvent("refund.updated", object);
+      lying = true;
+      await h.deliver(event);
+      expect(await h.processor.drain()).toMatchObject({ processed: 0, leaseLost: 1 });
+      expect(h.inbox.get(event.id)).toMatchObject({ lane: "restricting", status: "leased" });
+      expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual(["refund"]);
+      expect(h.restrictions.holdsOn(THIS_PAYMENT, "permanent")).toEqual(earlier ? ["refund"] : []);
+      expect(await h.playable()).toBe(false);
+      lying = false;
+      h.clock.advance(60_000);
+      expect(await h.processor.drain()).toMatchObject({ leaseLost: 0 });
+      expect(h.inbox.get(event.id)?.lane).toBe("accounting");
+      expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([]);
+    }
+  });
+
+  it("also when another event already has a permanent hold on the payment", async () => {
+    const h = harness({ wrapInbox: halfStored(2) });
+    const [first, second] = [refunded(), stripeEvent("charge.dispute.created", dispute())];
+    await h.deliver(first);
+    await h.deliver(first);
+    await h.processor.drain();
     expect(h.restrictions.holdsOn(THIS_PAYMENT, "permanent")).toEqual(["refund"]);
+    expect((await h.deliver(second)).status).toBe(500);
+    expect((await h.deliver(second)).status).toBe(200);
+    expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual(["dispute"]);
+  });
+
+  it("and leaves no pending hold behind when the handover fails halfway", async () => {
+    const h = harness();
+    await h.deliver(refunded());
+    const dropPending = h.restrictions.dropPending.bind(h.restrictions);
+    h.restrictions.dropPending = () => {
+      h.restrictions.dropPending = dropPending;
+      throw new Error("restriction not dropped");
+    };
+    await expect(h.processor.drain()).rejects.toThrow();
+    expect(h.restrictions.holdsOn(THIS_PAYMENT)).toEqual(["refund"]);
+    h.clock.advance(60_000);
+    expect(await h.processor.drain()).toMatchObject({ processed: 1 });
     expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([]);
+    expect(h.restrictions.holdsOn(THIS_PAYMENT, "permanent")).toEqual(["refund"]);
   });
 
   it("keeps each hold under its own event id", () => {
@@ -377,6 +414,7 @@ describe("refunds and disputes that name only a charge", () => {
     expect(samePayment(ids("pi_1", null), ids("pi_1", "ch_1"))).toBe(true);
     expect(samePayment(ids(null, "ch_1"), ids("pi_1", "ch_1"))).toBe(true);
     expect(samePayment(ids("pi_2", "ch_1"), ids("pi_1", "ch_1"))).toBe(true);
+    expect(samePayment(ids("pi_1", "ch_2"), ids("pi_1", "ch_1"))).toBe(true);
     expect(samePayment(ids(null, null), ids(null, null))).toBe(false);
     expect(samePayment(ids(null, "ch_2"), ids("pi_1", "ch_1"))).toBe(false);
   });
@@ -391,6 +429,7 @@ describe("refunds and disputes that are only partly readable", () => {
     ["no dispute status", "charge.dispute.created", dispute({ status: undefined })],
     ["no amount of the charge itself", "charge.refunded", charge({ amount: undefined })],
     ["a charge that says it is a refund", "charge.refunded", charge({ object: "refund" })],
+    ["a refund that does not say what it is", "refund.updated", refund({ object: undefined })],
     ["a refund that says it is a charge", "refund.updated", refund({ object: "charge" })],
     ["a dispute that says it is a charge", "charge.dispute.created", dispute({ object: "charge" })],
   ])("still hold the card with %s", async (_, type, object) => {

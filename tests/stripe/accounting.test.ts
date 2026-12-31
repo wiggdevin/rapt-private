@@ -172,6 +172,30 @@ describe("refund accounting", () => {
     expect(refundsExceed([entry("succeeded", 1899), ...others], TOTAL)).toBe(false);
   });
 
+  it("puts what the books found before what the event alone said", async () => {
+    const h = harness();
+    await h.deliver(paid());
+    const byCharge = { payment_intent: null };
+    for (const [event, reason] of [
+      [oneRefund("re_1", 1899, byCharge), "missing_payment_intent"],
+      [oneRefund("re_2", 1899, byCharge), "refunds_exceed_payment"],
+      [oneRefund("re_3", 1900, byCharge), "refund_does_not_fit_payment"],
+    ] as const) {
+      await h.deliver(event);
+      expect((await h.processor.drain()).needsReview).toEqual([{ eventId: event.id, reason, hold: "refund" }]);
+    }
+  });
+
+  it("says what is wrong with a repeat, not what was wrong the first time", async () => {
+    const h = harness();
+    await h.deliver(stripeEvent("charge.refunded", charge({ currency: "eur" })));
+    await h.processor.drain();
+    await h.deliver(paid());
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "refund_does_not_fit_payment" }]);
+    await h.deliver(paid({ amount_total: 1 }));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "amount_mismatch" }]);
+  });
+
   it("asks for the same review again when the worker died after the payment was applied", async () => {
     let die = true;
     const h = harness({

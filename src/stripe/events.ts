@@ -12,7 +12,8 @@ export type Money = z.infer<typeof MoneySchema>;
 /** Same alphabet the database allows, so an id is safe in a path, a key and a log line. */
 export const OrderIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 
-const stripeId = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
+export const StripeIdSchema = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
+const stripeId = StripeIdSchema;
 const statusCode = z.string().regex(/^[a-z_]{1,64}$/);
 
 const RefundTotalDetails = z.object({
