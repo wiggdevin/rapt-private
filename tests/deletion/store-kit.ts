@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
 import type { DurableDeletionStore, ExternalCopyKind, FencedOrderRecord, SweepKind } from "../../src/deletion/ports.js";
+import { deletionReceiptSchema, isoTimestamp } from "../../src/emails/schemas.js";
 
 /**
  * What a store has to bring to be checked. The kit only calls the methods of `DurableDeletionStore`, and never looks
@@ -35,6 +36,11 @@ export interface DeletionStoreFixture {
    * means that `call` has fewer points, and ended normally.
    */
   cut(call: () => Promise<void>, point: number): Promise<boolean>;
+  /**
+   * How often `store` has looked for something up to now, in its database or in the logs. On SQL, count the statements in
+   * the function that has the pause points, and the calls to the logs.
+   */
+  lookups(): number;
   /** For each durable log, the generations of the DELETE_ORDER entries it has for this order. Read from the logs. */
   deleteOrderLogs(orderId: string): Promise<number[][]>;
   dispose?(): Promise<void>;
@@ -224,17 +230,25 @@ async function use<Result>(pending: Promise<Result>): Promise<Result> {
   const result = await pending;
   const copy = structuredClone(result);
   spoil(result);
-  return inOneNotation(copy);
+  return asTheEmailTakesIt(copy);
 }
 
-const TIME_WITH_OFFSET = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3}0*)?)?(Z|[+-]\d\d:\d\d)$/;
-
-/** A store may write the same instant as `Z` or as `+00:00`. A time without an offset stays as it is: it is none. */
-function inOneNotation<T>(value: T): T {
+/**
+ * The schema of the deletion email decides which times and which `receiptId` a store may give. Only a time that it takes
+ * is then written in one notation, so that the same instant is equal in all of them.
+ */
+function asTheEmailTakesIt<T>(value: T): T {
   if (typeof value !== "object" || value === null) return value;
   for (const [key, entry] of Object.entries(value)) {
-    const isTime = key.endsWith("At") && typeof entry === "string" && TIME_WITH_OFFSET.test(entry);
-    Reflect.set(value, key, isTime ? new Date(entry).toISOString() : inOneNotation(entry));
+    if (typeof entry !== "string") {
+      asTheEmailTakesIt(entry);
+    } else if (key === "receiptId") {
+      const issues = deletionReceiptSchema.safeParse({ receiptId: entry }).error?.issues ?? [];
+      expect(issues.filter(({ path }) => path[0] === key), `the email refuses receiptId ${entry}`).toEqual([]);
+    } else if (key.endsWith("At")) {
+      expect(isoTimestamp.safeParse(entry).success, `the email takes ${key} ${entry}`).toBe(true);
+      Reflect.set(value, key, new Date(entry).toISOString());
+    }
   }
   return value;
 }

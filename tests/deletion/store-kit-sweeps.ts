@@ -1,6 +1,11 @@
 import { randomInt } from "node:crypto";
 import { expect } from "vitest";
-import type { DeletionIncident, DeletionReceiptRecord, SweepResultDecision } from "../../src/deletion/ports.js";
+import type {
+  DeletionIncident,
+  DeletionReceiptRecord,
+  ExternalCopiesState,
+  SweepResultDecision,
+} from "../../src/deletion/ports.js";
 import {
   atEveryPoint,
   checksOf,
@@ -16,7 +21,7 @@ import {
   type StoreCheck,
 } from "./store-kit.js";
 
-const NO_COPIES = {
+const NO_COPIES: ExternalCopiesState = {
   ai_vendor: "not_applicable",
   downloaded_print_composite: "not_applicable",
   print_vendor: "not_applicable",
@@ -126,6 +131,23 @@ async function sweep(order: OrderCalls, leftovers = 0) {
 }
 const status = async (order: OrderCalls) => (await order.receipt())?.status;
 
+/** Begins a second sweep and gives the number under which `record` knows it. */
+async function newTicket(order: OrderCalls): Promise<number> {
+  await secondTicket(order);
+  return (await order.sweeps()).length;
+}
+
+/** A clean result on this ticket is refused and recorded with the reason, and changes nothing else. */
+async function refusedAndRecorded({ clock }: DeletionStoreFixture, order: OrderCalls, ticket: number, reason: string) {
+  const before = await order.look();
+  const open = (await order.sweeps()).filter((sweep) => !sweep.result).map(({ seq }) => seq);
+  expect(await order.record(ticket)).toEqual(refused(reason));
+  const after = await order.look();
+  expect(after).toEqual({ ...before, sweeps: after["sweeps"] });
+  const results = (await order.sweeps()).filter(({ seq, result }) => open.includes(seq) && result);
+  expect(results).toMatchObject([{ result: { leftovers: 0, recordedAtMs: clock.nowMs(), refusal: reason } }]);
+}
+
 /** The result was accepted, and the receipt in the answer is the stored one. */
 async function accepted(order: OrderCalls, pending: Promise<SweepResultDecision>): Promise<void> {
   expect(await pending).toEqual({ ok: true, receipt: await order.receipt() });
@@ -165,7 +187,10 @@ function everyMethodOf(order: OrderCalls): Record<string, () => Promise<unknown>
   };
 }
 
-/** Each of the calls would do something in one of the two states, if it found the order `realId`. */
+/**
+ * Each of the calls would do something in one of the two states, if it found the order `realId`. The error alone does
+ * not show that the id was checked first, so the store may not have looked for anything either.
+ */
 async function throwsInEveryMethod(fixture: DeletionStoreFixture, realId: string, wrongIds: readonly string[]) {
   const tickets: number[] = [];
   const { order } = newOrder(fixture, realId, tickets);
@@ -176,10 +201,19 @@ async function throwsInEveryMethod(fixture: DeletionStoreFixture, realId: string
     for (const wrongId of wrongIds) {
       const { order: wrong } = newOrder(fixture, wrongId, tickets.length > 0 ? tickets : [1], realId);
       for (const [name, call] of Object.entries(everyMethodOf(wrong))) {
+        const lookups = fixture.lookups();
         await expect(call(), `${name} for ${JSON.stringify(wrongId)}`).rejects.toThrow();
+        expect(fixture.lookups() - lookups, `lookups of ${name} for ${JSON.stringify(wrongId)}`).toBe(0);
       }
     }
     expect([await order.look(), await order.logs()]).toEqual(before);
+  }
+  const { order: unknown } = newOrder(fixture, newOrderId(), [1]);
+  for (const [name, call] of Object.entries(everyMethodOf(unknown))) {
+    const lookups = fixture.lookups();
+    await call().catch(() => undefined);
+    const isCounted = fixture.lookups() > lookups;
+    if (!isCounted) throw new Error(`Harness: ${name} looked for an order, and that was not counted`);
   }
 }
 
@@ -224,32 +258,38 @@ const RULES: readonly StoreCheck[] = [
       const { order: active } = await preparedOrder(fixture, [create]);
       await fixture.store.recordDurableDeleteOrder(active.orderId, 1);
       await expect(active.mark()).rejects.toThrow();
-      const cuts = { beforeTheLogs: 0, afterTheLogs: 0 };
+      const cuts = { beforeTheLogs: 0, betweenTheLogs: 0, afterTheLogs: 0 };
+      let logCount = 0;
       await atEveryPoint(async (point) => {
         const { order } = await preparedOrder(fixture, [create, begin]);
         await fixture.store.recordDurableDeleteOrder(order.orderId, 1);
         await expect(order.mark()).rejects.toThrow();
         const reached = await cutOff(fixture, () => order.log(), point);
-        const written = (await order.logs()).map((generations) => generations.includes(2));
+        const logs = async () => (await order.logs()).map((generations) => [...generations].sort());
+        const before = await logs();
+        const written = before.map((generations) => generations.includes(2));
+        logCount = written.length;
         if (reached && !written.includes(true)) cuts.beforeTheLogs++;
+        if (reached && written.includes(true) && written.includes(false)) cuts.betweenTheLogs++;
         if (reached && !written.includes(false)) cuts.afterTheLogs++;
         const isMarked = await order.mark().then(
           () => true,
           () => false,
         );
         expect(await order.order()).toMatchObject({ durableDeleteRecorded: isMarked });
-        const logs = await order.logs();
-        if (isMarked) expect(logs.every((generations) => generations.includes(2))).toBe(true);
+        // As the logs were before the mark: it may not add what is missing, which would hide that it was missing.
+        if (isMarked) expect(written).not.toContain(false);
+        expect(await logs()).toEqual(before);
         await order.log();
         await order.log();
         await order.mark();
-        const complete = await order.logs();
+        const complete = await logs();
         expect(complete.length).toBeGreaterThan(0);
-        for (const generations of complete) expect(generations.sort()).toEqual([1, 2]);
+        for (const generations of complete) expect(generations).toEqual([1, 2]);
         return reached;
       });
-      if (!cuts.beforeTheLogs || !cuts.afterTheLogs) {
-        const rule = "DELETE_ORDER has to be cut before the first log has it and after all have it";
+      if (!cuts.beforeTheLogs || !cuts.afterTheLogs || (logCount > 1 && !cuts.betweenTheLogs)) {
+        const rule = "DELETE_ORDER has to be cut before the first log has it, between two logs and after all have it";
         throw new Error(`Harness: ${rule}: ${JSON.stringify(cuts)}`);
       }
     },
@@ -262,10 +302,10 @@ const RULES: readonly StoreCheck[] = [
     },
   },
   {
-    name: "an order id that is empty, too long or has a slash throws in every method",
+    name: "an order id that is empty, too long or has a slash, a dot or a colon throws in every method",
     async run(fixture) {
       const longest = newOrderId().padEnd(64, "k");
-      await throwsInEveryMethod(fixture, longest, ["", `${longest}k`, "a/b"]);
+      await throwsInEveryMethod(fixture, longest, ["", `${longest}k`, "a/b", "a.b", "a:b"]);
     },
   },
   {
@@ -381,16 +421,11 @@ const RULES: readonly StoreCheck[] = [
       };
       for (const [reason, spoiler] of Object.entries(spoilers)) {
         const { order } = await preparedOrder(fixture, ready);
-        const seq = await secondTicket(order);
+        const ticket = await newTicket(order);
         await spoiler(order);
-        const before = await order.look();
-        expect(await order.record(2)).toEqual(refused(reason));
-        const after = await order.look();
-        expect(after).toEqual({ ...before, sweeps: after["sweeps"] });
-        const recorded = { leftovers: 0, recordedAtMs: clock.nowMs(), refusal: reason };
-        expect((await order.sweeps()).find((known) => known.seq === seq)?.result).toEqual(recorded);
+        await refusedAndRecorded(fixture, order, ticket, reason);
         await clock.advance(HORIZON_MS);
-        expect(await order.record(2)).toEqual(refused("ticket_already_used"));
+        expect(await order.record(ticket)).toEqual(refused("ticket_already_used"));
         expect(await order.order()).toMatchObject({ deletionState: "DELETING" });
         await sweep(order);
         expect(await order.order()).toMatchObject({ deletionState: "DELETED" });
@@ -413,6 +448,11 @@ const RULES: readonly StoreCheck[] = [
       await history.grewBy({ internalPrefixEmptyVerifiedAt: null });
       expect(await order.record(4)).toEqual(refused("older_than_a_finding"));
       await history.grewBy(null);
+      // Nothing was verified any more when this finding came, and it outdates all the same.
+      const between = await newTicket(order);
+      await accepted(order, order.record(await newTicket(order), 1));
+      expect(await order.record(between)).toEqual(refused("older_than_a_finding"));
+      await history.grewBy(null);
     },
   },
   {
@@ -420,11 +460,21 @@ const RULES: readonly StoreCheck[] = [
     async run(fixture) {
       const { clock } = fixture;
       const [print, ai, download] = ["print_vendor", "ai_vendor", "downloaded_print_composite"] as const;
-      const kinds = { c1: print, c2: print, c3: ai, c4: download } as const;
-      const pairs = [["c1", "c2"], ["c1", "c3"], ["c3", "c1"], ["c1", "c4"], ["c4", "c1"]] as const;
-      for (const [earlier, last] of pairs) {
-        const { order, other } = await preparedOrder(fixture, [create, begin]);
-        for (const name of [earlier, last]) await order.declare([name], kinds[name]);
+      const kinds = { c1: print, c2: print, c3: print, c4: ai, c5: download } as const;
+      // The first one of each pair is registered first, and c1 was allowed before the deletion.
+      const registered = [["c1", "c2"], ["c2", "c3"], ["c1", "c4"], ["c1", "c5"]] as const;
+      const runs = registered.flatMap((pair) => [
+        { pair, earlier: pair[0], last: pair[1] },
+        { pair, earlier: pair[1], last: pair[0] },
+      ]);
+      for (const { pair, earlier, last } of runs) {
+        const { order, other } = await preparedOrder(fixture, [create]);
+        if (pair[0] === "c1") await order.print("c1");
+        await order.begin();
+        for (const name of pair) {
+          await clock.advance(1);
+          if (name !== "c1") await order.declare([name], kinds[name]);
+        }
         for (const step of ready.slice(2)) await step(order);
         const history = await historyOf(fixture, other);
         await accepted(order, sweep(order));
@@ -492,6 +542,7 @@ const RULES: readonly StoreCheck[] = [
             finalizedAt: undefined as never,
           };
           let isOutstanding = false;
+          let between: number | undefined;
           for (const offset of ways.keys()) {
             const way = ways[(start + round + offset) % ways.length]!;
             await clock.advance(1_000);
@@ -511,6 +562,9 @@ const RULES: readonly StoreCheck[] = [
               isOutstanding = true;
             }
             opens = {};
+            // It began after the finding before this one, and is outdated all the same.
+            if (between) expect(await order.record(between)).toEqual(refused("older_than_a_finding"));
+            between = await newTicket(order);
             expect(await order.record(begun + 1 + offset)).toEqual(refused("older_than_a_finding"));
             await history.grewBy(null);
           }
@@ -550,20 +604,30 @@ const RULES: readonly StoreCheck[] = [
     async run(fixture) {
       const { clock } = fixture;
       const copies: Step = (order) => order.declare(["c1", "c2"]);
-      const { order } = await preparedOrder(fixture, [create, copies, ...ready.slice(1)]);
-      const before = await order.revisions();
-      await clock.advance(1_000);
-      await order.confirm("c1");
-      expect(await order.revisions()).toEqual(before);
-      await clock.advance(-500);
-      await order.confirm("c2");
-      await clock.advance(499);
-      expect(await sweep(order)).toEqual(refused("clock_behind_receipt"));
-      expect(await status(order)).toBe("PROVISIONAL");
-      await clock.advance(1);
-      await sweep(order);
-      const verifiedAt = iso(clock.nowMs());
-      expect(await order.receipt()).toMatchObject({ status: "FINAL", internalPrefixEmptyVerifiedAt: verifiedAt });
+      for (const [earlier, last] of [["c1", "c2"], ["c2", "c1"]] as const) {
+        const { order, other } = await preparedOrder(fixture, [create, copies, ...ready.slice(1)]);
+        const history = await historyOf(fixture, other);
+        await clock.advance(1_000);
+        await order.confirm(earlier);
+        await history.grewBy(null);
+        // The other copy is still outstanding, so this sweep could not lead to FINAL. It is refused all the same.
+        await clock.advance(-1);
+        const whileOutstanding = await newTicket(order);
+        await refusedAndRecorded(fixture, order, whileOutstanding, "clock_behind_receipt");
+        await clock.advance(-499);
+        await order.confirm(last);
+        await history.grewBy({ externalCopies: { ...NO_COPIES, print_vendor: "confirmed" } });
+        await clock.advance(499);
+        const afterTheLast = await newTicket(order);
+        await refusedAndRecorded(fixture, order, afterTheLast, "clock_behind_receipt");
+        await clock.advance(1);
+        for (const ticket of [whileOutstanding, afterTheLast]) {
+          expect(await order.record(ticket)).toEqual(refused("ticket_already_used"));
+        }
+        await history.grewBy(null);
+        await accepted(order, sweep(order));
+        await history.becameFinal();
+      }
     },
   },
 ];
