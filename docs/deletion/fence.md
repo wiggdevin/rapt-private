@@ -64,7 +64,11 @@ await fence.scanForOrphans(); // on a schedule, at least daily
 **The fence starts no timers.** Something has to call the later steps. `horizonExpiresAtMs` is in the result of the
 first one. The second sweep refuses an ACTIVE order, so a stray retry cannot start a deletion.
 
-A crash, a lost connection or a storage error between two steps loses nothing: call the same method again.
+A crash, a lost connection or a storage error between two steps loses nothing: call the same method again. The same holds
+when `PostgresDeletionStore` refuses a step with `deletion_time`, because the clock of the database went back.
+
+The store decides when the deletion started and when the horizon ends. Both can be a little later than the call, so take
+them from the answer and do not work them out.
 
 **Once the receipt is FINAL, a repeat of these calls does not look at storage again.** `finalizeSweepAndIssueReceipt` and
 `confirmExternalDeletion` answer with the receipt that exists, so that answer is no new proof. Media that arrives later is
@@ -78,6 +82,7 @@ The fence copies its configuration when it is made. To add a bucket or to change
 | `external_copies_not_closed` | Call `closeExternalCopies`, with an empty list if there are none |
 | `promotions_in_flight` | Call again soon. If the process of a promotion died, see below |
 | `media_remains` | Call again. If it stays, `cause` has the first error of a delete |
+| `clock_behind_receipt` | The clock of the store went back. Call again when it has caught up |
 | Any other code | Another call was faster or the first steps are missing. Call again |
 
 **A promotion whose process died** holds the second sweep back until somebody releases it. That is on purpose: nobody
