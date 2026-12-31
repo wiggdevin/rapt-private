@@ -162,7 +162,12 @@ describe("free text never names the store's hostname", () => {
     expect(refusal(() => gift({}, { ...TEST_CONFIG, brandName }))).toEqual(["must not contain an encoded mail header word"]);
   });
 
-  it.each(["2 + 2 = ?", "Are we =?", "a=?b"])("still allows %j", (senderName) => {
+  it("refuses an encoded word whose charset carries a language", () => {
+    const senderName = "=?utf-8*en?q?x?=";
+    expect(refusal(() => gift({ senderName }))).toEqual(["must not contain an encoded mail header word"]);
+  });
+
+  it.each(["2 + 2 = ?", "Are we =?", "a=?b", "Score =? (A?B?)", "x =? y ?q? z", "Wait =? Really?B? Yes"])("still allows %j", (senderName) => {
     expect(() => gift({ senderName })).not.toThrow();
   });
 
@@ -289,6 +294,72 @@ describe("text that is not well formed, and a brand name with nothing to show", 
 
   it.each(["@", '<">'])("gives the From name the default brand when %j leaves none", (brandName) => {
     expect(gift({}, { ...TEST_CONFIG, brandName }).from).toBe(`Rapt Cards <${TEST_CONFIG.fromAddress}>`);
+  });
+});
+
+describe("card paths that a router or a redirect could still open", () => {
+  it.each([
+    "https://raptcards.com/c;x=1/TESTCODE",
+    "https://raptcards.com/e;x=1/TESTCODE",
+    "https://raptcards.com/watch;v=1/TESTCODE",
+    "https://raptcards.com/c;/TESTCODE",
+    "https://raptcards.com/x/..;/c/TESTCODE",
+    "https://raptcards.com/help?next=/c;x=1/TESTCODE",
+    "https://raptcards.com/help?next=watch?id=TESTCODE",
+    "https://raptcards.com/help?next=c?id=TESTCODE",
+    "https://raptcards.com/help?next=c#TESTCODE",
+    "https://raptcards.com/help?next=watch#TESTCODE",
+    "https://raptcards.com/help?next=watch%23TESTCODE",
+  ])("refuses %s", (url) => {
+    expect(refusal(() => order({ orderUrl: url }))).toEqual([SCAN]);
+    expect(refusal(() => gift({}, { ...TEST_CONFIG, helpUrl: url }))).toEqual([SCAN]);
+  });
+
+  it.each([
+    "https://raptcards.com/orders;ref=1/2",
+    "https://raptcards.com/help?lang=e",
+    "https://raptcards.com/help?q=why?",
+    "https://raptcards.com/help?ref=mail#contact",
+  ])(
+    "still accepts %s",
+    (url) => {
+      expect(() => order({ orderUrl: url })).not.toThrow();
+    },
+  );
+});
+
+/** Each of these was the only thing wrong when one rule was taken out, so each rule has a test of its own. */
+describe("single rules of the detector", () => {
+  it.each([
+    ["a path read from the site root", "https://raptcards.com/help?next=c/TESTCODE/../.."],
+    ["a reference decoded before the redirect is read", "https://raptcards.com/help?next=%26%2399%3B%2FTESTCODE"],
+  ])("refuses a redirect by %s", (_rule, url) => {
+    expect(refusal(() => order({ orderUrl: url }))).toEqual([SCAN]);
+  });
+
+  it("reads the whole query string, not only its keys and values", () => {
+    expect(refusal(() => shipped({ trackingUrl: "https://tracking.example.com/t?raptcards&period;com" }))).toEqual([STORE]);
+  });
+
+  it("knows the store's host with a trailing dot", () => {
+    expect(refusal(() => shipped({ trackingUrl: "https://raptcards.com./help?next=c/TESTCODE" }))).toEqual([SCAN]);
+  });
+
+  it("reads the normalised URL for a card link, not only the raw one", () => {
+    const trackingUrl = "https://tracking.example.com/rapt\tcards.com/c/TESTCODE";
+    expect(refusal(() => shipped({ trackingUrl }))).toEqual([SCAN]);
+  });
+
+  it.each([
+    ["a mark inside the name", "raptcards.c\u0301om"],
+    ["an accented letter", "r\u00e1ptcards.com"],
+    ["an Arabic format character", "rapt\u0600cards.com"],
+    ["an annotation anchor", "rapt\ufff9cards.com"],
+    ["a soft hyphen reference with no semicolon", "rapt&shycards.com"],
+    ["an ampersand reference with no semicolon", "raptcards&amp#46;com"],
+    ["a percent sign reference", "raptcards&percnt;2ecom"],
+  ])("sees the name through %s", (_rule, value) => {
+    expect(namesStoreHost(value)).toBe(true);
   });
 });
 

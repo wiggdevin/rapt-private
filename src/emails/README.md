@@ -70,7 +70,8 @@ No query key, query value or fragment may name the store, read the same way as
 free text, which covers redirect parameters. On another host neither may the path.
 A card link is a path on the store's host that starts `/c/`, `/e/` or `/watch/`.
 On that host, a path, query value or fragment that could lead a redirect or a
-router to one of them is refused, since that needs no hostname.
+router to one of them is refused, since that needs no hostname. A `;` parameter
+on a path segment is read as if it were not there.
 
 The whole link also goes through `isScanLink`. It reads the path after the store's
 hostname on its own and then the whole remainder of the link as one path, and
