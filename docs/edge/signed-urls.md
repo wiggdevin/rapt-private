@@ -78,8 +78,9 @@ entry for the coordinator is then `mediaLinkScope(location)` too, and ends in `d
 - What was downloaded stays where it is. For print, that is the vendor's copy, which the deletion tracks on its own.
 - If a file is written again under the same key before the link expires, the link reads it. The fence must prevent that,
   and the second sweep removes what slipped through.
-- Withdrawing an edition does not end a link. Only the removal of the file, the expiry or revoking the R2 token does.
-- Revoking the token ends all links at once, print links too. So when the token is rotated, keep the old one until the last
+- Withdrawing an edition does not end a link. Only the removal of the file, the expiry or the end of the R2 token does.
+- Changing the secret of the R2 token should end all links at once, print links too: Cloudflare says that it is
+  [invalid immediately](https://developers.cloudflare.com/r2/api/tokens/). We have not tried it with a link. So when the token is rotated, keep the old one until the last
   print link signed with it has expired or is no longer needed: up to 48 hours, not 5 minutes.
 
 ## Settings
@@ -90,4 +91,4 @@ entry for the coordinator is then `mediaLinkScope(location)` too, and ends in `d
 ## Not tested against the real service
 
 R2 itself has not been called. To measure in staging: 200 for a fresh link, 403 after its expiry and for another method,
-404 right after the file is deleted, and what happens to a download that is running at that moment.
+404 right after the file is deleted, 403 after the token is revoked, and what happens to a download that is running at that moment.

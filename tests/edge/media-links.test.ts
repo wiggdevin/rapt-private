@@ -1,5 +1,6 @@
 import { inspect } from "node:util";
 import { beforeEach, describe, expect, it } from "vitest";
+import { isFinalKeyOf } from "../../src/deletion/keys.js";
 import { InMemoryDeletionStore } from "../../src/deletion/memory.js";
 import { loadMediaBucket } from "../../src/edge/config.js";
 import {
@@ -217,6 +218,8 @@ describe("links to private media", () => {
       expect(mediaLinkScope(LOCATION)).toBe(SCOPE);
       const { url } = await signer.sign(PRINT);
       expect(new URL(url).pathname).toBe(FILE);
+      // The place that the deletion sweeps.
+      expect(isFinalKeyOf(FILE.slice(`/${BUCKET}/`.length), "ord-1")).toBe(true);
       expect(coordinatorPermits(`cdn.example.com/print/, ${SCOPE}`, url)).toBe(true);
       expect(coordinatorPermits(new URL(url).host, url)).toBe(false);
       expect(coordinatorPermits(SCOPE, url.replace("/orders/", "/staging/"))).toBe(false);

@@ -571,6 +571,8 @@ For code written against the first version of this module.
 **Media links:** see [signed-urls.md](signed-urls.md). They are never in the manifest, which is public: the publisher drops
 an edition whose `bundle_url` has a query.
 
+**Your own object store adapter:** `ObjectInfoPort.head(key)` returns size, type, `etag` and last-modified time, or null.
+
 ## Not tested against the real service
 
 - Cloudflare's caching of the head on the real hostname, including tiered cache, and whether a cached reply keeps its old
