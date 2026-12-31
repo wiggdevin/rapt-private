@@ -36,6 +36,8 @@ Keep `instances x DATABASE_POOL_MAX` below the pooler's client limit.
 - Call `database.close()` on SIGTERM. It stops new work, waits up to 10 seconds for the rest and
   then cuts it off. `drained: false` means something was cut off: transactions were rolled back
   unless they report `CommitOutcomeUnknownError`, and a single statement may still have finished.
+  A transaction waiting to retry at that moment is not retried: it was rolled back and fails with
+  `DatabaseBusyError`, even when `drained` is true.
 
 ## Errors
 

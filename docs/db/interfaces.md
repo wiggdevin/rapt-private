@@ -32,6 +32,9 @@ Shared types and helpers:
 - Register every external copy in `registered_media_copies`, even one found after the receipt was
   issued. That reopens the receipt; confirm the line, with the time
   the vendor confirmed, and set FINAL again in one transaction.
+- A confirmation covers copies registered up to its time. If a vendor's rounded time falls just before
+  `registered_at` for a copy it did confirm, set that copy's `deleted_at` to the vendor's time in the
+  same transaction. Never replace the vendor's time with a later one.
 - Insert the deletion receipt email after DELETED, because that step cancels unsent email.
 
 ## Notes for uploads and cards
