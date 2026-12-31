@@ -19,13 +19,18 @@ creating a database. A throwaway adapter on a local Postgres 16 ran the whole li
 a half, and the slowest case in 20 seconds.
 
 **A case never hangs.** If nothing happens for 10 seconds, neither a step nor the end of a call, it fails and
-names the calls that did not end. That is as long as the processor waits for one call. If a single statement
-takes longer on your database, pass another limit: `run(openStore, { deadlineMs: 30_000 })`. When a case is
-over, every worker that it held up goes on and gets an error at its next step, so that `close` can end.
+names the calls that did not end. That is as long as the processor waits for one call. The limit is the same
+for `openStore` and `close`. If a single statement takes longer on your database, pass another one:
+`run(openStore, { deadlineMs: 30_000 })`. The processor that some cases run still gives each call its own 10
+seconds. A case also fails if it needs more than 5,000 calls on one store, because then the same event is
+handed out again and again. When a case is over, every worker that it held up gets an error where it waits,
+so that `close` can end.
 
 **Two workers at once.** The kit holds one up at a step and gives the other its turn, until that one is
 through or makes no more steps because it waits for the first. What counts as no more steps goes by the
-pace that the second one showed when nobody was in its way. So a slow database only takes longer.
+pace that the second one showed when nobody was in its way. So a database that is always slow only takes
+longer. **But the kit cannot tell a worker that waits from one that is slow only while two of them compete.**
+It then lets the first one go too early, and a mistake that needs both at that very moment can slip through.
 
 ## What the store has to offer
 
@@ -59,15 +64,18 @@ async function query(client: PoolClient, text: string, values?: unknown[]) {
 An adapter that never calls it fails, so the cases cannot pass by accident.
 
 **"Not yet" is a fair answer.** An adapter may throw where it would have to wait for another worker, and the
-kit then tries again, as Stripe and the processor do. That goes for deliveries and claims too, also for a
-delivery that has stored its event by then. Only a withdrawal may not wait or be put off, neither by a
-payment nor by a may-play read.
+kit then tries again, as Stripe and the processor do. That goes for deliveries, claims, handovers and
+may-play reads too, also for a delivery that has stored its event by then. These may not wait or be put off:
+
+- a withdrawal, by a payment or a may-play read,
+- the delivery and the claim of a refund, by a payment,
+- a may-play read, by a delivery.
 
 ## What it checks
 
 - **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
-  dies and whichever statement fails. A repeat changes nothing, in any state, also when it arrives in the
-  middle of the first one. Every field comes back as it went in.
+  dies and whichever statement fails. A repeat changes nothing that the kit can read, in any state, also
+  when it arrives in the middle of the first one. Every field comes back as it went in.
 - **Repairing.** If the restriction was lost, the next delivery sets it again, and if that fails at any
   one statement, the one after it does, also if there is a permanent one of another event or for another
   payment. The event as stored says for which payment. A repeat with the same id that names another
@@ -124,6 +132,12 @@ payment nor by a may-play read.
   commits, Postgres rolls back and reports no error, so it would say `applied` for a withdrawal that is gone.
   Test that with a lock timeout.
 - **The exact millisecond a lease ends.** A database clock does not stand still for a test.
+- **When a lease ends after a repeated delivery.** The delivery must not move that time. The kit does not
+  see it if the lease ends later than it should.
+- **Two reports about one refund from the same second.** Which status counts then is up to
+  `refundSupersedes`, and the kit only compares reports from different seconds.
+- **If the checkout request that was kept is one that was sent.** The kit sees that two requests at the same
+  moment get the same answer. That does not prove that it is either of the two.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
 - **The ledger.** `withdraw_playback` counts as applied only once Log A, Witness B and the decision file

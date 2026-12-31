@@ -110,6 +110,17 @@ const breaking = <K extends OrderCommand["kind"]>(
       (kinds as readonly string[]).includes(command.kind) ? apply(command as CommandOf<K>) : orders.apply(command),
   },
 });
+/** Knows if a payment is under way. */
+function noticing(parts: Parts, atStep: AtStep) {
+  const locks = parts as Parts & { paying?: boolean };
+  const { apply } = breaking(parts, ["mark_paid"], async (command) => {
+    locks.paying = true;
+    await atStep();
+    locks.paying = false;
+    return parts.orders.apply(command);
+  }).orders;
+  return { isPaying: () => locks.paying === true, apply };
+}
 const BOOKED = ["record_refund_total", "record_refund", "record_dispute"] as const;
 
 /** The price of every order in the kit. */
@@ -368,10 +379,11 @@ const VARIANTS: [variant: string, Breakage][] = [
     },
   ],
   [
-    "lets a may-play read wait for a payment that is under way, and a handover for a read",
+    "lets a may-play read wait for a payment or a handover that is under way, and a handover for a read",
     (parts, atStep) => {
-      const locks = parts as Parts & { payment?: Promise<unknown>; read?: Promise<unknown> };
-      const holding = <T>(lock: "payment" | "read", work: () => Promise<T>): Promise<T> => {
+      type Lock = "payment" | "handover" | "read";
+      const locks = parts as Parts & Partial<Record<Lock, Promise<unknown>>>;
+      const holding = <T>(lock: Lock, work: () => Promise<T>): Promise<T> => {
         const working = atStep().then(work);
         locks[lock] = working.catch(() => undefined);
         return working;
@@ -381,6 +393,75 @@ const VARIANTS: [variant: string, Breakage][] = [
         inbox: {
           async moveToAccounting(claimed: ClaimedEvent) {
             await locks.read;
+            return holding("handover", () => inbox.moveToAccounting(claimed));
+          },
+        },
+        orders: {
+          apply: (command: OrderCommand) =>
+            command.kind === "mark_paid" ? holding("payment", () => orders.apply(command)) : orders.apply(command),
+          async mayPlayOrPrint(orderId: string) {
+            await Promise.all([locks.payment, locks.handover]);
+            return holding("read", () => orders.mayPlayOrPrint(orderId));
+          },
+        },
+      };
+    },
+  ],
+  [
+    "answers not yet to a payment that a handover waits for, and to a may-play read during the handover",
+    (parts, atStep) => {
+      const { inbox, orders } = parts;
+      const locks = parts as Parts & { payment?: Promise<unknown>; moving?: boolean };
+      return {
+        inbox: {
+          async moveToAccounting(claimed: ClaimedEvent) {
+            locks.moving = true;
+            try {
+              await locks.payment;
+              await new Promise(setImmediate);
+              return await inbox.moveToAccounting(claimed);
+            } finally {
+              locks.moving = false;
+            }
+          },
+        },
+        orders: {
+          apply(command: OrderCommand) {
+            if (command.kind !== "mark_paid") return orders.apply(command);
+            const paying = atStep().then(() => {
+              if (locks.moving) throw new Error("not yet");
+              return orders.apply(command);
+            });
+            locks.payment = paying.catch(() => undefined);
+            return paying;
+          },
+          async mayPlayOrPrint(orderId: string) {
+            if (locks.moving) throw new Error("not yet");
+            return orders.mayPlayOrPrint(orderId);
+          },
+        },
+      };
+    },
+  ],
+  [
+    "answers not yet to a may-play read while a payment is under way, and to a handover while either is",
+    (parts, atStep) => {
+      const locks = parts as Parts & { held?: Set<string> };
+      const held = (locks.held ??= new Set());
+      const holding = async <T>(lock: "payment" | "read", work: () => Promise<T>): Promise<T> => {
+        held.add(lock);
+        try {
+          await atStep();
+          return await work();
+        } finally {
+          held.delete(lock);
+        }
+      };
+      const { inbox, orders } = parts;
+      return {
+        inbox: {
+          async moveToAccounting(claimed: ClaimedEvent) {
+            if (held.size > 0) throw new Error("not yet");
             return inbox.moveToAccounting(claimed);
           },
         },
@@ -388,13 +469,61 @@ const VARIANTS: [variant: string, Breakage][] = [
           apply: (command: OrderCommand) =>
             command.kind === "mark_paid" ? holding("payment", () => orders.apply(command)) : orders.apply(command),
           async mayPlayOrPrint(orderId: string) {
-            await locks.payment;
+            if (held.has("payment")) throw new Error("not yet");
             return holding("read", () => orders.mayPlayOrPrint(orderId));
           },
         },
       };
     },
   ],
+  ...(["handover", "withdrawal"] as const).map((step): [string, Breakage] => [
+    `answers not yet to a ${step} that a delivery waits for, and to a may-play read that a handover waits for`,
+    (parts, atStep) => {
+      const locks = parts as Parts & { withdrawal?: Promise<unknown>; read?: Promise<unknown>; waiting?: Set<string> };
+      const waiting = (locks.waiting ??= new Set());
+      const behind = async <T>(who: "delivery" | "handover", first: Promise<unknown> | undefined, work: () => Promise<T>) => {
+        waiting.add(who);
+        try {
+          await first;
+          // The first one goes on before this one does.
+          await new Promise(setImmediate);
+          await atStep();
+          return await work();
+        } finally {
+          waiting.delete(who);
+        }
+      };
+      const { inbox, orders } = parts;
+      return {
+        inbox: {
+          insertIfNew: (event: InboxEvent, pending: Restriction | null) =>
+            behind("delivery", locks.withdrawal, () => inbox.insertIfNew(event, pending)),
+          async moveToAccounting(claimed: ClaimedEvent) {
+            if (step === "handover" && waiting.has("delivery")) throw new Error("not yet");
+            return behind("handover", locks.read, () => inbox.moveToAccounting(claimed));
+          },
+        },
+        orders: {
+          async apply(command: OrderCommand) {
+            if (command.kind !== "withdraw_playback") return orders.apply(command);
+            const working = atStep().then(() => {
+              if (step === "withdrawal" && waiting.has("delivery")) throw new Error("not yet");
+              return orders.apply(command);
+            });
+            locks.withdrawal = working.catch(() => undefined);
+            return working;
+          },
+          async mayPlayOrPrint(orderId: string) {
+            const reading = atStep();
+            locks.read = reading.catch(() => undefined);
+            await reading;
+            if (waiting.has("handover")) throw new Error("not yet");
+            return orders.mayPlayOrPrint(orderId);
+          },
+        },
+      };
+    },
+  ]),
   [
     "refuses a command whose id does not fit what it says",
     ({ orders }) => ({
@@ -1134,6 +1263,129 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
       };
     },
   ],
+  [
+    "takes a lease for lost while a payment is under way",
+    "a withdrawal does not wait for a payment that is held up",
+    (parts, atStep) => {
+      const { isPaying, apply } = noticing(parts, atStep);
+      const moveToAccounting = async (claimed: ClaimedEvent) => !isPaying() && parts.inbox.moveToAccounting(claimed);
+      return { inbox: { moveToAccounting }, orders: { apply } };
+    },
+  ],
+  [
+    "reports a withdrawal as turned away while a payment is under way",
+    "a withdrawal does not wait for a payment that is held up",
+    (parts, atStep) => {
+      const { isPaying, apply } = noticing(parts, atStep);
+      return {
+        orders: {
+          async apply(command: OrderCommand) {
+            const answer = await apply(command);
+            return isPaying() ? { outcome: "rejected", reason: "order_closed" } : answer;
+          },
+        },
+      };
+    },
+  ],
+  [
+    "lets a card play while its payment is under way, and answers not yet to the handover",
+    "a withdrawal does not wait for a payment that is held up",
+    (parts, atStep) => {
+      const { isPaying, apply } = noticing(parts, atStep);
+      return {
+        inbox: {
+          async moveToAccounting(claimed: ClaimedEvent) {
+            if (isPaying()) throw new Error("not yet");
+            return parts.inbox.moveToAccounting(claimed);
+          },
+        },
+        orders: { apply, mayPlayOrPrint: async (orderId: string) => isPaying() || parts.orders.mayPlayOrPrint(orderId) },
+      };
+    },
+  ],
+  [
+    "lets a card play while its payment is under way, and answers not yet to a read during the handover",
+    "a withdrawal does not wait for a payment that is held up",
+    (parts, atStep) => {
+      const { isPaying, apply } = noticing(parts, atStep);
+      const locks = parts as Parts & { moving?: boolean };
+      return {
+        inbox: {
+          async moveToAccounting(claimed: ClaimedEvent) {
+            locks.moving = true;
+            await new Promise(setImmediate);
+            locks.moving = false;
+            return parts.inbox.moveToAccounting(claimed);
+          },
+        },
+        orders: {
+          apply,
+          async mayPlayOrPrint(orderId: string) {
+            if (locks.moving) throw new Error("not yet");
+            return isPaying() || parts.orders.mayPlayOrPrint(orderId);
+          },
+        },
+      };
+    },
+  ],
+  [
+    "looks only for a pending restriction while a payment is under way",
+    "a withdrawal does not wait for a payment that is held up",
+    (parts, atStep) => {
+      const { isPaying, apply } = noticing(parts, atStep);
+      const { pending } = parts.restrictions as unknown as { pending: Map<string, Restriction> };
+      return {
+        inbox: {
+          // It takes its time, as a database does. The card plays once it is through.
+          async moveToAccounting(claimed: ClaimedEvent) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            return parts.inbox.moveToAccounting(claimed);
+          },
+        },
+        orders: {
+          apply,
+          mayPlayOrPrint: async (orderId: string) =>
+            isPaying() ? pending.size === 0 : parts.orders.mayPlayOrPrint(orderId),
+        },
+      };
+    },
+  ],
+  ...(
+    [
+      ["payment", "a payment that gets through while the withdrawal is held up"],
+      ["may-play read", "the card is off at every moment of the handover"],
+    ] as const
+  ).map(([waiter, caughtBy]): [string, string, Breakage] => [
+    `gives up a withdrawal that a ${waiter} waits for`,
+    caughtBy,
+    (parts, atStep) => {
+      const { orders } = parts;
+      const locks = parts as Parts & { withdrawal?: Promise<unknown>; isAwaited?: boolean };
+      const wait = async (): Promise<void> => {
+        if (!locks.withdrawal) return;
+        locks.isAwaited = true;
+        await locks.withdrawal;
+        locks.isAwaited = false;
+      };
+      return {
+        orders: {
+          async apply(command: OrderCommand) {
+            if (command.kind === "mark_paid" && waiter === "payment") await wait();
+            if (command.kind !== "withdraw_playback") return orders.apply(command);
+            const step = atStep();
+            locks.withdrawal = step.catch(() => undefined);
+            await step;
+            if (locks.isAwaited) throw new Error("deadlock detected");
+            return orders.apply(command);
+          },
+          async mayPlayOrPrint(orderId: string) {
+            if (waiter === "may-play read") await wait();
+            return orders.mayPlayOrPrint(orderId);
+          },
+        },
+      };
+    },
+  ]),
   [
     "decides whether a card may play when it is paid",
     "a withdrawal does not wait for a payment that is held up",
@@ -2198,6 +2450,24 @@ describe("a case does not wait for ever", () => {
     },
   });
 
+  it("for the store to open, and closes one that opens too late", async () => {
+    const { calls, store } = hanging(() => ({}));
+    const late = (then: () => Promise<StripeStore>) => () =>
+      new Promise<StripeStore>((resolve) => setTimeout(() => resolve(then()), 200));
+    let failed = false;
+    const failing = late(async () => {
+      failed = true;
+      throw new Error("the database is gone");
+    });
+    // Vitest would report the late failure if nobody took it.
+    for (const [open, closed] of [[never, 0], [failing, 0], [late(store), 1]] as const) {
+      const run = caseNamed("a claim takes no more").run(open, { deadlineMs: 100 });
+      await expect(run).rejects.toThrow("nothing happened for 100 ms, in open");
+      await expect.poll(() => calls.closed).toBe(closed);
+    }
+    expect(failed).toBe(true);
+  });
+
   it("for a look at the store, and lets go of the worker that is held up for it", async () => {
     let looks = 0;
     // The second look comes in the middle of the write.
@@ -2231,6 +2501,24 @@ describe("a case does not wait for ever", () => {
       },
     }));
     await expect(caseNamed("a claim takes no more").run(store)).rejects.toThrow("no end after 5000 steps, in claim");
+  });
+
+  it.each([
+    ["a claim takes no more", /^\d+ leases for 5 events, and none has run out$/],
+    ["a dispute that was won", /^no end after 5000 calls, in /],
+  ])("for claims that bring the same lease again and again: %s", async (name, failure) => {
+    const { store } = hanging((parts) => {
+      let same: ClaimedEvent[] = [];
+      return {
+        inbox: {
+          async claim(request: Parameters<typeof parts.inbox.claim>[0]) {
+            const batch = await parts.inbox.claim(request);
+            return batch.length > 0 ? (same = batch) : same;
+          },
+        },
+      };
+    });
+    await expect(caseNamed(name).run(store)).rejects.toThrow(failure);
   });
 
   it("for the store to close, and still says what went wrong before that", async () => {

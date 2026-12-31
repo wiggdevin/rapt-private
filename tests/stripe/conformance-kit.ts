@@ -93,6 +93,8 @@ const STANDSTILL_MS = 50;
 const STEPS_MISSING = "atStep has to be called before and after everything the worker sends";
 /** No port needs this many steps. A worker that never gets through would go on forever. */
 const MOST_STEPS = 5_000;
+/** The same for one run of a case. The longest one needs a few hundred calls. */
+const MOST_CALLS = 5_000;
 
 const TOTAL = { amountMinor: 1899, currency: "USD" };
 
@@ -222,13 +224,34 @@ async function nothingDue(ports: StripePorts, why: string): Promise<void> {
   }
 }
 
-async function handOver({ inbox, orders }: StripePorts, claimed: ClaimedEvent): Promise<void> {
-  assert.notEqual((await orders.apply(withdrawal(claimed.event))).outcome, "rejected");
+async function takeOff({ orders }: StripePorts, event: HandledEvent): Promise<void> {
+  assert.notEqual((await orders.apply(withdrawal(event))).outcome, "rejected", "the withdrawal was turned away");
+}
+async function moveOn({ inbox }: StripePorts, claimed: ClaimedEvent): Promise<void> {
   assert.equal(await inbox.moveToAccounting(claimed), true);
+}
+async function handOver(ports: StripePorts, claimed: ClaimedEvent): Promise<void> {
+  await takeOff(ports, claimed.event);
+  await moveOn(ports, claimed);
 }
 /** The processor's own steps for a withdrawal, up to the end of the handover. */
 async function withdraw(ports: StripePorts, event: HandledEvent): Promise<void> {
   await handOver(ports, await mustClaim(ports, "restricting", event));
+}
+/**
+ * The same beside another worker. If it is asked again, the event is claimed by then. That is for the
+ * claim and the move: only a delivery may put off the withdrawal itself.
+ */
+function withdrawing(event: HandledEvent, beside: "delivery" | "payment" | "read") {
+  let claimed: ClaimedEvent | undefined;
+  return async (ports: StripePorts): Promise<void> => {
+    claimed ??= await mustClaim(ports, "restricting", event);
+    await takeOff(ports, event).catch((error: unknown) => {
+      if (beside === "delivery") throw error;
+      assert.fail(`a ${beside} put off the withdrawal: ${String(error)}`);
+    });
+    await moveOn(ports, claimed);
+  };
 }
 
 const pageOf = (id: string, total: Money = TOTAL): StripeCheckoutSession => ({
@@ -353,6 +376,7 @@ class Watch {
   private end: (why: Error) => void = () => undefined;
   private hasEnded = false;
   private steps = 0;
+  private calls = 0;
   private readonly underWay: string[] = [];
   private readonly timer: NodeJS.Timeout;
 
@@ -377,8 +401,11 @@ class Watch {
         return async (...args: unknown[]) => {
           const call = name === "apply" ? (args[0] as OrderCommand).kind : String(name);
           this.underWay.push(call);
-          this.isAlive();
           try {
+            this.calls += 1;
+            // A drain goes on for as long as a claim brings it something.
+            if (this.calls > MOST_CALLS) this.giveUp(`no end after ${MOST_CALLS} calls`);
+            this.isAlive();
             return (await value.apply(target, args)) as unknown;
           } finally {
             this.underWay.splice(this.underWay.indexOf(call), 1);
@@ -415,10 +442,10 @@ class Watch {
 }
 
 /** Runs `work` until it ends or nothing happens any more. */
-async function onWatch(deadlineMs: number, work: (watch: Watch) => Promise<void>): Promise<void> {
+async function onWatch<T>(deadlineMs: number, work: (watch: Watch) => Promise<T>): Promise<T> {
   const watch = new Watch(deadlineMs);
   try {
-    await Promise.race([work(watch), watch.over]);
+    return await Promise.race([work(watch), watch.over]);
   } finally {
     watch.stop();
   }
@@ -565,12 +592,23 @@ const conformanceCase = (name: string, scenario: (store: StripeStore) => Promise
   run: (open, options) => onNewStore(open, options, scenario),
 });
 
+async function openInTime(open: () => Promise<StripeStore>, deadlineMs: number): Promise<StripeStore> {
+  const opening = open();
+  try {
+    return await onWatch(deadlineMs, (watch) => watch.follow({ open: () => opening }).open());
+  } catch (error) {
+    // It may still open, and then nobody uses it.
+    void opening.then((store) => store.close()).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function onNewStore(
   open: () => Promise<StripeStore>,
   { deadlineMs = DEADLINE_MS }: ConformanceOptions = {},
   scenario: (store: StripeStore) => Promise<void>,
 ): Promise<void> {
-  const store = await open();
+  const store = await openInTime(open, deadlineMs);
   const close = () => onWatch(deadlineMs, (watch) => watch.follow(store).close());
   try {
     await onWatch(deadlineMs, (watch) => scenario(watch.store(store)));
@@ -976,6 +1014,7 @@ const CLAIMING: ConformanceCase[] = [
     for (let count = await claim(); count > 0; count = await claim()) {
       assert(count <= 2, `${count} events for a limit of 2`);
       taken += count;
+      assert(taken <= 5, `${taken} leases for 5 events, and none has run out`);
     }
     assert.equal(taken, 5);
   }),
@@ -1402,7 +1441,7 @@ const RESTRICTING: ConformanceCase[] = [
   atEveryStep("a repeat in the middle of the handover leaves no restriction behind", async (store, moment) => {
     const event = refunded("refund", "a");
     await receive(await store.worker(), event);
-    await meet(store, moment, (ports) => withdraw(ports, event), (ports) => receive(ports, event));
+    await meet(store, moment, withdrawing(event, "delivery"), (ports) => receive(ports, event));
     await isHandedOver(store, purchase("a"));
   }),
 
@@ -1421,18 +1460,19 @@ const RESTRICTING: ConformanceCase[] = [
     }),
   ),
 
-  conformanceCase("the card is off at every moment of the handover", async (store) => {
-    const reader = await store.worker();
+  atEveryStep("the card is off at every moment of the handover", async (store, moment) => {
+    const ports = await store.worker();
     const bought = purchase("a");
-    await buy(store, reader, bought);
+    await buy(store, ports, bought);
     const event = refunded("refund", "a");
-    await receive(reader, event);
-    const look = async (): Promise<void> => {
-      await isOff(reader, bought, "during the handover");
+    await receive(ports, event);
+    // The read may wait for the handover.
+    const look = async (reader: StripePorts): Promise<void> => {
       const [pending, permanent] = [await store.holds(bought.payment, "pending"), await store.holds(bought.payment, "permanent")];
       assert(pending.length + permanent.length > 0, "there was a moment with neither restriction");
+      await isOff(reader, bought, "during the handover");
     };
-    await watched(store, look, (ports) => withdraw(ports, event));
+    await meet(store, moment, withdrawing(event, "read"), look);
   }),
 
   atEveryStep("a handover that happens in the middle of a may-play read does not slip through it", async (store, moment) => {
@@ -1446,13 +1486,16 @@ const RESTRICTING: ConformanceCase[] = [
     let moved: Promise<boolean> | undefined;
     const reader = await store.worker(
       moment.pause(async () => {
-        // The withdrawal may not wait for a read. The move may.
-        await ports.orders.apply(withdrawal(event));
+        // The withdrawal may not wait for a read. The move may, or say "not yet".
+        await takeOff(ports, event);
         await moment.beside((moved = other.inbox.moveToAccounting(claimed)));
       }),
     );
-    await isOff(reader, bought, "because the read missed both restrictions: look at both kinds in one statement");
-    if (moved) assert.equal(await moved, true);
+    const look = (worker: StripePorts) =>
+      isOff(worker, bought, "because the read missed both restrictions: look at both kinds in one statement");
+    const [looked] = await Promise.allSettled([look(reader)]);
+    if (moved) assert.equal(await moved.catch(orAgain(() => ports.inbox.moveToAccounting(claimed))), true);
+    if (looked.status === "rejected") await orAgain(() => look(ports))(looked.reason);
   }),
 
   atEveryStep("a may-play read that fails is never a yes", async (store, moment) => {
@@ -1539,18 +1582,31 @@ const ARRIVING: ConformanceCase[] = [
     await receive(ports, paying.paid);
     await mustClaim(ports, "standard", paying.paid);
     const event = refunded("refund", "a");
-    const reader = await store.worker(moment.follow);
-    let look: Promise<void> | undefined;
-    // All of this has to get through while the payment is held up, except the read. That one may wait.
+    const other = await store.worker(moment.follow);
+    const look = () => isOff(other, paying, "while its payment was being applied");
+    // What need not get through while the payment is held up. Gives back what is left to do after it.
+    let rest = async (): Promise<void> => undefined;
     const refund = async (): Promise<void> => {
       await receive(ports, event);
-      await withdraw(ports, event);
-      await moment.beside((look = isOff(reader, paying, "while its payment was being applied")));
+      const claimed = await mustClaim(ports, "restricting", event);
+      await takeOff(ports, event);
+      const move = () => other.inbox.moveToAccounting(claimed);
+      const moved = move();
+      // During the handover, and once it is through.
+      const looks = [look(), moved.then(look, () => undefined)];
+      const first = Promise.allSettled([moved, ...looks]);
+      await moment.beside(first);
+      rest = async () => {
+        await first;
+        assert.equal(await moved.catch(orAgain(move)), true);
+        for (const looked of looks) await looked.catch(orAgain(look));
+      };
     };
     const payer = await store.worker(moment.pause(refund));
+    const [paid] = await Promise.allSettled([payer.orders.apply(payment(paying))]);
+    await rest();
     const again = orAgain(() => ports.orders.apply(payment(paying)));
-    isDone(await payer.orders.apply(payment(paying)).catch(again), "applied", undefined, "the money did arrive");
-    await look;
+    isDone(paid.status === "fulfilled" ? paid.value : await again(paid.reason), "applied", undefined, "the money did arrive");
     // The pending restriction is gone by now, so this is the permanent one alone.
     if (moment.reached) await isOff(ports, paying, "after its payment got through");
   }),
@@ -1560,8 +1616,7 @@ const ARRIVING: ConformanceCase[] = [
     await openOrder(store, ports, paying);
     const event = refunded("refund", "a");
     await receive(ports, event);
-    // A payment may be told "not yet". A withdrawal may not: its event is claimed, and cannot be claimed again.
-    const [, paid] = await meet(store, moment, (worker) => withdraw(worker, event), applying(payment(paying)));
+    const [, paid] = await meet(store, moment, withdrawing(event, "payment"), applying(payment(paying)));
     isDone(paid, "applied", undefined, "the money did arrive");
     await isOff(ports, paying, "because its payment got through in the middle of the withdrawal");
   }),
@@ -1574,8 +1629,9 @@ function onlyOne(answers: [CommandResult, CommandResult], reason: RejectionReaso
   isRejected(no, reason);
 }
 async function howManyPlay({ orders }: StripePorts, bought: Purchase[]): Promise<number> {
-  const answers = await Promise.all(bought.map(({ orderId }) => orders.mayPlayOrPrint(orderId)));
-  return answers.filter(Boolean).length;
+  let playing = 0;
+  for (const { orderId } of bought) if (await orders.mayPlayOrPrint(orderId)) playing += 1;
+  return playing;
 }
 
 const [a, b] = [purchase("a"), purchase("b")];
