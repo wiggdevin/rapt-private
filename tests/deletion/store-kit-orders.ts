@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { resolveHorizonLimits } from "../../src/deletion/horizon.js";
+import { MAX_DELETION_LIMITS_SUM_SECONDS, MAX_TIMESTAMP_MS, resolveHorizonLimits } from "../../src/deletion/horizon.js";
 import {
   checksOf,
   HORIZON_MS,
@@ -115,6 +115,18 @@ const RULES: readonly StoreCheck[] = [
     },
   },
   {
+    name: "a grant whose limits add up to more than one year is not given, so it cannot block the deletion",
+    async run(fixture) {
+      const { order } = await preparedOrder(fixture, [create]);
+      const longest = MAX_DELETION_LIMITS_SUM_SECONDS - (HORIZON_MS / 1000 - LIMITS.maxJobRuntimeSeconds);
+      await expect(order.grant({ ...LIMITS, maxJobRuntimeSeconds: longest + 1 })).rejects.toThrow();
+      expect(await order.grants()).toEqual([]);
+      expect(await order.grant({ ...LIMITS, maxJobRuntimeSeconds: longest })).toMatchObject({ ok: true });
+      const horizonExpiresAtMs = fixture.clock.nowMs() + 31_536_000_000;
+      expect(await order.begin()).toMatchObject({ deletionState: "DELETING", horizonExpiresAtMs });
+    },
+  },
+  {
     name: "no upload grant is given once the deletion has started, nor after it, and the earlier ones stay as they are",
     async run(fixture) {
       const { order, other } = await preparedOrder(fixture, [create, (o) => o.grant(), (o) => o.grant()]);
@@ -150,6 +162,40 @@ const RULES: readonly StoreCheck[] = [
       await old.grant();
       await fixture.clock.advance(HORIZON_MS);
       expect((await old.begin(SHORT_MS)).horizonExpiresAtMs).toBe(fixture.clock.nowMs() + HORIZON_MS);
+    },
+  },
+  {
+    name: "each grant limit extends the settlement time independently",
+    async run(fixture) {
+      for (const key of Object.keys(LIMITS) as (keyof typeof LIMITS)[]) {
+        const { order, other } = await preparedOrder(fixture, [create]);
+        const limits = { ...LIMITS, [key]: LIMITS[key] + 60 };
+        const expiresAtMs = fixture.clock.nowMs() + limits.maxTokenLifeSeconds * 1000;
+        expect(await order.grant(limits), key).toEqual({ ok: true, generation: 1, expiresAtMs });
+        expect(await other.grants(), key).toEqual([{ generation: 1, expiresAtMs, limits }]);
+        // An old expiry cannot hide a store that ignores the token lifetime at the start of deletion.
+        await order.advance(HORIZON_MS);
+        const horizonExpiresAtMs = fixture.clock.nowMs() + HORIZON_MS + 60_000;
+        expect(await order.begin(SHORT_MS), key).toMatchObject({ horizonExpiresAtMs });
+        expect(await other.order(), key).toMatchObject({ horizonExpiresAtMs });
+      }
+    },
+  },
+  {
+    name: "an invalid horizon throws without starting or changing a deletion",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create]);
+      const overflow = MAX_TIMESTAMP_MS - fixture.clock.nowMs() + 1;
+      for (const state of ["ACTIVE", "DELETING"]) {
+        if (state === "DELETING") await order.begin();
+        const before = await other.look();
+        const logs = other.comparable(await other.logs());
+        for (const ms of [NaN, -1, 0.5, Infinity, Number.MAX_SAFE_INTEGER, overflow, null, "3000"] as number[]) {
+          await expect(order.begin(ms), `${state}, ${ms} ms`).rejects.toThrow();
+          expect(await other.look()).toEqual(before);
+          expect(other.comparable(await other.logs())).toEqual(logs);
+        }
+      }
     },
   },
   {

@@ -451,6 +451,14 @@ describe("a clean second sweep while the clock is behind the receipt", () => {
 });
 
 describe("external copies and the receipt", () => {
+  it("may be more than a function call has room for", async () => {
+    const copies = Array.from({ length: 200_000 }, (_, index) => print(`p${index}`));
+    await store.declareExternalCopies({ orderId: ORDER, copies });
+    await readyForSecondSweep();
+    expect(await sweep("second")).toMatchObject({ ok: true });
+    expect(await receipt()).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: iso(nowMs) });
+  });
+
   it("a sweep that began before the last confirmation makes it FINAL, if its clean result is recorded after it", async () => {
     // On purpose: the sweep speaks for our own storage, the confirmation for a copy elsewhere. Neither affects the other.
     await readyForSecondSweep(print("p1"));
