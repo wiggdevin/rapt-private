@@ -2,6 +2,7 @@ import { eq, sql } from "drizzle-orm";
 import pg from "pg";
 import { describe, expect, it } from "vitest";
 import * as schema from "../../src/db/schema.js";
+import { disputeSupersedes, refundSupersedes } from "../../src/stripe/commands.js";
 import { type Client, insert, pay, paymentRow, type Row, seedOrder, startDeletion, uid } from "./fixtures.js";
 import { describeWithDatabase, expectRefused, twoConnections } from "./support.js";
 
@@ -611,24 +612,66 @@ describeWithDatabase("payments", (t) => {
       }
     });
 
-    it("can store the same refund when both have locked every id of it first", async () => {
-      // One report adds the charge and the other one the payment intent, while no payment is stored.
-      const [intent, charge] = [uid("pi"), uid("ch")];
-      const row = refund(intent, null);
-      await insert(t.sql, "refunds", row);
-      const report = async (client: pg.Client, pi: string | null, ch: string | null) =>
-        client.query("insert into refunds (stripe_refund_id, stripe_payment_intent_id, stripe_charge_id, amount_cents, currency, status, occurred_at) values ($1, $2, $3, 900, 'USD', 'failed', now()) on conflict (stripe_refund_id) do update set stripe_payment_intent_id = excluded.stripe_payment_intent_id, stripe_charge_id = excluded.stripe_charge_id, status = excluded.status, occurred_at = excluded.occurred_at", [row["stripe_refund_id"], pi, ch]);
-      await both(async (first, second, waits) => {
-        await first.query("select rapt_payments_lock($1, $2)", [intent, charge]);
-        const locked = second.query("select rapt_payments_lock($1, $2)", [charge, intent]);
-        await waits(second);
-        await report(first, null, charge);
-        await first.query("commit");
-        await locked;
-        await report(second, intent, null);
-        await second.query("commit");
-      });
-      expect((await q("select stripe_payment_intent_id as intent, stripe_charge_id as charge from refunds where stripe_refund_id = $1", [row["stripe_refund_id"]])).rows).toEqual([{ intent, charge }]);
+    it("keep the winner of two reports from the same second, although each names only one id", async () => {
+      const cases = [
+        ["refunds", "stripe_refund_id", refund, refundSupersedes, ["pending", "succeeded"]],
+        ["disputes", "stripe_dispute_id", dispute, disputeSupersedes, ["won", "lost"]],
+      ] as const;
+      for (const [table, id, make, supersedes, [loser, winner]] of cases) {
+        for (const [early, late] of [[loser, winner], [winner, loser]]) {
+          const [intent, charge] = [uid("pi"), uid("ch")];
+          const row = make(null, null);
+          // The steps that the adapter follows, see docs/db/payments.md.
+          const lock = (client: pg.Client) => client.query("select rapt_payments_lock($1)", [row[id]]);
+          const finish = async (client: pg.Client, pi: string | null, ch: string | null, status: string) => {
+            const stored = (await client.query(`select stripe_payment_intent_id as pi, stripe_charge_id as ch, status, occurred_at from ${table} where ${id} = $1`, [row[id]])).rows[0];
+            await client.query("select rapt_payments_lock($1, $2, $3, $4)", [pi, ch, stored?.pi, stored?.ch]);
+            const at = (status: string, time: string | Date) => ({ status, occurredAt: new Date(time).getTime() });
+            if (!stored) await insert(client, table, { ...row, stripe_payment_intent_id: pi, stripe_charge_id: ch, status });
+            else if (supersedes(at(status, row["occurred_at"] as string), at(stored.status, stored.occurred_at))) {
+              await client.query(`update ${table} set stripe_payment_intent_id = $2, stripe_charge_id = $3, status = $4, occurred_at = $5 where ${id} = $1`, [row[id], pi, ch, status, row["occurred_at"]]);
+            } else await client.query(`update ${table} set stripe_payment_intent_id = $2, stripe_charge_id = $3 where ${id} = $1`, [row[id], pi, ch]);
+            await client.query("commit");
+          };
+          await both(async (first, second, waits) => {
+            await lock(first);
+            const locked = lock(second);
+            await waits(second);
+            await finish(first, intent, null, early!);
+            await locked;
+            await finish(second, null, charge, late!);
+          });
+          const { rows } = await q(`select stripe_payment_intent_id as intent, stripe_charge_id as charge, status from ${table} where ${id} = $1`, [row[id]]);
+          expect(rows, `${table}: ${early}, then ${late}`).toEqual([{ intent, charge, status: winner }]);
+        }
+      }
+    });
+
+    it("cannot write a refund or dispute while another one compares it", async () => {
+      for (const [table, id, make] of [["refunds", "stripe_refund_id", refund], ["disputes", "stripe_dispute_id", dispute]] as const) {
+        const [intent, charge] = [uid("pi"), uid("ch")];
+        const row = make(intent, null);
+        const writes = [
+          (client: pg.Client) => insert(client, table, row),
+          (client: pg.Client) => client.query(`update ${table} set status = 'later', stripe_charge_id = $2 where ${id} = $1`, [row[id], charge]),
+        ];
+        for (const [n, write] of writes.entries()) {
+          await both(async (first, second, waits) => {
+            await first.query("select rapt_payments_lock($1)", [row[id]]);
+            const written = write(second);
+            await waits(second);
+            // It waits for the report without the payment ids in its hands.
+            expect((await q("select pg_try_advisory_xact_lock(hashtextextended($1, 0)) as free", [n === 0 ? intent : charge])).rows).toEqual([{ free: true }]);
+            await first.query("commit");
+            await written;
+            // And the other way round.
+            const locked = first.query("begin; select rapt_payments_lock('" + row[id] + "')");
+            await waits(first);
+            await second.query("commit");
+            await locked;
+          });
+        }
+      }
     });
 
     it("lock an id before a payment", async () => {

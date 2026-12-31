@@ -124,6 +124,7 @@ end $$;
 -- A stored payment has one lock of its own, so it does not matter which id a writer names. An id that no stored payment
 -- has is locked itself, because its payment may be on the way. Whoever waited for that looks for the payment again.
 -- Ids come before payments, and each kind in one order. A payment never changes, so what is found here stays true.
+-- The id of a refund or dispute is no payment's, so a call with that alone lets all writers of the one report take turns.
 -- Not a row lock, because the application has no right to update a payment. Never called for a restriction.
 create function rapt_payments_lock(variadic ids text[]) returns void
 language plpgsql set search_path = pg_catalog, pg_temp as $$
@@ -185,12 +186,14 @@ create trigger orders_paid_needs_payment before update on orders
   for each row when (new.status = 'paid' and old.status = 'pending_payment') execute function rapt_payments_order_paid();
 --> statement-breakpoint
 -- What Stripe reports is not refused here, whatever it says. The order of two reports from the same second is up to
--- the application (`refundSupersedes`, `disputeSupersedes`).
+-- the application (`refundSupersedes`, `disputeSupersedes`). For that it locks the id of the refund or dispute, reads the
+-- row and compares. The trigger takes the same lock before all others, so no other write comes in between.
 create function rapt_payments_report() returns trigger
 language plpgsql set search_path = pg_catalog, pg_temp as $$
 declare
   late record;
 begin
+  perform public.rapt_payments_lock(to_jsonb(new) ->> tg_argv[0]);
   if tg_op = 'UPDATE' then
     -- A report can leave out an id that an earlier one had.
     new.stripe_payment_intent_id := coalesce(new.stripe_payment_intent_id, old.stripe_payment_intent_id);
@@ -212,10 +215,10 @@ begin
 end $$;
 --> statement-breakpoint
 create trigger refunds_report before insert or update on refunds
-  for each row execute function rapt_payments_report();
+  for each row execute function rapt_payments_report('stripe_refund_id');
 --> statement-breakpoint
 create trigger disputes_report before insert or update on disputes
-  for each row execute function rapt_payments_report();
+  for each row execute function rapt_payments_report('stripe_dispute_id');
 --> statement-breakpoint
 create trigger refund_totals_report before insert on refund_totals
   for each row execute function rapt_payments_report();
