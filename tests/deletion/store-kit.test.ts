@@ -12,7 +12,7 @@ import type {
 import { COPY_CHECKS } from "./store-kit-copies.js";
 import { ORDER_CHECKS } from "./store-kit-orders.js";
 import { SWEEP_CHECKS } from "./store-kit-sweeps.js";
-import { describeDeletionStore, runCheck, type DeletionStoreFixture } from "./store-kit.js";
+import { describeDeletionStore, LIMITS, runCheck, type DeletionStoreFixture } from "./store-kit.js";
 
 /** Counts the pause points of one call and does something at one of them. */
 class PausePoints {
@@ -274,16 +274,32 @@ class HighNumbersStore extends OtherCorrectStore {
 
 /** Correct as well. Every ticket number names the partition of its order, and a wrong one is refused without a look. */
 class PartitionedStore extends OtherCorrectStore {
-  protected override otherNumber = (seq: number, orderId: string) => partitionOf(orderId) + seq;
-  protected override ownNumber = (seq: number, orderId: string) => seq - partitionOf(orderId);
+  protected override otherNumber = (seq: number, orderId: string) => seq * PARTITIONS + partitionOf(orderId);
+  protected override ownNumber = (seq: number, orderId: string) => (seq - partitionOf(orderId)) / PARTITIONS;
 
   override async recordSweep(request: RecordSweep) {
     const seq = this.ownNumber(request.seq, request.orderId);
-    if (seq <= 0 || seq >= 1_000) throw new Error("This ticket is not one of this order");
+    if (seq <= 0 || !Number.isSafeInteger(seq)) throw new Error("This ticket is not one of this order");
     return super.recordSweep(request);
   }
 }
-const partitionOf = (orderId: string) => createHash("sha256").update(orderId).digest().readUInt32BE() * 1_000;
+// Keep the partition in the low 16 bits so the sequence can grow past 999.
+const PARTITIONS = 2 ** 16;
+const partitionOf = (orderId: string) => createHash("sha256").update(orderId).digest().readUInt16BE();
+
+it("the partitioned store accepts its thousandth ticket and the next one", async () => {
+  const store = new PartitionedStore(() => new Date(0), new PausePoints());
+  const orderId = "many-tickets";
+  await store.createActiveOrder(orderId);
+  await store.beginDeletion({ orderId, horizonMs: 1 });
+  for (let i = 1; i <= 1_001; i++) {
+    const decision = await store.beginSweep({ orderId, kind: "first" });
+    if (!decision.ok) throw new Error(decision.reason);
+    if (i >= 1_000) {
+      expect(await store.recordSweep({ orderId, seq: decision.ticket.seq, leftovers: 1 })).toMatchObject({ ok: true });
+    }
+  }
+});
 
 describeDeletionStore("Another correct store", inMemory((now, points) => new OtherCorrectStore(now, points)), CHECKS);
 describeDeletionStore("A store with high numbers", inMemory((now, points) => new HighNumbersStore(now, points)), CHECKS);
@@ -414,7 +430,271 @@ function statingOnly(choose: (copies: ExternalCopyRecord[], row: Row) => Externa
   return { store, failed: OUTSTANDING };
 }
 
+const HORIZON = "a second sweep waits until the exact horizon, even after an extension";
+const GRANT_WAIT = "a second sweep waits for the last grant to settle, even with a shorter requested horizon";
+const GUARD = "a repeated or unknown release cannot let a second sweep past an active promotion";
+const RELEASE = "releasing one promotion twice leaves the other in flight and blocks FINAL";
+const GRANT_LIMITS = "each grant limit extends the settlement time independently";
+const INVALID_HORIZON = "an invalid horizon throws without starting or changing a deletion";
+const LATE_FIRST = "first sweep leftovers outdate open sweeps and reopen FINAL";
+const ACTIVE_CONFIRMATION = "a clean second sweep waits for the clock to catch up to an ACTIVE confirmation";
+const STALE_FIRST = "a clean first sweep cannot survive a finding or a moved horizon";
+const DUPLICATES = "an incident names a new copy only once per batch after FINAL";
+
+/** A store that substitutes a shorter wait when the horizon is the only obstacle. */
+function earlySweep(deadline: (order: Row["order"], requestedMs: number) => number, failed = HORIZON): Fault {
+  const store = class extends FaultyStore {
+    private readonly requested = new Map<string, number>();
+    override async beginDeletion(request: Parameters<DurableDeletionStore["beginDeletion"]>[0]) {
+      const { orderId, horizonMs } = request;
+      const order = await super.beginDeletion(request);
+      this.requested.set(orderId, Math.max(this.requested.get(orderId) ?? 0, horizonMs));
+      return order;
+    }
+    override async beginSweep(request: Parameters<DurableDeletionStore["beginSweep"]>[0]) {
+      const { orderId, kind } = request;
+      const decision = await super.beginSweep(request);
+      if (decision.ok || decision.reason !== "horizon_not_passed") return decision;
+      const row = this["mustFind"](orderId);
+      const beganAtMs = this["nowMs"]();
+      if (beganAtMs < deadline(row.order, this.requested.get(orderId)!) || row.promotions.size) return decision;
+      const ticket = { seq: row.sweeps.length + 1, kind, horizonExpiresAtMs: row.order.horizonExpiresAtMs! };
+      row.sweeps.push({ ...ticket, beganAtMs });
+      return { ok: true as const, ticket };
+    }
+  };
+  return { store, failed };
+}
+
+function acceptsStaleFirst(ignore: "finding" | "horizon"): Fault {
+  const store = class extends FaultyStore {
+    override async recordSweep(request: RecordSweep) {
+      const row = this["mustFind"](request.orderId);
+      const sweep = row.sweeps.find(({ seq }) => seq === request.seq);
+      if (sweep?.kind !== "first" || request.leftovers) return super.recordSweep(request);
+      const { outdatedUpToSeq, order } = row;
+      if (ignore === "finding") row.outdatedUpToSeq = 0;
+      else row.order = { ...order, horizonExpiresAtMs: sweep.horizonExpiresAtMs };
+      const pending = super.recordSweep(request);
+      row.outdatedUpToSeq = outdatedUpToSeq;
+      row.order = { ...row.order, horizonExpiresAtMs: order.horizonExpiresAtMs };
+      return pending;
+    }
+  };
+  return { store, failed: STALE_FIRST };
+}
+
+/** The sweep guard keeps its own count, separate from the promotion list and getOrder. */
+function undercountsPromotions(on: "repeat" | "unknown"): Fault {
+  const store = class extends FaultyStore {
+    private readonly missed = new Set<string>();
+    override async releasePromotion(orderId: string, promotionId: string) {
+      const row = this["find"](orderId);
+      if (row && row.promotions.size && !row.promotions.has(promotionId)) {
+        const repeated = row.releasedPromotionIds.has(promotionId);
+        if (on === "repeat" ? repeated && row.order.deletionState === "ACTIVE" : !repeated) this.missed.add(orderId);
+      }
+      return super.releasePromotion(orderId, promotionId);
+    }
+    override async beginSweep(request: Parameters<DurableDeletionStore["beginSweep"]>[0]) {
+      const row = this["mustFind"](request.orderId);
+      if (!this.missed.has(request.orderId) || row.promotions.size !== 1) return super.beginSweep(request);
+      const { promotions } = row;
+      row.promotions = new Map();
+      const pending = super.beginSweep(request);
+      row.promotions = promotions;
+      return pending;
+    }
+  };
+  return { store, failed: GUARD };
+}
+
+function coercesHorizon(input: "null" | "text"): Fault {
+  const store = class extends FaultyStore {
+    override beginDeletion(request: Parameters<DurableDeletionStore["beginDeletion"]>[0]) {
+      const { horizonMs } = request;
+      const convert = input === "null" ? horizonMs === null : typeof horizonMs === "string";
+      return super.beginDeletion(convert ? { ...request, horizonMs: Number(horizonMs) } : request);
+    }
+  };
+  return { store, failed: INVALID_HORIZON };
+}
+
+function ignoresFirstLeftovers(when: (row: Row) => boolean): Fault {
+  const store = class extends FaultyStore {
+    override async recordSweep(request: RecordSweep) {
+      const row = this["mustFind"](request.orderId);
+      const sweep = row.sweeps.find(({ seq }) => seq === request.seq);
+      if (sweep?.kind === "first" && !sweep.result && request.leftovers > 0 && when(row)) {
+        sweep.result = { leftovers: request.leftovers, recordedAtMs: this["nowMs"]() };
+        return { ok: true as const, receipt: structuredClone(row.receipts.at(-1)!) };
+      }
+      return super.recordSweep(request);
+    }
+  };
+  return { store, failed: LATE_FIRST };
+}
+
+function incidentFromBatch(choose: (ids: string[]) => string[]): Fault {
+  const store = class extends FaultyStore {
+    override async declareExternalCopies(request: CloseCopies) {
+      const row = this["mustFind"](request.orderId);
+      const count = row.incidents.length;
+      const pending = super.declareExternalCopies(request);
+      const incident = row.incidents[count];
+      if (incident) {
+        const ids = request.copies.map(({ copyId }) => copyId);
+        incident.externalCopyIds = choose(ids.filter((id) => incident.externalCopyIds.includes(id)));
+      }
+      return pending;
+    }
+  };
+  return { store, failed: DUPLICATES };
+}
+
 const FAULTY_STORES: Record<string, Fault> = {
+  "reports the grant horizon but waits only for the requested duration": earlySweep(
+    (order, requestedMs) => order.deletionStartedAtMs! + requestedMs,
+    GRANT_WAIT,
+  ),
+  "ignores confirmations of copies registered before deletion started": {
+    store: class extends FaultyStore {
+      override async recordSweep(request: RecordSweep) {
+        const row = this["mustFind"](request.orderId);
+        const copies = [...row.externalCopies.values()];
+        const earlier = copies.filter((copy) => copy.registeredAtMs < row.order.deletionStartedAtMs!);
+        return this.recordIgnoring(request, () => earlier.flatMap(({ confirmation }) => confirmation ?? []));
+      }
+    },
+    failed: ACTIVE_CONFIRMATION,
+  },
+  "ignores first sweep leftovers while verified but still waiting for a copy": ignoresFirstLeftovers(
+    ({ order, receipts }) =>
+      order.deletionState === "DELETED" && receipts.at(-1)?.status === "PROVISIONAL" && !receipts.at(-1)?.correctsRevision,
+  ),
+  "settles only the grant with the longest job": {
+    store: class extends FaultyStore {
+      override async beginDeletion(request: Parameters<DurableDeletionStore["beginDeletion"]>[0]) {
+        const row = this["mustFind"](request.orderId);
+        const { grants } = row;
+        if (grants.length < 2) return super.beginDeletion(request);
+        row.grants = [grants.reduce((a, b) => a.limits.maxJobRuntimeSeconds > b.limits.maxJobRuntimeSeconds ? a : b)];
+        const pending = super.beginDeletion(request);
+        row.grants = grants;
+        return pending;
+      }
+    },
+    failed: GRANT_WAIT,
+  },
+  "counts a repeated release while ACTIVE against the sweep guard": undercountsPromotions("repeat"),
+  "counts the release of an unknown promotion against the sweep guard": undercountsPromotions("unknown"),
+  "keeps tickets current on first sweep leftovers during a correction": {
+    store: class extends FaultyStore {
+      override async recordSweep(request: RecordSweep) {
+        const row = this["mustFind"](request.orderId);
+        const sweep = row.sweeps.find(({ seq }) => seq === request.seq);
+        if (sweep?.kind !== "first" || !request.leftovers) return super.recordSweep(request);
+        return this.outdatingOnce(request.orderId, () => super.recordSweep(request));
+      }
+    },
+    failed: LATE_FIRST,
+  },
+  "converts a null horizon to zero": coercesHorizon("null"),
+  "converts a text horizon to a number": coercesHorizon("text"),
+  "removes only adjacent duplicates from an incident": incidentFromBatch((ids) =>
+    ids.filter((id, index) => id !== ids[index - 1]),
+  ),
+  "marks the first sweep done even when its clean result was refused": {
+    store: class extends FaultyStore {
+      override async recordSweep(request: RecordSweep) {
+        const row = this["mustFind"](request.orderId);
+        const sweep = row.sweeps.find(({ seq }) => seq === request.seq);
+        const decision = await super.recordSweep(request);
+        if (sweep?.kind === "first" && sweep.result?.refusal) row.order.firstSweepDoneAtMs ??= sweep.result.recordedAtMs;
+        return decision;
+      }
+    },
+    failed: STALE_FIRST,
+  },
+  "waits just one millisecond for the second sweep": earlySweep((order) => order.deletionStartedAtMs! + 1),
+  "compares the horizon in whole seconds": earlySweep((order) => Math.floor(order.horizonExpiresAtMs! / 1000) * 1000),
+  "decrements the promotion count again on a repeated release": {
+    store: class extends FaultyStore {
+      override async releasePromotion(orderId: string, promotionId: string) {
+        const row = this["find"](orderId);
+        if (row?.releasedPromotionIds.has(promotionId) && row.promotions.size) {
+          Object.defineProperty(row.promotions, "size", { value: row.promotions.size - 1, configurable: true });
+        }
+        return super.releasePromotion(orderId, promotionId);
+      }
+    },
+    failed: RELEASE,
+  },
+  "uses default grant limits except for the job runtime": {
+    store: class extends FaultyStore {
+      override async beginDeletion(request: Parameters<DurableDeletionStore["beginDeletion"]>[0]) {
+        const row = this["mustFind"](request.orderId);
+        const { grants } = row;
+        if (!grants.length) return super.beginDeletion(request);
+        row.grants = grants.map((grant) => ({
+          ...grant,
+          limits: { ...LIMITS, maxJobRuntimeSeconds: grant.limits.maxJobRuntimeSeconds },
+        }));
+        const pending = super.beginDeletion(request);
+        row.grants = grants;
+        return pending;
+      }
+    },
+    failed: GRANT_LIMITS,
+  },
+  "adds the horizon to the start without checking either the duration or the sum": {
+    store: class extends FaultyStore {
+      override async beginDeletion({ orderId, horizonMs }: Parameters<DurableDeletionStore["beginDeletion"]>[0]) {
+        const row = this["mustFind"](orderId);
+        const pending = super.beginDeletion({ orderId, horizonMs: 0 });
+        if (row.order.deletionState !== "DELETING") return pending;
+        const end = Math.max(row.order.horizonExpiresAtMs!, row.order.deletionStartedAtMs! + horizonMs);
+        row.order.horizonExpiresAtMs = end;
+        return { ...(await pending), horizonExpiresAtMs: end };
+      }
+    },
+    failed: INVALID_HORIZON,
+  },
+  "ignores leftovers on a first sweep after FINAL": ignoresFirstLeftovers(({ order }) => order.deletionState === "DELETED"),
+  "leaves open tickets current after a first sweep finds leftovers": {
+    store: class extends FaultyStore {
+      override async recordSweep(request: RecordSweep) {
+        const row = this["mustFind"](request.orderId);
+        const sweep = row.sweeps.find(({ seq }) => seq === request.seq);
+        const { outdatedUpToSeq } = row;
+        const pending = super.recordSweep(request);
+        if (sweep?.kind === "first" && request.leftovers > 0) row.outdatedUpToSeq = outdatedUpToSeq;
+        return pending;
+      }
+    },
+    failed: LATE_FIRST,
+  },
+  "ignores the times of confirmations made while ACTIVE": {
+    store: class extends FaultyStore {
+      private readonly early = new Set<Confirmation>();
+      override async confirmExternalCopy(request: ConfirmCopy) {
+        const { orderId, copyId } = request;
+        const row = this["mustFind"](orderId);
+        const pending = super.confirmExternalCopy(request);
+        const confirmation = row.externalCopies.get(copyId)?.confirmation;
+        if (row.order.deletionState === "ACTIVE" && confirmation) this.early.add(confirmation);
+        return pending;
+      }
+      override async recordSweep(request: RecordSweep) {
+        this["mustFind"](request.orderId);
+        return this.recordIgnoring(request, (all) => all.filter((confirmation) => this.early.has(confirmation)));
+      }
+    },
+    failed: ACTIVE_CONFIRMATION,
+  },
+  "accepts a clean first sweep older than a finding": acceptsStaleFirst("finding"),
+  "accepts a clean first sweep whose horizon moved": acceptsStaleFirst("horizon"),
+  "lists a new copy twice in an incident if the batch named it twice": incidentFromBatch((ids) => ids),
   "gives an upload grant after the deletion started": {
     store: class extends FaultyStore {
       override authorizeStagingGrant(request: Parameters<DurableDeletionStore["authorizeStagingGrant"]>[0]) {
