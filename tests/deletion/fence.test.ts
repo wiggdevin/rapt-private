@@ -10,6 +10,7 @@ import {
   type ExternalCopyId,
   type MediaBucket,
   type StoredMedia,
+  type SweepableBucket,
 } from "../../src/deletion/fence.js";
 import { toDeletionReceiptInput } from "../../src/emails/index.js";
 
@@ -108,6 +109,35 @@ describe("the horizon of the fence", () => {
     const longer = fenceWith({ maxGrantHorizonMs: 2 * HORIZON_MS });
     await expect(finalize(longer)).rejects.toMatchObject({ code: "horizon_not_passed", retryAtMs });
     await expect(finalize()).rejects.toMatchObject({ code: "horizon_not_passed", retryAtMs });
+  });
+});
+
+describe("the configuration of the fence", () => {
+  it("is the one it was made with, whatever happens to the objects it came in", async () => {
+    const [elsewhere, second] = [new InMemoryMediaBucket(() => new Date(nowMs)), new InMemoryMediaBucket(() => new Date(nowMs))];
+    const buckets: { media: MediaBucket; others: SweepableBucket[] } = { media, others: [backup, second] };
+    const cancelJobs = vi.fn(async () => {});
+    const options: DeletionFenceOptions = { limits: { ...LIMITS }, jobs: { cancelJobs } };
+    const configured = new RaceFreeDeletionFence(buckets, store, options);
+    const staged = await stagedPhoto();
+    await elsewhere.putObject(staged.stagingKey, "photo");
+    buckets.media = elsewhere;
+    buckets.others.length = 0;
+    options.limits!.maxTokenLifeSeconds = 1;
+    delete options.jobs;
+
+    expect(await promote(staged, {}, configured)).toEqual({ promoted: true });
+    expect(await media.keys("orders/")).toEqual(["orders/ord-1/photo.jpg"]);
+    expect(await elsewhere.keys("orders/")).toEqual([]);
+    expect((await configured.issueSingleKeyStagingGrant(ORDER, 2)).expiresAtMs).toBe(START_MS + 120_000);
+    for (const bucket of [backup, second]) await bucket.putObject("orders/ord-1/photo.jpg", "x");
+    await configured.initiateDeletion(ORDER);
+    expect(cancelJobs).toHaveBeenCalledOnce();
+    await close();
+    nowMs += HORIZON_MS;
+    for (const bucket of [backup, second]) await bucket.putObject("orders/ord-1/late.jpg", "x");
+    expect((await finalize(configured)).status).toBe("FINAL");
+    for (const bucket of [media, backup, second]) expect(await bucket.keys()).toEqual([]);
   });
 });
 
@@ -393,13 +423,61 @@ describe("the second sweep", () => {
     expect((await finalize()).status).toBe("FINAL");
   });
 
-  it("removes nothing when a bucket answers with another order's file", async () => {
-    await media.putObject("staging/ord-2/1/1", "x");
-    const listMedia = async function* () {
-      yield { kind: "object", key: "staging/ord-2/1/1" } as const;
-    };
-    await expect(fenceWith({}, { media: { listMedia } }).initiateDeletion(ORDER)).rejects.toThrow("outside the prefix");
-    expect(await media.keys()).toEqual(["staging/ord-2/1/1"]);
+  // The id of the second one begins with the id of the order.
+  it.each(["ord-2", "ord-10", "ord-1x"].flatMap((id) => [["media", id] as const, ["backup", id] as const]))(
+    "removes and proves nothing when the %s bucket answers with a file of %s",
+    async (name, otherId) => {
+      const bucket = name === "media" ? media : backup;
+      const key = `staging/${otherId}/1/1`;
+      await bucket.putObject(key, "x");
+      const listMedia = async function* (prefix: string) {
+        if (prefix.startsWith("staging/")) yield* bucket.listMedia(`staging/${otherId}`);
+      };
+      const confused = fenceWith({}, { [name]: { listMedia } });
+      await expect(confused.initiateDeletion(ORDER)).rejects.toThrow("outside the prefix");
+      expect((await order()).firstSweepDoneAtMs).toBeUndefined();
+      await waitedOut();
+      await expect(finalize(confused)).rejects.toThrow("outside the prefix");
+      expect((await order()).deletionState).toBe("DELETING");
+      expect(await bucket.keys()).toEqual([key]);
+    },
+  );
+
+  it("covers each of several other buckets, and so does every other step", async () => {
+    const others = [false, true, false].map((keepsVersions) => new InMemoryMediaBucket(() => new Date(nowMs), { keepsVersions }));
+    const wide = new RaceFreeDeletionFence({ media, others }, store, { limits: LIMITS });
+    for (const [index, bucket] of others.entries()) {
+      const orderId = `wide-${index}`;
+      const [first, late, stray] = ["orders", "staging", "tmp"].map((root) => `${root}/${orderId}/file`) as [string, string, string];
+      const print = { copyId: `print-${index}`, kind: "print_vendor" } as const;
+      const failing = overriding<SweepableBucket>(bucket, {
+        async *listMedia() {
+          yield await fail();
+        },
+      });
+      const allButOne = others.map((other) => (other === bucket ? failing : other));
+      const blind = new RaceFreeDeletionFence({ media, others: allButOne }, store, { limits: LIMITS });
+      await wide.registerActiveOrder(orderId);
+      await bucket.putObject(first, "x");
+      await expect(blind.initiateDeletion(orderId)).rejects.toThrow("connection lost");
+      await wide.initiateDeletion(orderId);
+      expect(await bucket.keys()).toEqual([]);
+
+      await close(orderId, print);
+      nowMs += HORIZON_MS;
+      await bucket.putObject(late, "x");
+      await expect(finalize(blind, orderId)).rejects.toThrow("connection lost");
+      expect((await finalize(wide, orderId)).status).toBe("PROVISIONAL");
+      expect(await bucket.keys()).toEqual([]);
+
+      await bucket.putObject(stray, "x");
+      const confirmation = { orderId, copyId: print.copyId, confirmedBy: "vendor", evidenceRef: "statement-1" };
+      await expect(wide.confirmExternalDeletion(confirmation)).rejects.toMatchObject({ name: "OrphanedMediaError", removed: true });
+      expect((await finalize(wide, orderId)).status).toBe("FINAL");
+      await bucket.putObject(stray, "x");
+      expect(await wide.scanForOrphans()).toMatchObject({ cleaned: [orderId] });
+      expect(await bucket.keys()).toEqual([]);
+    }
   });
 
   it("gives the reason of the store when a clean result is refused", async () => {
@@ -470,6 +548,24 @@ describe("receipts", () => {
     await expect(finalize()).rejects.toMatchObject({ name: "OrphanedMediaError", removed: true });
     expect((await store.listSweeps(ORDER)).at(-1)).toMatchObject({ result: { leftovers: 1 } });
     expect(await receipt()).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
+  });
+
+  it("that are FINAL are only repeated: what arrives later is found by the orphan scan alone", async () => {
+    await waitedOut(PRINT);
+    await finalize();
+    await confirm(PRINT);
+    const final = await receipt();
+    expect(final.status).toBe("FINAL");
+    await media.putObject("orders/ord-1/late", "x");
+    const listMedia = vi.fn(media.listMedia.bind(media));
+    const watched = fenceWith({}, { media: { listMedia } });
+    expect(await finalize(watched)).toEqual(final);
+    expect(await confirm(PRINT, watched)).toEqual(final);
+    await watched.initiateDeletion(ORDER);
+    expect(listMedia).not.toHaveBeenCalled();
+    expect(await everything()).toEqual(["orders/ord-1/late"]);
+    expect(await watched.scanForOrphans()).toMatchObject({ cleaned: [ORDER] });
+    expect(await receipt()).toMatchObject({ status: "PROVISIONAL", correctsRevision: final.revision });
   });
 
   it("carry what the deletion email accepts once they are sendable, and not before", async () => {

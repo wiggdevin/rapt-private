@@ -2,7 +2,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
-import type { DurableDeletionStore, ExternalCopyKind, FencedOrderRecord, SweepKind } from "../../src/deletion/ports.js";
+import type {
+  DeletionReceiptRecord,
+  DurableDeletionStore,
+  ExternalCopyKind,
+  FencedOrderRecord,
+  SweepKind,
+} from "../../src/deletion/ports.js";
+import { deletionReceiptSchema, isoTimestamp } from "../../src/emails/schemas.js";
 
 /**
  * What a store has to bring to be checked. The kit only calls the methods of `DurableDeletionStore`, and never looks
@@ -35,6 +42,11 @@ export interface DeletionStoreFixture {
    * means that `call` has fewer points, and ended normally.
    */
   cut(call: () => Promise<void>, point: number): Promise<boolean>;
+  /**
+   * How often `store` has looked for something up to now, in its database or in the logs. On SQL, count the statements in
+   * the function that has the pause points, and the calls to the logs.
+   */
+  lookups(): number;
   /** For each durable log, the generations of the DELETE_ORDER entries it has for this order. Read from the logs. */
   deleteOrderLogs(orderId: string): Promise<number[][]>;
   dispose?(): Promise<void>;
@@ -96,14 +108,18 @@ export async function runCheck(open: () => Promise<DeletionStoreFixture>, run: S
 export type OrderCalls = ReturnType<typeof callsFor>;
 
 /** An order id that no other check uses, also in a database that is not emptied. */
+export const newOrderId = () => `kit-${randomUUID()}`;
+
+/** The ids of promotions and copies begin with `prefix`, so they can be well formed also when the order id is not. */
 export function newOrder(
   fixture: DeletionStoreFixture,
-  orderId = `kit-${randomUUID()}`,
+  orderId = newOrderId(),
   tickets: number[] = [],
+  prefix = orderId,
 ): { order: OrderCalls; other: OrderCalls } {
   return {
-    order: callsFor(fixture, fixture.store, orderId, tickets),
-    other: callsFor(fixture, fixture.other, orderId, tickets),
+    order: callsFor(fixture, fixture.store, orderId, tickets, prefix),
+    other: callsFor(fixture, fixture.other, orderId, tickets, prefix),
   };
 }
 
@@ -113,12 +129,18 @@ export async function preparedOrder(fixture: DeletionStoreFixture, steps: readon
   return both;
 }
 
-/** The calls of one order in short form. Ids of promotions and copies get the order id in front. */
-function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, orderId: string, tickets: number[]) {
+/** The calls of one order in short form. */
+function callsFor(
+  fixture: DeletionStoreFixture,
+  store: DurableDeletionStore,
+  orderId: string,
+  tickets: number[],
+  prefix: string,
+) {
   const startMs = fixture.clock.nowMs();
   /** The generation that the last call of `promote` or `print` named. */
   const named: { generation?: number } = {};
-  const id = (name: string) => `${orderId}-${name}`;
+  const id = (name: string) => `${prefix}-${name}`;
   const copiesOf = (names: readonly string[], kind: ExternalCopyKind) =>
     names.map((name) => ({ copyId: id(name), kind }));
   const reads = {
@@ -127,8 +149,11 @@ function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, or
     promotions: () => use(store.listPromotions(orderId)),
     copies: () => use(store.listExternalCopies(orderId)),
     sweeps: () => use(store.listSweeps(orderId)),
-    receipt: () => use(store.getReceipt(orderId)),
-    revisions: () => use(store.listReceiptRevisions(orderId)),
+    receipt: async () => {
+      const receipt = await use(store.getReceipt(orderId));
+      return receipt && withValidId(receipt);
+    },
+    revisions: async () => (await use(store.listReceiptRevisions(orderId))).map(withValidId),
     incidents: () => use(store.listIncidents(orderId)),
   };
   return {
@@ -170,10 +195,12 @@ function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, or
       if (decision.ok) tickets.push(decision.ticket.seq);
       return decision;
     },
-    record: (ticket: number, leftovers = 0) => {
+    record: async (ticket: number, leftovers = 0) => {
       const seq = tickets[ticket - 1];
-      if (seq === undefined) return Promise.reject(new Error("No such ticket"));
-      return send((request) => store.recordSweep(request), { orderId, seq, leftovers });
+      if (seq === undefined) throw new Error("No such ticket");
+      const decision = await send((request) => store.recordSweep(request), { orderId, seq, leftovers });
+      if (decision.ok) withValidId(decision.receipt);
+      return decision;
     },
     advance: (ms: number) => fixture.clock.advance(ms),
     logs: () => fixture.deleteOrderLogs(orderId),
@@ -214,7 +241,33 @@ async function use<Result>(pending: Promise<Result>): Promise<Result> {
   const result = await pending;
   const copy = structuredClone(result);
   spoil(result);
-  return copy;
+  return asTheEmailTakesIt(copy);
+}
+
+/**
+ * The schema of the deletion email decides which times a store may give. Only a time that it takes is then written in one
+ * notation, so that the same instant is equal in all of them.
+ */
+function asTheEmailTakesIt<T>(value: T): T {
+  if (typeof value !== "object" || value === null) return value;
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== "string") {
+      asTheEmailTakesIt(entry);
+    } else if (key.endsWith("At")) {
+      expect(isoTimestamp.safeParse(entry).success, `the email takes ${key} ${entry}`).toBe(true);
+      Reflect.set(value, key, new Date(entry).toISOString());
+    }
+  }
+  return value;
+}
+
+/** The same schema decides about `receiptId`, which every receipt has to have. */
+function withValidId(receipt: DeletionReceiptRecord): DeletionReceiptRecord {
+  const { receiptId } = receipt;
+  const issues = deletionReceiptSchema.safeParse({ receiptId }).error?.issues ?? [];
+  const refusals = issues.filter(({ path }) => path[0] === "receiptId");
+  expect(refusals, `the email refuses the receiptId ${JSON.stringify(receiptId)}`).toEqual([]);
+  return receipt;
 }
 
 function spoil(value: unknown): void {

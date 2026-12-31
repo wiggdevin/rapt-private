@@ -1,5 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { gzipSync } from "node:zlib";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { describeDrillError, runEdgeDrill, type EdgeDrillOptions } from "../../src/edge/drill.js";
+import { R2ObjectStore } from "../../src/edge/r2.js";
 import { ACCOUNT, CREDENTIALS, EDGE_BUCKET, setup, type World } from "./support.js";
 
 const PREFIX = "drills/123-1/providers/drill-10/";
@@ -271,6 +275,74 @@ describe("edge drill", () => {
   it("shows no text of an error that is not its own", () => {
     expect(describeDrillError(new TypeError("Invalid URL: https://user:pass@host"))).toBe("Unexpected error");
     expect(describeDrillError("text")).toBe("Unexpected error");
+  });
+});
+
+describe("edge storage over HTTP with negotiated compression", () => {
+  const objects = new Map<string, Buffer>([[`/${EDGE_BUCKET}/test.json`, Buffer.from("{}")]]);
+  const seen: [string, string | undefined][] = [];
+  const server = createServer(async (req, res) => {
+    const path = req.url!;
+    const encoding = req.headers["accept-encoding"];
+    if (req.headers.authorization) seen.push([req.method!, encoding]);
+    if (req.method === "PUT") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      objects.set(path, Buffer.concat(chunks));
+      res.writeHead(200, { etag: '"stored"' }).end();
+      return;
+    }
+    const body = objects.get(path);
+    if (!body) {
+      res.writeHead(404).end("<Code>NoSuchKey</Code>");
+      return;
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Last-Modified", new Date().toUTCString());
+    if (encoding?.includes("gzip")) {
+      res.writeHead(200, { "content-encoding": "gzip", etag: 'W/"stored"', "transfer-encoding": "chunked" });
+      res.end(gzipSync(body));
+    } else {
+      res.writeHead(200, { etag: '"stored"', "content-length": body.length });
+      res.end(body);
+    }
+  });
+  let origin: string;
+  beforeAll(async () => {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing address");
+    origin = `http://127.0.0.1:${address.port}`;
+  });
+  afterAll(async () => { await server[Symbol.asyncDispose](); });
+  const send: typeof fetch = (input, init) => {
+    const url = new URL(String(input));
+    const bucket = url.host === "edge.example.com" ? "/" + EDGE_BUCKET : "";
+    return fetch(origin + bucket + url.pathname, init);
+  };
+  const store = new R2ObjectStore({ accountId: ACCOUNT, bucket: EDGE_BUCKET, credentials: CREDENTIALS, fetch: send });
+
+  it("gets a strong ETag where Node's default negotiation yields a weak one", async () => {
+    const compressed = await fetch(origin + "/" + EDGE_BUCKET + "/test.json");
+    expect(compressed.headers.get("etag")).toBe('W/"stored"');
+    expect(compressed.headers.get("transfer-encoding")).toBe("chunked");
+    expect(await compressed.text()).toBe("{}");
+    expect(await store.get("test.json")).toEqual({ body: new TextEncoder().encode("{}"), etag: '"stored"' });
+    expect(seen.at(-1)).toEqual(["GET", "identity"]);
+  });
+
+  it("reads the original length and ETag with HEAD", async () => {
+    expect(await store.head("test.json")).toMatchObject({ size: 2, etag: '"stored"' });
+    expect(seen.at(-1)).toEqual(["HEAD", "identity"]);
+  });
+
+  it("reads back the published head and scans both cards over the public address", async () => {
+    seen.length = 0;
+    const { result } = await runEdgeDrill(JSON.stringify(request()), { env: ENV, fetch: send });
+    expect(result.cards.map(c => c.reason)).toEqual(["active", "withdrawn_edition"]);
+    expect(seen).toContainEqual(["PUT", "identity"]);
+    expect(seen.every(([, encoding]) => encoding === "identity")).toBe(true);
   });
 });
 

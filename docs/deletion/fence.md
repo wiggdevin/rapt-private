@@ -67,6 +67,12 @@ first one. The second sweep refuses an ACTIVE order, so a stray retry cannot sta
 
 A crash, a lost connection or a storage error between two steps loses nothing: call the same method again.
 
+**Once the receipt is FINAL, a repeat of these calls does not look at storage again.** `finalizeSweepAndIssueReceipt` and
+`confirmExternalDeletion` answer with the receipt that exists, so that answer is no new proof. Media that arrives later is
+found by `scanForOrphans`, which therefore has to run on a schedule.
+
+The fence copies its configuration when it is made. To add a bucket or to change a limit, make a new fence.
+
 | `DeletionNotReadyError.code` | What to do |
 |---|---|
 | `horizon_not_passed`, `horizon_moved` | Call again at `retryAtMs`. Without that value, call again now to get it |
@@ -115,8 +121,9 @@ const media = new S3MediaBucket({ host: `${accountId}.r2.cloudflarestorage.com`,
 ## Media that turns up later
 
 After the second sweep, media can only come back if one of the limits did not hold. `scanForOrphans` looks for it in every
-bucket. The second sweep and the confirmations of a `DELETED` order look too, and throw `OrphanedMediaError`. The finding
-is recorded first and the media removed after that.
+bucket. While the receipt of a `DELETED` order is still PROVISIONAL, a repeated second sweep and a confirmation look too,
+and throw `OrphanedMediaError`. After FINAL only the scan looks. The finding is recorded first and the media removed
+after that.
 
 | Result of the scan | Meaning |
 |---|---|

@@ -74,16 +74,26 @@ early, declare the copy again under a new id. After a FINAL receipt that opens a
 
 The kit checks these too. `ports.ts` does not state them, or only by example:
 
-- An order id has 1 to 64 letters, digits, `_` or `-`. Check that it is a string before the lookup: a database would
-  find the order `"12345"` for the number 12345. The id of a promotion or a copy, `confirmedBy` and `evidenceRef`
+- An order id has 1 to 64 letters, digits, `_` or `-`. The id of a promotion or a copy, `confirmedBy` and `evidenceRef`
   have 1 to 120 letters, digits, `_`, `.`, `:` or `-`. Anything else throws.
+- The order id is checked before the first statement and before the logs are asked, and that it is a string is part of
+  the check: a database would find the order `"12345"` for the number 12345.
+- `receiptId` and the times of a receipt are what the deletion email accepts, see `src/emails/schemas.ts`. Every receipt
+  has a `receiptId`. It has 1 to 128 letters, digits, `_`, `.`, `:` or `-`, and is not the address of a stored file. A
+  time is in ISO 8601 with `Z` or an offset such as `+00:00`, and has at most three decimals.
+- `markDurableDeleteRecorded` never writes to a log. If an entry is missing, it throws, and the entry stays missing.
 - A generation that is not exactly the current number, such as `null` or the text `"1"`, is refused as
   `stale_generation`. Do not let the database convert it.
 - `detectedAtMs` of an incident is the real reading of the store's clock, also when the issue time of the receipt is
   held back.
+- One call adds at most one receipt revision, and none if status, verification time and external copies stay the same.
+- One call that finds something after a FINAL receipt adds one incident. It names every copy that is new in that call,
+  and none that was already known. This also holds while a correction is open: `contradictsRevision` is then still the
+  last FINAL revision.
 
-Free to choose: how tickets are numbered, the form of `receiptId`, the order of all lists except receipt revisions,
-and whether a call with an old generation on an order that is no longer ACTIVE is refused for the one or for the other.
+Free to choose: how tickets are numbered, the form of `receiptId` and the notation of the times within the limits above,
+the order of all lists except receipt revisions, and whether a call with an old generation on an order that is no longer
+ACTIVE is refused for the one or for the other.
 
 ## On Postgres
 
@@ -126,7 +136,7 @@ commit;
 
 The kit is in `tests/deletion/store-kit*.ts`. It uses the methods of the interface only, and never looks into a store. A
 store is done when every check passes. `store-kit.test.ts` runs the kit against the reference store and
-against another correct one. It also has eight faulty stores and eight useless harnesses that the kit must reject.
+against another correct one. It also has faulty stores and useless harnesses that the kit must reject.
 
 ```ts
 describeDeletionStore("Postgres", openFixture, [...ORDER_CHECKS, ...COPY_CHECKS, ...SWEEP_CHECKS]);
@@ -151,7 +161,8 @@ one write and gives three checks:
 | `clock` | The store's clock, under control of the test. It stands still until `advance` moves it, also backwards. Put `clock_timestamp()` behind a function that the test can replace |
 | `overlap` | Runs `call` on the connection of `store` and holds it at its n-th pause point. Then it starts `meanwhile` from there, inside the store's own method, and lets `call` go on when `meanwhile` has ended or waits for a lock. `pg_blocking_pids` shows the wait |
 | `cut` | Ends the connection of `call` at its n-th pause point. The next call gets a new connection |
-| `deleteOrderLogs` | Reads the entries of `DELETE_ORDER` from each of the two logs itself, not through the store |
+| `lookups` | How often `store` has looked for something. Count the statements in the wrapper with the pause points, and the calls to the logs |
+| `deleteOrderLogs` | Reads the entries of `DELETE_ORDER` from each of the two logs itself, not through the store. The logs may come in any order |
 | `dispose` | Closes the connections. The database need not be emptied: every check uses new order ids |
 
 **The pause points are what makes the kit prove something.** Wrap the function through which the store sends its
@@ -167,6 +178,10 @@ The kit fails with a message that starts with `Harness:` in these cases:
 - The second call did not start from inside the first one, or one of them was still running at the end.
 - The first call never waited at a pause point until the second one had ended.
 - A cut call still got its answer, or a write was not cut both before and after its commit.
+- `recordDurableDeleteOrder` was not cut before the first log had the entry, between two logs, and after all of them had
+  it. So the writes to the logs need pause points too, also if they do not go through the database. **A store with two
+  logs needs one between the two writes.** Without it, the kit could not see a store that counts one log as enough.
+- A method looked for an order, and `lookups` did not count it.
 
 It cannot see a point that is missing between two statements. So show first that the harness works: give it a
 store that commits between the lock and the write, and see the kit reject it.
