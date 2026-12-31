@@ -325,10 +325,17 @@ pending restriction covers the time until then.
 `fullyRefunded` means a full refund was issued, not that it arrived: it can be canceled within minutes
 or fail weeks later. Decide how long to wait. Starting it belongs to the adapter.
 
-**`StripeApi`** is `fetch` between a `build...Request` and its `parse...` function in `checkout.ts`, plus
-the `Authorization` header. Map timeouts, 401, 403, 409, 429 and 5xx to `unavailable` first, whatever the
-error type: none of them says that nothing was created. Then map `idempotency_error` to
-`idempotency_mismatch` and any other 4xx to `rejected`.
+**`StripeApi`** comes from `createStripeApi({ apiKey, livemode })`. Use the checkout config’s `livemode`.
+The client checks the key’s mode, calls `fetch` once against `https://api.stripe.com` and refuses redirects.
+After HTTP 421, Node’s `fetch` can retry a GET once. The checkout POST uses a one-shot body so it
+is never replayed on 421 and returns `unavailable`. Retry through `start()` for the same order. The default `timeoutMs`
+is 8,000 including the body, with a 1 MiB reply limit. Timeouts, connection failures, unreadable replies,
+401, 403, 409, 429 and 5xx mean `unavailable` regardless of error type. On remaining 4xx replies,
+`idempotency_error` means `idempotency_mismatch`. Only 400, 402 or 404 with `invalid_request_error` or
+`card_error` means `rejected`. All other 4xx replies mean `unavailable`. A readable 200 with an unusable
+checkout session raises `session_mismatch`. If the request cannot be built, the processor and sweep report
+`port_failed` and `start()` reports `unavailable`. A wrapper around the client can read the validated
+`requestId` on `StripeApiError` when present. The services discard it.
 
 ## Interface changes
 
