@@ -15,8 +15,8 @@ it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(openStore), 120_000);
 
 `openStore` returns a new, empty `StripeStore`. Every case opens at least one and closes it. The ones
 that let a worker die at every step open one per step, so make it quick: truncate the tables instead of
-creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in about a minute and
-a half, and the slowest case in 20 seconds.
+creating a database. The included slow adapters advance the store clock by five or nine seconds before
+every port call. They exercise lease timing without sleeping.
 
 **A case never hangs.** If nothing happens for 10 seconds, neither a step nor the end of a call, it fails and
 names the calls that did not end. That is as long as the processor waits for one call. The limit is the same
@@ -36,11 +36,11 @@ It then lets the first one go too early, and a mistake that needs both at that v
 
 | Member | On Postgres |
 |---|---|
-| `worker(atStep)` | The ports as a new process has them: a pool of its own, and nothing shared in memory |
+| `worker(atStep)` | The ports as a new process has them: a pool of its own and no shared process memory. Return the full `OrderCommands` port, including `getCheckoutOrder` |
 | `addOrder` | Insert an order that waits for its payment and has not been through checkout |
 | `closeOrder(orderId, why)` | What cancels an order, or starts its deletion. The order can be paid or not |
 | `elapse(ms)` | `update <inbox> set due_at = due_at - ms`. No test sleeps, and the database clock stays as it is |
-| `inboxRow` | Select lane, status, attempt, note and hold |
+| `inboxRow` | Select lane, status, attempt, note, hold and `dueAtMs` (the stored deadline in epoch milliseconds) |
 | `holds(payment, stage)` | Select the kinds of restriction that name the payment intent or the charge |
 | `losePending(eventId)` | Delete the pending restriction of that event, as a bug or a repair by hand could |
 | `close` | End every pool that `worker` opened |
@@ -75,8 +75,10 @@ may-play reads too, also for a delivery that has stored its event by then. These
 
 - **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
   dies and whichever statement fails. A repeat changes nothing that the kit can read, in any state, also
-  when it arrives in the middle of the first one, and it does not move the time when an event is due. Every
-  field comes back as it went in.
+  when it arrives in the middle of the first one. The kit compares `dueAtMs` immediately before and after
+  redelivery in each lane while the event awaits its first claim there, during a lease, after the lease
+  expires and during a retry delay. The accounting lane gets its events by handover, so only standard and
+  restricting events start at attempt zero. The kit also checks which events a worker can claim.
 - **Repairing.** If the restriction was lost, the next delivery sets it again, and if that fails at any
   one statement, the one after it does, also if there is a permanent one of another event or for another
   payment. The event as stored says for which payment. A repeat with the same id that names another
@@ -90,7 +92,11 @@ may-play reads too, also for a delivery that has stored its event by then. These
 - **Restricting.** Any one id is enough, and a missing id matches nothing. A refund that has the intent of
   one payment and the charge of another holds both cards. Every event holds on its own, for as long as it
   takes. A withdrawal is never turned away, and says so if it failed. A dispute that was won or a refund
-  that failed does not bring the card back. The card is off at every moment of the handover, also for a read
+  that failed does not bring the card back. A lone `charge.dispute.updated` with status `won` or
+  `under_review` blocks playback on receipt with a pending dispute hold. After processing, the permanent
+  hold is a dispute and the pending hold is gone. A win needs review for `dispute_closed_in_our_favour`
+  with a dispute hold. An update under review finishes as `processed`.
+  The card is off at every moment of the handover, also for a read
   that the handover happens in the middle of. A read that fails is never a yes.
 - **Handing over.** An event moves on only if its own permanent restriction is in, for the same payment
   intent and the same charge as in the stored event, whatever the worker hands in. A later withdrawal does
@@ -99,22 +105,32 @@ may-play reads too, also for a delivery that has stored its event by then. These
 - **Arriving in any order.** All 24 orders of a payment, two refund events and a lost dispute end the
   same. A card refunded before it was paid never plays. If a payment and a withdrawal meet, the
   withdrawal does not wait and wins, whichever of them is held up.
-- **Paying.** Only the session that was saved for an order can pay or fail it. Two checkouts at the same
-  moment send the same request, just as one of them made it. An order is paid only with its own price, if
-  Stripe can charge it. A late failure does not undo a payment, not even one that it meets. A payment
-  intent, a charge and a session each count for one order, and an order for one of each, also when two
-  claims meet. A repeat with other facts is no repeat. An order that was canceled or is being deleted is
-  not paid and does not play, not even if that happens in the middle of its payment. A failed payment for
-  it is a duplicate: it does not open the order again and does not tie a session to it.
-- **Booking.** A refund that cannot belong to its payment, a total from a charge that was not for this
-  payment, and a refund or dispute that names two payments are left out, and a person is asked, again for a
-  repeat. The refunds that do fit are booked all the same. Refunds are added up by refund id, by their
-  latest status, while they are successful. Of two reports from the same second, the one that comes later
-  in the life of a refund counts. The total of a charge does not count on top. If the refunds come to more
-  than the payment, they all stay on record and a person is asked, also when they came first, and also for
-  an order that was closed. A payment that is turned away leaves them aside for the right one. A payment
-  and its refund never miss each other, and neither do two refunds, even if each names the payment by
-  another id. So the locks on the payment intent, on the charge and on the order all have to be there.
+- **Sessions.** With or without a saved request, an unsaved session cannot pay or fail the order.
+  The answer is `unknown_session`, the order stays payable and its own session can still pay it.
+  If another order owns the session, the open order without a session may also get
+  `session_bound_to_another_order`. The owner keeps its session. A failure naming another order's
+  session on a closed order without one must report that ownership conflict. A failure on a closed
+  order with no conflict is a duplicate.
+- **Checkout.** Two workers race requests differing only in `cancelUrl`, then requests with different
+  lines, quantities above one, return URLs and expiry times. The kit compares the contract fields with
+  independent copies of the inputs. Both workers and a later attempt must agree on one whole request.
+  Another worker reads it back with the session after that session is saved.
+- **Paying.** An order takes only its own chargeable price. A late failure does not undo a payment,
+  even when they meet. An order, payment intent, charge and session stay bound to one another.
+  Repeating a payment with different facts is a conflict. Closing an order prevents payment and
+  playback, including when closing and payment race.
+- **Crossed references.** A successful refund, a pending refund, a charge total and a dispute each
+  name one payment by intent and another by charge. If either payment is known, the command and
+  its repeat are rejected with `payment_reference_conflict`. Otherwise the command waits and both
+  payments report that review on application and replay, whichever payment arrives first. The kit
+  checks the other payment answers too, then uses refunds of known amounts to check both balances.
+- **Booking.** Refunds that do not fit are reported and the good ones still count. A later status wins
+  even when it ranks lower. For ties the kit exercises pairs and the sequence `pending`, `canceled`,
+  `succeeded` in both directions, before and after payment. None of these status changes calls for
+  an excess refund review. Full and partial charge totals must not count on top of the same refunds.
+  The kit checks the outcome and review on replay. True excess refunds stay on record and trigger
+  review, including before payment and on closed orders. It also races a payment against a refund
+  and two refunds against each other, including when the references differ.
 - **Crashing.** A payment, a refund and a dispute are stored as the intake does it, and the real
   processor works them off. At every step in turn the process dies, or that one statement fails. What
   Stripe saw no 2xx for is delivered again. In the end every event is finished, the card is off, each
@@ -126,8 +142,10 @@ may-play reads too, also for a delivery that has stored its event by then. These
   towards the sum. An adapter that loses the bookkeeping of a dispute passes, in a crash too, and so does
   one that turns away a dispute that names two payments and books it all the same. Of a total of
   `charge.refunded`, the kit sees that it does not count on top of the refunds, and not if it is on record.
-  Disputes, those totals and `getCheckoutOrder` are tested in `tests/stripe` on the in-memory ports only. The
-  Postgres adapter needs its own tests for them.
+  The Postgres adapter needs its own tests of the stored entries.
+- **Every checkout field or status sequence.** The checkout reads cover payability, the kept request and
+  session identity. They do not establish pricing or creation time. The refund cases sample the status
+  ordering rules and infer the result through later refunds.
 - **Two later deliveries that name different payments, for an event that was stored without one.** The
   first one counts, and the kit checks that it stays. It does not say if the card of the second goes off
   too. With one restriction for each event it does not. Stripe does not send one id for two payments.
@@ -137,11 +155,10 @@ may-play reads too, also for a delivery that has stored its event by then. These
   kit can only break the connection. Let every error out of the unit of work. If an adapter catches one and
   commits, Postgres rolls back and reports no error, so it would say `applied` for a withdrawal that is gone.
   Test that with a lock timeout.
-- **The exact millisecond a lease ends.** A database clock does not stand still for a test.
+- **The exact instant a claim becomes possible.** The kit compares stored deadlines at millisecond
+  precision and samples actual claims on either side. It cannot freeze the database clock.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
 - **The ledger.** `withdraw_playback` counts as applied only once Log A, Witness B and the decision file
   have it. The kit asks the port, and does not look behind it.
 - **How long rows are kept.** An event whose row was deleted is a new one to every adapter.
-- **One refund or dispute id that comes back with another payment.** Stripe does not send that. The database
-  should have a unique key on those ids.
