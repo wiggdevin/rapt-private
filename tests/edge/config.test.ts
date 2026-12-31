@@ -8,14 +8,14 @@ import {
 import { parseEdgePrivateKey } from "../../src/edge/signer.js";
 import { ACCOUNT, CREDENTIALS } from "./support.js";
 
-const { privateKey } = generateKeyPairSync("ed25519");
+const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const der = privateKey.export({ format: "der", type: "pkcs8" }).toString("base64");
 const env = {
   CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
   R2_ACCESS_KEY_ID: CREDENTIALS.accessKeyId,
   R2_SECRET_ACCESS_KEY: CREDENTIALS.secretAccessKey,
   R2_BUCKET_EDGE: "edge-test",
-  EDGE_MANIFEST_ED25519_PRIVATE_KEY: der,
+  EDGE_MANIFEST_ES256_PRIVATE_KEY: der,
   EDGE_MANIFEST_KID: "edge-1",
   EDGE_MANIFEST_SIGNING_KEY: "s".repeat(32),
 };
@@ -25,7 +25,7 @@ describe("edge configuration", () => {
     const x = loadEdgePublisherConfig(env).signer.publicJwk.x;
     const pem = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
     for (const secret of [pem, pem.replace(/\n/g, "\\n")]) {
-      const config = loadEdgePublisherConfig({ ...env, EDGE_MANIFEST_ED25519_PRIVATE_KEY: secret });
+      const config = loadEdgePublisherConfig({ ...env, EDGE_MANIFEST_ES256_PRIVATE_KEY: secret });
       expect(config.signer.publicJwk.x).toBe(x);
     }
     expect(JSON.stringify(loadEdgePublisherConfig(env).signer.publicJwk)).not.toContain('"d"');
@@ -38,15 +38,18 @@ describe("edge configuration", () => {
     expect(() => createMediaUrlMinterFromEnv(env, { getOrder: async () => null }, {})).toThrow(
       "Missing environment: R2_BUCKET_MEDIA",
     );
-    const p256 = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey;
-    for (const bad of ["not-a-key-value", p256.export({ format: "der", type: "pkcs8" }).toString("base64")]) {
+    const others = [
+      generateKeyPairSync("ec", { namedCurve: "P-384" }).privateKey,
+      generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey,
+    ].map((key) => key.export({ format: "der", type: "pkcs8" }).toString("base64"));
+    for (const bad of ["not-a-key-value", ...others]) {
       let message = "";
       try {
         parseEdgePrivateKey(bad);
       } catch (e) {
         message = (e as Error).message;
       }
-      expect(message).toMatch(/^EDGE_MANIFEST_ED25519_PRIVATE_KEY is not/);
+      expect(message).toMatch(/^EDGE_MANIFEST_ES256_PRIVATE_KEY is not/);
       expect(message).not.toContain(bad);
     }
   });

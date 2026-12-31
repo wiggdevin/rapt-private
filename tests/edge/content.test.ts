@@ -5,14 +5,13 @@ import {
   buildEdgeShards,
   EDGE_SHARD_TARGET_BYTES,
   type EdgeWarnings,
-  type LedgerSnapshot,
 } from "../../src/edge/content.js";
 import { edgeShardIndex, verifyEdgeShard } from "../../src/edge/verifier.js";
-import { edition, newSigner, refs, snapshot, T0 } from "./support.js";
+import { edition, newSigner, refs, snapshot, T0, type TestSnapshot } from "./support.js";
 
-function build(over: Partial<LedgerSnapshot>, minBits = 0) {
+function build(over: Partial<TestSnapshot>, minBits = 0) {
   const warnings: EdgeWarnings = {};
-  const { shardBits, shards } = buildEdgeShards(buildEdgeContent(snapshot(over), refs, warnings), minBits, warnings);
+  const { shardBits, shards } = buildEdgeShards(buildEdgeContent({ readAtMs: T0, ...snapshot(over) }, [refs], warnings), minBits, warnings);
   const head = newSigner().signHead({
     v: 2,
     generation: 1_000_000,
@@ -49,22 +48,22 @@ describe("edge manifest content", () => {
     expect({ now: row(now), large: row(large), lopsided: row(lopsided) }).toMatchInlineSnapshot(`
       {
         "large": {
-          "headBytes": 11902,
-          "largest": 19956,
+          "headBytes": 11899,
+          "largest": 19974,
           "shards": 128,
           "warnings": {},
         },
         "lopsided": {
-          "headBytes": 824,
-          "largest": 47933,
+          "headBytes": 821,
+          "largest": 47951,
           "shards": 4,
           "warnings": {
             "shard_over_target": 1,
           },
         },
         "now": {
-          "headBytes": 556,
-          "largest": 1740,
+          "headBytes": 553,
+          "largest": 1758,
           "shards": 1,
           "warnings": {},
         },
@@ -92,10 +91,10 @@ describe("edge manifest content", () => {
   it("publishes no copy id, no order id and no guessable hash of one", () => {
     const { shards } = build({
       withdrawnCopies: [{ copyId: "RAPT-CODE-1", editionId: "beta" }],
-      deletedOrders: [{ orderId: "1001", editionId: "beta" }],
+      deletedOrders: [{ orderId: "1001", editionId: "beta", copyIds: ["RAPT-CODE-2"] }],
     });
     const text = shards.map((s) => Buffer.from(s.body).toString()).join("");
-    for (const id of ["RAPT-CODE-1", "1001"]) {
+    for (const id of ["RAPT-CODE-1", "RAPT-CODE-2", "1001"]) {
       expect(text).not.toContain(id);
       const digest = createHash("sha256").update(id).digest();
       expect(text).not.toContain(digest.toString("hex").slice(0, 16));
@@ -105,8 +104,10 @@ describe("edge manifest content", () => {
     expect(refs.orderRef("x")).not.toBe(refs.copyRef("x"));
   });
 
-  it("a bad row removes only itself", () => {
-    const { warnings, shards } = build({
+  const only = (b: ReturnType<typeof build>) => JSON.parse(Buffer.from(b.shards[0]!.body).toString());
+
+  it("a bad grant removes only itself", () => {
+    const result = build({
       activeEditions: [
         edition("good"),
         edition("person@example.com"),
@@ -115,16 +116,63 @@ describe("edge manifest content", () => {
         edition("twice"),
         edition("twice", { publicationRev: 2 }),
       ],
-      withdrawnEditionIds: ["bad id", "gone"],
-      withdrawnCopies: [{ copyId: "c", editionId: "bad id" }],
     });
-    const shard = JSON.parse(Buffer.from(shards[0]!.body).toString());
-    expect(Object.keys(shard.editions)).toEqual(["good"]);
-    expect(shard.withdrawn_editions).toEqual(["gone"]);
-    expect(warnings).toEqual({
-      active_edition_rejected: 4,
-      withdrawn_edition_id_rejected: 1,
-      withdrawn_ref_rejected: 1,
+    expect(Object.keys(only(result).editions)).toEqual(["good"]);
+    expect(result.warnings).toEqual({ active_edition_rejected: 4 });
+  });
+
+  it("copies every field of an edition", () => {
+    const row = edition("alpha", { minShellVersion: "2.3.4", publicationRev: 7, releaseEpoch: 9, genericPublic: false });
+    expect(only(build({ activeEditions: [row] })).editions).toEqual({
+      alpha: {
+        design_id: row.designId,
+        bundle_sha256: row.bundleSha256,
+        bundle_url: row.bundleUrl,
+        min_shell_version: "2.3.4",
+        generic_public: false,
+        publication_rev: 7,
+        release_epoch: 9,
+      },
+    });
+  });
+
+  describe("a restriction that cannot be read", () => {
+    const NONE = undefined as unknown as string;
+    it.each<[string, Partial<TestSnapshot>]>([
+      ["a blank copy id", { withdrawnCopies: [{ copyId: "", editionId: "alpha" }] }],
+      ["a copy id of spaces", { withdrawnCopies: [{ copyId: "  ", editionId: "alpha" }] }],
+      ["a missing copy id", { withdrawnCopies: [{ copyId: NONE, editionId: "alpha" }] }],
+      ["a blank order id", { deletedOrders: [{ orderId: "", editionId: "alpha", copyIds: ["c"] }] }],
+      ["a blank copy id in an order", { deletedOrders: [{ orderId: "o", editionId: "alpha", copyIds: ["c", " "] }] }],
+      ["no list of copies", { deletedOrders: [{ orderId: "o", editionId: "alpha", copyIds: undefined as unknown as string[] }] }],
+      ["a good row and a bad duplicate", { deletedOrders: [{ orderId: "o", editionId: "alpha", copyIds: ["c"] }, { orderId: "", editionId: "alpha", copyIds: [] }] }],
+      ["spaces around the edition id", { withdrawnCopies: [{ copyId: "", editionId: " alpha " }] }],
+    ])("turns its edition off: %s", (_, over) => {
+      const result = build({ ...over, withdrawnEditionIds: ["beta"] });
+      const shard = only(result);
+      expect(shard.unavailable_editions).toEqual(["alpha"]);
+      expect(Object.keys(shard.editions)).toEqual(["gift"]);
+      expect(shard.withdrawn_editions).toEqual(["beta"]);
+      expect(result.warnings).toEqual({ restriction_malformed: 1 });
+    });
+
+    it.each<[string, Partial<TestSnapshot>]>([
+      ["a blank edition id", { withdrawnEditionIds: [" "] }],
+      ["an impossible edition id", { withdrawnCopies: [{ copyId: "c", editionId: "bad id" }] }],
+      ["no edition id", { deletedOrders: [{ orderId: "o", editionId: NONE, copyIds: [] }] }],
+      ["no row", { withdrawnCopies: [null as never] }],
+      ["no list", { withdrawnEditionIds: undefined as never }],
+    ])("stops everything when the edition is unknown: %s", (_, over) => {
+      expect(() => build({ activeEditions: [edition("alpha")], ...over })).toThrow(/restriction_unreadable/);
+    });
+
+    it("the most restrictive duplicate wins, whatever the order", () => {
+      const rows = [{ copyId: "", editionId: "alpha" }, { copyId: "c", editionId: "alpha" }];
+      for (const withdrawnCopies of [rows, [...rows].reverse()]) {
+        const shard = only(build({ withdrawnEditionIds: ["alpha", "alpha"], withdrawnCopies }));
+        expect(shard.withdrawn_editions).toEqual(["alpha"]);
+        expect(Object.keys(shard.editions)).toEqual(["beta", "gift"]);
+      }
     });
   });
 });

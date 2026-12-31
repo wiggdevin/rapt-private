@@ -1,0 +1,68 @@
+import type { EdgeObjectStore } from "./r2.js";
+import {
+  EDGE_HEAD_KEY,
+  EDGE_MAX_CLOCK_SKEW_S,
+  edgeShardKey,
+  openEdgeHead,
+  verifyEdgeShard,
+  type EdgePinnedKeys,
+} from "./verifier.js";
+
+/** Three missed heartbeats. The head itself lasts 600 s, so this leaves about seven minutes before cards stop. */
+export const EDGE_HEAD_ALERT_AGE_S = 180;
+
+export type EdgeHealthProblem =
+  | "store_unreachable"
+  | "head_missing"
+  | "head_untrusted"
+  | "head_too_old"
+  /** This clock or the publisher's is wrong. */
+  | "head_from_future"
+  /** Its cards are "temporarily unavailable". The next publish restores it. */
+  | "shard_missing_or_altered";
+
+export interface EdgeHealth {
+  status: "ok" | "alert";
+  problems: EdgeHealthProblem[];
+  /** The head's own numbers, or null when it could not be read. */
+  head: { ageSeconds: number; generation: number; ledgerEpoch: number; ledgerSeq: number; expiresAt: string } | null;
+}
+
+/**
+ * Looks at what is public, not at what the publisher believes. Run it every 60 s on a DIFFERENT scheduler than the
+ * publisher's, so that one outage cannot stop both. Never throws. Recipe: docs/edge/manifest-v2.md, "Monitoring".
+ */
+export async function checkEdgeHealth(options: {
+  store: Pick<EdgeObjectStore, "get">;
+  trustedKeys: EdgePinnedKeys;
+  now?: () => number;
+}): Promise<EdgeHealth> {
+  const problems = new Set<EdgeHealthProblem>();
+  let head: EdgeHealth["head"] = null;
+  try {
+    const object = await options.store.get(EDGE_HEAD_KEY);
+    const opened = object && (await openEdgeHead(object.body, options.trustedKeys));
+    if (!opened) problems.add("head_missing");
+    else if (!opened.ok) problems.add("head_untrusted");
+    else {
+      const payload = opened.value.head;
+      const ageSeconds = ((options.now ?? Date.now)() - Date.parse(payload.issued_at)) / 1000;
+      head = {
+        ageSeconds,
+        generation: payload.generation,
+        ledgerEpoch: payload.ledger_epoch,
+        ledgerSeq: payload.ledger_seq,
+        expiresAt: payload.expires_at,
+      };
+      if (ageSeconds > EDGE_HEAD_ALERT_AGE_S) problems.add("head_too_old");
+      if (ageSeconds < -EDGE_MAX_CLOCK_SKEW_S) problems.add("head_from_future");
+      for (const sha256 of new Set(payload.shards)) {
+        const shard = await options.store.get(edgeShardKey(sha256));
+        if (!shard || !(await verifyEdgeShard(shard.body, sha256)).ok) problems.add("shard_missing_or_altered");
+      }
+    }
+  } catch {
+    problems.add("store_unreachable");
+  }
+  return { status: problems.size > 0 ? "alert" : "ok", problems: [...problems], head };
+}

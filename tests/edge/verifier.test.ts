@@ -1,43 +1,64 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   checkCard,
-  decideCard,
+  memoryRollbackStore,
+  openEdgeHead,
+  replayCard,
   storageRollbackStore,
-  webCryptoEd25519Verify,
+  webCryptoEs256Verify,
   type CheckCardOptions,
+  type EdgeEntitlement,
+  type EdgeIdentity,
   type EdgeSeenHead,
+  type VerifiedEdgeCard,
 } from "../../src/edge/verifier.js";
-import { setup, snapshot, T0 } from "./support.js";
+import { copy, HEAD_PATH, personalized, PREVIEW, refs, setup, shardPaths, snapshot, T0 } from "./support.js";
 
 const vectors = JSON.parse(
   readFileSync(new URL("./vectors/edge-manifest-v2.json", import.meta.url), "utf8"),
 );
 const BASE = "https://edge.example.com";
+const no = (reason: string) => ({ status: "unavailable", reason });
+const isHead = (url: string) => url.includes("/v2/head.json");
 
-function memoryStorage(seen?: EdgeSeenHead) {
+function memoryStorage() {
   const items = new Map<string, string>();
   const storage = {
     getItem: (k: string) => items.get(k) ?? null,
     setItem: (k: string, v: string) => void items.set(k, v),
   };
-  const rollback = storageRollbackStore(storage);
-  if (seen) void rollback.save(seen);
-  return { items, rollback };
+  return { items, rollback: storageRollbackStore(() => storage) };
+}
+
+/** The identity of a test vector. */
+function identityOf(value: Record<string, any> | null | undefined): EdgeIdentity {
+  if (value === undefined) return PREVIEW;
+  if (value?.["kind"] !== "personalized") return value as EdgeIdentity;
+  const check = async () => {
+    if (value["answer"] === null) throw new Error("offline");
+    return value["answer"] as EdgeEntitlement;
+  };
+  return { kind: "personalized", entitlement: { check } };
 }
 
 describe("edge verifier", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   it.each(vectors.cases as Array<Record<string, any>>)("vector: $name", async (c) => {
+    const { rollback } = memoryStorage();
+    if (c["seen"]) await rollback.save(c["seen"]);
     const { verdict } = await checkCard({
       baseUrl: BASE,
       editionId: c["edition_id"] ?? vectors.default_edition_id,
       keys: vectors.pinned_keys,
       now: () => Date.parse(c["now"] ?? vectors.default_now),
-      rollback: memoryStorage(c["seen"]).rollback,
-      ...(c["copy_refs"] ? { copyRefs: c["copy_refs"] } : {}),
+      rollback,
+      identity: identityOf(c["identity"]),
       fetch: (async (url: string) => {
-        if (new URL(url).pathname === "/v2/head.json") return new Response(c["head"]);
-        const body = vectors.shards[/([a-f0-9]{64})\.json$/.exec(url)?.[1] ?? ""];
+        const { pathname } = new URL(url);
+        if (pathname === "/v2/head.json") return new Response(c["head"]);
+        const body = vectors.shards[/([a-f0-9]{64})\.json$/.exec(pathname)?.[1] ?? ""];
         if (body === undefined) return new Response("", { status: 404 });
         return new Response(c["corrupt_shard"] ? `${body} ` : body);
       }) as typeof fetch,
@@ -45,15 +66,45 @@ describe("edge verifier", () => {
     expect(verdict).toMatchObject(c["expect"]);
   });
 
-  it("checks a published Ed25519 signature (RFC 8032, 7.1, test 2)", async () => {
-    const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, "hex"));
-    const key = bytes("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
-    const signature = bytes(
-      "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da" +
-        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+  // RFC 7515, appendix A.3: https://www.rfc-editor.org/rfc/rfc7515#appendix-A.3 (public example, no private part).
+  it("checks a published ES256 signature", async () => {
+    const key = {
+      x: "f83OJ3D2xF1Bg8vub9tLe1gHMzV7" + "6e8Tus9uPHvRVEU",
+      y: "x_FEzRu9m36HLN_tue659LNpXW6p" + "CyStikYjKIWI5a0",
+    };
+    const input = [
+      "eyJhbGciOiJFUzI1NiJ9",
+      "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQog" + "Imh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ",
+    ].join(".");
+    const signature = Buffer.from(
+      "DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXF" + "CgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q",
+      "base64url",
     );
-    expect(await webCryptoEd25519Verify(key, bytes("72"), signature)).toBe(true);
-    expect(await webCryptoEd25519Verify(key, bytes("73"), signature)).toBe(false);
+    expect(signature.length).toBe(64);
+    expect(await webCryptoEs256Verify(key, Buffer.from(input), signature)).toBe(true);
+    expect(await webCryptoEs256Verify(key, Buffer.from(`${input}x`), signature)).toBe(false);
+  });
+
+  it("gives a head and its malleated twin the same name", async () => {
+    const w = await world();
+    const bytes = w.r2.objects.get(HEAD_PATH)!.body;
+    const jws = JSON.parse(Buffer.from(bytes).toString());
+    // For every valid (r, s), (r, n - s) is valid too: anyone can make the second from the first.
+    const n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+    const signature = Buffer.from(jws.signature, "base64url");
+    const s = BigInt(`0x${signature.subarray(32).toString("hex")}`);
+    const twinS = Buffer.from((n - s).toString(16).padStart(64, "0"), "hex");
+    const twin = { ...jws, signature: Buffer.concat([signature.subarray(0, 32), twinS]).toString("base64url") };
+    expect(twin.signature).not.toBe(jws.signature);
+    const [a, b] = [await openEdgeHead(bytes, w.keys), await openEdgeHead(Buffer.from(JSON.stringify(twin)), w.keys)];
+    expect(a.ok).toBe(true);
+    expect(b).toEqual(a);
+
+    const { rollback } = memoryStorage();
+    expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("active");
+    const other = { ...w.r2.objects.get(HEAD_PATH)!, body: Buffer.from(JSON.stringify(twin)) };
+    w.r2.objects.set(HEAD_PATH, other);
+    expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("active");
   });
 
   it("can be copied into a browser: no imports and nothing from Node", () => {
@@ -68,6 +119,8 @@ describe("edge verifier", () => {
     const options: CheckCardOptions = {
       baseUrl: `${BASE}/`,
       editionId: "alpha",
+      identity: PREVIEW,
+      rollback: memoryRollbackStore(),
       keys: w.keys,
       now: w.clock.now,
       fetch: (async (url: string, init: RequestInit) => {
@@ -75,7 +128,9 @@ describe("edge verifier", () => {
         return w.cdn(url, init);
       }) as typeof fetch,
     };
-    return { ...w, urls, options };
+    const replay = (card: VerifiedEdgeCard | undefined, over: Partial<CheckCardOptions> = {}) =>
+      replayCard(card!, { ...options, ...over });
+    return { ...w, urls, options, replay };
   }
 
   it("uses two GETs for a scan and sends no credentials", async () => {
@@ -119,11 +174,28 @@ describe("edge verifier", () => {
   it("reuses a verified card only until max_stale_s and expiry", async () => {
     const w = await world();
     const { card } = await checkCard(w.options);
-    expect(decideCard(card!, { nowMs: T0 + 60_000 }).status).toBe("active");
-    expect(decideCard(card!, { nowMs: T0 + 60_001 })).toEqual({ status: "unavailable", reason: "stale" });
-    expect(decideCard(card!, { nowMs: T0 - 1 })).toEqual({ status: "unavailable", reason: "stale" });
+    const at = async (ms: number, c = card) => w.replay(c, { now: () => ms });
+    expect((await at(T0 + 60_000)).status).toBe("active");
+    expect(await at(T0 + 60_001)).toEqual(no("stale"));
+    expect(await at(T0 - 1)).toEqual(no("stale"));
     const lateCheck = { ...card!, verifiedAtMs: T0 + 590_000 };
-    expect(decideCard(lateCheck, { nowMs: T0 + 600_000 })).toEqual({ status: "unavailable", reason: "expired" });
+    expect((await at(T0 + 599_999, lateCheck)).status).toBe("active");
+    expect(await at(T0 + 600_000, lateCheck)).toEqual(no("expired"));
+    // The signed head may ask for less than 60 s, never for more.
+    const maxStale = (s: number) => ({ ...card!, head: { ...card!.head, max_stale_s: s } });
+    expect(await at(T0 + 10_001, maxStale(10))).toEqual(no("stale"));
+    expect(await at(T0 + 60_001, maxStale(600))).toEqual(no("stale"));
+  });
+
+  it("drops a verified card as soon as a newer head was seen", async () => {
+    const w = await world();
+    const { card } = await checkCard(w.options);
+    expect((await w.replay(card)).status).toBe("active");
+    w.ledger.current = snapshot({ seq: 11, withdrawnEditionIds: ["alpha"] });
+    await w.publisher().publish();
+    // Another card's scan is enough.
+    await checkCard({ ...w.options, editionId: "beta" });
+    expect(await w.replay(card)).toEqual(no("rolled_back"));
   });
 
   it("is unavailable when the network, the crypto or the storage fails", async () => {
@@ -132,19 +204,208 @@ describe("edge verifier", () => {
     const offline = (async () => {
       throw new TypeError("offline");
     }) as unknown as typeof fetch;
-    expect(await verdict({ fetch: offline })).toEqual({ status: "unavailable", reason: "network" });
-    const noEd25519 = () => {
-      throw new Error("NotSupportedError");
+    expect(await verdict({ fetch: offline })).toEqual(no("network"));
+    const broken = () => {
+      throw new Error("SecurityError");
     };
-    expect(await verdict({ ed25519Verify: noEd25519 })).toEqual({ status: "unavailable", reason: "crypto_unavailable" });
-    expect(await verdict({ ed25519Verify: () => false })).toEqual({ status: "unavailable", reason: "bad_signature" });
-    const blocked = {
-      load: () => {
-        throw new Error("SecurityError");
-      },
-      save: () => {},
-    };
-    expect((await verdict({ rollback: blocked })).status).toBe("active");
+    for (const rollback of [
+      { load: broken, save: () => {} },
+      { load: () => null, save: broken },
+    ]) {
+      expect(await verdict({ rollback })).toEqual(no("storage"));
+    }
+    const { card } = await checkCard(w.options);
+    expect(await w.replay(card, { rollback: { load: broken, save: () => {} } })).toEqual(no("storage"));
+    vi.stubGlobal("crypto", {});
+    expect(await verdict({})).toEqual(no("crypto_unavailable"));
+  });
+
+  describe("the clock", () => {
+    /** A CDN whose `Date` is the true time, for a phone whose clock is `behindMs` slow. */
+    async function slowPhone(behindMs: number, date: (trueMs: number) => string | null) {
+      const w = await world();
+      const dated = (async (url: string, init: RequestInit) => {
+        const res = await w.options.fetch!(url, init);
+        const headers = new Headers(res.headers);
+        const value = date(w.clock.ms);
+        if (value !== null) headers.set("date", value);
+        return new Response(res.body, { status: res.status, headers });
+      }) as typeof fetch;
+      return { ...w, options: { ...w.options, fetch: dated, now: () => w.clock.ms - behindMs } };
+    }
+    const utc = (ms: number) => new Date(ms).toUTCString();
+
+    it("a slow phone gets no extra time when it can read the server's Date", async () => {
+      const w = await slowPhone(120_000, utc);
+      const { card, verdict } = await checkCard(w.options);
+      expect(verdict.status).toBe("active");
+      w.clock.ms = T0 + 599_000;
+      const late = { ...card!, verifiedAtMs: w.options.now() - 10_000 };
+      expect((await replayCard(late, w.options)).status).toBe("active");
+      w.clock.ms = T0 + 600_000;
+      expect(await replayCard(late, w.options)).toEqual(no("expired"));
+      expect((await checkCard(w.options)).verdict).toEqual(no("expired"));
+    });
+
+    it.each([
+      ["missing", () => null],
+      ["unreadable", () => "soon"],
+      ["behind the phone", () => utc(T0 - 86_400_000)],
+    ])("with a Date that is %s, the phone's own clock counts", async (_, date) => {
+      const w = await slowPhone(120_000, date);
+      w.clock.ms = T0 + 719_000;
+      expect((await checkCard(w.options)).verdict.status).toBe("active");
+      w.clock.ms = T0 + 720_000;
+      expect((await checkCard(w.options)).verdict).toEqual(no("expired"));
+    });
+
+    it("a wrong server Date can only end a card sooner", async () => {
+      const w = await slowPhone(0, (ms) => utc(ms + 3_600_000));
+      expect((await checkCard(w.options)).verdict).toEqual(no("expired"));
+    });
+  });
+
+  describe("requests", () => {
+    it("asks the bucket once more, under another cache key, for an expired head and for damaged shard bytes", async () => {
+      const w = await world();
+      const old = w.r2.objects.get(HEAD_PATH)!.body as Uint8Array<ArrayBuffer>;
+      w.clock.ms += 600_000;
+      await w.publisher().publish();
+      const [shard] = shardPaths(w) as [string];
+      const edge = (async (url: string, init: RequestInit) => {
+        if (new URL(url).search) return w.options.fetch!(url, init);
+        w.urls.push(url);
+        return isHead(url) ? new Response(old) : new Response("cut");
+      }) as typeof fetch;
+      expect((await checkCard({ ...w.options, fetch: edge })).verdict.status).toBe("active");
+      const fresh = `?fresh=t${w.clock.ms / 10_000}`;
+      const path = `${BASE}${shard.slice(shard.indexOf("/v2/"))}`;
+      expect(w.urls).toEqual([`${BASE}/v2/head.json`, `${BASE}/v2/head.json${fresh}`, path, `${path}${fresh}`]);
+    });
+
+    it.each([
+      [undefined, 4000],
+      [250, 250],
+    ])("gives up on a silent server after %s ms", async (timeoutMs, expected) => {
+      const w = await world();
+      vi.useFakeTimers();
+      try {
+        const silent = ((_: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init.signal!.addEventListener("abort", () => reject(new Error("aborted")));
+          })) as unknown as typeof fetch;
+        let verdict: unknown;
+        const options = { ...w.options, fetch: silent, ...(timeoutMs === undefined ? {} : { timeoutMs }) };
+        void checkCard(options).then((r) => (verdict = r.verdict));
+        await vi.advanceTimersByTimeAsync(expected - 1);
+        expect(verdict).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(verdict).toEqual(no("network"));
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("identity", () => {
+    async function withdrawals() {
+      const w = await world();
+      w.ledger.current = snapshot({
+        seq: 11,
+        withdrawnCopies: [{ copyId: "copy-1", editionId: "alpha" }],
+        deletedOrders: [{ orderId: "ord-7", editionId: "gift", copyIds: ["copy-7"] }],
+      });
+      await w.publisher().publish();
+      const verdict = async (editionId: string, identity: unknown) =>
+        (await checkCard({ ...w.options, editionId, identity: identity as EdgeIdentity })).verdict;
+      return { ...w, verdict };
+    }
+
+    it("half an identity is never enough", async () => {
+      const w = await withdrawals();
+      for (const identity of [undefined, null, {}, "public_preview", { kind: "physical_copy", copyRef: "" }]) {
+        expect(await w.verdict("alpha", identity)).toEqual(no("identity_required"));
+      }
+      for (const identity of [PREVIEW, copy("copy-2"), { kind: "physical_copy", copyRef: refs.orderRef("ord-2") }]) {
+        expect(await w.verdict("gift", identity)).toEqual(no("identity_required"));
+      }
+      expect(await w.verdict("gift", { kind: "personalized" })).toEqual(no("entitlement_unavailable"));
+      expect(await w.verdict("alpha", copy("copy-1"))).toEqual({ status: "withdrawn", scope: "copy" });
+    });
+
+    it("a personalised generic edition still needs its live check", async () => {
+      const w = await withdrawals();
+      const refused = { kind: "personalized", entitlement: { check: async () => ({ status: "not_entitled" }) } };
+      expect(await w.verdict("alpha", refused)).toEqual(no("entitlement_refused"));
+    });
+
+    it("asks nobody about an edition that is withdrawn, and asks again on every replay", async () => {
+      const w = await withdrawals();
+      const check = vi.fn(async (): Promise<EdgeEntitlement> => {
+        throw new Error("unused");
+      });
+      const mine = personalized() as Extract<EdgeIdentity, { kind: "personalized" }>;
+      const asked = vi.fn(mine.entitlement.check);
+      const identity: EdgeIdentity = { kind: "personalized", entitlement: { check: asked } };
+      const { card } = await checkCard({ ...w.options, editionId: "gift", identity });
+      expect((await w.replay(card, { identity })).status).toBe("active");
+      expect(asked).toHaveBeenCalledTimes(2);
+
+      w.ledger.current = snapshot({ ...w.ledger.current, seq: 12, withdrawnEditionIds: ["gift"] });
+      await w.publisher().publish();
+      const verdict = await w.verdict("gift", { kind: "personalized", entitlement: { check } });
+      expect(verdict).toEqual({ status: "withdrawn", scope: "edition" });
+      expect(check).not.toHaveBeenCalled();
+    });
+
+    it("a live check that never answers ends in unavailable", async () => {
+      const w = await withdrawals();
+      let signal: AbortSignal | undefined;
+      const check = (request: { signal: AbortSignal }) => {
+        signal = request.signal;
+        return new Promise<never>(() => {});
+      };
+      const identity: EdgeIdentity = { kind: "personalized", entitlement: { check } };
+      const { verdict } = await checkCard({ ...w.options, editionId: "gift", identity, timeoutMs: 20 });
+      expect(verdict).toEqual(no("entitlement_unavailable"));
+      expect(signal?.aborted).toBe(true);
+    });
+
+    it("an entitlement is worth nothing once the card expired during the check", async () => {
+      const w = await withdrawals();
+      const { entitlement } = personalized() as Extract<EdgeIdentity, { kind: "personalized" }>;
+      const identity: EdgeIdentity = {
+        kind: "personalized",
+        entitlement: {
+          check: async (request) => {
+            w.clock.ms += 600_000;
+            return entitlement.check(request);
+          },
+        },
+      };
+      expect(await w.verdict("gift", identity)).toEqual(no("expired"));
+    });
+
+    it("a withdrawal that arrives during the live check wins", async () => {
+      const w = await withdrawals();
+      const { entitlement } = personalized() as Extract<EdgeIdentity, { kind: "personalized" }>;
+      let first = true;
+      const identity: EdgeIdentity = {
+        kind: "personalized",
+        entitlement: {
+          check: async (request) => {
+            if (first) {
+              first = false;
+              w.ledger.current = snapshot({ seq: 12, withdrawnEditionIds: ["gift"] });
+              await w.publisher().publish();
+              await checkCard(w.options); // Another card on the same phone sees the new head.
+            }
+            return entitlement.check(request);
+          },
+        },
+      };
+      expect(await w.verdict("gift", identity)).toEqual({ status: "withdrawn", scope: "edition" });
+    });
   });
 
   it("another tab's newer memory is not overwritten", async () => {
@@ -152,7 +413,7 @@ describe("edge verifier", () => {
     const { rollback, items } = memoryStorage();
     const kid = w.signer.kid;
     const slow = (async (url: string, init: RequestInit) => {
-      if (url.includes("head.json")) await rollback.save({ kid, generation: 50, digest: "x" });
+      if (url.includes("head.json")) await rollback.save({ kid, generation: 50, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" });
       return w.options.fetch!(url, init);
     }) as typeof fetch;
     expect((await checkCard({ ...w.options, rollback, fetch: slow })).verdict).toEqual({
@@ -191,15 +452,18 @@ describe("edge verifier", () => {
     const w = await beforeAndAfter();
     const damaged = new Map([["k", "{"]]);
     const stores = [
-      storageRollbackStore({ getItem: (k) => damaged.get(k) ?? null, setItem: (k, v) => void damaged.set(k, v) }, "k"),
-      storageRollbackStore({
+      storageRollbackStore(() => ({ getItem: (k) => damaged.get(k) ?? null, setItem: (k, v) => void damaged.set(k, v) }), "k"),
+      storageRollbackStore(() => {
+        throw new Error("SecurityError");
+      }),
+      storageRollbackStore(() => ({
         getItem: () => {
           throw new Error("SecurityError");
         },
         setItem: () => {
           throw new Error("QuotaExceededError");
         },
-      }),
+      })),
     ];
     for (const rollback of stores) {
       expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("withdrawn");

@@ -1,6 +1,6 @@
 import { type LedgerReadPort } from "./content.js";
 import { MediaUrlMinter, type OrderAccessPort } from "./presign.js";
-import { EdgeManifestPublisher } from "./publisher.js";
+import { EdgeManifestPublisher, type EdgePublisherOptions } from "./publisher.js";
 import { R2ObjectStore, type R2Location } from "./r2.js";
 import { createEdgeRefDeriver, type EdgeRefDeriver } from "./refs.js";
 import { createEdgeSigner, parseEdgePrivateKey, type EdgeSigner } from "./signer.js";
@@ -35,33 +35,36 @@ export function loadEdgePublisherConfig(env: Env): EdgePublisherConfig {
   const e = requireEnv(env, [
     ...R2_NAMES,
     "R2_BUCKET_EDGE",
-    "EDGE_MANIFEST_ED25519_PRIVATE_KEY",
+    "EDGE_MANIFEST_ES256_PRIVATE_KEY",
     "EDGE_MANIFEST_KID",
     "EDGE_MANIFEST_SIGNING_KEY",
   ]);
   return {
     r2: r2Location(e, e.R2_BUCKET_EDGE),
     signer: createEdgeSigner({
-      privateKey: parseEdgePrivateKey(e.EDGE_MANIFEST_ED25519_PRIVATE_KEY),
+      privateKey: parseEdgePrivateKey(e.EDGE_MANIFEST_ES256_PRIVATE_KEY),
       kid: e.EDGE_MANIFEST_KID,
     }),
     refs: createEdgeRefDeriver(e.EDGE_MANIFEST_SIGNING_KEY),
   };
 }
 
-/** `previousKeys`: during a rotation, the public keys whose heads may still be in the bucket. */
-export function createEdgePublisherFromEnv(
-  env: Env,
-  ledger: LedgerReadPort,
-  previousKeys: EdgePinnedKeys = {},
-): EdgeManifestPublisher {
+export interface EdgePublisherFromEnvOptions extends Pick<EdgePublisherOptions, "alert" | "previousRefs"> {
+  ledger: LedgerReadPort;
+  /** During a change of the signing key: the public keys whose heads may still be in the bucket. */
+  previousKeys?: EdgePinnedKeys;
+}
+
+export function createEdgePublisherFromEnv(env: Env, options: EdgePublisherFromEnvOptions): EdgeManifestPublisher {
   const { r2, signer, refs } = loadEdgePublisherConfig(env);
+  const { previousKeys, ...rest } = options;
+  const { x, y } = signer.publicJwk;
   return new EdgeManifestPublisher({
+    ...rest,
     store: new R2ObjectStore(r2),
-    ledger,
     signer,
     refs,
-    trustedKeys: { ...previousKeys, [signer.kid]: signer.publicJwk.x },
+    trustedKeys: { ...previousKeys, [signer.kid]: { x, y } },
   });
 }
 

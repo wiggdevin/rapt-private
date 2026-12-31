@@ -2,8 +2,11 @@ import { finalPrefixFor, stagingKeyFor, type OrderDeletionState } from "../delet
 import { assertBucketName, R2_REGION, r2Host, type R2Location } from "./r2.js";
 import { presignUrl } from "./sigv4.js";
 
-/** Must stay below the deletion fence's horizon, with room for the longest upload. See docs/edge/signed-urls.md. */
-export const MAX_UPLOAD_GRANT_SECONDS = 120;
+/**
+ * How long an upload URL may be used to START an upload. The upload may finish later, so a deletion waits longer than
+ * this: see `deletionHorizonSeconds`.
+ */
+export const UPLOAD_GRANT_MAX_SECONDS = 120;
 export const MAX_MEDIA_READ_SECONDS = 300;
 
 /** `DurableDeletionStore` already satisfies this. Read it from the primary, never from a replica or a cache. */
@@ -96,9 +99,9 @@ export class MediaUrlMinter {
     if (!isPositiveInt(contentLength) || contentLength > limit) {
       throw new EdgeGrantRefusedError("invalid_content_length");
     }
-    const expiresIn = expiry(request.expiresInSeconds, MAX_UPLOAD_GRANT_SECONDS);
+    const expiresIn = expiry(request.expiresInSeconds, UPLOAD_GRANT_MAX_SECONDS);
 
-    // Before the order is read: a deletion that starts after the read still sees this grant expire within its horizon.
+    // Before the order is read: a deletion that starts after the read can then count from its own start.
     const timestampMs = this.now();
     if ((await this.activeGeneration(orderId)) !== generation) throw new EdgeGrantRefusedError("stale_generation");
 
@@ -106,7 +109,8 @@ export class MediaUrlMinter {
     const headers = { "content-type": contentType, "if-none-match": "*" } as const;
     return {
       method: "PUT",
-      // R2 has no form uploads, so there is no size range to sign. Signing the exact length does the same job.
+      // R2 has no form uploads, so there is no size range to sign. The exact length is signed instead, and
+      // `verifyStagedObject` checks what arrived.
       url: this.sign("PUT", key, { ...headers, "content-length": String(contentLength) }, timestampMs, expiresIn),
       key,
       headers,

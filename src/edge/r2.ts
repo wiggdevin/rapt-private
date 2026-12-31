@@ -17,13 +17,25 @@ export interface EdgeObjectStore {
   put(key: string, body: Uint8Array, options: EdgePutOptions): Promise<EdgePutResult>;
 }
 
+export interface StoredObjectInfo {
+  size: number;
+  contentType: string;
+  etag: string;
+  lastModifiedMs: number;
+}
+
+/** What the store says about one object, without its bytes. */
+export interface ObjectInfoPort {
+  head(key: string): Promise<StoredObjectInfo | null>;
+}
+
 /**
  * `transient` means "try again from a fresh read". For a PUT it also covers "the outcome is unknown":
  * the write may still have landed, so callers must re-read before deciding anything.
  */
 export class EdgeStoreError extends Error {
   constructor(
-    readonly operation: "get" | "put",
+    readonly operation: "get" | "put" | "head",
     readonly status: number | null,
     readonly code: string,
     readonly transient: boolean,
@@ -59,7 +71,7 @@ export function assertBucketName(bucket: string): string {
 }
 
 /** S3 API client for one R2 bucket: header-signed, path-style, no retries (the publisher owns those). */
-export class R2ObjectStore implements EdgeObjectStore {
+export class R2ObjectStore implements EdgeObjectStore, ObjectInfoPort {
   private readonly host: string;
   private readonly bucket: string;
 
@@ -103,8 +115,22 @@ export class R2ObjectStore implements EdgeObjectStore {
     return { ok: true, etag: res.headers.get("etag") ?? "" };
   }
 
+  /** Null for 404. A HEAD reply has no body, so a missing bucket looks the same as a missing object. */
+  async head(key: string): Promise<StoredObjectInfo | null> {
+    const res = await this.request("HEAD", key, new Uint8Array(), {});
+    if (res.status === 404) return null;
+    if (res.status !== 200) throw await toStoreError("head", res);
+    const length = res.headers.get("content-length");
+    const etag = res.headers.get("etag");
+    const lastModifiedMs = Date.parse(res.headers.get("last-modified") ?? "");
+    if (length === null || !/^\d+$/.test(length) || !etag || Number.isNaN(lastModifiedMs)) {
+      throw new EdgeStoreError("head", 200, "IncompleteReply", false);
+    }
+    return { size: Number(length), contentType: res.headers.get("content-type") ?? "", etag, lastModifiedMs };
+  }
+
   private async request(
-    method: "GET" | "PUT",
+    method: "GET" | "PUT" | "HEAD",
     key: string,
     body: Uint8Array,
     extraHeaders: Record<string, string>,
@@ -130,12 +156,14 @@ export class R2ObjectStore implements EdgeObjectStore {
         ...(method === "PUT" ? { body: body as Uint8Array<ArrayBuffer> } : {}),
       });
     } catch {
-      throw new EdgeStoreError(method === "PUT" ? "put" : "get", null, "NetworkError", true);
+      throw new EdgeStoreError(OPERATION[method], null, "NetworkError", true);
     }
   }
 }
 
-async function readBody(operation: "get" | "put", res: Response): Promise<Uint8Array> {
+const OPERATION = { GET: "get", PUT: "put", HEAD: "head" } as const;
+
+async function readBody(operation: "get" | "put" | "head", res: Response): Promise<Uint8Array> {
   try {
     return new Uint8Array(await res.arrayBuffer());
   } catch {
@@ -148,7 +176,7 @@ async function errorCode(res: Response): Promise<string> {
   return /<Code>([A-Za-z0-9]{1,64})<\/Code>/.exec(text)?.[1] ?? "Unknown";
 }
 
-async function toStoreError(operation: "get" | "put", res: Response): Promise<EdgeStoreError> {
+async function toStoreError(operation: "get" | "put" | "head", res: Response): Promise<EdgeStoreError> {
   // 409 is S3's "a conflicting conditional write is in progress". R2 has only shown 412, but it is safe to re-read.
   const transient = res.status === 429 || res.status === 409 || res.status >= 500;
   return new EdgeStoreError(operation, res.status, await errorCode(res), transient);

@@ -13,15 +13,23 @@ export const EDGE_HEAD_KEY = "v2/head.json";
 export const EDGE_SHARD_PREFIX = "v2/shards/";
 export const EDGE_HEAD_TYP = "rapt-edge-head+jws";
 /** A head that claims a longer life than this is refused, whatever its signature says. */
-export const EDGE_MAX_LIFETIME_S = 900;
-/** How far ahead of the device clock `issued_at` may be. Expiry gets no allowance. */
+export const EDGE_MAX_LIFETIME_S = 600;
+/** A verified card is never reused for longer than this, whatever the head says. */
+export const EDGE_MAX_REUSE_S = 60;
+/** How far ahead of the clock `issued_at` may be. Expiry gets no allowance. */
 export const EDGE_MAX_CLOCK_SKEW_S = 120;
 export const EDGE_MAX_SHARD_BITS = 8;
 const MAX_HEAD_BYTES = 128 * 1024;
 const MAX_SHARD_BYTES = 4 * 1024 * 1024;
 
-/** `kid` to base64url raw Ed25519 public key (the `x` of the JWK). Pin these in the player build. */
-export type EdgePinnedKeys = Readonly<Record<string, string>>;
+/** An ES256 public key: the base64url `x` and `y` of its P-256 JWK. */
+export interface EdgePublicKey {
+  x: string;
+  y: string;
+}
+
+/** Public keys by `kid`. Pin these in the player build. */
+export type EdgePinnedKeys = Readonly<Record<string, EdgePublicKey>>;
 
 export interface EdgeHeadPayload {
   v: 2;
@@ -31,7 +39,7 @@ export interface EdgeHeadPayload {
   ledger_seq: number;
   issued_at: string;
   expires_at: string;
-  /** Seconds a client may keep using a head it already verified before it must fetch again. */
+  /** Seconds a client may keep using a head it already verified. Values above `EDGE_MAX_REUSE_S` count as that. */
   max_stale_s: number;
   /** The shard of an edition is the first `shard_bits` bits of SHA-256(edition_id). */
   shard_bits: number;
@@ -44,7 +52,7 @@ export interface EdgeEdition {
   bundle_sha256: string;
   bundle_url: string;
   min_shell_version: string;
-  /** False: this edition also needs the live copy check in Plane C. */
+  /** False: personalised media. It plays only with a live entitlement. */
   generic_public: boolean;
   publication_rev: number;
   release_epoch: number;
@@ -52,12 +60,15 @@ export interface EdgeEdition {
 
 export interface EdgeShard {
   v: 2;
-  /** Which key made the refs in `withdrawn_refs`. */
-  ref_kid: string;
   editions: Record<string, EdgeEdition>;
   withdrawn_editions: string[];
-  /** Edition id to keyed hashes of withdrawn copies and deleted orders. */
-  withdrawn_refs: Record<string, string[]>;
+  /** Something about these could not be proven, so they do not play. Not the same as withdrawn. */
+  unavailable_editions: string[];
+  /**
+   * Ref key id, then edition id, to keyed hashes of withdrawn copies and deleted orders. A key id is listed even when
+   * it has no hashes: that is what tells a player its ref can be checked here.
+   */
+  withdrawn_refs: Record<string, Record<string, string[]>>;
 }
 
 export type EdgeUnavailableReason =
@@ -75,34 +86,67 @@ export type EdgeUnavailableReason =
   | "rolled_back"
   | "generation_conflict"
   | "shard_mismatch"
-  | "unknown_edition";
+  | "unknown_edition"
+  /** The publisher could not prove this edition's restrictions. */
+  | "edition_unavailable"
+  /** No identity, an incomplete one, or one that is too weak for this edition. */
+  | "identity_required"
+  /** The ref was made with a key this manifest does not cover. */
+  | "identity_outdated"
+  /** The live entitlement check gave no usable answer. */
+  | "entitlement_unavailable"
+  | "entitlement_refused"
+  /** The rollback store failed, so rollback cannot be ruled out. */
+  | "storage";
 
 export type EdgeVerdict =
   | { status: "active"; edition: EdgeEdition }
   | { status: "withdrawn"; scope: "edition" | "copy" }
-  /** Not decided here: ask the live Plane C copy check. */
-  | { status: "copy_check_required"; edition: EdgeEdition }
   /** Show "temporarily unavailable". */
   | { status: "unavailable"; reason: EdgeUnavailableReason };
 
-/** The newest head this client has accepted. Persist it to detect rollback. */
+/** The newest head this client has accepted: its high-water mark. The signature is not part of it, see the docs. */
 export interface EdgeSeenHead {
   kid: string;
   generation: number;
+  ledgerEpoch: number;
+  ledgerSeq: number;
+  /** Hex SHA-256 of the signed payload bytes. */
   digest: string;
 }
 
+/** If either method throws, the verdict is `unavailable`. */
 export interface EdgeRollbackStore {
   load(): EdgeSeenHead | null | Promise<EdgeSeenHead | null>;
   save(seen: EdgeSeenHead): void | Promise<void>;
 }
 
-/** Same contract as `crypto.subtle.verify`, for browsers whose WebCrypto lacks Ed25519. */
-export type Ed25519Verify = (
-  publicKey: Uint8Array,
-  message: Uint8Array,
-  signature: Uint8Array,
-) => boolean | Promise<boolean>;
+/** The answer of the live entitlement check for one personalised card, read from the ledger's primary. */
+export type EdgeEntitlement =
+  | {
+      status: "entitled";
+      editionId: string;
+      /** Both are needed, so that a withdrawal in the manifest is noticed even if the live check missed it. */
+      copyRef: string;
+      orderRef: string;
+      /** The ledger position the check read. Older than the manifest's is refused. */
+      ledgerEpoch: number;
+      ledgerSeq: number;
+    }
+  | { status: "withdrawn" }
+  | { status: "not_entitled" };
+
+export interface EdgeEntitlementPort {
+  check(request: { editionId: string; signal: AbortSignal }): Promise<EdgeEntitlement>;
+}
+
+/** What the person is holding. Never fall back to `public_preview` because a copy could not be identified. */
+export type EdgeIdentity =
+  /** A preview that is not tied to a card. */
+  | { kind: "public_preview" }
+  /** One printed card of a generic edition. `copyRef` is `<ref key id>.<hash>`. */
+  | { kind: "physical_copy"; copyRef: string }
+  | { kind: "personalized"; entitlement: EdgeEntitlementPort };
 
 export interface OpenedEdgeHead {
   head: EdgeHeadPayload;
@@ -124,7 +168,6 @@ const has = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.c
 export async function openEdgeHead(
   bytes: Uint8Array,
   keys: EdgePinnedKeys,
-  ed25519Verify?: Ed25519Verify,
 ): Promise<Result<OpenedEdgeHead>> {
   if (bytes.length > MAX_HEAD_BYTES) return fail("malformed");
   const envelope = parseJson(bytes);
@@ -143,20 +186,21 @@ export async function openEdgeHead(
   if (!isObject(header)) return fail("malformed");
   if (header["alg"] === "none") return fail("unsigned");
   // `typ` ties the key to this one use; `crit` is how JWS announces something we must understand.
-  if (header["alg"] !== "Ed25519" || header["typ"] !== EDGE_HEAD_TYP || has(header, "crit")) {
+  if (header["alg"] !== "ES256" || header["typ"] !== EDGE_HEAD_TYP || has(header, "crit")) {
     return fail("unsupported_version");
   }
   const kid = header["kid"];
   if (typeof kid !== "string" || !has(keys, kid)) return fail("unknown_key");
-  const publicKey = decodeBase64Url(keys[kid] ?? "");
-  if (publicKey?.length !== 32) return fail("unknown_key");
+  const publicKey = keys[kid];
+  if (!isPublicKey(publicKey)) return fail("unknown_key");
+  // Always r then s, 32 bytes each (RFC 7518, 3.4). A DER signature is refused.
   if (signature.length !== 64) return fail("bad_signature");
 
   const message = new TextEncoder().encode(`${header64}.${payload64}`);
   let valid: boolean;
   let digest: string;
   try {
-    valid = await (ed25519Verify ?? webCryptoEd25519Verify)(publicKey, message, signature);
+    valid = await webCryptoEs256Verify(publicKey, message, signature);
     digest = await sha256Hex(payloadBytes);
   } catch {
     return fail("crypto_unavailable");
@@ -173,17 +217,17 @@ export async function openEdgeHead(
 
 export interface VerifyEdgeHeadOptions {
   keys: EdgePinnedKeys;
+  /** The later of the device clock and the response's `Date`. */
   nowMs: number;
   /** From the rollback store; null on a first visit. */
-  seen?: EdgeSeenHead | null;
-  ed25519Verify?: Ed25519Verify;
+  seen: EdgeSeenHead | null;
 }
 
 export async function verifyEdgeHead(
   bytes: Uint8Array,
   options: VerifyEdgeHeadOptions,
 ): Promise<Result<OpenedEdgeHead>> {
-  const opened = await openEdgeHead(bytes, options.keys, options.ed25519Verify);
+  const opened = await openEdgeHead(bytes, options.keys);
   if (!opened.ok) return opened;
   const { head, digest } = opened.value;
   const issued = Date.parse(head.issued_at);
@@ -191,16 +235,36 @@ export async function verifyEdgeHead(
   if (expires - issued > EDGE_MAX_LIFETIME_S * 1000) return fail("lifetime_too_long");
   if (issued - options.nowMs > EDGE_MAX_CLOCK_SKEW_S * 1000) return fail("not_yet_valid");
   if (!(options.nowMs < expires)) return fail("expired");
+  const order = compareToSeen(head, digest, options.seen, options.keys);
+  return order === "ok" ? opened : fail(order);
+}
+
+function compareToSeen(
+  head: EdgeHeadPayload,
+  digest: string,
+  seen: EdgeSeenHead | null,
+  keys: EdgePinnedKeys,
+): "ok" | "rolled_back" | "generation_conflict" {
   // State signed by a key that is no longer pinned is ignored, so a revoked key cannot lock clients out.
-  const seen = options.seen && has(options.keys, options.seen.kid) ? options.seen : null;
-  if (seen && head.generation < seen.generation) return fail("rolled_back");
-  if (seen && head.generation === seen.generation && digest !== seen.digest) return fail("generation_conflict");
-  return opened;
+  if (!seen || !has(keys, seen.kid)) return "ok";
+  // Each number on its own: a new generation must not carry an older view of the ledger.
+  if (
+    head.generation < seen.generation ||
+    head.ledger_epoch < seen.ledgerEpoch ||
+    head.ledger_seq < seen.ledgerSeq
+  ) {
+    return "rolled_back";
+  }
+  return head.generation === seen.generation && digest !== seen.digest ? "generation_conflict" : "ok";
 }
 
 /** Shards carry no signature of their own: the signed head pins their exact bytes. */
-export async function verifyEdgeShard(bytes: Uint8Array, expectedSha256: string): Promise<Result<EdgeShard>> {
-  if (bytes.length > MAX_SHARD_BYTES) return fail("malformed");
+export async function verifyEdgeShard(
+  bytes: Uint8Array,
+  expectedSha256: string,
+  maxBytes = MAX_SHARD_BYTES,
+): Promise<Result<EdgeShard>> {
+  if (bytes.length > maxBytes) return fail("malformed");
   let digest: string;
   try {
     digest = await sha256Hex(bytes);
@@ -223,173 +287,287 @@ export function edgeShardKey(sha256: string): string {
   return `${EDGE_SHARD_PREFIX}${sha256}.json`;
 }
 
-/** A verified head plus the shard of one edition. Reusable without a fetch until `max_stale_s` or expiry. */
+/** A verified head plus the shard of one edition. Pass it to `replayCard` to play again without a fetch. */
 export interface VerifiedEdgeCard {
   editionId: string;
   head: EdgeHeadPayload;
+  /** Hex SHA-256 of the signed payload. With the generation and the ledger sequence, this names the head. */
+  digest: string;
   shard: EdgeShard;
+  /** Device clock. */
   verifiedAtMs: number;
+  /** How far the device clock was behind the server's. Never negative. */
+  clockOffsetMs: number;
 }
 
-export interface DecideOptions {
-  nowMs: number;
-  /**
-   * Refs the live Plane C copy check returned for this physical card (`<ref_kid>.<hash>`). Pass them only after
-   * that check succeeded. They let later plays notice a withdrawn copy without asking Plane C again.
-   */
-  copyRefs?: readonly string[];
+export interface ReplayCardOptions {
+  identity: EdgeIdentity;
+  keys: EdgePinnedKeys;
+  /** The same store as for `checkCard`: it knows whether a newer head was seen since. */
+  rollback: EdgeRollbackStore;
+  now?: () => number;
+  /** For each request and for the entitlement check. Default 4000. */
+  timeoutMs?: number;
 }
 
-export function decideCard(card: VerifiedEdgeCard, options: DecideOptions): EdgeVerdict {
-  const { head, shard, editionId } = card;
-  if (!(options.nowMs < Date.parse(head.expires_at))) return { status: "unavailable", reason: "expired" };
-  const age = options.nowMs - card.verifiedAtMs;
-  // A negative age means the device clock moved back, so the age is unknown.
-  if (!(age >= 0 && age <= head.max_stale_s * 1000)) return { status: "unavailable", reason: "stale" };
-
-  if (shard.withdrawn_editions.includes(editionId)) return { status: "withdrawn", scope: "edition" };
-  const refs = options.copyRefs ?? [];
-  const withdrawnRefs = has(shard.withdrawn_refs, editionId) ? (shard.withdrawn_refs[editionId] ?? []) : [];
-  const prefix = `${shard.ref_kid}.`;
-  if (refs.some((r) => r.startsWith(prefix) && withdrawnRefs.includes(r.slice(prefix.length)))) {
-    return { status: "withdrawn", scope: "copy" };
-  }
-  const edition = has(shard.editions, editionId) ? shard.editions[editionId] : undefined;
-  if (!edition) return { status: "unavailable", reason: "unknown_edition" };
-  if (refs.length === 0) {
-    return edition.generic_public ? { status: "active", edition } : { status: "copy_check_required", edition };
-  }
-  // Refs made with another key cannot be compared, so they prove nothing.
-  return refs.every((r) => r.startsWith(prefix))
-    ? { status: "active", edition }
-    : { status: "copy_check_required", edition };
-}
-
-export interface CheckCardOptions {
+export interface CheckCardOptions extends ReplayCardOptions {
   /** `EDGE_PUBLIC_BASE_URL`: the CDN hostname in front of the edge bucket. */
   baseUrl: string;
   editionId: string;
-  keys: EdgePinnedKeys;
-  copyRefs?: readonly string[];
-  rollback?: EdgeRollbackStore;
-  now?: () => number;
   fetch?: typeof fetch;
-  timeoutMs?: number;
-  ed25519Verify?: Ed25519Verify;
 }
 
 export interface CheckCardResult {
   verdict: EdgeVerdict;
-  /** Present when both objects verified. Pass it to `decideCard` for replays. */
+  /** Present when both objects verified. */
   card?: VerifiedEdgeCard;
 }
 
 /**
- * One scan: GET the head, GET one shard, decide. Never throws.
+ * One scan: GET the head, GET one shard, decide. Never throws. Only `personalized` asks a live service.
  *
- * If the CDN hands back a head that has expired or is older than one already seen, it asks once more under a
- * different cache key, which reaches the bucket. If another check on this device accepts a newer head while this one
- * is waiting, the whole check runs once more. Those are the only cases with more than two GETs.
+ * If the CDN hands back a head that has expired or is older than one already seen, or a shard with the wrong bytes, it
+ * asks once more under a different cache key, which reaches the bucket. If another check on this device accepts a newer
+ * head while this one is waiting, the whole check runs once more. Those are the only cases with more than two GETs.
  */
 export async function checkCard(options: CheckCardOptions): Promise<CheckCardResult> {
-  let result = await checkOnce(options);
-  if (result === "overtaken") result = await checkOnce(options);
-  return result === "overtaken" ? { verdict: { status: "unavailable", reason: "rolled_back" } } : result;
-}
-
-async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | "overtaken"> {
-  const unavailable = (reason: EdgeUnavailableReason): CheckCardResult => ({
-    verdict: { status: "unavailable", reason },
-  });
   try {
-    const now = options.now ?? Date.now;
-    const seen = options.rollback ? await loadSeen(options.rollback) : null;
-    const base = options.baseUrl.replace(/\/+$/, "");
-    const getHead = async (query: string): Promise<Result<OpenedEdgeHead>> => {
-      const bytes = await getBytes(`${base}/${EDGE_HEAD_KEY}${query}`, "no-cache", MAX_HEAD_BYTES, options);
-      if (!bytes) return fail("network");
-      return verifyEdgeHead(bytes, {
-        keys: options.keys,
-        nowMs: now(),
-        seen,
-        ...(options.ed25519Verify ? { ed25519Verify: options.ed25519Verify } : {}),
-      });
-    };
-    let opened = await getHead("");
-    if (!opened.ok && opened.reason === "rolled_back") opened = await getHead(`?fresh=g${seen?.generation ?? 0}`);
-    else if (!opened.ok && opened.reason === "expired") {
-      opened = await getHead(`?fresh=t${Math.floor(now() / 10_000)}`);
-    }
-    if (!opened.ok) return unavailable(opened.reason);
-    const { head, kid, digest } = opened.value;
-    const verifiedAtMs = now();
-    if (options.rollback) await saveSeen(options.rollback, { kid, generation: head.generation, digest }, options.keys);
-
-    const sha = head.shards[await edgeShardIndex(options.editionId, head.shard_bits)];
-    if (sha === undefined) return unavailable("malformed");
-    const shardBytes = await getBytes(`${base}/${edgeShardKey(sha)}`, "default", MAX_SHARD_BYTES, options);
-    if (!shardBytes) return unavailable("network");
-    const shard = await verifyEdgeShard(shardBytes, sha);
-    if (!shard.ok) return unavailable(shard.reason);
-
-    // Another check may have accepted a newer head, with a withdrawal in it, while this one was waiting.
-    const latest = options.rollback ? await loadSeen(options.rollback) : null;
-    if (latest && has(options.keys, latest.kid)) {
-      if (latest.generation > head.generation) return "overtaken";
-      if (latest.generation === head.generation && latest.digest !== digest) return unavailable("generation_conflict");
-    }
-
-    const card: VerifiedEdgeCard = { editionId: options.editionId, head, shard: shard.value, verifiedAtMs };
-    const verdict = decideCard(card, {
-      nowMs: now(),
-      ...(options.copyRefs ? { copyRefs: options.copyRefs } : {}),
-    });
-    return { verdict, card };
-  } catch {
-    return unavailable("malformed");
+    const result = (await checkOnce(options)) ?? (await checkOnce(options));
+    return result ?? { verdict: unavailable("rolled_back") };
+  } catch (error) {
+    return { verdict: unavailable(error === STORAGE_FAILED ? "storage" : "malformed") };
   }
 }
 
 /**
- * Keeps the newest accepted head in `localStorage`, and in memory for when storage is blocked, full or damaged. Create
- * it once per page, not once per scan, or the copy in memory is lost.
+ * Decides again from a card that `checkCard` returned, without a GET. It answers `unavailable` once the card is 60 s old,
+ * has expired, or a newer head was seen on this device; then call `checkCard`. Never throws.
  */
-export function storageRollbackStore(
-  storage: Pick<Storage, "getItem" | "setItem">,
-  key = "rapt.edge.seen.v2",
-): EdgeRollbackStore {
-  let memory: EdgeSeenHead | null = null;
-  const stored = (): EdgeSeenHead | null => {
-    let value: unknown;
-    try {
-      value = JSON.parse(storage.getItem(key) ?? "null");
-    } catch {
-      return null;
-    }
-    return isObject(value) &&
-      typeof value["kid"] === "string" &&
-      typeof value["digest"] === "string" &&
-      isCount(value["generation"])
-      ? { kid: value["kid"], generation: value["generation"], digest: value["digest"] }
-      : null;
+export async function replayCard(card: VerifiedEdgeCard, options: ReplayCardOptions): Promise<EdgeVerdict> {
+  try {
+    return (await decide(card, options)) ?? unavailable("rolled_back");
+  } catch (error) {
+    return unavailable(error === STORAGE_FAILED ? "storage" : "malformed");
+  }
+}
+
+const unavailable = (reason: EdgeUnavailableReason): EdgeVerdict => ({ status: "unavailable", reason });
+
+/** Null when a newer head was accepted while this one was in use. */
+async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | null> {
+  const now = options.now ?? Date.now;
+  const seen = await loadSeen(options.rollback);
+  const base = options.baseUrl.replace(/\/+$/, "");
+  let clockOffsetMs = 0;
+  const get = async (path: string, cache: RequestCache, maxBytes: number): Promise<Uint8Array | null> => {
+    const got = await getBytes(`${base}/${path}`, cache, maxBytes, options);
+    if (got && got.dateMs - now() > clockOffsetMs) clockOffsetMs = got.dateMs - now();
+    return got?.bytes ?? null;
   };
+  const freshTime = () => `?fresh=t${Math.floor(now() / 10_000)}`;
+
+  const getHead = async (query: string): Promise<Result<OpenedEdgeHead>> => {
+    const bytes = await get(`${EDGE_HEAD_KEY}${query}`, "no-cache", MAX_HEAD_BYTES);
+    return bytes
+      ? verifyEdgeHead(bytes, { keys: options.keys, nowMs: now() + clockOffsetMs, seen })
+      : fail("network");
+  };
+  let opened = await getHead("");
+  if (!opened.ok && opened.reason === "rolled_back") opened = await getHead(`?fresh=g${seen?.generation ?? 0}`);
+  else if (!opened.ok && opened.reason === "expired") opened = await getHead(freshTime());
+  if (!opened.ok) return { verdict: unavailable(opened.reason) };
+  const { head, kid, digest } = opened.value;
+  const verifiedAtMs = now();
+  await saveSeen(
+    options.rollback,
+    { kid, generation: head.generation, ledgerEpoch: head.ledger_epoch, ledgerSeq: head.ledger_seq, digest },
+    options.keys,
+  );
+
+  const sha = head.shards[await edgeShardIndex(options.editionId, head.shard_bits)];
+  if (sha === undefined) return { verdict: unavailable("malformed") };
+  const getShard = async (query: string): Promise<Result<EdgeShard>> => {
+    const bytes = await get(`${edgeShardKey(sha)}${query}`, "default", MAX_SHARD_BYTES);
+    return bytes ? verifyEdgeShard(bytes, sha) : fail("network");
+  };
+  let shard = await getShard("");
+  // Shards are cached for a year, so a damaged copy would outlive its repair in the bucket.
+  if (!shard.ok && shard.reason === "shard_mismatch") shard = await getShard(freshTime());
+  if (!shard.ok) return { verdict: unavailable(shard.reason) };
+
+  const card = { editionId: options.editionId, head, digest, shard: shard.value, verifiedAtMs, clockOffsetMs };
+  const verdict = await decide(card, options);
+  return verdict && { verdict, card };
+}
+
+/** Null when a newer head was accepted since the card was verified. */
+async function decide(card: VerifiedEdgeCard, options: ReplayCardOptions): Promise<EdgeVerdict | null> {
+  const before = await standing(card, options);
+  if (before !== "current") return before === "overtaken" ? null : unavailable(before);
+  const verdict = decideFromManifest(card, options.identity);
+  if (verdict.status !== "ask") return verdict;
+  const answer = await askEntitlement(verdict.entitlement, card.editionId, options.timeoutMs);
+  const entitled = decideEntitlement(card, answer);
+  // The live check took time: the card may have expired, or a withdrawal may have arrived.
+  const after = await standing(card, options);
+  if (after !== "current") return after === "overtaken" ? null : unavailable(after);
+  return entitled;
+}
+
+async function standing(
+  card: VerifiedEdgeCard,
+  options: ReplayCardOptions,
+): Promise<"current" | "overtaken" | EdgeUnavailableReason> {
+  const seen = await loadSeen(options.rollback);
+  // After the wait for the store, not before it.
+  const nowMs = (options.now ?? Date.now)();
+  if (!(nowMs + card.clockOffsetMs < Date.parse(card.head.expires_at))) return "expired";
+  const age = nowMs - card.verifiedAtMs;
+  // A negative age means the device clock moved back, so the age is unknown.
+  if (!(age >= 0 && age <= Math.min(card.head.max_stale_s, EDGE_MAX_REUSE_S) * 1000)) return "stale";
+  const order = compareToSeen(card.head, card.digest, seen, options.keys);
+  if (order === "rolled_back") return "overtaken";
+  return order === "ok" ? "current" : order;
+}
+
+function decideFromManifest(
+  card: VerifiedEdgeCard,
+  identity: EdgeIdentity | undefined,
+): EdgeVerdict | { status: "ask"; entitlement: EdgeEntitlementPort } {
+  const { shard, editionId } = card;
+  if (shard.withdrawn_editions.includes(editionId)) return { status: "withdrawn", scope: "edition" };
+  if (shard.unavailable_editions.includes(editionId)) return unavailable("edition_unavailable");
+  const edition = has(shard.editions, editionId) ? shard.editions[editionId] : undefined;
+  if (!edition) return unavailable("unknown_edition");
+  // This file is copied into plain JavaScript, so nothing below trusts the types. Each `active` names its case.
+  switch (identity?.kind) {
+    case "public_preview":
+      return edition.generic_public ? { status: "active", edition } : unavailable("identity_required");
+    case "physical_copy": {
+      const ref = refStatus(shard, editionId, identity.copyRef);
+      if (ref === "withdrawn") return { status: "withdrawn", scope: "copy" };
+      if (ref !== "clear") return unavailable(ref);
+      return edition.generic_public ? { status: "active", edition } : unavailable("identity_required");
+    }
+    case "personalized":
+      return { status: "ask", entitlement: identity.entitlement };
+    default:
+      return unavailable("identity_required");
+  }
+}
+
+function decideEntitlement(card: VerifiedEdgeCard, answer: EdgeEntitlement | null): EdgeVerdict {
+  if (answer?.status === "withdrawn") return { status: "withdrawn", scope: "copy" };
+  if (answer?.status === "not_entitled") return unavailable("entitlement_refused");
+  const { shard, editionId, head } = card;
+  if (
+    answer?.status !== "entitled" ||
+    answer.editionId !== editionId ||
+    !isCount(answer.ledgerEpoch) ||
+    !isCount(answer.ledgerSeq) ||
+    // The live check saw an older ledger than the manifest did, so it proves nothing.
+    answer.ledgerEpoch < head.ledger_epoch ||
+    answer.ledgerSeq < head.ledger_seq
+  ) {
+    return unavailable("entitlement_unavailable");
+  }
+  const refs = [refStatus(shard, editionId, answer.copyRef), refStatus(shard, editionId, answer.orderRef)];
+  if (refs.includes("withdrawn")) return { status: "withdrawn", scope: "copy" };
+  const problem = refs.find((r) => r !== "clear" && r !== "withdrawn");
+  if (problem === "identity_required" || problem === "identity_outdated") return unavailable(problem);
+  const edition = has(shard.editions, editionId) ? shard.editions[editionId] : undefined;
+  return edition ? { status: "active", edition } : unavailable("unknown_edition");
+}
+
+function refStatus(
+  shard: EdgeShard,
+  editionId: string,
+  ref: unknown,
+): "clear" | "withdrawn" | "identity_required" | "identity_outdated" {
+  const parts = typeof ref === "string" ? /^([0-9a-f]{8})\.([A-Za-z0-9_-]{16})$/.exec(ref) : null;
+  const [, refKid, hash] = parts ?? [];
+  if (refKid === undefined || hash === undefined) return "identity_required";
+  const byEdition = has(shard.withdrawn_refs, refKid) ? shard.withdrawn_refs[refKid] : undefined;
+  // Refs made with another key cannot be compared, so they prove nothing.
+  if (!byEdition) return "identity_outdated";
+  return has(byEdition, editionId) && byEdition[editionId]?.includes(hash) ? "withdrawn" : "clear";
+}
+
+/** Null for an error, a timeout or no answer. */
+async function askEntitlement(
+  port: EdgeEntitlementPort,
+  editionId: string,
+  timeoutMs = 4000,
+): Promise<EdgeEntitlement | null> {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      abort.abort();
+      resolve(null);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([port.check({ editionId, signal: abort.signal }), timeout]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Keeps the mark for the life of the page only. Use it where there is no storage at all. */
+export function memoryRollbackStore(): EdgeRollbackStore {
+  let memory: EdgeSeenHead | null = null;
   return {
-    load: () => {
-      const saved = stored();
-      return memory && (!saved || memory.generation > saved.generation) ? memory : saved;
-    },
+    load: () => memory,
     save: (seen) => {
       memory = seen;
-      storage.setItem(key, JSON.stringify(seen));
     },
   };
 }
+
+/**
+ * Keeps the mark in `localStorage`, and in memory for when storage is blocked, full or damaged. Create it once per page,
+ * not once per scan, or the copy in memory is lost. It takes a function, because reading `localStorage` can throw.
+ */
+export function storageRollbackStore(
+  storage: () => Pick<Storage, "getItem" | "setItem">,
+  key = "rapt.edge.seen.v2",
+): EdgeRollbackStore {
+  const memory = memoryRollbackStore();
+  const stored = (): EdgeSeenHead | null => {
+    try {
+      const value: unknown = JSON.parse(storage().getItem(key) ?? "null");
+      return isSeenHead(value) ? value : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    load: async () => {
+      const kept = await memory.load();
+      const saved = stored();
+      return kept && (!saved || kept.generation > saved.generation) ? kept : saved;
+    },
+    save: (seen) => {
+      void memory.save(seen);
+      try {
+        storage().setItem(key, JSON.stringify(seen));
+      } catch {
+        // Blocked or full: the copy in memory still protects this page.
+      }
+    },
+  };
+}
+
+const STORAGE_FAILED = new Error("The rollback store failed");
 
 async function loadSeen(store: EdgeRollbackStore): Promise<EdgeSeenHead | null> {
   try {
     return await store.load();
   } catch {
-    return null;
+    throw STORAGE_FAILED;
   }
 }
 
@@ -398,24 +576,32 @@ const saving = new WeakMap<EdgeRollbackStore, Promise<void>>();
 /** Load and save are two steps, so saves to one store run one after another. Two tabs can still interleave. */
 function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead, keys: EdgePinnedKeys): Promise<void> {
   const save = async (): Promise<void> => {
+    const latest = await loadSeen(store);
+    const newer =
+      !latest ||
+      !has(keys, latest.kid) ||
+      (latest.generation < seen.generation &&
+        latest.ledgerEpoch <= seen.ledgerEpoch &&
+        latest.ledgerSeq <= seen.ledgerSeq);
+    if (!newer) return;
     try {
-      const latest = await store.load();
-      if (!latest || !has(keys, latest.kid) || latest.generation < seen.generation) await store.save(seen);
+      await store.save(seen);
     } catch {
-      // Storage is blocked: the next visit starts without rollback memory.
+      throw STORAGE_FAILED;
     }
   };
   const done = (saving.get(store) ?? Promise.resolve()).then(save);
-  saving.set(store, done);
+  saving.set(store, done.catch(() => {}));
   return done;
 }
 
+/** `dateMs` is NaN when the response has no readable `Date`: cross-origin, the server must expose that header. */
 async function getBytes(
   url: string,
   cache: RequestCache,
   maxBytes: number,
   options: CheckCardOptions,
-): Promise<Uint8Array | null> {
+): Promise<{ bytes: Uint8Array; dateMs: number } | null> {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), options.timeoutMs ?? 4000);
   try {
@@ -427,7 +613,7 @@ async function getBytes(
     });
     if (res.status !== 200) return null;
     const bytes = new Uint8Array(await res.arrayBuffer());
-    return bytes.length <= maxBytes ? bytes : null;
+    return bytes.length <= maxBytes ? { bytes, dateMs: Date.parse(res.headers.get("date") ?? "") } : null;
   } catch {
     return null;
   } finally {
@@ -441,14 +627,16 @@ function subtle(): SubtleCrypto {
   return s;
 }
 
-/** The default `Ed25519Verify`. Throws where WebCrypto has no Ed25519 (for example Safari 16). */
-export async function webCryptoEd25519Verify(
-  publicKey: Uint8Array,
+/** ECDSA on P-256 with SHA-256, over a raw 64-byte r and s. Throws where WebCrypto is missing. */
+export async function webCryptoEs256Verify(
+  publicKey: EdgePublicKey,
   message: Uint8Array,
   signature: Uint8Array,
 ): Promise<boolean> {
-  const key = await subtle().importKey("raw", publicKey as BufferSource, { name: "Ed25519" }, false, ["verify"]);
-  return subtle().verify({ name: "Ed25519" }, key, signature as BufferSource, message as BufferSource);
+  const jwk = { kty: "EC", crv: "P-256", x: publicKey.x, y: publicKey.y };
+  const key = await subtle().importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  const algorithm = { name: "ECDSA", hash: "SHA-256" };
+  return subtle().verify(algorithm, key, signature as BufferSource, message as BufferSource);
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -498,6 +686,22 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
 }
 
+function isPublicKey(value: unknown): value is EdgePublicKey {
+  const is32Bytes = (v: unknown) => typeof v === "string" && decodeBase64Url(v)?.length === 32;
+  return isObject(value) && is32Bytes(value["x"]) && is32Bytes(value["y"]);
+}
+
+function isSeenHead(value: unknown): value is EdgeSeenHead {
+  return (
+    isObject(value) &&
+    typeof value["kid"] === "string" &&
+    typeof value["digest"] === "string" &&
+    isCount(value["generation"]) &&
+    isCount(value["ledgerEpoch"]) &&
+    isCount(value["ledgerSeq"])
+  );
+}
+
 function isHeadPayload(p: Record<string, unknown>): p is Record<string, unknown> & EdgeHeadPayload {
   return (
     isCount(p["generation"]) &&
@@ -531,11 +735,11 @@ function isEdition(value: unknown): value is EdgeEdition {
 
 function isShard(s: Record<string, unknown>): s is Record<string, unknown> & EdgeShard {
   return (
-    typeof s["ref_kid"] === "string" &&
     isObject(s["editions"]) &&
     Object.values(s["editions"]).every(isEdition) &&
     isStringArray(s["withdrawn_editions"]) &&
+    isStringArray(s["unavailable_editions"]) &&
     isObject(s["withdrawn_refs"]) &&
-    Object.values(s["withdrawn_refs"]).every(isStringArray)
+    Object.values(s["withdrawn_refs"]).every((byEdition) => isObject(byEdition) && Object.values(byEdition).every(isStringArray))
   );
 }

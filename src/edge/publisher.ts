@@ -1,20 +1,26 @@
 import {
   buildEdgeContent,
   buildEdgeShards,
-  clampToRestriction,
+  carryRestrictions,
+  edgeShardsAt,
   mergeShards,
   warn,
   type EdgeShardObject,
+  type EdgeWarning,
   type EdgeWarnings,
+  type LedgerPosition,
   type LedgerReadPort,
   type LedgerSnapshot,
 } from "./content.js";
 import { EdgeStoreError, type EdgeObjectStore, type EdgePutCondition } from "./r2.js";
+import { EdgePublishRefusedError, type EdgePublishRefusal } from "./refusal.js";
 import type { EdgeRefDeriver } from "./refs.js";
+import { sha256Hex } from "./sigv4.js";
 import { buildEdgeJwks, type EdgePublicJwk, type EdgeSigner } from "./signer.js";
 import {
   EDGE_HEAD_KEY,
   EDGE_MAX_LIFETIME_S,
+  EDGE_MAX_REUSE_S,
   edgeShardKey,
   openEdgeHead,
   verifyEdgeShard,
@@ -29,26 +35,10 @@ export const EDGE_SHARD_CACHE_CONTROL = "public, max-age=31536000, immutable";
 export const EDGE_JWKS_CACHE_CONTROL = "public, max-age=300, must-revalidate";
 export const EDGE_JWKS_KEY = "v2/jwks.json";
 const JSON_TYPE = "application/json";
-/** Published shards checked after each publish. With 256 shards and a 60 s heartbeat, one round takes 32 minutes. */
-const SHARDS_CHECKED_PER_PUBLISH = 8;
-
-export type EdgePublishRefusal =
-  /** The ledger read is older than what is already public. Usually a lagging replica or a restored database. */
-  | "ledger_behind_pointer"
-  /** No head object. Never created implicitly: see `bootstrap`. */
-  | "pointer_missing"
-  | "pointer_exists"
-  /** The head object does not verify with the trusted keys, so its generation cannot be believed. */
-  | "pointer_untrusted"
-  /** This publisher's own key is not in `trustedKeys`, so no player would accept its heads. */
-  | "signer_untrusted";
-
-export class EdgePublishRefusedError extends Error {
-  constructor(readonly code: EdgePublishRefusal) {
-    super(`Edge publish refused: ${code}`);
-    this.name = "EdgePublishRefusedError";
-  }
-}
+/** How far the database clock and this server's clock may differ before a read no longer counts as fresh. */
+const MAX_LEDGER_READ_SKEW_MS = 10_000;
+/** Shard requests in flight at once. */
+const BATCH = 8;
 
 /** Lost every race or hit storage errors on every attempt. The public head is still valid until it expires. */
 export class EdgePublishFailedError extends Error {
@@ -70,11 +60,21 @@ export interface EdgePublishResult {
   warnings: EdgeWarnings;
 }
 
+/** Counts only: no edition, copy or order id. */
+export interface EdgeAlert {
+  code: EdgeWarning | EdgePublishRefusal | "publish_failed";
+  count: number;
+}
+
 export interface EdgePublisherOptions {
   store: EdgeObjectStore;
   ledger: LedgerReadPort;
   signer: EdgeSigner;
   refs: EdgeRefDeriver;
+  /** During a change of EDGE_MANIFEST_SIGNING_KEY: the old key, until no player holds a ref made with it. */
+  previousRefs?: readonly EdgeRefDeriver[];
+  /** Called for every warning, refusal and failure. It must reach a person: some of these turn cards off. */
+  alert: (alert: EdgeAlert) => void;
   /** Public keys of every kid whose head may currently be in the bucket: this signer's, plus the old one in a rotation. */
   trustedKeys: EdgePinnedKeys;
   ttlSeconds?: number;
@@ -87,6 +87,13 @@ export interface EdgePublisherOptions {
   random?: () => number;
 }
 
+interface Landed {
+  result: EdgePublishResult;
+  shards: readonly EdgeShardObject[];
+  /** Written by this run, so there is no need to read them back. */
+  uploaded: ReadonlySet<string>;
+}
+
 interface CurrentHead {
   etag: string;
   kid: string;
@@ -97,8 +104,10 @@ interface CurrentHead {
 /**
  * Publishes the edge manifest: immutable shards first, then one compare-and-swap on the head object.
  *
- * Call `publish()` right after every ledger commit that changes entitlement, and on a 60 second heartbeat. It is safe
- * to call from several places at once: a loser re-reads both the head and the ledger before it tries again.
+ * Call `publishNow()` right after every ledger commit that changes entitlement, and `publish()` on a 60 second
+ * heartbeat. Both are safe to call from several places at once: a loser re-reads both the head and the ledger before it
+ * tries again. It signs only what it has just read from the ledger's primary. If that fails it publishes nothing, the
+ * old head expires, and every card is "temporarily unavailable" until a read succeeds.
  */
 export class EdgeManifestPublisher {
   private readonly now: () => number;
@@ -113,15 +122,25 @@ export class EdgeManifestPublisher {
     }
     this.ttlMs = ttl * 1000;
     this.maxStaleSeconds = options.maxStaleSeconds ?? 60;
-    if (!Number.isInteger(this.maxStaleSeconds) || this.maxStaleSeconds < 0 || this.maxStaleSeconds > ttl) {
-      throw new Error("maxStaleSeconds must be an integer from 0 to ttlSeconds");
+    if (!Number.isInteger(this.maxStaleSeconds) || this.maxStaleSeconds < 0 || this.maxStaleSeconds > EDGE_MAX_REUSE_S) {
+      throw new Error(`maxStaleSeconds must be an integer from 0 to ${EDGE_MAX_REUSE_S}`);
     }
     this.refreshAfterMs = (options.refreshAfterSeconds ?? 30) * 1000;
     this.now = options.now ?? Date.now;
   }
 
   publish(): Promise<EdgePublishResult> {
-    return this.run(null);
+    return this.run(null, null);
+  }
+
+  /**
+   * Publishes a commit without waiting for the heartbeat. `commit` is its ledger position; for a restriction that is
+   * blocking but not yet durable, the current position. When this resolves, the public head contains that position. If
+   * it rejects, the commit is NOT public: try again, and keep the heartbeat running as the backstop.
+   */
+  publishNow(commit: LedgerPosition): Promise<EdgePublishResult> {
+    if (!isPosition(commit)) throw new Error("publishNow needs the ledger position of the commit");
+    return this.run(null, commit);
   }
 
   /**
@@ -132,17 +151,38 @@ export class EdgeManifestPublisher {
     if (!Number.isSafeInteger(options.generation) || options.generation < 1) {
       throw new Error("Bootstrap generation must be a positive integer");
     }
-    return this.run(options.generation);
+    return this.run(options.generation, null);
   }
 
-  private async run(bootstrapGeneration: number | null): Promise<EdgePublishResult> {
+  private async run(bootstrap: number | null, atLeast: LedgerPosition | null): Promise<EdgePublishResult> {
+    try {
+      const landed = await this.land(bootstrap, atLeast);
+      const { warnings } = landed.result;
+      await this.checkShards(landed, warnings);
+      for (const [code, count] of Object.entries(warnings)) this.alert(code as EdgeWarning, count);
+      return landed.result;
+    } catch (error) {
+      this.alert(error instanceof EdgePublishRefusedError ? error.code : "publish_failed", 1);
+      throw error;
+    }
+  }
+
+  private alert(code: EdgeAlert["code"], count: number): void {
+    try {
+      this.options.alert({ code, count });
+    } catch {
+      // A broken alert channel must not stop a withdrawal. The outside monitor covers it.
+    }
+  }
+
+  private async land(bootstrap: number | null, atLeast: LedgerPosition | null): Promise<Landed> {
     const maxAttempts = this.options.maxAttempts ?? 6;
-    const written = new Map<string, Omit<EdgePublishResult, "status">>();
+    const written = new Map<string, Landed>();
     let lastError = "lost the race for the head object";
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        const result = await this.attempt(bootstrapGeneration, written);
-        if (result) return result;
+        const landed = await this.attempt(bootstrap, atLeast, written);
+        if (landed) return landed;
       } catch (error) {
         if (!(error instanceof EdgeStoreError && error.transient)) throw error;
         lastError = error.message;
@@ -154,22 +194,20 @@ export class EdgeManifestPublisher {
 
   /** Returns null when another publisher moved the head first. */
   private async attempt(
-    bootstrapGeneration: number | null,
-    written: Map<string, Omit<EdgePublishResult, "status">>,
-  ): Promise<EdgePublishResult | null> {
+    bootstrap: number | null,
+    atLeast: LedgerPosition | null,
+    written: Map<string, Landed>,
+  ): Promise<Landed | null> {
     // Head before ledger: if another publisher moves the head after this read, the compare-and-swap below fails.
     const current = await this.readHead();
+    // By payload digest, never by signature: one payload has many valid ECDSA signatures.
     const landed = current && written.get(current.digest);
-    if (landed) return { status: "published", ...landed }; // An earlier PUT succeeded although its reply was lost.
-    if (!current && bootstrapGeneration === null) throw new EdgePublishRefusedError("pointer_missing");
-    if (current && bootstrapGeneration !== null) throw new EdgePublishRefusedError("pointer_exists");
+    if (landed) return landed; // An earlier PUT succeeded although its reply was lost.
+    if (!current && bootstrap === null) throw new EdgePublishRefusedError("pointer_missing");
+    if (current && bootstrap !== null) throw new EdgePublishRefusedError("pointer_exists");
 
-    // Taken before the ledger read, so a head never outlives its data by more than the TTL, however slow this run is.
-    const nowMs = this.now();
-    const snapshot = await this.options.ledger.readSnapshot();
-    if (current && (snapshot.epoch < current.head.ledger_epoch || snapshot.seq < current.head.ledger_seq)) {
-      throw new EdgePublishRefusedError("ledger_behind_pointer");
-    }
+    const { snapshot, readAtMs } = await this.readLedger(current);
+    if (atLeast && isBehind(snapshot, atLeast)) throw new EdgePublishRefusedError("ledger_behind_commit");
 
     const warnings: EdgeWarnings = {};
     const { shardBits, shards } = await this.buildShards(snapshot, current, warnings);
@@ -177,9 +215,10 @@ export class EdgeManifestPublisher {
       current !== null && snapshot.epoch === current.head.ledger_epoch && snapshot.seq === current.head.ledger_seq;
     // A head signed with the previous key is always replaced, so that key can be retired.
     if (current && samePosition && current.kid === this.options.signer.kid && sameShards(shards, current.head)) {
-      const age = nowMs - Date.parse(current.head.issued_at);
+      const age = readAtMs - Date.parse(current.head.issued_at);
       if (age >= 0 && age < this.refreshAfterMs) {
-        return { status: "unchanged", ...describe(current.head, 0, warnings) };
+        const result: EdgePublishResult = { status: "unchanged", ...describe(current.head, 0, warnings) };
+        return { result, shards, uploaded: new Set() };
       }
     }
 
@@ -187,14 +226,14 @@ export class EdgeManifestPublisher {
       // Its cards show "temporarily unavailable". Stopping here would do that to every card once the head expires.
       if (!(await verifyEdgeShard(body, sha256)).ok) warn(warnings, "shard_refused_by_players");
     }
-    const shardsUploaded = await this.uploadShards(shards, current?.head);
+    const uploaded = await this.uploadShards(shards, current?.head, warnings);
     const head: EdgeHeadPayload = {
       v: 2,
-      generation: current ? current.head.generation + 1 : (bootstrapGeneration ?? 1),
+      generation: current ? current.head.generation + 1 : (bootstrap ?? 1),
       ledger_epoch: snapshot.epoch,
       ledger_seq: snapshot.seq,
-      issued_at: new Date(nowMs).toISOString(),
-      expires_at: new Date(nowMs + this.ttlMs).toISOString(),
+      issued_at: new Date(readAtMs).toISOString(),
+      expires_at: new Date(readAtMs + this.ttlMs).toISOString(),
       max_stale_s: this.maxStaleSeconds,
       shard_bits: shardBits,
       shards: shards.map((s) => s.sha256),
@@ -203,30 +242,57 @@ export class EdgeManifestPublisher {
     const check = await openEdgeHead(body, this.options.trustedKeys);
     if (!check.ok) throw new EdgePublishRefusedError("signer_untrusted");
 
-    const summary = describe(head, shardsUploaded, warnings);
-    written.set(check.value.digest, summary);
+    const result: EdgePublishResult = { status: "published", ...describe(head, uploaded.size, warnings) };
+    written.set(check.value.digest, { result, shards, uploaded });
     const condition: EdgePutCondition = current ? { ifMatch: current.etag } : { ifNoneMatch: "*" };
     const put = await this.options.store.put(EDGE_HEAD_KEY, body, {
       contentType: JSON_TYPE,
       cacheControl: EDGE_HEAD_CACHE_CONTROL,
       condition,
     });
-    if (!put.ok) return null;
-    if (current) await this.restoreLostShards(shards, current.head, head.generation, warnings);
-    return { status: "published", ...summary };
+    return put.ok ? { result, shards, uploaded } : null;
   }
 
-  private async buildShards(snapshot: LedgerSnapshot, current: CurrentHead | null, warnings: EdgeWarnings) {
-    const content = buildEdgeContent(snapshot, this.options.refs, warnings);
-    const minBits = current?.head.shard_bits ?? 0;
-    const samePosition =
-      current !== null && snapshot.epoch === current.head.ledger_epoch && snapshot.seq === current.head.ledger_seq;
-    if (!current || !samePosition) return buildEdgeShards(content, minBits, warnings);
+  /** `readAtMs` is the earlier of the two clocks, so a head never outlives its data by more than the TTL. */
+  private async readLedger(current: CurrentHead | null): Promise<{ snapshot: LedgerSnapshot; readAtMs: number }> {
+    const published = current && { epoch: current.head.ledger_epoch, seq: current.head.ledger_seq };
+    const startedMs = this.now();
+    let snapshot: LedgerSnapshot;
+    try {
+      snapshot = await this.options.ledger.readSnapshot(published);
+    } catch {
+      // The cause is dropped: a database error can quote a row. The adapter should log its own errors.
+      throw new EdgePublishRefusedError("ledger_unavailable");
+    }
+    if (!isPosition(snapshot)) throw new EdgePublishRefusedError("ledger_unavailable");
+    const fresh =
+      snapshot.primary === true &&
+      snapshot.readAtMs >= startedMs - MAX_LEDGER_READ_SKEW_MS &&
+      snapshot.readAtMs <= this.now() + MAX_LEDGER_READ_SKEW_MS;
+    if (!fresh) throw new EdgePublishRefusedError("ledger_not_fresh");
+    if (published && isBehind(snapshot, published)) throw new EdgePublishRefusedError("ledger_behind_pointer");
+    return { snapshot, readAtMs: Math.min(startedMs, snapshot.readAtMs) };
+  }
 
-    const plain = buildEdgeShards(content, minBits);
-    if (sameShards(plain.shards, current.head)) return buildEdgeShards(content, minBits, warnings);
-    const published = mergeShards(await this.readShards(current.head, warnings));
-    return buildEdgeShards(clampToRestriction(content, published, warnings), minBits, warnings);
+  /** Ledger content plus every published restriction that the ledger did not lift. */
+  private async buildShards(snapshot: LedgerSnapshot, current: CurrentHead | null, warnings: EdgeWarnings) {
+    const refs = [this.options.refs, ...(this.options.previousRefs ?? [])];
+    const content = buildEdgeContent(snapshot, refs, warnings);
+    if (!current) return buildEdgeShards(content, 0, warnings);
+    const { head } = current;
+    const own = edgeShardsAt(content, head.shard_bits);
+    if (sameShards(own, head)) return buildEdgeShards(content, head.shard_bits, warnings);
+    // The key is the hash, so an equal hash means equal content: only the shards that differ are read.
+    const published = await mapInBatches(own, async ({ sha256, shard }, index) => {
+      const publishedSha = head.shards[index] ?? "";
+      return sha256 === publishedSha ? shard : this.readPublishedShard(publishedSha);
+    });
+    const at = { published: { epoch: head.ledger_epoch, seq: head.ledger_seq }, snapshot, refs };
+    return buildEdgeShards(
+      carryRestrictions(content, mergeShards(published), at, warnings),
+      head.shard_bits,
+      warnings,
+    );
   }
 
   private async readHead(): Promise<CurrentHead | null> {
@@ -237,61 +303,64 @@ export class EdgeManifestPublisher {
     return { etag: object.etag, ...opened.value };
   }
 
-  /**
-   * A shard that is gone or altered is left out and counted. Its editions then have no published grant to keep, so
-   * they stay off until the ledger moves on. Stopping here instead would block a withdrawal in another shard.
-   */
-  private async readShards(head: EdgeHeadPayload, warnings: EdgeWarnings): Promise<EdgeShard[]> {
-    const shards = await mapInBatches([...new Set(head.shards)], async (sha) => {
-      const object = await this.options.store.get(edgeShardKey(sha));
-      const shard = object && (await verifyEdgeShard(object.body, sha));
-      if (shard?.ok) return shard.value;
-      warn(warnings, "published_shard_unreadable");
-      return null;
-    });
-    return shards.filter((s) => s !== null);
+  /** Without it nobody knows what was restricted there, so nothing may be published over it. */
+  private async readPublishedShard(sha256: string): Promise<EdgeShard> {
+    const object = await this.options.store.get(edgeShardKey(sha256));
+    // No size limit: a shard too big for players still holds restrictions.
+    const shard = object && (await verifyEdgeShard(object.body, sha256, Infinity));
+    if (!shard?.ok) throw new EdgePublishRefusedError("published_shard_unreadable");
+    return shard.value;
   }
 
-  private async uploadShards(shards: readonly EdgeShardObject[], current?: EdgeHeadPayload): Promise<number> {
+  private async uploadShards(
+    shards: readonly EdgeShardObject[],
+    current: EdgeHeadPayload | undefined,
+    warnings: EdgeWarnings,
+  ): Promise<Set<string>> {
     const have = new Set(current?.shards);
     const missing = distinct(shards).filter((s) => !have.has(s.sha256));
-    return (await mapInBatches(missing, (shard) => this.putShard(shard))).filter(Boolean).length;
+    const uploaded = new Set<string>();
+    await mapInBatches(missing, async (shard) => {
+      if (await this.putShard(shard, { ifNoneMatch: "*" })) uploaded.add(shard.sha256);
+      // Something is there already. It must be these exact bytes before a head may point to it.
+      else if (await this.repairShard(shard)) warn(warnings, "published_shard_restored");
+    });
+    return uploaded;
   }
 
-  /** False if it was there already: a 412 means these exact bytes, because the key is their hash. */
-  private async putShard(shard: EdgeShardObject): Promise<boolean> {
+  private async putShard(shard: EdgeShardObject, condition: EdgePutCondition): Promise<boolean> {
     const put = await this.options.store.put(edgeShardKey(shard.sha256), shard.body, {
       contentType: JSON_TYPE,
       cacheControl: EDGE_SHARD_CACHE_CONTROL,
-      condition: { ifNoneMatch: "*" },
+      condition,
     });
     return put.ok;
   }
 
+  /** Reads one shard back and replaces it if it is gone or altered. True if it had to. */
+  private async repairShard(shard: EdgeShardObject): Promise<boolean> {
+    const object = await this.options.store.get(edgeShardKey(shard.sha256));
+    if (object && sha256Hex(object.body) === shard.sha256) return false;
+    if (await this.putShard(shard, object ? { ifMatch: object.etag } : { ifNoneMatch: "*" })) return true;
+    throw new EdgeStoreError("put", 412, "ShardChanged", true);
+  }
+
   /**
-   * Shards the previous head already named are not uploaded again, so one that was deleted would stay lost. Each
-   * publish offers the next few again. It runs after the head is out and ignores storage errors, because it must never
-   * delay or fail a withdrawal.
+   * Reads back every shard of the public head that this run did not write. It runs after the head is out, and a storage
+   * error only counts the rest as unverified, because this must never fail or hold up a withdrawal.
    */
-  private async restoreLostShards(
-    shards: readonly EdgeShardObject[],
-    previous: EdgeHeadPayload,
-    generation: number,
-    warnings: EdgeWarnings,
-  ): Promise<void> {
-    const have = new Set(previous.shards);
-    const kept = distinct(shards).filter((s) => have.has(s.sha256));
-    const groups = Math.ceil(kept.length / SHARDS_CHECKED_PER_PUBLISH);
-    const start = (generation % Math.max(groups, 1)) * SHARDS_CHECKED_PER_PUBLISH;
-    await Promise.all(
-      kept.slice(start, start + SHARDS_CHECKED_PER_PUBLISH).map(async (shard) => {
-        try {
-          if (await this.putShard(shard)) warn(warnings, "published_shard_restored");
-        } catch (error) {
-          if (!(error instanceof EdgeStoreError)) throw error;
-        }
-      }),
-    );
+  private async checkShards({ shards, uploaded }: Landed, warnings: EdgeWarnings): Promise<void> {
+    const waiting = distinct(shards).filter((s) => !uploaded.has(s.sha256));
+    while (waiting.length > 0) {
+      const results = await Promise.allSettled(waiting.splice(0, BATCH).map((shard) => this.repairShard(shard)));
+      const restored = results.filter((r) => r.status === "fulfilled" && r.value).length;
+      const failed = results.filter((r) => r.status === "rejected").length;
+      warn(warnings, "published_shard_restored", restored);
+      if (failed > 0) {
+        warn(warnings, "published_shard_unverified", failed + waiting.length);
+        return;
+      }
+    }
   }
 
   private backoff(attempt: number): Promise<void> {
@@ -329,6 +398,14 @@ function describe(
   };
 }
 
+function isPosition({ epoch, seq }: LedgerPosition): boolean {
+  return [epoch, seq].every((n) => Number.isSafeInteger(n) && n >= 0);
+}
+
+function isBehind(a: LedgerPosition, b: LedgerPosition): boolean {
+  return a.epoch < b.epoch || a.seq < b.seq;
+}
+
 function distinct(shards: readonly EdgeShardObject[]): EdgeShardObject[] {
   return [...new Map(shards.map((s) => [s.sha256, s])).values()];
 }
@@ -337,8 +414,10 @@ function sameShards(shards: readonly EdgeShardObject[], head: EdgeHeadPayload): 
   return shards.length === head.shards.length && shards.every((s, i) => s.sha256 === head.shards[i]);
 }
 
-async function mapInBatches<T, R>(items: readonly T[], fn: (item: T) => Promise<R>, size = 8): Promise<R[]> {
+async function mapInBatches<T, R>(items: readonly T[], fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const out: R[] = [];
-  for (let i = 0; i < items.length; i += size) out.push(...(await Promise.all(items.slice(i, i + size).map(fn))));
+  for (let i = 0; i < items.length; i += BATCH) {
+    out.push(...(await Promise.all(items.slice(i, i + BATCH).map((item, j) => fn(item, i + j)))));
+  }
   return out;
 }

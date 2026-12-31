@@ -1,9 +1,17 @@
 import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
 import type { LedgerSnapshot } from "../../src/edge/content.js";
-import { EdgeManifestPublisher, type EdgePublisherOptions } from "../../src/edge/publisher.js";
+import { EdgeManifestPublisher, type EdgeAlert, type EdgePublisherOptions } from "../../src/edge/publisher.js";
 import { R2ObjectStore } from "../../src/edge/r2.js";
 import { createEdgeRefDeriver } from "../../src/edge/refs.js";
-import { createEdgeSigner } from "../../src/edge/signer.js";
+import { createEdgeSigner, type EdgeSigner } from "../../src/edge/signer.js";
+import {
+  checkCard,
+  memoryRollbackStore,
+  type CheckCardOptions,
+  type EdgeEntitlement,
+  type EdgeIdentity,
+  type EdgeVerdict,
+} from "../../src/edge/verifier.js";
 
 export const T0 = Date.UTC(2027, 0, 10, 12, 0, 0);
 export const ACCOUNT = "testaccount";
@@ -25,12 +33,19 @@ export class Clock {
 const sha = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
 const mac = (key: string | Buffer, data: string) => createHmac("sha256", key).update(data).digest();
 
+export interface StoredObject {
+  body: Uint8Array;
+  etag: string;
+  headers: Record<string, string>;
+  modifiedMs?: number;
+}
+
 /**
  * R2's S3 endpoint as an HTTP server would see it. The signature check is written separately from src/edge/sigv4.ts
  * and works from the raw URL and the received headers, so the two cannot share a mistake in what gets signed.
  */
 export class FakeR2 {
-  readonly objects = new Map<string, { body: Uint8Array; etag: string; headers: Record<string, string> }>();
+  readonly objects = new Map<string, StoredObject>();
   readonly requests: Array<{ method: string; path: string; status: number }> = [];
   /** R2 answers 429 above one write per second to one key. */
   rateLimit = false;
@@ -69,6 +84,17 @@ export class FakeR2 {
       if (!existing) return xml(404, "NoSuchKey");
       return new Response(existing.body as Uint8Array<ArrayBuffer>, { headers: { etag: existing.etag } });
     }
+    if (method === "HEAD") {
+      if (!existing) return new Response(null, { status: 404 });
+      return new Response(null, {
+        headers: {
+          etag: existing.etag,
+          "content-length": String(existing.body.length),
+          "content-type": existing.headers["content-type"] ?? "",
+          "last-modified": new Date(existing.modifiedMs ?? 0).toUTCString(),
+        },
+      });
+    }
     if (method !== "PUT") return xml(405, "MethodNotAllowed");
     const last = this.lastWrite.get(url.pathname);
     if (this.rateLimit && last !== undefined && this.clock.ms - last < 1000) return xml(429, "TooManyRequests");
@@ -76,7 +102,7 @@ export class FakeR2 {
     const ifMatch = headers["if-match"];
     if (ifMatch !== undefined && ifMatch !== existing?.etag) return xml(412, "PreconditionFailed");
     const etag = `"${createHash("md5").update(body).digest("hex")}"`;
-    this.objects.set(url.pathname, { body, etag, headers });
+    this.objects.set(url.pathname, { body, etag, headers, modifiedMs: this.clock.ms });
     this.lastWrite.set(url.pathname, this.clock.ms);
     return new Response(null, { headers: { etag } });
   }
@@ -124,8 +150,12 @@ function xml(status: number, code: string): Response {
 }
 
 export function newSigner(kid = "edge-test-1") {
-  return createEdgeSigner({ privateKey: generateKeyPairSync("ed25519").privateKey, kid });
+  return createEdgeSigner({ privateKey: generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey, kid });
 }
+
+/** What a player build pins for these signers. */
+export const pin = (...signers: EdgeSigner[]) =>
+  Object.fromEntries(signers.map(({ kid, publicJwk: { x, y } }) => [kid, { x, y }]));
 
 export const refs = createEdgeRefDeriver("t".repeat(32));
 
@@ -144,7 +174,10 @@ export function edition(editionId: string, over: Record<string, unknown> = {}) {
   };
 }
 
-export function snapshot(over: Partial<LedgerSnapshot> = {}): LedgerSnapshot {
+/** Without `readAtMs`, the ledger in `setup` uses the time of the read. */
+export type TestSnapshot = Omit<LedgerSnapshot, "readAtMs"> & { readAtMs?: number };
+
+export function snapshot(over: Partial<LedgerSnapshot> = {}): TestSnapshot {
   return {
     epoch: 1,
     seq: 10,
@@ -152,6 +185,8 @@ export function snapshot(over: Partial<LedgerSnapshot> = {}): LedgerSnapshot {
     withdrawnEditionIds: [],
     withdrawnCopies: [],
     deletedOrders: [],
+    primary: true,
+    reinstatements: [],
     ...over,
   };
 }
@@ -161,8 +196,12 @@ export function setup() {
   const clock = new Clock();
   const r2 = new FakeR2(clock);
   const signer = newSigner();
-  const keys = { [signer.kid]: signer.publicJwk.x };
-  const ledger = { current: snapshot(), readSnapshot: async () => ledger.current };
+  const keys = pin(signer);
+  const alerts: EdgeAlert[] = [];
+  const ledger = {
+    current: snapshot(),
+    readSnapshot: async (): Promise<LedgerSnapshot> => ({ readAtMs: clock.ms, ...ledger.current }),
+  };
   const store = new R2ObjectStore({
     accountId: ACCOUNT,
     bucket: EDGE_BUCKET,
@@ -176,6 +215,7 @@ export function setup() {
       ledger,
       signer,
       refs,
+      alert: (alert) => alerts.push(alert),
       trustedKeys: keys,
       now: clock.now,
       sleep: clock.sleep,
@@ -187,7 +227,48 @@ export function setup() {
     const object = r2.objects.get(`/${EDGE_BUCKET}${new URL(String(input)).pathname}`);
     return object ? new Response(object.body as Uint8Array<ArrayBuffer>) : new Response("", { status: 404 });
   }) as typeof fetch;
-  return { clock, r2, signer, keys, ledger, store, publisher, cdn };
+  return { clock, r2, signer, keys, ledger, store, publisher, cdn, alerts };
 }
 
 export const HEAD_PATH = `/${EDGE_BUCKET}/v2/head.json`;
+
+export type World = ReturnType<typeof setup>;
+
+export const PREVIEW: EdgeIdentity = { kind: "public_preview" };
+export const copy = (copyId: string, by = refs): EdgeIdentity => ({ kind: "physical_copy", copyRef: by.copyRef(copyId) });
+export const personalized = (over: Partial<Extract<EdgeEntitlement, { status: "entitled" }>> = {}): EdgeIdentity => ({
+  kind: "personalized",
+  entitlement: {
+    check: async ({ editionId }) => ({
+      status: "entitled",
+      editionId,
+      copyRef: refs.copyRef("copy-1"),
+      orderRef: refs.orderRef("ord-1"),
+      ledgerEpoch: 1,
+      ledgerSeq: 1000,
+      ...over,
+    }),
+  },
+});
+
+/** One scan by a phone that has never scanned before, unless `over` brings its rollback store. */
+export async function scan(
+  w: World,
+  editionId: string,
+  identity: EdgeIdentity = PREVIEW,
+  over: Partial<CheckCardOptions> = {},
+): Promise<EdgeVerdict> {
+  const { verdict } = await checkCard({
+    baseUrl: "https://edge.example.com",
+    editionId,
+    identity,
+    keys: w.keys,
+    rollback: memoryRollbackStore(),
+    now: w.clock.now,
+    fetch: w.cdn,
+    ...over,
+  });
+  return verdict;
+}
+
+export const shardPaths = (w: World) => [...w.r2.objects.keys()].filter((k) => k.includes("/shards/"));

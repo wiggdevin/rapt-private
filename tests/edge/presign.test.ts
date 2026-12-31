@@ -66,6 +66,17 @@ describe("signed media URLs", () => {
     expect(await status(url, headers)).toBe(200);
   });
 
+  it("keeps a shorter lifetime, the exact maximum size, and whole seconds of the clock", async () => {
+    clock.ms += 999;
+    const grant = await minter.mintUpload({ ...request, contentLength: 5000, expiresInSeconds: 30 });
+    // The store counts from the signed time, which has no fraction.
+    expect(grant.expiresAtMs).toBe(clock.ms - 999 + 30_000);
+    expect(new URL(grant.url).searchParams.get("X-Amz-Expires")).toBe("30");
+    const read = await minter.mintRead({ orderId: "ord-1", filename: "final.mp4" });
+    expect(read.expiresAtMs).toBe(clock.ms - 999 + 300_000);
+    expect(new URL(read.url).searchParams.get("X-Amz-Expires")).toBe("300");
+  });
+
   it("refuses a grant for a wrong generation, a missing order and an order being deleted", async () => {
     await expect(minter.mintUpload({ ...request, generation: 2 })).rejects.toMatchObject({ code: "stale_generation" });
     await expect(minter.mintUpload({ ...request, orderId: "ord-9" })).rejects.toMatchObject({ code: "order_not_found" });

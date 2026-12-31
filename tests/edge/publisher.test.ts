@@ -1,11 +1,24 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import type { LedgerReinstatement } from "../../src/edge/content.js";
 import { publishEdgeJwks } from "../../src/edge/publisher.js";
 import { createEdgeRefDeriver } from "../../src/edge/refs.js";
 import { pinnedKeysFromJwks } from "../../src/edge/signer.js";
-import { checkCard, openEdgeHead, type EdgeHeadPayload } from "../../src/edge/verifier.js";
-import { edition, EDGE_BUCKET, HEAD_PATH, newSigner, refs, setup, snapshot } from "./support.js";
-
-type World = ReturnType<typeof setup>;
+import { memoryRollbackStore, openEdgeHead, type EdgeHeadPayload } from "../../src/edge/verifier.js";
+import {
+  copy,
+  edition,
+  EDGE_BUCKET,
+  HEAD_PATH,
+  newSigner,
+  personalized,
+  pin,
+  refs,
+  scan,
+  setup,
+  shardPaths,
+  snapshot,
+  type World,
+} from "./support.js";
 
 async function head(w: World, keys = w.keys): Promise<EdgeHeadPayload> {
   const opened = await openEdgeHead(w.r2.objects.get(HEAD_PATH)!.body, keys);
@@ -13,17 +26,9 @@ async function head(w: World, keys = w.keys): Promise<EdgeHeadPayload> {
   return opened.value.head;
 }
 
-const scan = async (w: World, editionId: string, copyRefs?: string[]) =>
-  (
-    await checkCard({
-      baseUrl: "https://edge.example.com",
-      editionId,
-      keys: w.keys,
-      now: w.clock.now,
-      fetch: w.cdn,
-      ...(copyRefs ? { copyRefs } : {}),
-    })
-  ).verdict;
+const WITHDRAWN = { status: "withdrawn", scope: "edition" };
+const WITHDRAWN_COPY = { status: "withdrawn", scope: "copy" };
+const EDITION_OFF = { status: "unavailable", reason: "edition_unavailable" };
 
 describe("edge manifest publisher", () => {
   let w: World;
@@ -42,7 +47,8 @@ describe("edge manifest publisher", () => {
     await expect(w.publisher().bootstrap({ generation: 5 })).rejects.toMatchObject({ code: "pointer_exists" });
 
     expect(await scan(w, "alpha")).toMatchObject({ status: "active", edition: { design_id: "design-alpha" } });
-    expect(await scan(w, "gift")).toMatchObject({ status: "copy_check_required" });
+    expect(await scan(w, "gift")).toEqual({ status: "unavailable", reason: "identity_required" });
+    expect(await scan(w, "gift", personalized())).toMatchObject({ status: "active" });
     expect(await scan(w, "nope")).toEqual({ status: "unavailable", reason: "unknown_edition" });
   });
 
@@ -62,16 +68,16 @@ describe("edge manifest publisher", () => {
       seq: 13,
       withdrawnEditionIds: ["alpha"], // Still listed as active: withdrawal wins.
       withdrawnCopies: [{ copyId: "copy-7", editionId: "beta" }],
-      deletedOrders: [{ orderId: "ord-7", editionId: "gift" }],
+      deletedOrders: [{ orderId: "ord-7", editionId: "gift", copyIds: ["copy-9"] }],
     });
     expect(await w.publisher().publish()).toMatchObject({ status: "published", generation: 2, ledgerSeq: 13 });
     expect(await scan(w, "alpha")).toEqual({ status: "withdrawn", scope: "edition" });
-    expect(await scan(w, "beta", [refs.copyRef("copy-7")])).toEqual({ status: "withdrawn", scope: "copy" });
-    expect(await scan(w, "beta", [refs.copyRef("copy-8")])).toMatchObject({ status: "active" });
-    expect(await scan(w, "gift", [refs.copyRef("copy-1"), refs.orderRef("ord-7")])).toEqual({
-      status: "withdrawn",
-      scope: "copy",
-    });
+    expect(await scan(w, "beta", copy("copy-7"))).toEqual(WITHDRAWN_COPY);
+    expect(await scan(w, "beta", copy("copy-8"))).toMatchObject({ status: "active" });
+    // The live check still says "entitled": the manifest wins.
+    expect(await scan(w, "gift", personalized({ orderRef: refs.orderRef("ord-7") }))).toEqual(WITHDRAWN_COPY);
+    expect(await scan(w, "gift", personalized({ copyRef: refs.copyRef("copy-9") }))).toEqual(WITHDRAWN_COPY);
+    expect(await scan(w, "gift", personalized())).toMatchObject({ status: "active" });
   });
 
   it("skips an identical young head and re-signs an older one without touching shards", async () => {
@@ -90,7 +96,7 @@ describe("edge manifest publisher", () => {
     const ledger = {
       readSnapshot: async () => {
         w.clock.ms += 20_000;
-        return snapshot({ seq: 11 });
+        return { ...snapshot({ seq: 11 }), readAtMs: w.clock.ms };
       },
     };
     expect((await w.publisher({ ledger }).publish()).expiresAt).toBe(new Date(start + 600_000).toISOString());
@@ -131,7 +137,7 @@ describe("edge manifest publisher", () => {
       if (generation !== seen.at(-1)) seen.push(generation);
     };
     let seq = 10;
-    const ledger = { readSnapshot: async () => snapshot({ seq: ++seq }) };
+    const ledger = { readSnapshot: async () => ({ ...snapshot({ seq: ++seq }), readAtMs: w.clock.ms }) };
     let n = 0;
     const random = () => (n++ % 7) / 7;
     await Promise.allSettled(
@@ -153,22 +159,22 @@ describe("edge manifest publisher", () => {
   });
 
   it("at the same ledger position accepts a restriction and holds back a grant", async () => {
-    w.ledger.current = snapshot({ withdrawnEditionIds: ["beta"], withdrawnCopies: [{ copyId: "c", editionId: "gift" }] });
     await w.publisher().bootstrap({ generation: 1 });
     w.ledger.current = snapshot({
       activeEditions: [edition("alpha", { publicationRev: 9 }), edition("beta"), edition("gift"), edition("new")],
       withdrawnEditionIds: ["gift"],
+      withdrawnCopies: [{ copyId: "c", editionId: "beta" }],
     });
-    const result = await w.publisher().publish();
-    expect(result.warnings).toEqual({ tombstone_kept: 2, grant_held_back: 2 });
+    expect((await w.publisher().publish()).warnings).toEqual({ grant_held_back: 2 });
     expect(await scan(w, "alpha")).toMatchObject({ status: "active", edition: { publication_rev: 1 } });
-    expect(await scan(w, "beta")).toEqual({ status: "withdrawn", scope: "edition" });
-    expect(await scan(w, "gift")).toEqual({ status: "withdrawn", scope: "edition" });
+    expect(await scan(w, "beta", copy("c"))).toEqual(WITHDRAWN_COPY);
+    expect(await scan(w, "gift")).toEqual(WITHDRAWN);
     expect(await scan(w, "new")).toEqual({ status: "unavailable", reason: "unknown_edition" });
 
-    w.ledger.current = { ...w.ledger.current, seq: 11, withdrawnEditionIds: [] };
+    w.ledger.current = { ...w.ledger.current, seq: 11 };
     await w.publisher().publish();
     expect(await scan(w, "new")).toMatchObject({ status: "active" });
+    expect(await scan(w, "alpha")).toMatchObject({ edition: { publication_rev: 9 } });
   });
 
   it.each([
@@ -184,14 +190,14 @@ describe("edge manifest publisher", () => {
     expect(await scan(w, "beta")).toEqual({ status: "withdrawn", scope: "edition" });
   });
 
-  it("at the same ledger position lets an edition start to need the copy check", async () => {
+  it("at the same ledger position lets an edition start to need an entitlement", async () => {
     await w.publisher().bootstrap({ generation: 1 });
     w.ledger.current = snapshot({ activeEditions: [edition("alpha", { genericPublic: false })] });
     expect((await w.publisher().publish()).warnings).toEqual({});
-    expect(await scan(w, "alpha")).toMatchObject({ status: "copy_check_required" });
+    expect(await scan(w, "alpha")).toEqual({ status: "unavailable", reason: "identity_required" });
     w.ledger.current = snapshot();
     expect((await w.publisher().publish()).warnings).toMatchObject({ grant_held_back: 3 });
-    expect(await scan(w, "alpha")).toMatchObject({ status: "copy_check_required" });
+    expect(await scan(w, "alpha")).toEqual({ status: "unavailable", reason: "identity_required" });
   });
 
   it("a shard too large for players is counted and does not stop a withdrawal elsewhere", async () => {
@@ -205,38 +211,82 @@ describe("edge manifest publisher", () => {
     expect(await scan(w, "beta")).toEqual({ status: "withdrawn", scope: "edition" });
   }, 30_000); // Hashes 230,000 ids, which takes seconds on a CI runner.
 
-  it("does not fail a publish because a kept shard could not be checked", async () => {
-    await w.publisher().bootstrap({ generation: 1 });
-    w.clock.ms += 60_000;
-    let limited = 0;
-    w.r2.before = (method, path) => {
-      if (method !== "PUT" || !path.includes("/shards/")) return;
-      limited++;
-      return new Response("", { status: 429 });
-    };
-    expect(await w.publisher().publish()).toMatchObject({ status: "published", generation: 2, warnings: {} });
-    expect(limited).toBe(1);
-  });
+  /** 32 shards, so that the check needs several batches. */
+  const spread = () => Array.from({ length: 1400 }, (_, i) => edition(`e-${i}`));
 
-  it("puts back a current shard that vanished from the bucket, and says so", async () => {
-    await w.publisher().bootstrap({ generation: 1 });
-    for (const path of w.r2.objects.keys()) if (path.includes("/shards/")) w.r2.objects.delete(path);
-    w.clock.ms += 60_000;
-    expect((await w.publisher().publish()).warnings).toEqual({ published_shard_restored: 1 });
-    expect(await scan(w, "alpha")).toMatchObject({ status: "active" });
+  it.each(["published", "unchanged"])("finds every lost or damaged shard after a publish that is %s", async (status) => {
+    w.ledger.current = snapshot({ activeEditions: spread() });
+    const { shardBits } = await w.publisher().bootstrap({ generation: 1 });
+    expect(2 ** shardBits).toBeGreaterThan(16);
+    const damage = () =>
+      shardPaths(w).forEach((path, i) => {
+        const object = w.r2.objects.get(path)!;
+        if (i % 3 === 0) w.r2.objects.delete(path);
+        else if (i % 3 === 1) w.r2.objects.set(path, { ...object, etag: '"cut"', body: object.body.slice(0, 20) });
+      });
+    const good = new Map([...w.r2.objects].map(([path, o]) => [path, Buffer.from(o.body).toString()]));
+    const paths = shardPaths(w);
+    damage();
+    w.clock.ms += status === "published" ? 60_000 : 1000;
+    const damaged = paths.filter((_, i) => i % 3 !== 2).length;
+    expect(await w.publisher().publish()).toMatchObject({ status, warnings: { published_shard_restored: damaged } });
+    expect(w.alerts).toEqual([{ code: "published_shard_restored", count: damaged }]);
+    for (const path of paths) expect(w.r2.text(path)).toBe(good.get(path));
     w.clock.ms += 60_000;
     expect((await w.publisher().publish()).warnings).toEqual({});
   });
 
-  it("still publishes a restriction when a published shard is gone, and revives nothing", async () => {
+  it("does not fail or hold up a publish when the shards cannot be checked, and says so", async () => {
+    w.ledger.current = snapshot({ activeEditions: spread() });
     await w.publisher().bootstrap({ generation: 1 });
-    for (const path of w.r2.objects.keys()) if (path.includes("/shards/")) w.r2.objects.delete(path);
-    w.ledger.current = snapshot({ withdrawnEditionIds: ["alpha"] });
+    const total = shardPaths(w).length;
+    w.clock.ms += 60_000;
+    let reads = 0;
+    w.r2.before = (method, path) => {
+      if (method !== "GET" || !path.includes("/shards/")) return;
+      reads++;
+      return new Response("", { status: 503 });
+    };
     const result = await w.publisher().publish();
-    expect(result.warnings).toMatchObject({ published_shard_unreadable: 1 });
-    expect(await scan(w, "alpha")).toEqual({ status: "withdrawn", scope: "edition" });
-    expect(await scan(w, "beta")).toEqual({ status: "unavailable", reason: "unknown_edition" });
+    expect(result).toMatchObject({ status: "published", generation: 2 });
+    expect(result.warnings).toEqual({ published_shard_unverified: total });
+    expect(reads).toBe(8); // One failed batch is enough.
   });
+
+  it("replaces wrong bytes under a new shard's name before the head points to it", async () => {
+    const other = setup();
+    other.ledger.current = snapshot({ seq: 11, activeEditions: [edition("next")] });
+    await other.publisher().bootstrap({ generation: 1 });
+    const [path] = shardPaths(other) as [string];
+    await w.publisher().bootstrap({ generation: 1 });
+    w.r2.objects.set(path, { body: new Uint8Array(5), etag: '"bad"', headers: {} });
+    w.ledger.current = other.ledger.current;
+    let atHeadWrite = "";
+    w.r2.before = (method, p) => {
+      if (method === "PUT" && p === HEAD_PATH) atHeadWrite = w.r2.text(path);
+    };
+    const result = await w.publisher().publish();
+    expect(result).toMatchObject({ shardsUploaded: 0, warnings: { published_shard_restored: 1 } });
+    expect(atHeadWrite).toBe(other.r2.text(path));
+  });
+
+  it("publishes nothing over a shard whose restrictions it cannot read", async () => {
+    await w.publisher().bootstrap({ generation: 1 });
+    for (const path of shardPaths(w)) w.r2.objects.delete(path);
+    w.ledger.current = snapshot({ seq: 11, withdrawnEditionIds: ["alpha"] });
+    await expect(w.publisher().publish()).rejects.toMatchObject({ code: "published_shard_unreadable" });
+    expect(w.alerts).toEqual([{ code: "published_shard_unreadable", count: 1 }]);
+    expect((await head(w)).generation).toBe(1);
+  });
+
+  it("keeps the restrictions of a published shard that is too big for players", async () => {
+    const withdrawnCopies = Array.from({ length: 230_000 }, (_, i) => ({ copyId: `c${i}`, editionId: "alpha" }));
+    w.ledger.current = snapshot({ withdrawnCopies, withdrawnEditionIds: ["beta"] });
+    await w.publisher().bootstrap({ generation: 1 });
+    w.ledger.current = snapshot({ seq: 11 });
+    expect((await w.publisher().publish()).warnings).toMatchObject({ restriction_kept: 230_001 });
+    expect(await scan(w, "beta")).toEqual(WITHDRAWN);
+  }, 30_000);
 
   it("recognises its own write when the reply was lost", async () => {
     await w.publisher().bootstrap({ generation: 1 });
@@ -253,7 +303,7 @@ describe("edge manifest publisher", () => {
   it("retries 429 and 5xx, gives up in the end, and does not retry a permission error", async () => {
     await w.publisher().bootstrap({ generation: 1 });
     w.clock.ms += 60_000;
-    const statuses = [429, 503];
+    const statuses = [429, 503, 409];
     const reply = (status: number) => new Response("<Error><Code>Nope</Code></Error>", { status });
     w.r2.before = (method) => (method === "PUT" && statuses.length ? reply(statuses.shift()!) : undefined);
     expect(await w.publisher().publish()).toMatchObject({ status: "published", generation: 2 });
@@ -278,7 +328,7 @@ describe("edge manifest publisher", () => {
   it("refuses a head it cannot trust, and a signer the players do not know", async () => {
     await w.publisher().bootstrap({ generation: 1 });
     const other = newSigner("other");
-    const trusted = { [other.kid]: other.publicJwk.x };
+    const trusted = pin(other);
     await expect(w.publisher({ signer: other, trustedKeys: trusted }).publish()).rejects.toMatchObject({
       code: "pointer_untrusted",
     });
@@ -290,21 +340,251 @@ describe("edge manifest publisher", () => {
   it("rotates the signing key without a gap", async () => {
     await w.publisher().bootstrap({ generation: 1 });
     const next = newSigner("edge-test-2");
-    const both = { ...w.keys, [next.kid]: next.publicJwk.x };
+    const both = pin(w.signer, next);
     // Same content, seconds later: it must still re-sign, so that the old key can go.
     expect((await w.publisher({ signer: next, trustedKeys: both }).publish()).status).toBe("published");
-    expect((await head(w, { [next.kid]: next.publicJwk.x })).generation).toBe(2);
+    expect((await head(w, pin(next))).generation).toBe(2);
 
     expect(await publishEdgeJwks(w.store, [w.signer.publicJwk, next.publicJwk])).toBe(true);
     expect(pinnedKeysFromJwks(JSON.parse(w.r2.text(`/${EDGE_BUCKET}/v2/jwks.json`)))).toEqual(both);
+    expect(w.r2.objects.get(`/${EDGE_BUCKET}/v2/jwks.json`)?.headers["cache-control"]).toBe(
+      "public, max-age=300, must-revalidate",
+    );
   });
 
-  it("a changed ref key replaces the refs and forces a live check", async () => {
-    w.ledger.current = snapshot({ withdrawnCopies: [{ copyId: "c", editionId: "beta" }] });
-    await w.publisher().bootstrap({ generation: 1 });
+  describe("restrictions are sticky", () => {
+    const deleted = { orderId: "ord-7", editionId: "alpha", copyIds: ["copy-7"] };
+    const lift = (over: Partial<LedgerReinstatement>) =>
+      ({ kind: "edition", editionId: "beta", opId: "op-1", commitSeq: 12, witnessed: true, ...over }) as LedgerReinstatement;
+
+    beforeEach(async () => {
+      w.ledger.current = snapshot({
+        withdrawnEditionIds: ["beta"],
+        withdrawnCopies: [{ copyId: "copy-1", editionId: "alpha" }],
+        deletedOrders: [deleted],
+      });
+      await w.publisher().bootstrap({ generation: 1 });
+      // The rows are gone. Nothing says why.
+      w.ledger.current = snapshot({ seq: 11 });
+      await w.publisher().publish();
+      w.alerts.length = 0;
+    });
+
+    it("a row that disappeared lifts nothing", async () => {
+      expect(await scan(w, "beta")).toEqual(WITHDRAWN);
+      expect(await scan(w, "alpha", copy("copy-1"))).toEqual(WITHDRAWN_COPY);
+      expect(await scan(w, "alpha", copy("copy-7"))).toEqual(WITHDRAWN_COPY);
+      expect(await scan(w, "alpha", copy("copy-2"))).toMatchObject({ status: "active" });
+      w.clock.ms += 60_000;
+      // Edition beta, copy-1, and the order with its copy and that copy's mark.
+      expect((await w.publisher().publish()).warnings).toEqual({ restriction_kept: 5 });
+      expect(w.alerts).toEqual([{ code: "restriction_kept", count: 5 }]);
+    });
+
+    it("a witnessed reinstatement lifts exactly its own edition or copy", async () => {
+      w.ledger.current = snapshot({ seq: 12, reinstatements: [lift({})] });
+      await w.publisher().publish();
+      expect(await scan(w, "beta")).toMatchObject({ status: "active" });
+      expect(await scan(w, "alpha", copy("copy-1"))).toEqual(WITHDRAWN_COPY);
+
+      w.ledger.current = snapshot({
+        seq: 13,
+        reinstatements: [lift({}), lift({ kind: "copy", editionId: "alpha", copyId: "copy-1", commitSeq: 13 })],
+      });
+      await w.publisher().publish();
+      expect(await scan(w, "alpha", copy("copy-1"))).toMatchObject({ status: "active" });
+      expect(await scan(w, "beta")).toMatchObject({ status: "active" });
+    });
+
+    it("nothing lifts a deleted order or its copies", async () => {
+      const reinstatements = ["copy-7", "ord-7"].map((copyId) => lift({ kind: "copy", editionId: "alpha", copyId }));
+      w.ledger.current = snapshot({ seq: 12, reinstatements: [...reinstatements, lift({ editionId: "alpha" })] });
+      await w.publisher().publish();
+      expect(await scan(w, "alpha", copy("copy-7"))).toEqual(WITHDRAWN_COPY);
+      const order = personalized({ copyRef: refs.copyRef("copy-2"), orderRef: refs.orderRef("ord-7") });
+      expect(await scan(w, "alpha", order)).toEqual(WITHDRAWN_COPY);
+    });
+
+    it.each([
+      ["without a witness", { witnessed: false }, { reinstatement_rejected: 1 }],
+      ["from the future", { commitSeq: 13 }, { reinstatement_rejected: 1 }],
+      ["with a blank operation", { opId: " " }, { reinstatement_rejected: 1 }],
+      ["of an order", { kind: "order" }, { reinstatement_rejected: 1 }],
+      ["from before the published position", { commitSeq: 11 }, {}],
+    ])("a reinstatement %s lifts nothing", async (_, over, warnings) => {
+      w.ledger.current = snapshot({ seq: 12, reinstatements: [lift(over as Partial<LedgerReinstatement>)] });
+      expect((await w.publisher().publish()).warnings).toEqual({ restriction_kept: 5, ...warnings });
+      expect(await scan(w, "beta")).toEqual(WITHDRAWN);
+    });
+
+    it("a restriction in the same snapshot beats a reinstatement", async () => {
+      w.ledger.current = snapshot({ seq: 12, withdrawnEditionIds: ["beta"], reinstatements: [lift({})] });
+      await w.publisher().publish();
+      expect(await scan(w, "beta")).toEqual(WITHDRAWN);
+    });
+  });
+
+  describe("malformed restrictions", () => {
+    it("an identifiable one turns its edition off, also in later generations, and the rest still works", async () => {
+      await w.publisher().bootstrap({ generation: 1 });
+      w.ledger.current = snapshot({ seq: 11, deletedOrders: [{ orderId: " ", editionId: "alpha", copyIds: [] }] });
+      expect((await w.publisher().publish()).warnings).toEqual({ restriction_malformed: 1 });
+      expect(w.alerts).toEqual([{ code: "restriction_malformed", count: 1 }]);
+      expect(await scan(w, "alpha")).toEqual(EDITION_OFF);
+      // The bad row is gone, and an unrelated withdrawal arrives.
+      w.ledger.current = snapshot({ seq: 12, withdrawnEditionIds: ["beta"] });
+      expect((await w.publisher().publish()).warnings).toEqual({ restriction_kept: 1 });
+      expect(await scan(w, "alpha", copy("any"))).toEqual(EDITION_OFF);
+      expect(await scan(w, "beta")).toEqual(WITHDRAWN);
+      expect(await scan(w, "gift", personalized())).toMatchObject({ status: "active" });
+      // Repaired and reinstated.
+      w.ledger.current = snapshot({
+        seq: 13,
+        withdrawnEditionIds: ["beta"],
+        reinstatements: [{ kind: "edition", editionId: "alpha", opId: "op-2", commitSeq: 13, witnessed: true }],
+      });
+      await w.publisher().publish();
+      expect(await scan(w, "alpha")).toMatchObject({ status: "active" });
+    });
+
+    it("an unidentifiable one stops the whole publication until every card is unavailable", async () => {
+      w.ledger.current = snapshot({ deletedOrders: [{ orderId: "ord-7", editionId: "alpha", copyIds: ["copy-7"] }] });
+      await w.publisher().bootstrap({ generation: 1 });
+      w.ledger.current = snapshot({ seq: 11, deletedOrders: [{ orderId: "ord-7", editionId: "bad id", copyIds: [] }] });
+      await expect(w.publisher().publish()).rejects.toMatchObject({ code: "restriction_unreadable" });
+      expect(w.alerts).toEqual([{ code: "restriction_unreadable", count: 1 }]);
+      expect(await scan(w, "alpha", copy("copy-7"))).toEqual(WITHDRAWN_COPY);
+      w.clock.ms += 600_000;
+      for (const id of ["alpha", "beta"]) {
+        expect(await scan(w, id)).toEqual({ status: "unavailable", reason: "expired" });
+      }
+    });
+  });
+
+  describe("only a fresh ledger read is signed", () => {
+    it.each<[string, () => Promise<unknown>, string]>([
+      ["an error", () => Promise.reject(new Error("row for pat@example.com")), "ledger_unavailable"],
+      ["a replica", async () => ({ ...snapshot({ seq: 11 }), primary: false, readAtMs: w.clock.ms }), "ledger_not_fresh"],
+      ["a cached answer", async () => ({ ...snapshot({ seq: 11 }), readAtMs: w.clock.ms - 10_001 }), "ledger_not_fresh"],
+      ["a clock far ahead", async () => ({ ...snapshot({ seq: 11 }), readAtMs: w.clock.ms + 10_001 }), "ledger_not_fresh"],
+      ["no read time", async () => snapshot({ seq: 11 }), "ledger_not_fresh"],
+      ["no sequence", async () => ({ ...snapshot({ seq: Number.NaN }), readAtMs: w.clock.ms }), "ledger_unavailable"],
+    ])("%s publishes nothing", async (_, read, code) => {
+      await w.publisher().bootstrap({ generation: 1 });
+      const before = w.r2.text(HEAD_PATH);
+      w.clock.ms += 60_000;
+      const error = await w
+        .publisher({ ledger: { readSnapshot: read as () => Promise<never> } })
+        .publish()
+        .catch((e: Error) => e);
+      expect(error).toMatchObject({ code, message: `Edge publish refused: ${code}` });
+      expect((error as Error).cause).toBeUndefined();
+      expect(w.alerts).toEqual([{ code, count: 1 }]);
+      expect(w.r2.text(HEAD_PATH)).toBe(before);
+    });
+
+    it("dates the head by the database when its clock is behind", async () => {
+      const readAtMs = w.clock.ms - 9_000;
+      w.ledger.current = snapshot({ readAtMs });
+      const { expiresAt } = await w.publisher().bootstrap({ generation: 1 });
+      expect(Date.parse(expiresAt)).toBe(readAtMs + 600_000);
+    });
+
+    it("tells the ledger which position is published", async () => {
+      const asked: unknown[] = [];
+      const ledger = {
+        readSnapshot: (published: unknown) => (asked.push(published), w.ledger.readSnapshot()),
+      };
+      await w.publisher({ ledger }).bootstrap({ generation: 1 });
+      await w.publisher({ ledger }).publish();
+      expect(asked).toEqual([null, { epoch: 1, seq: 10 }]);
+    });
+  });
+
+  describe("publishNow", () => {
+    beforeEach(async () => {
+      await w.publisher().bootstrap({ generation: 1 });
+      w.clock.ms += 5_000;
+      w.ledger.current = snapshot({ seq: 11, withdrawnEditionIds: ["alpha"] });
+    });
+
+    it("makes a commit public at once, for a phone that saw the card play too", async () => {
+      const rollback = memoryRollbackStore();
+      expect(await scan(w, "beta", undefined, { rollback })).toMatchObject({ status: "active" });
+      expect(await w.publisher().publishNow({ epoch: 1, seq: 11 })).toMatchObject({ status: "published", ledgerSeq: 11 });
+      expect(await scan(w, "alpha", undefined, { rollback })).toEqual(WITHDRAWN);
+    });
+
+    it("publishes a restriction that is blocking but not durable yet, at an unchanged position", async () => {
+      w.ledger.current = snapshot({ withdrawnEditionIds: ["alpha"] });
+      expect((await w.publisher().publishNow({ epoch: 1, seq: 10 })).status).toBe("published");
+      expect(await scan(w, "alpha")).toEqual(WITHDRAWN);
+    });
+
+    it("never says done for a commit the ledger read does not contain", async () => {
+      for (const commit of [{ epoch: 1, seq: 12 }, { epoch: 2, seq: 11 }]) {
+        await expect(w.publisher().publishNow(commit)).rejects.toMatchObject({ code: "ledger_behind_commit" });
+      }
+      expect(() => w.publisher().publishNow({ epoch: 1, seq: Number.NaN })).toThrow(/position/);
+      expect((await head(w)).generation).toBe(1);
+    });
+
+    it("rejects when the store is down after the commit, and the next heartbeat catches up", async () => {
+      w.r2.before = (method) => (method === "PUT" ? new Response("", { status: 503 }) : undefined);
+      await expect(w.publisher().publishNow({ epoch: 1, seq: 11 })).rejects.toMatchObject({
+        name: "EdgePublishFailedError",
+      });
+      expect(w.alerts).toEqual([{ code: "publish_failed", count: 1 }]);
+      // Bounded, not impossible: until a publish succeeds or the head expires, new phones still play it.
+      expect(await scan(w, "alpha")).toMatchObject({ status: "active" });
+      w.r2.before = () => {};
+      await w.publisher().publish();
+      expect(await scan(w, "alpha")).toEqual(WITHDRAWN);
+    });
+  });
+
+  it("a broken alert channel does not stop a withdrawal", async () => {
+    const alert = () => {
+      throw new Error("pager down");
+    };
+    w.ledger.current = snapshot({ withdrawnEditionIds: ["alpha"], withdrawnCopies: [{ copyId: "", editionId: "beta" }] });
+    expect(await w.publisher({ alert }).bootstrap({ generation: 1 })).toMatchObject({ status: "published" });
+    expect(await scan(w, "alpha")).toEqual(WITHDRAWN);
+  });
+
+  it("refuses a lifetime or a reuse time above what players accept", () => {
+    expect(() => w.publisher({ ttlSeconds: 601 })).toThrow(/ttlSeconds/);
+    expect(() => w.publisher({ maxStaleSeconds: 61 })).toThrow(/maxStaleSeconds/);
+  });
+
+  describe("a changed ref key", () => {
     const newRefs = createEdgeRefDeriver("n".repeat(40));
-    await w.publisher({ refs: newRefs }).publish();
-    expect(await scan(w, "beta", [refs.copyRef("c")])).toMatchObject({ status: "copy_check_required" });
-    expect(await scan(w, "beta", [newRefs.copyRef("c")])).toEqual({ status: "withdrawn", scope: "copy" });
+    beforeEach(async () => {
+      w.ledger.current = snapshot({ withdrawnCopies: [{ copyId: "c", editionId: "beta" }] });
+      await w.publisher().bootstrap({ generation: 1 });
+    });
+
+    it("serves refs of both keys during the change, then only the new one", async () => {
+      await w.publisher({ refs: newRefs, previousRefs: [refs] }).publish();
+      expect(await scan(w, "beta", copy("c"))).toEqual(WITHDRAWN_COPY);
+      expect(await scan(w, "beta", copy("c", newRefs))).toEqual(WITHDRAWN_COPY);
+      expect(await scan(w, "beta", copy("d", newRefs))).toMatchObject({ status: "active" });
+      w.clock.ms += 60_000;
+      await w.publisher({ refs: newRefs }).publish();
+      expect(await scan(w, "beta", copy("d"))).toEqual({ status: "unavailable", reason: "identity_outdated" });
+      expect(await scan(w, "beta", copy("c", newRefs))).toEqual(WITHDRAWN_COPY);
+    });
+
+    it("refuses a change without the old key", async () => {
+      await expect(w.publisher({ refs: newRefs }).publish()).rejects.toMatchObject({ code: "ref_key_unknown" });
+    });
+
+    it("turns an edition off when one of its refs cannot be translated", async () => {
+      w.ledger.current = snapshot({ seq: 11 });
+      const { warnings } = await w.publisher({ refs: newRefs, previousRefs: [refs] }).publish();
+      expect(warnings).toEqual({ restriction_kept: 1, restriction_unmatched: 1 });
+      expect(await scan(w, "beta", copy("c", newRefs))).toEqual(EDITION_OFF);
+      expect(await scan(w, "alpha", copy("x", newRefs))).toMatchObject({ status: "active" });
+    });
   });
 });
