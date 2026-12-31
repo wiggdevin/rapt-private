@@ -32,16 +32,32 @@ const failure = (operation: string, status: number | null, code: string) =>
   expect.objectContaining({ name: "BucketError", operation, status, code });
 
 describe("a listing", () => {
+  it.each([R2, VERSIONED])("includes a transfer completed between listing requests on $host", async server => {
+    const { s3, connect } = open(server);
+    s3.startUpload(ODD);
+    const bucket = connect({ fetch: async (input, init) => {
+      const response = await s3.fetch(input, init);
+      if (s3.requests.length === 1) {
+        s3.uploads.length = 0;
+        s3.put(ODD);
+      }
+      return response;
+    } });
+    expect(await listed(bucket, "tmp/ord-1/")).toContainEqual(
+      expect.objectContaining({ key: ODD, kind: server.keepsVersions ? "version" : "object" }),
+    );
+  });
+
   it("has the objects and the unfinished uploads on R2, and never asks for versions there", async () => {
     const { s3, bucket } = open(R2);
     s3.put(ODD);
     s3.put("tmp/ord-2/other");
     s3.startUpload(ODD);
     expect(await listed(bucket, "tmp/ord-1/")).toEqual([
-      { kind: "object", key: ODD },
       { kind: "multipart_upload", key: ODD, id: expect.any(String) },
+      { kind: "object", key: ODD },
     ]);
-    expect(s3.requests).toEqual(["GET ?list-type=2&prefix=tmp%2Ford-1%2F", "GET ?uploads=&prefix=tmp%2Ford-1%2F"]);
+    expect(s3.requests).toEqual(["GET ?uploads=&prefix=tmp%2Ford-1%2F", "GET ?list-type=2&prefix=tmp%2Ford-1%2F"]);
   });
 
   it("has every version, delete marker and unfinished upload on any other host", async () => {
@@ -52,10 +68,10 @@ describe("a listing", () => {
     s3.startUpload(ODD);
     const kinds = (await listed(bucket, "tmp/")).map(({ kind, key }) => [kind, key]);
     expect(kinds).toEqual([
+      ["multipart_upload", ODD],
       ["delete_marker", ODD],
       ["version", ODD],
       ["version", ODD],
-      ["multipart_upload", ODD],
     ]);
   });
 
@@ -77,7 +93,7 @@ describe("a listing", () => {
     const all = await listed(bucket, "tmp/ord-1/");
     const ids = [...s3.entries, ...s3.uploads].map(({ id }) => id);
     expect(all.map((item) => ("id" in item ? item.id : "")).sort()).toEqual(ids.sort());
-    expect(all.slice(0, 5).map(({ kind }) => kind)).toEqual([
+    expect(all.slice(-5).map(({ kind }) => kind)).toEqual([
       "delete_marker",
       "delete_marker",
       "version",
@@ -98,15 +114,15 @@ describe("a listing", () => {
       const { s3, bucket } = open(server);
       s3.put("tmp/ord-1/a");
       s3.startUpload("tmp/ord-1/b");
-      s3.answerNext(first);
-      s3.answerNext(emptyUploads, 2);
-      expect((await listed(bucket, "tmp/ord-1/")).map(({ key }) => key)).toEqual(["tmp/ord-1/a", "tmp/ord-1/b"]);
+      s3.answerNext(emptyUploads);
+      s3.answerNext(first, 2);
+      expect((await listed(bucket, "tmp/ord-1/")).map(({ key }) => key)).toEqual(["tmp/ord-1/b", "tmp/ord-1/a"]);
       expect(s3.requests).toHaveLength(4);
       const markers = (index: number) => Object.fromEntries(new URLSearchParams(s3.requests[index]!.split("?")[1]));
-      expect(markers(1)).toMatchObject(server.keepsVersions
+      expect(markers(3)).toMatchObject(server.keepsVersions
         ? { "key-marker": "tmp/ord-1/", "version-id-marker": "null" }
         : { "continuation-token": "after tmp/ord-1/" });
-      expect(markers(3)).toMatchObject({ "key-marker": "tmp/ord-1/", "upload-id-marker": "none" });
+      expect(markers(1)).toMatchObject({ "key-marker": "tmp/ord-1/", "upload-id-marker": "none" });
     }
   });
 
@@ -154,7 +170,7 @@ describe("a listing", () => {
     ["is empty", () => new Response(""), 200, "UnusableReply"],
     ["does not come", () => Promise.reject(new Error("https://host/tmp/ord-1")), null, "NetworkError"],
   ])("is an error when a reply %s", async (_, reply, status, code) => {
-    for (const skip of [0, 1]) {
+    for (const skip of [1, 2]) { // Object pages follow the upload listing.
       const { s3, bucket } = open({ ...R2, pageSize: 1 });
       s3.put("tmp/ord-1/a");
       s3.put("tmp/ord-1/b");
@@ -166,9 +182,9 @@ describe("a listing", () => {
 
   it("takes a reply that repeats nothing of the request, and one with empty or unknown fields", async () => {
     const { s3, bucket } = open(R2);
-    s3.answerNext(page(complete + object("a", "<Mine><ID>1</ID></Mine>")));
+    s3.answerNext(page(complete + object("a", "<Mine><ID>1</ID></Mine>")), 1);
     const empty = "<Prefix/><Delimiter/><StartAfter/><ContinuationToken/><NextContinuationToken/>";
-    s3.answerNext(page(`\n ${complete}\n ${empty}`), 2);
+    s3.answerNext(page(`\n ${complete}\n ${empty}`), 3);
     expect(await listed(bucket)).toEqual([{ kind: "object", key: "a" }]);
     expect(await listed(bucket)).toEqual([]);
   });
@@ -178,7 +194,7 @@ describe("a listing", () => {
     const next = (key: string, id: string) => tag("NextKeyMarker", key) + tag("NextUploadIdMarker", id);
     const answer = (content: string) => {
       const { s3, bucket } = open(R2);
-      s3.answerNext(() => xml("ListMultipartUploadsResult", complete + content), 1);
+      s3.answerNext(() => xml("ListMultipartUploadsResult", complete + content));
       return listed(bucket);
     };
     const both = [1, 2].map((id) => ({ kind: "multipart_upload", key: "a", id: String(id) }));
@@ -194,7 +210,7 @@ describe("a listing", () => {
     const { s3, bucket } = open(VERSIONED);
     const version = `<Version>${tag("Key", "a")}${tag("VersionId", "1")}</Version>`;
     const marks = tag("NextKeyMarker", "a") + tag("NextVersionIdMarker", "1");
-    s3.answerNext(() => xml("ListVersionsResult", complete + version + marks));
+    s3.answerNext(() => xml("ListVersionsResult", complete + version + marks), 1);
     await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "UnusableReply"));
   });
 
@@ -202,10 +218,10 @@ describe("a listing", () => {
     const versioned = (key: string) => `<Version>${tag("Key", key)}${tag("VersionId", "1")}</Version>`;
     const upload = (key: string) => `<Upload>${tag("Key", key)}${tag("UploadId", "1")}</Upload>`;
     for (const [server, root, entry, skip] of [
-      [R2, "ListBucketResult", object, 0],
-      [VERSIONED, "ListVersionsResult", versioned, 0],
-      [R2, "ListMultipartUploadsResult", upload, 1],
-      [VERSIONED, "ListVersionsResult", (key: string) => versioned(key).replaceAll("Version>", "DeleteMarker>"), 0],
+      [R2, "ListBucketResult", object, 1],
+      [VERSIONED, "ListVersionsResult", versioned, 1],
+      [R2, "ListMultipartUploadsResult", upload, 0],
+      [VERSIONED, "ListVersionsResult", (key: string) => versioned(key).replaceAll("Version>", "DeleteMarker>"), 1],
     ] as const) {
       const { s3, bucket } = open(server);
       s3.answerNext(() => xml(root, complete + entry("orders/ord-1/file") + entry("orders/ord-10/file")), skip);
@@ -219,8 +235,8 @@ describe("a listing", () => {
   });
 
   it.each([
-    [VERSIONED, "ListVersionsResult", "NextVersionIdMarker", 0],
-    [R2, "ListMultipartUploadsResult", "NextUploadIdMarker", 1],
+    [VERSIONED, "ListVersionsResult", "NextVersionIdMarker", 1],
+    [R2, "ListMultipartUploadsResult", "NextUploadIdMarker", 0],
   ] as const)("rejects a continuation key outside the requested prefix on %s", async (server, root, marker, skip) => {
     const { s3, bucket } = open(server);
     s3.answerNext(() => xml(root, truncated + tag("NextKeyMarker", "orders/ord-10/file") + tag(marker, "id")), skip);
@@ -234,18 +250,18 @@ describe("a listing", () => {
       return new Response(Buffer.concat([Buffer.from(before), Buffer.from([0xff]), Buffer.from(after!)]), { status });
     };
     const { s3, bucket } = open(R2);
-    s3.answerNext(bytes(200));
+    s3.answerNext(bytes(200), 1);
     await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "UnusableReply"));
-    s3.answerNext(bytes(503));
+    s3.answerNext(bytes(503), 1);
     await expect(listed(bucket)).rejects.toEqual(failure("list", 503, "Unknown"));
   });
 
   it("is an error when the uploads or the versions cannot be listed, although the objects can", async () => {
     const { s3, bucket } = open(R2);
-    s3.answerNext(() => error(501, "NotImplemented"), 1);
+    s3.answerNext(() => error(501, "NotImplemented"));
     await expect(listed(bucket)).rejects.toEqual(failure("list", 501, "NotImplemented"));
     const withoutId = `${complete}<Upload>${tag("Key", "a")}</Upload>`;
-    s3.answerNext(() => xml("ListMultipartUploadsResult", withoutId), 1);
+    s3.answerNext(() => xml("ListMultipartUploadsResult", withoutId));
     await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "UnusableReply"));
     const versioned = open({ ...R2, host: VERSIONED.host });
     await expect(listed(versioned.bucket)).rejects.toEqual(failure("list", 501, "NotImplemented"));
@@ -264,10 +280,10 @@ describe("a listing", () => {
   });
 
   it.each([
-    [R2, "ListBucketResult", "<Contents><Key>a\rb</Key></Contents>", 0],
-    [R2, "ListBucketResult", "<Contents><Key>a\r\nb</Key></Contents>", 0],
-    [VERSIONED, "ListVersionsResult", "<Version><Key>a</Key><VersionId>v\r1</VersionId></Version>", 0],
-    [R2, "ListMultipartUploadsResult", "<Upload><Key>a</Key><UploadId>\r</UploadId></Upload>", 1],
+    [R2, "ListBucketResult", "<Contents><Key>a\rb</Key></Contents>", 1],
+    [R2, "ListBucketResult", "<Contents><Key>a\r\nb</Key></Contents>", 1],
+    [VERSIONED, "ListVersionsResult", "<Version><Key>a</Key><VersionId>v\r1</VersionId></Version>", 1],
+    [R2, "ListMultipartUploadsResult", "<Upload><Key>a</Key><UploadId>\r</UploadId></Upload>", 0],
   ] as const)("refuses a literal carriage return in a key or id (%#)", async (server, root, entry, skip) => {
     const { bucket, s3 } = open(server);
     s3.answerNext(() => xml(root, complete + entry), skip);
@@ -278,7 +294,7 @@ describe("a listing", () => {
     const { bucket, s3 } = open(VERSIONED);
     s3.answerNext(() => xml("ListVersionsResult", complete +
       "\r\n<Version>\r\n<Key>a&#13;b</Key>\r\n<VersionId>v&#xD;1</VersionId>\r\n</Version>\r\n" +
-      "<DeleteMarker>\r\n<Key>b</Key>\r\n<VersionId>v2</VersionId>\r\n</DeleteMarker>\r\n"));
+      "<DeleteMarker>\r\n<Key>b</Key>\r\n<VersionId>v2</VersionId>\r\n</DeleteMarker>\r\n"), 1);
     expect(await listed(bucket)).toEqual([
       { kind: "version", key: "a\rb", id: "v\r1" },
       { kind: "delete_marker", key: "b", id: "v2" },
@@ -299,7 +315,7 @@ describe("a listing", () => {
   it("is an error when the pages go round in a circle", async () => {
     const { s3, bucket } = open(R2);
     for (const [skip, token] of ["a", "b", "a"].entries()) {
-      s3.answerNext(page(truncated + tag("NextContinuationToken", token)), skip);
+      s3.answerNext(page(truncated + tag("NextContinuationToken", token)), skip + 1);
     }
     await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "RepeatedPage"));
   });
@@ -354,7 +370,7 @@ describe("removing", () => {
     s3.answerNext(() => error(503, "SlowDown"));
     s3.answerNext(() => error(403, "AccessDenied"), 1);
     await expect(bucket.removeMedia(all)).rejects.toEqual(failure("remove", 503, "SlowDown"));
-    expect((await listed(bucket)).map(({ key }) => key)).toEqual(["tmp/ord-1/a", "tmp/ord-1/b"]);
+    expect((await listed(bucket)).map(({ key }) => key)).toEqual(["tmp/ord-1/b", "tmp/ord-1/a"]);
   });
 
   it("is no error for what is already gone, but is one for a missing bucket", async () => {
@@ -617,13 +633,13 @@ describe("the bucket", () => {
     s3.startUpload("drills/42/tmp/ord-1/b");
     await bucket.copyObject("tmp/ord-1/a", "orders/ord-1/a", { sourceEtag });
     const all = await listed(bucket);
-    expect(all.map(({ key }) => key)).toEqual(["orders/ord-1/a", "tmp/ord-1/a", "tmp/ord-1/b"]);
+    expect(all.map(({ key }) => key)).toEqual(["tmp/ord-1/b", "orders/ord-1/a", "tmp/ord-1/a"]);
     await bucket.removeMedia(all);
     expect(s3.entries.map(({ key }) => key)).toEqual(["tmp/ord-1/outside"]);
     expect(s3.uploads).toEqual([]);
 
     const outside = `<Version>${tag("Key", "tmp/ord-1/a")}${tag("VersionId", "1")}</Version>`;
-    s3.answerNext(() => xml("ListVersionsResult", tag("IsTruncated", "false") + outside));
+    s3.answerNext(() => xml("ListVersionsResult", tag("IsTruncated", "false") + outside), 1);
     await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "KeyOutsidePrefix"));
   });
 
@@ -767,9 +783,9 @@ describe("complete replies", () => {
     ["content-length", body.length + ", " + body.length], ["content-encoding", "gzip"], ["content-encoding", ""],
   ])("rejects %s=%s even for otherwise complete XML", async (name, value) => {
     const { bucket, s3 } = open(R2);
-    s3.answerNext(() => new Response(body, { headers: { [name]: value } }));
+    s3.answerNext(() => new Response(body, { headers: { [name]: value } }), 1);
     await expect(listed(bucket)).rejects.toBeInstanceOf(BucketError);
-    expect(s3.requests).toHaveLength(1);
+    expect(s3.requests).toHaveLength(2);
   });
 
   it("checks the byte count on writes and absence replies before interpreting them", async () => {
@@ -809,7 +825,7 @@ describe("complete replies", () => {
     const cancel = vi.fn();
     s3.answerNext(() => new Response(new ReadableStream({
       start(controller) { controller.enqueue(Buffer.from(body)); }, cancel,
-    })));
+    })), 1);
     await expect(listed(connect({ timeoutMs: 25 }))).rejects.toBeInstanceOf(BucketError);
     expect(cancel).toHaveBeenCalledOnce();
   });
