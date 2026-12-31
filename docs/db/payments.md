@@ -65,15 +65,21 @@ writes or removes a restriction.
 
 ## Two connections at once
 
-A write to `payments`, `refunds`, `disputes` or `refund_totals` first locks the ids that it names, until the end of the
-transaction. So of two writers for the same payment the second one waits, and what it reads **in a later statement**
-includes the first. These writes need `READ COMMITTED`.
+A write to `payments`, `refunds`, `disputes` or `refund_totals` first locks the payment, until the end of the transaction.
+So of two writers for the same payment the second one waits, whichever id each of them names, and what it reads **in a
+later statement** includes the first. While no stored payment has an id, the id itself is locked. So a refund waits for
+its payment that is being written, and the payment for its refund. These writes need `READ COMMITTED`.
 
 - **Read after the lock.** To decide before writing, call `rapt_payments_lock(intent, charge)` as a statement of its own
-  at the start of the transaction. It takes any number of ids and skips nulls. Name all of them in one call.
-- **The order of locks** is ids, order, fence. A transaction that locks an order first and then writes here can deadlock.
-  So can two reports of the same refund or dispute, one by a plain `update`, which locks the row before the ids, and one by
-  an insert. Calling `rapt_payments_lock` first avoids both. `PlaneCDatabase.withTransaction` repeats a deadlock.
+  at the start of the transaction. It takes any number of ids and skips nulls. Name all of them in one call, also those
+  that the stored row of the refund or dispute has.
+- **A sum that can be trusted** takes three statements: the lock, the payment row by `stripe_payment_intent_id = … or
+  stripe_charge_id = …`, and the rows with the payment intent **or** the charge of that payment row. One id is enough for
+  the lock once the payment is stored. It is never enough for the sum: a refund that names only the other id would be
+  missing. If there is no payment row, there is no sum yet. Whoever stores the payment locks both ids and adds up then.
+- **The order of locks** is ids, payment, order, fence. A transaction that locks an order first and then writes here can deadlock.
+  So can two reports of the same refund or dispute, one by a plain `update`, which locks the row before the payment, and one
+  by an insert. Calling `rapt_payments_lock` first avoids both. `PlaneCDatabase.withTransaction` repeats a deadlock.
 - A restriction and a payment can commit at the same moment without seeing each other. Both are then stored, and the next
   question gets a no.
 

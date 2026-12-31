@@ -121,14 +121,22 @@ begin
 end $$;
 --> statement-breakpoint
 -- Makes writers of the same payment take turns: a payment, and each refund, total or dispute that names one of its ids.
--- A row lock is not enough, because the payment may not be there yet. Never called for a restriction.
+-- A stored payment has one lock of its own, so it does not matter which id a writer names. An id that no stored payment
+-- has is locked itself, because its payment may be on the way. Whoever waited for that looks for the payment again.
+-- Ids come before payments, and each kind in one order. A payment never changes, so what is found here stays true.
+-- Not a row lock, because the application has no right to update a payment. Never called for a restriction.
 create function rapt_payments_lock(variadic ids text[]) returns void
 language plpgsql set search_path = pg_catalog, pg_temp as $$
 declare
   k bigint;
 begin
   perform public.rapt_require_read_committed();
-  for k in select distinct hashtextextended(id, 0) from unnest(ids) id where id is not null order by 1 loop
+  for k in select distinct hashtextextended(id, 0) from unnest(ids) id where id is not null
+      and not exists (select 1 from public.payments where stripe_payment_intent_id = id or stripe_charge_id = id) order by 1 loop
+    perform pg_advisory_xact_lock(k);
+  end loop;
+  for k in select hashtextextended(order_id, 1) from public.payments
+      where stripe_payment_intent_id = any (ids) or stripe_charge_id = any (ids) order by 1 loop
     perform pg_advisory_xact_lock(k);
   end loop;
 end $$;

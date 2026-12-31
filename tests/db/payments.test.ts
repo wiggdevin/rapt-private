@@ -420,22 +420,74 @@ describeWithDatabase("payments", (t) => {
       });
     });
 
-    it("take turns for two refunds of one payment, so that the second one sees the sum", async () => {
-      const cases = [["both", "both"], ["intent", "both"], ["both", "charge"]] as const;
-      for (const names of cases) {
-        const { intent, charge } = await seedPaid();
-        const by = (which: string) => refund(which === "charge" ? null : intent, which === "intent" ? null : charge, { amount_cents: 600 });
+    it("take turns for one payment, whichever of its ids each of them names", async () => {
+      const make = { refunds: refund, disputes: dispute, refund_totals: total };
+      const amount = { refunds: "amount_cents", disputes: "amount_cents", refund_totals: "refunded_cents" };
+      const names = [["intent", "charge"], ["charge", "intent"], ["both", "both"], ["intent", "both"], ["both", "charge"]] as const;
+      const kinds = [["refunds", "refunds"], ["disputes", "disputes"], ["refund_totals", "refund_totals"], ["refunds", "disputes"], ["refund_totals", "refunds"]] as const;
+      for (const [one, other] of kinds) {
+        for (const named of names) {
+          const { intent, charge } = await seedPaid();
+          const by = (table: keyof typeof make, which: string) => make[table](which === "charge" ? null : intent, which === "intent" ? null : charge, { [amount[table]]: 600 });
+          await both(async (first, second, waits) => {
+            await insert(first, one, by(one, named[0]));
+            const stored = insert(second, other, by(other, named[1]));
+            await waits(second);
+            await first.query("commit");
+            await stored;
+            const sum = async (table: keyof typeof make) =>
+              (await second.query(`select coalesce(sum(${amount[table]}), 0)::int as sum from ${table} where stripe_payment_intent_id = $1 or stripe_charge_id = $2`, [intent, charge])).rows[0].sum as number;
+            expect(one === other ? await sum(one) : (await sum(one)) + (await sum(other)), `${one} ${other} ${named}`).toBe(1200);
+            await second.query("commit");
+          });
+        }
+      }
+    });
+
+    it("read a reliable sum after rapt_payments_lock with one id only", async () => {
+      for (const one of ["intent", "charge"] as const) {
+        const { id, ...ids } = await seedPaid();
+        const other = one === "intent" ? "charge" : "intent";
         await both(async (first, second, waits) => {
-          await insert(first, "refunds", by(names[0]));
-          const stored = insert(second, "refunds", by(names[1]));
+          await first.query("select rapt_payments_lock($1)", [ids[one]]);
+          await insert(first, "refunds", one === "intent" ? refund(ids.intent, null, { amount_cents: 600 }) : refund(null, ids.charge, { amount_cents: 600 }));
+          const locked = second.query("select rapt_payments_lock($1)", [ids[other]]);
           await waits(second);
+          // The first one goes on with both ids and does not run into the one that waits for it.
+          await insert(first, "disputes", dispute(ids.intent, ids.charge));
           await first.query("commit");
-          await stored;
-          const { rows } = await second.query("select sum(amount_cents)::int as sum from refunds where stripe_payment_intent_id = $1 or stripe_charge_id = $2", [intent, charge]);
-          expect(rows).toEqual([{ sum: 1200 }]);
-          await second.query("commit");
+          await locked;
+          const { rows } = await second.query(`select sum(r.amount_cents)::int as sum from payments p
+            join refunds r on r.stripe_payment_intent_id = p.stripe_payment_intent_id or r.stripe_charge_id = p.stripe_charge_id where p.order_id = $1`, [id]);
+          expect(rows).toEqual([{ sum: 600 }]);
         });
       }
+    });
+
+    it("take turns also after they have waited for the payment itself", async () => {
+      for (const named of [["intent", "charge"], ["charge", "intent"]] as const) {
+        const row = await paymentRow(t.sql, await seedOrder(t.sql, { lines: 1 }));
+        const by = (which: string) => (which === "intent" ? refund(row["stripe_payment_intent_id"] as string, null) : refund(null, row["stripe_charge_id"] as string));
+        await both(async (payment, early, waits) => {
+          await insert(payment, "payments", row);
+          const stored = insert(early, "refunds", by(named[0]));
+          await waits(early);
+          await payment.query("commit; begin");
+          await stored;
+          const late = insert(payment, "refunds", by(named[1]));
+          await waits(payment);
+          await early.query("commit");
+          await late;
+        });
+      }
+    });
+
+    it("do not wait for each other with two payments", async () => {
+      const [a, b] = [await seedPaid(), await seedPaid()];
+      await both(async (first, second) => {
+        await insert(first, "refunds", refund(a.intent, a.charge));
+        await insert(second, "refunds", refund(b.intent, b.charge));
+      });
     });
 
     it("cannot miss each other as a payment and its refund, total or dispute", async () => {
@@ -459,22 +511,43 @@ describeWithDatabase("payments", (t) => {
       }
     });
 
-    it("lock the ids of a payment in the same order, whatever the order they are named in", async () => {
-      const { rows } = await q("select id from unnest(array['pi_x', 'ch_y']) id order by hashtextextended(id, 0)");
-      const [lower, higher] = rows.map((row) => row.id as string) as [string, string];
-      for (const named of [[lower, higher], [higher, lower]] as const) {
-        await both(async (first, second, waits) => {
-          await insert(first, "refunds", refund(lower, null));
-          const stored = insert(second, "refunds", refund(...named));
-          await waits(second);
-          // It waits for the lower one without the other one in its hands.
-          expect((await q("select pg_try_advisory_xact_lock(hashtextextended($1, 0)) as free", [higher])).rows).toEqual([{ free: true }]);
-          await first.query("commit");
-          await stored;
-          expect((await q("select pg_try_advisory_xact_lock(hashtextextended($1, 0)) as free", [higher])).rows).toEqual([{ free: false }]);
-          await second.query("commit");
-        });
+    it("lock ids and payments in the same order, whatever the order they are named in", async () => {
+      const [a, b] = [await seedPaid(), await seedPaid()];
+      // Two ids without a payment, and two payments that one refund names together.
+      const cases = [
+        { seed: 0, of: { pi_x: "pi_x", ch_y: "ch_y" } as Record<string, string> },
+        { seed: 1, of: { [a.id]: a.intent, [b.id]: b.intent } as Record<string, string> },
+      ];
+      for (const { seed, of } of cases) {
+        const key = `hashtextextended($1, ${seed})`;
+        const { rows } = await q("select id from unnest($1::text[]) id order by hashtextextended(id, $2)", [Object.keys(of), seed]);
+        const [lower, higher] = rows.map((row) => row.id as string) as [string, string];
+        for (const named of [[lower, higher], [higher, lower]] as const) {
+          await both(async (first, second, waits) => {
+            await insert(first, "refunds", refund(of[lower]!, null));
+            const stored = insert(second, "refunds", refund(of[named[0]]!, of[named[1]]!));
+            await waits(second);
+            // It waits for the lower one without the other one in its hands.
+            expect((await q(`select pg_try_advisory_xact_lock(${key}) as free`, [higher])).rows).toEqual([{ free: true }]);
+            await first.query("commit");
+            await stored;
+            expect((await q(`select pg_try_advisory_xact_lock(${key}) as free`, [higher])).rows).toEqual([{ free: false }]);
+            await second.query("commit");
+          });
+        }
       }
+    });
+
+    it("lock an id before a payment", async () => {
+      const { id, intent } = await seedPaid();
+      await both(async (first, second, waits) => {
+        await insert(first, "refunds", refund(null, "ch_not_stored"));
+        const stored = insert(second, "refunds", refund(intent, "ch_not_stored"));
+        await waits(second);
+        expect((await q("select pg_try_advisory_xact_lock(hashtextextended($1, 1)) as free", [id])).rows).toEqual([{ free: true }]);
+        await first.query("commit");
+        await stored;
+      });
     });
 
     it("pay one order once", async () => {

@@ -241,10 +241,12 @@ How that maps to the ports:
 - **`apply`** stores the `review` it returned with the command id, and returns it again for a repeat.
   Otherwise a crash right after the commit would lose the review. `paymentConflict`, `refundFits`,
   `refundsExceed`, `refundSupersedes` and `disputeSupersedes` in `commands.ts` are the rules it needs.
-  `mark_paid` and the refund and dispute commands first take `pg_advisory_xact_lock` on every payment intent
-  id and charge id they name, hashed and in sorted order: `rapt_payments_lock(intent, charge)`, as a statement
-  of its own. A lock on the payment row is not enough: while the payment is still being written there is none,
-  and the refund would be kept aside for good. **`withdraw_playback` takes neither lock.**
+  `mark_paid` and the refund and dispute commands first call `rapt_payments_lock(intent, charge)`, as a statement
+  of its own, with every id they name. It locks the stored payment, and an id that has no stored payment yet.
+  Two commands for a stored payment take turns even if each names only one of its ids, and a refund cannot miss a payment that is still being
+  written. Then read the payment row by either id, and add up the refunds that have its payment intent **or** its
+  charge, not only the id of the command. A lock on the payment row is not needed, and `rapt_app` has no right to
+  one. **`withdraw_playback` takes no such lock.**
 - **`mayPlayOrPrint`** is `select rapt_orders_may_play_or_print($1)`: the order has its payment, the status is not
   `canceled` or `refunded` and `deletion_state` is `ACTIVE`. Do not ask for the status `paid`, because it moves on to
   printing and delivery. It reads both restriction tables in **one statement**. Two statements could look at
