@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { assertTimestampMs, deadlineAfter, grantSettledAtMs, resolveHorizonLimits, type DeletionHorizonLimits } from "../deletion/horizon.js";
 import { assertReference, plainCopyId, plainCopyIds } from "../deletion/input.js";
 import { assertFencedOrderId, isFinalKeyOf } from "../deletion/keys.js";
@@ -260,7 +260,8 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       };
       if (isStart || horizonExpiresAtMs !== fence.horizonExpiresAt?.getTime()) await updateFence(tx, orderId, changes);
       const order = orderOf({ ...fence, ...changes }, inFlight);
-      if (isStart) {
+      // A repeat also writes a first revision that is missing. Without one, no sweep could finish the deletion.
+      if (isStart || !(await readReceipt(tx, orderId))) {
         const receipt = firstReceiptRevision(order, await readCopies(tx, orderId), startedAtMs);
         await tx.insert(deletionReceiptRevisions).values(receiptRow(receipt));
       }
@@ -487,11 +488,12 @@ async function insertCopies({ tx, nowMs }: Locked, orderId: string, copies: read
 /** Adds what is new and revises the receipt, or throws and thereby adds nothing. Returns every copy of the order. */
 async function declareCopies(order: LockedOrder, given: readonly ExternalCopyId[]): Promise<ExternalCopyRecord[]> {
   const { orderId } = order.fence;
-  const ids = given.map(({ copyId }) => copyId);
+  // Each id once, and all of them as one value: a statement takes 65,535.
+  const ids = sql.param([...new Set(given.map(({ copyId }) => copyId))]);
   const rows = await order.tx
     .select()
     .from(externalCopies)
-    .where(or(eq(externalCopies.orderId, orderId), inArray(externalCopies.copyId, ids)));
+    .where(or(eq(externalCopies.orderId, orderId), sql`${externalCopies.copyId} = any(${ids}::text[])`));
   const known = new Map(rows.map((row) => [row.copyId, row]));
   const fresh = new Map<string, ExternalCopyId>();
   for (const copy of given) {

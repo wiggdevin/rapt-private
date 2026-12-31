@@ -227,13 +227,14 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     const { store, clock } = await harness.open();
     const orderId = "many";
     await store.createActiveOrder(orderId);
-    for (let batch = 0; batch < 9; batch++) {
-      await store.declareExternalCopies({ orderId, copies: ids(Array.from({ length: 16_000 }, (_, i) => `many-${batch}-${i}`)) });
-    }
+    const batches = Array.from({ length: 9 }, (_, batch) => ids(Array.from({ length: 16_000 }, (_, i) => `many-${batch}-${i}`)));
+    for (const copies of batches) await store.declareExternalCopies({ orderId, copies });
     await store.beginDeletion({ orderId, horizonMs: 1_000 });
     await store.recordDurableDeleteOrder(orderId, 2);
     await store.markDurableDeleteRecorded(orderId);
-    await store.closeExternalCopies({ orderId, copies: [] });
+    // Every copy again, and one of them many times: nothing of this is new.
+    const known = [...batches.flat(), ...ids(Array.from({ length: 70_000 }, () => "many-0-0"))];
+    expect((await store.closeExternalCopies({ orderId, copies: known })).copies).toHaveLength(9 * 16_000);
     const sweep = async (kind: "first" | "second") => {
       const begun = await store.beginSweep({ orderId, kind });
       return store.recordSweep({ orderId, seq: begun.ok ? begun.ticket.seq : 0, leftovers: 0 });
@@ -246,6 +247,34 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     await clock.advance(1_000);
     expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "PROVISIONAL" } });
     expect(await store.getOrder(orderId)).toMatchObject({ deletionState: "DELETED" });
+  });
+
+  it("writes a first revision that is missing when the start of a deletion is repeated, and finishes the deletion", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "no-receipt";
+    await store.createActiveOrder(orderId);
+    await store.declareExternalCopies({ orderId, copies: ids(["no-receipt-1"]) });
+    const startedAt = new Date(clock.nowMs());
+    const start = "update order_fences set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = $2, horizon_expires_at = $2 where order_id = $1";
+    await t.sql.query(start, [orderId, startedAt]);
+    expect(await store.getReceipt(orderId)).toBeNull();
+    await clock.advance(500);
+    for (let repeat = 0; repeat < 2; repeat++) {
+      expect(await store.beginDeletion({ orderId, horizonMs: 1_000 })).toMatchObject({ orderGeneration: 2, horizonExpiresAtMs: startedAt.getTime() + 1_000 });
+      expect(await store.listReceiptRevisions(orderId)).toMatchObject([
+        { revision: 1, status: "PROVISIONAL", issuedAt: startedAt.toISOString(), externalCopies: { ai_vendor: "outstanding" } },
+      ]);
+    }
+    await store.recordDurableDeleteOrder(orderId, 2);
+    await store.markDurableDeleteRecorded(orderId);
+    await store.closeExternalCopies({ orderId, copies: [] });
+    await store.confirmExternalCopy({ orderId, copyId: "no-receipt-1", confirmedBy: "v", evidenceRef: "e" });
+    await clock.advance(1_000);
+    for (const kind of ["first", "second"] as const) {
+      const begun = await store.beginSweep({ orderId, kind });
+      expect(await store.recordSweep({ orderId, seq: begun.ok ? begun.ticket.seq : 0, leftovers: 0 })).toMatchObject({ ok: true });
+    }
+    expect(await store.getReceipt(orderId)).toMatchObject({ status: "FINAL" });
   });
 
   it("takes a confirmation that comes after the clean sweep, and finishes the receipt with the next one", async () => {
