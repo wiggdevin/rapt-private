@@ -9,6 +9,7 @@
     { "idx": 6, "tag": "0006_payments" },
     { "idx": 7, "tag": "0007_stripe_events" },
     { "idx": 8, "tag": "0008_stripe_commands" },
-    { "idx": 9, "tag": "0009_cards" }
+    { "idx": 9, "tag": "0009_cards" },
+    { "idx": 10, "tag": "0010_print" }
   ]
 }
