@@ -1,11 +1,13 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { inspect } from "node:util";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createResendMailerFromEnv } from "../../src/mailer/config.js";
 import { ResendMailer, type MailerOptions } from "../../src/mailer/mailer.js";
 import { InMemoryMailOutbox, type MailOutboxPort } from "../../src/mailer/outbox.js";
 import { DEFAULT_SENDS_PER_SECOND, InProcessMailRateLimiter } from "../../src/mailer/rate-limit.js";
 import { InMemoryMailSuppression } from "../../src/mailer/suppression.js";
 import type { MailMessage } from "../../src/mailer/types.js";
+import { InMemoryMailWebhookStore, ResendWebhookHandler } from "../../src/mailer/webhook.js";
 
 const T0 = Date.UTC(2027, 0, 10, 12, 0, 0);
 const ADDRESS = "Pat.Example@Example.com";
@@ -261,12 +263,12 @@ describe("Resend mailer", () => {
   });
 
   it("waits when the suppression list cannot be read", async () => {
-    const suppression = {
-      isSuppressed: async () => {
+    class Down extends InMemoryMailSuppression {
+      override async isSuppressed(): Promise<boolean> {
         throw new Error("db down");
-      },
-    };
-    const t = setup([], { suppression });
+      }
+    }
+    const t = setup([], { suppression: new Down() });
     expect(await t.mailer.send(message)).toMatchObject({ status: "deferred", code: "suppression_unavailable" });
     expect(t.requests).toHaveLength(0);
   });
@@ -276,11 +278,134 @@ describe("Resend mailer", () => {
     t.during.wait = async () => t.suppression.suppress(ADDRESS, "complaint");
     expect(await t.mailer.send(message)).toEqual({ status: "suppressed" });
     expect(t.requests).toHaveLength(1);
+  });
 
-    const limited = setup([], { rateLimiter: { reserve: async () => 500 } });
-    limited.during.wait = async () => limited.suppression.suppress(ADDRESS, "complaint");
-    expect(await limited.mailer.send(message)).toEqual({ status: "suppressed" });
-    expect(limited.requests).toHaveLength(0);
+  describe("a complaint while a request is about to start", () => {
+    /** Reads what is stored, then answers only when `release` is called. */
+    class SlowList extends InMemoryMailSuppression {
+      reads = 0;
+      holdFrom = 1;
+      release = (): void => {};
+      private readonly held = new Promise<void>((resolve) => (this.release = resolve));
+      override async isSuppressed(address: string): Promise<boolean> {
+        const stored = await super.isSuppressed(address);
+        if (++this.reads >= this.holdFrom) await this.held;
+        return stored;
+      }
+    }
+    const settle = () => new Promise((r) => setTimeout(r, 5));
+
+    /** A signed complaint about an earlier email to these addresses. */
+    function complain(suppression: InMemoryMailSuppression, to: string[]) {
+      const key = randomBytes(24);
+      const secret = `whsec_${key.toString("base64")}`;
+      const body = JSON.stringify({ type: "email.complained", data: { email_id: "earlier-1", to } });
+      const [id, timestamp] = ["msg_1", String(T0 / 1000)];
+      const mac = createHmac("sha256", key).update(`${id}.${timestamp}.${body}`).digest("base64");
+      const handler = new ResendWebhookHandler({ secret, store: new InMemoryMailWebhookStore(suppression), now: () => T0 });
+      return handler.handle(body, { id, timestamp, signature: `v1,${mac}` });
+    }
+
+    it("is stored only after the request that an earlier read allowed has started", async () => {
+      const suppression = new SlowList();
+      suppression.holdFrom = 2;
+      const t = setup([error(429, "rate_limit_exceeded")], { suppression });
+      const order: string[] = [];
+      t.during.request = async () => void order.push("request");
+      const sending = t.mailer.send(message);
+      await settle();
+      expect({ reads: suppression.reads, order }).toEqual({ reads: 2, order: ["request"] });
+
+      const complaint = complain(suppression, [ADDRESS]).then((r) => (order.push("complaint stored"), r));
+      await settle();
+      suppression.release();
+      expect(await sending).toMatchObject({ status: "sent" });
+      expect(await complaint).toMatchObject({ status: "handled" });
+      expect(order).toEqual(["request", "request", "complaint stored"]);
+      expect(await t.mailer.send({ ...message, idempotencyKey: "next" })).toEqual({ status: "suppressed" });
+      expect(t.requests).toHaveLength(2);
+    });
+
+    it("waits for the slot under the rate limit too, but not for the provider's answer", async () => {
+      const t = setup([], { rateLimiter: { reserve: async () => 500 } });
+      const order: string[] = [];
+      let answer = () => {};
+      let complaint: Promise<unknown> | undefined;
+      t.during.wait = async () => {
+        complaint = complain(t.suppression, ["other@example.com", ADDRESS]).then(() => order.push("complaint stored"));
+        await settle();
+      };
+      t.during.request = () => (order.push("request"), new Promise((r) => (answer = r)));
+      const sending = t.mailer.send(message);
+      await settle();
+      await settle();
+      await complaint;
+      expect(order).toEqual(["request", "complaint stored"]);
+      expect(await t.suppression.isSuppressed("other@example.com")).toBe(true);
+      answer();
+      expect(await sending).toMatchObject({ status: "sent" });
+    });
+
+    it("that comes first stops the request", async () => {
+      const t = setup();
+      const complaint = complain(t.suppression, [ADDRESS]);
+      expect(await t.mailer.send(message)).toEqual({ status: "suppressed" });
+      await complaint;
+      expect(t.requests).toHaveLength(0);
+    });
+
+    it("holds up nobody at another address", async () => {
+      const suppression = new SlowList();
+      const t = setup([], { suppression });
+      const sending = t.mailer.send(message);
+      await complain(suppression, ["other@example.com"]);
+      expect(t.requests).toHaveLength(0);
+      suppression.release();
+      expect(await sending).toMatchObject({ status: "sent" });
+    });
+
+    it("two complaints with the same addresses in another order both end", async () => {
+      const suppression = new InMemoryMailSuppression();
+      const [a, b] = ["a@example.com", "b@example.com"];
+      await Promise.all([complain(suppression, [a, b]), complain(suppression, [b, a]), suppression.suppress(a, "hard_bounce")]);
+      expect([await suppression.isSuppressed(a), await suppression.isSuppressed(b)]).toEqual([true, true]);
+    });
+  });
+
+  describe("a suppression store that loses its lock", () => {
+    it("before the request: nothing is sent, also not later", async () => {
+      let waited = () => {};
+      const suppression = {
+        whileNotSuppressed: async (_: string, start: () => Promise<void>): Promise<boolean> => {
+          void start();
+          throw new Error("connection lost");
+        },
+      };
+      const sleep = () => new Promise<void>((r) => (waited = r));
+      const t = setup([], { suppression, sleep, rateLimiter: { reserve: async () => 500 } });
+      expect(await t.mailer.send(message)).toMatchObject({ status: "deferred", code: "suppression_unavailable" });
+      waited();
+      await new Promise((r) => setTimeout(r, 5));
+      expect(t.requests).toHaveLength(0);
+    });
+
+    it("after the request: its answer counts, and it is not repeated", async () => {
+      const suppression = {
+        whileNotSuppressed: async (_: string, start: () => Promise<void>): Promise<boolean> => {
+          await start();
+          await start();
+          throw new Error("commit failed");
+        },
+      };
+      const t = setup([], { suppression });
+      expect(await t.mailer.send(message)).toMatchObject({ status: "sent" });
+      expect(t.requests).toHaveLength(1);
+    });
+
+    it("that never says whether to start counts as a failure", async () => {
+      const t = setup([], { suppression: { whileNotSuppressed: async () => true } });
+      expect(await t.mailer.send(message)).toMatchObject({ status: "deferred", code: "suppression_unavailable" });
+    });
   });
 
   it.each([
@@ -300,6 +425,26 @@ describe("Resend mailer", () => {
     expect(await t.mailer.send({ ...corrected, idempotencyKey: `${message.idempotencyKey}/2` })).toMatchObject({ status: "sent" });
   });
 
+  it("a complaint during the backoff keeps the start of the attempt that may have arrived", async () => {
+    const t = setup([{ status: 503 }]);
+    t.during.wait = async () => t.suppression.suppress(ADDRESS, "complaint");
+    expect(await t.mailer.send(message)).toEqual({ status: "suppressed" });
+    expect(await t.outbox.state(message.idempotencyKey, t.clock.ms)).toEqual({ state: "suppressed", uncertainSinceMs: T0 });
+  });
+
+  it("a later try without a slot does not hide that an earlier one may have arrived", async () => {
+    let free = true;
+    const t = setup(["network"], { rateLimiter: { reserve: async () => (free ? 0 : null) } });
+    await t.mailer.send(message);
+    free = false;
+    t.clock.ms = T0 + 3_600_000;
+    expect(await t.mailer.dispatchDue()).toMatchObject([{ status: "deferred", code: "rate_limited" }]);
+    free = true;
+    t.clock.ms = T0 + 23 * 3_600_000 + 1;
+    expect(await t.mailer.dispatchDue()).toEqual([{ status: "failed", code: "outcome_unknown" }]);
+    expect(t.requests).toHaveLength(1);
+  });
+
   describe("the lease", () => {
     it("a lost lease reports what the new owner stored, never its own answer", async () => {
       const t = setup();
@@ -310,6 +455,14 @@ describe("Resend mailer", () => {
       };
       expect(await t.mailer.send(message)).toEqual({ status: "failed", code: "theirs" });
       expect(t.logs).toEqual([expect.objectContaining({ status: "failed", code: "lease_lost", httpStatus: 200 })]);
+
+      const won = setup();
+      won.during.request = async () => {
+        won.clock.ms += 121_000;
+        const thief = await won.outbox.claimNext(won.clock.ms, 120_000);
+        await won.outbox.settle(message.idempotencyKey, thief!.leaseToken, { state: "sent", providerId: "theirs" });
+      };
+      expect(await won.mailer.send(message)).toEqual({ status: "already_sent", providerId: "theirs" });
 
       const busy = setup();
       busy.during.request = async () => {
@@ -403,6 +556,35 @@ describe("Resend mailer", () => {
       t.during.request = async () => void at.push(t.clock.ms - T0);
       for (let i = 0; i < 4; i++) await t.mailer.send({ ...message, idempotencyKey: `k${i}` });
       expect(at).toEqual([0, 500, 1000, 1500]);
+    });
+
+    describe("with a slow suppression list", () => {
+      afterEach(() => void vi.useRealTimers());
+
+      it("eleven sends whose reads end together still start one at a time", async () => {
+        vi.useFakeTimers({ now: T0 });
+        let release = () => {};
+        const held = new Promise<void>((r) => (release = r));
+        class SlowList extends InMemoryMailSuppression {
+          override async isSuppressed(address: string): Promise<boolean> {
+            const stored = await super.isSuppressed(address);
+            await held;
+            return stored;
+          }
+        }
+        const t = setup([], { suppression: new SlowList(), now: undefined, sleep: undefined });
+        const at: number[] = [];
+        t.during.request = async () => void at.push(Date.now() - T0);
+        const sends = Array.from({ length: 11 }, (_, i) =>
+          t.mailer.send({ ...message, to: `p${i}@example.com`, idempotencyKey: `k${i}` }),
+        );
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(at).toEqual([]);
+        release();
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(at).toEqual(Array.from({ length: 11 }, (_, i) => 6_000 + 500 * i));
+        expect((await Promise.all(sends)).every((r) => r.status === "sent")).toBe(true);
+      });
     });
 
     it("leaves mail in the outbox instead of holding the caller for long, or when the limiter fails", async () => {

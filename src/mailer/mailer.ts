@@ -137,12 +137,13 @@ export class ResendMailer {
 
     let uncertainSinceMs = claim.uncertainSinceMs;
     for (let attempt = 1; ; attempt++) {
-      // After every wait and right before the request, because a complaint can arrive while we wait.
-      const go = await this.clearToSend(mail, startedMs);
-      if (go === "suppressed") return this.settle(claim, { state: "suppressed", uncertainSinceMs });
-      if (go !== "yes") return this.defer(claim, { kind: "transient", code: go, accepted: "no" }, uncertainSinceMs);
+      const begun = await this.begin(mail, startedMs);
+      if (begun === "suppressed") return this.settle(claim, { state: "suppressed", uncertainSinceMs });
+      if (typeof begun === "string") {
+        return this.defer(claim, { kind: "transient", code: begun, accepted: "no" }, uncertainSinceMs);
+      }
 
-      const delivery = await this.post(mail);
+      const delivery = await begun.delivery;
       if (delivery.kind === "sent") return this.settle(claim, { state: "sent", providerId: delivery.providerId }, 200);
       if (delivery.kind === "permanent") {
         return this.settle(claim, { state: "failed", code: delivery.code }, delivery.httpStatus);
@@ -157,28 +158,45 @@ export class ResendMailer {
     }
   }
 
-  /** Every other answer is the code to defer with. Not knowing counts as "do not send yet". */
-  private async clearToSend(
+  /**
+   * Starts one request, or says why not. Every answer but `suppressed` is a code to defer with, because not knowing
+   * counts as "do not send yet".
+   *
+   * The order matters. The list is read first and the slot is taken after it, so a slow list cannot make requests bunch
+   * up. The address stays locked until the request has started, so no complaint can be stored in between.
+   */
+  private async begin(
     mail: QueuedMail,
     startedMs: number,
-  ): Promise<"yes" | "suppressed" | "rate_limited" | "suppression_unavailable" | "lease_running_out"> {
-    const waitMs = await this.rateLimiter.reserve(this.now(), MAX_IN_PROCESS_WAIT_MS).catch(() => null);
-    if (waitMs === null) return "rate_limited";
-    if (waitMs > 0) await this.sleep(waitMs);
-    let suppressed: boolean;
+  ): Promise<
+    { delivery: Promise<Delivery> } | "suppressed" | "rate_limited" | "suppression_unavailable" | "lease_running_out"
+  > {
+    let begun: { delivery: Promise<Delivery> } | "rate_limited" | "lease_running_out" | null = null;
+    let locked = true;
+    let allowed = true;
     try {
-      suppressed = await this.#options.suppression.isSuppressed(mail.to);
+      allowed = await this.#options.suppression.whileNotSuppressed(mail.to, async () => {
+        const waitMs = await this.rateLimiter.reserve(this.now(), MAX_IN_PROCESS_WAIT_MS).catch(() => null);
+        if (waitMs === null) begun ??= "rate_limited";
+        else if (waitMs > 0) await this.sleep(waitMs);
+        // The port gave up while we waited, or it called us twice.
+        if (!locked || begun) return;
+        // Not awaited here: the lock covers the start of the request, not the answer.
+        begun = this.now() - startedMs > LAST_START_MS ? "lease_running_out" : { delivery: this.post(mail) };
+      });
     } catch {
-      return "suppression_unavailable";
+      // A request that has started counts, whatever happened to the lock after it.
+    } finally {
+      locked = false;
     }
-    if (suppressed) return "suppressed";
-    return this.now() - startedMs > LAST_START_MS ? "lease_running_out" : "yes";
+    return begun ?? (allowed ? "suppression_unavailable" : "suppressed");
   }
 
   private sleep(ms: number): Promise<void> {
     return (this.#options.sleep ?? ((t: number) => new Promise<void>((r) => setTimeout(r, t))))(ms);
   }
 
+  /** Calls `fetch` before it returns. `begin` relies on that. */
   private async post(mail: QueuedMail): Promise<Delivery> {
     let res: Response;
     let body: unknown;
@@ -320,7 +338,7 @@ function classifyResendResponse(
   }
   // "Retry the request after a short delay."
   if (code === "resource_locked") return { kind: "transient", code, httpStatus: status, accepted: "no", ...wait };
-  // Some endpoints answer 400 instead of 401 for a bad key, with the name they also use for a bad field.
+  // For a bad key Resend documents 400 as well as 401, with the name that it also uses for a bad field.
   if (status === 400 && code === "validation_error" && /^API key is invalid/i.test(field("message") ?? "")) {
     return { kind: "transient", code: "api_key_rejected", httpStatus: status, accepted: "no" };
   }

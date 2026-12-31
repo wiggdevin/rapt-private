@@ -65,6 +65,14 @@ describe("Resend webhook", () => {
     expect(await suppression.isSuppressed("sam@example.com")).toBe(true);
   });
 
+  it("suppresses every recipient of one event", async () => {
+    const complaint = event("email.complained", { to: ["pat@example.com", "Sam <sam@example.com>"] });
+    await handler.handle(complaint, sign(complaint));
+    for (const address of ["pat@example.com", "sam@example.com"]) {
+      expect(await suppression.isSuppressed(address)).toBe(true);
+    }
+  });
+
   it("does not suppress for a delivery, a soft bounce or an unknown bounce type", async () => {
     const bodies = [
       event("email.delivered"),

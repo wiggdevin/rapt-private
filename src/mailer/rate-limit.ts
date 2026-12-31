@@ -7,7 +7,8 @@ export const DEFAULT_SENDS_PER_SECOND = 2;
 export interface MailRateLimiterPort {
   /**
    * Takes the next free slot and says how many milliseconds to wait for it. Null when it is further away than
-   * `maxWaitMs`; then no slot is taken. Share one limiter between processes if more than four of them send mail.
+   * `maxWaitMs`; then no slot is taken. The mailer asks after everything else that takes time, and starts the request
+   * when the wait is over. Share one limiter between processes if more than four of them send mail.
    */
   reserve(nowMs: number, maxWaitMs: number): Promise<number | null>;
 }

@@ -79,6 +79,9 @@ export interface MailWebhookStorePort {
   /**
    * In ONE transaction: insert the event under its unique id, and add the suppressions. If the id is there already,
    * change nothing and return the event stored under it. Commit before returning; throw if the commit is not certain.
+   *
+   * Before the suppressions, take the lock that `MailSuppressionPort.whileNotSuppressed` holds, for every address and
+   * in sorted order, and keep it until the commit. An email that is about to start then goes first.
    */
   record(entry: MailWebhookRecord): Promise<{ recorded: boolean; event: MailWebhookEvent }>;
 }
@@ -89,14 +92,14 @@ export class InMemoryMailWebhookStore implements MailWebhookStorePort {
 
   constructor(private readonly suppression: InMemoryMailSuppression) {}
 
-  async record(entry: MailWebhookRecord): Promise<{ recorded: boolean; event: MailWebhookEvent }> {
-    const known = this.events.get(entry.eventId);
-    if (known && known.expiresAtMs > entry.nowMs) return { recorded: false, event: known.event };
-    for (const address of entry.suppress?.addresses ?? []) {
-      this.suppression.suppress(address, entry.suppress?.reason ?? "complaint");
-    }
-    this.events.set(entry.eventId, { event: entry.event, expiresAtMs: entry.expiresAtMs });
-    return { recorded: true, event: entry.event };
+  record(entry: MailWebhookRecord): Promise<{ recorded: boolean; event: MailWebhookEvent }> {
+    return this.suppression.transaction(entry.suppress?.addresses ?? [], (suppress) => {
+      const known = this.events.get(entry.eventId);
+      if (known && known.expiresAtMs > entry.nowMs) return { recorded: false, event: known.event };
+      for (const address of entry.suppress?.addresses ?? []) suppress(address, entry.suppress?.reason ?? "complaint");
+      this.events.set(entry.eventId, { event: entry.event, expiresAtMs: entry.expiresAtMs });
+      return { recorded: true, event: entry.event };
+    });
   }
 }
 
