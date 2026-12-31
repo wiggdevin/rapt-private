@@ -557,6 +557,7 @@ describe("edge verifier", () => {
 
   it("a mark made with a key that is no longer pinned does not hide a stored one", async () => {
     const w = await world();
+    const { card } = await checkCard(w.options);
     const leaked = newSigner("leaked");
     const thief = setup();
     await thief.publisher({ signer: leaked, trustedKeys: pin(leaked) }).bootstrap({ generation: 1000 });
@@ -569,6 +570,7 @@ describe("edge verifier", () => {
     expect(stored).toMatchObject({ kid: "leaked", generation: 1000 });
     // Another tab, already without the leaked key, saw a newer head than this one gets.
     stored = { kid: w.signer.kid, generation: 2, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" };
+    expect(await w.replay(card, { rollback })).toEqual(no("rolled_back"));
     expect((await checkCard({ ...w.options, rollback })).verdict).toEqual(no("rolled_back"));
   });
 
