@@ -5,12 +5,15 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "typecheck": "tsc --noEmit && tsc -p tests/emails/tsconfig.json && tsc -p tests/deletion/tsconfig.json",
+    "typecheck": "tsc --noEmit && tsc -p tests/emails/tsconfig.json && tsc -p tests/deletion/tsconfig.json && tsc -p tests/auth/tsconfig.json",
     "build": "tsc",
     "db:migrate": "npm run build && node dist/db/migrate.js",
     "test": "vitest run"
   },
   "dependencies": {
+    "@better-auth/passkey": "1.7.32",
+    "@simplewebauthn/server": "13.3.3",
+    "better-auth": "1.7.32",
     "drizzle-orm": "^0.45.4",
     "jpeg-js": "0.4.4",
     "pg": "^8.23.1",
