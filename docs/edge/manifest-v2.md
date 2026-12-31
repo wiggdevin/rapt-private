@@ -50,6 +50,7 @@ exact bytes, so there is no canonical JSON to get wrong. The protected header is
 | `unavailable_editions` | A restriction for this edition exists but could not be read. "Temporarily unavailable" until someone repairs it |
 | `withdrawn_refs` | Ref key id, then edition id, to keyed hashes of withdrawn copies and deleted orders |
 | `unresolved_refs` | For the publisher only, and left out when empty. Same layout. Restrictions that a change of ref key left without a name under the new key. Their editions are in `unavailable_editions` too |
+| `unreadable_rows` | For the publisher only, and left out when empty. Editions with a copy or order row that could not be read. They are in `unavailable_editions` too |
 
 Shards have no signature of their own, because the signed head pins their exact bytes.
 
@@ -111,8 +112,9 @@ To rotate a key:
    the old signature, and the publisher would stop with `pointer_untrusted`.
 4. Ship a player without the old key.
 
-If a key leaks, do step 4 as soon as possible: until then the thief's heads are accepted. Rollback memory written under
-a key that is no longer pinned is ignored, so a thief cannot lock devices out with a huge generation.
+If a key leaks, do step 4 as soon as possible: until then the thief's heads are accepted. The rollback memory has one mark
+for each key, and only those of pinned keys count. So a thief can lock devices out with a huge generation or ledger
+position, but only until that build arrives.
 
 Create a key without writing it to disk, and store the output directly as the secret. It must be PKCS#8 on one line, or
 PEM:
@@ -261,11 +263,11 @@ lifts nothing. Only a reinstatement in the snapshot does, and only when all of t
 - its `commitSeq` is above the published sequence and not above the snapshot's. `commitSeq` is the sequence at which the
   reinstatement became final, **not** one that was reserved before the witness confirmed. Otherwise another commit can be
   published in between, and the reinstatement comes too late for good;
-- it names exactly that edition, or exactly that copy;
+- it names exactly that edition, or exactly that copy. For rows that could not be read, see below;
 - the same snapshot does not restrict it again.
 
 **A deleted order is never lifted**, and neither are its copies. Reinstating an edition lifts only what was said about the
-edition itself. Its withdrawn copies, its deleted orders and its unresolved restrictions stay.
+edition itself. Its withdrawn copies, its deleted orders, its unresolved restrictions and its unreadable rows stay.
 
 Two cases that surprise people: a pending restriction that was aborted, and a bad row that was repaired, both need a
 witnessed reinstatement as well. The publisher cannot tell them from a row that got lost.
@@ -283,6 +285,14 @@ false, never back.
 | A bad restriction that does not name its edition | **Nothing is published**, because it could be about any card. All cards stop when the head expires |
 
 A blank id is always a bad row. When rows contradict each other, the most restrictive one wins.
+
+A bad **copy or order** row leaves a second trace, `unreadable_rows`, because nobody knows which card it was about.
+Reinstating the edition does not lift it, also not when the row is gone. To turn the edition on again:
+
+1. Repair the row, so that it names the copy or the order.
+2. Issue a witnessed `{ kind: "rows_repaired", editionId, … }`. It says that **every** such row of the edition is repaired.
+   The publisher cannot check that against a row that is gone, so a person must.
+3. Issue a witnessed reinstatement of the edition, in the same snapshot or later. Earlier ones are rejected.
 
 ### Refusals
 
@@ -316,7 +326,7 @@ without ids. It must reach a person. The same warnings are in the result.
 | `restriction_malformed` | A restriction could not be read. Its edition is **off** until the row is repaired and reinstated |
 | `restriction_kept` | A published restriction is no longer in the ledger, and nothing reinstated it. It stays |
 | `restriction_unmatched` | A restriction has no name under the current ref key, so its edition is off. Counted in **every** run until it is resolved: see "Changing the ref key" |
-| `reinstatement_rejected` | A reinstatement has no witness, a bad id or a future sequence. Or it is not newer than what is published, while its card is still off: issue a new one. Or its edition has an unresolved restriction: resolve that first |
+| `reinstatement_rejected` | A reinstatement has no witness, a bad id or a future sequence. Or it is not newer than what is published, while its card is still off: issue a new one. Or its edition has an unresolved restriction or an unreadable row: resolve that first |
 | `active_edition_rejected` | A grant is malformed or doubled |
 | `grant_held_back` | A grant changed without a new ledger sequence |
 | `publish_over_budget` | It took more than 15 s to get the head out, so a withdrawal can take longer than the 165 s or 195 s above. If it repeats, look at the bucket and the database |
@@ -444,9 +454,10 @@ belongs to the store object, which is why the store is created once.
 
 If you write a store of your own:
 
-- **`save(seen, keys)` must never lower the stored mark.** Other tabs save to the same place, in any order. Read what is
-  stored, take `newestSeen(stored, seen, keys)`, and write that, as one step. In IndexedDB that is one `readwrite`
-  transaction.
+- `load()` returns a list with one mark for each signing key, empty on a first visit.
+- **`save(marks)` must never lower or drop a stored mark**, also not one of a key that this build does not pin. Other tabs
+  save to the same place, in any order, and may run an older build. Read what is stored, take `mergeSeen(stored, marks)`,
+  and write that, as one step. In IndexedDB that is one `readwrite` transaction.
 - A store that throws makes the verdict `unavailable`.
 
 ## API team: what to do
@@ -493,17 +504,17 @@ For code written against the first version of this module.
 | Ed25519 helper, and a callback to replace it | `webCryptoEs256Verify`. `openEdgeHead(bytes, keys)` has no callback |
 | `checkCard({ copyRefs, … })` | `identity`, `keys` and `rollback` are required. `copyRefs` is gone |
 | `decideCard`, synchronous | `await replayCard(card, { identity, keys, rollback })` |
-| Reason `copy_check_required` | `identity_required`, `identity_outdated`, `entitlement_unavailable`, `entitlement_refused`, `edition_unavailable`, `storage` |
+| Status `copy_check_required` | Gone. New `unavailable` reasons: `identity_required`, `identity_outdated`, `entitlement_unavailable`, `entitlement_refused`, `edition_unavailable`, `storage` |
 | `VerifiedEdgeCard` | Also `digest`, `verifiedAtElapsedMs`, `clockOffsetMs`. Do not replay a card that an older version stored |
 | `EdgeSeenHead` | Also `ledgerEpoch`, `ledgerSeq`. `verifyEdgeHead` requires `seen`, which may be null |
 | `storageRollbackStore(localStorage)` | `storageRollbackStore(() => localStorage)`. New: `memoryRollbackStore()` |
-| `EdgeRollbackStore.save(seen)` | `save(seen, keys)`, which never lowers the mark. New: `newestSeen` |
+| `EdgeRollbackStore`: `load()` returns one mark, `save(seen)` | `load()` returns a list, `save(marks)` never lowers or drops one. New: `mergeSeen`. A single stored mark is ignored |
 | `verifyEdgeShard(bytes, sha256)` | A third, optional argument: the byte limit |
 | Head with extra envelope members | `malformed` |
 | A head could live for 900 s | 600 s, `EDGE_MAX_LIFETIME_S`. A verified card is reused for at most 60 s, `EDGE_MAX_REUSE_S` |
 
 **Shard format.** `withdrawn_refs` is keyed by ref key id and then edition, and `ref_kid` is gone. New:
-`unavailable_editions`, and the optional `unresolved_refs`.
+`unavailable_editions`, and the optional `unresolved_refs` and `unreadable_rows`.
 
 **Publisher and API**
 
@@ -511,7 +522,7 @@ For code written against the first version of this module.
 |---|---|
 | `createEdgePublisherFromEnv(env, ledger, …)` | `createEdgePublisherFromEnv(env, { ledger, alert, … })`. `alert` is required |
 | `readSnapshot()` | `readSnapshot(published)`. The snapshot needs `readAtMs`, `primary`, `reinstatements` and `deletedOrders[].copyIds` |
-| `clampToRestriction` | `carryRestrictions`. New: `edgeShardsAt`, and `EdgeContent.unresolvedRefs` |
+| `clampToRestriction` | `carryRestrictions`. New: `edgeShardsAt`, and in `EdgeContent` `unresolvedRefs` and `unreadableRows` |
 | Refusal types in `publisher.ts` | In `refusal.ts`. The package index exports both |
 | Result of a publish | Also `publicationMs`. New option `elapsedMs`, new constant `EDGE_PUBLICATION_BUDGET_MS`, new warning `publish_over_budget` |
 | `EdgeRefDeriver` | Also `deletedCopyMark`. All three helpers **throw** for a blank or malformed id. New: `isLedgerId` |

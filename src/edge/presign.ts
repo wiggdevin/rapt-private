@@ -36,7 +36,7 @@ export function deletionHorizonSeconds(limits: DeletionHorizonLimits): number {
 
 /** What an upload URL relies on: that the deletion fence waits long enough for it. */
 export interface UploadDeletionGuard {
-  /** The `maxGrantHorizonMs` that the fence really runs with. Its own default is five minutes, which is too short. */
+  /** The `maxGrantHorizonMs` that the fence really runs with, also when that is its default. */
   fenceHorizonMs: number;
   limits: DeletionHorizonLimits;
   /**

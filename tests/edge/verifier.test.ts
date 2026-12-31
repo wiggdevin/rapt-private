@@ -1,12 +1,14 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   checkCard,
   memoryRollbackStore,
-  newestSeen,
+  mergeSeen,
   openEdgeHead,
   replayCard,
   storageRollbackStore,
+  verifyEdgeShard,
   webCryptoEs256Verify,
   type CheckCardOptions,
   type EdgeEntitlement,
@@ -49,7 +51,7 @@ describe("edge verifier", () => {
 
   it.each(vectors.cases as Array<Record<string, any>>)("vector: $name", async (c) => {
     const { rollback } = memoryStorage();
-    if (c["seen"]) await rollback.save(c["seen"], vectors.pinned_keys);
+    if (c["seen"]) await rollback.save([c["seen"]]);
     const { verdict } = await checkCard({
       baseUrl: BASE,
       editionId: c["edition_id"] ?? vectors.default_edition_id,
@@ -236,13 +238,13 @@ describe("edge verifier", () => {
   it("a store that can no longer save does not bring an older head back", async () => {
     const w = await beforeAndAfter();
     const { card } = await checkCard({ ...w.options, fetch: w.stale() });
-    let stored: EdgeSeenHead | null = null;
+    let stored: readonly EdgeSeenHead[] = [];
     let full = false;
     const rollback = {
       load: () => stored,
-      save: (seen: EdgeSeenHead) => {
+      save: (marks: readonly EdgeSeenHead[]) => {
         if (full) throw new Error("QuotaExceededError");
-        stored = seen;
+        stored = marks;
       },
     };
     expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict.status).toBe("active");
@@ -254,7 +256,7 @@ describe("edge verifier", () => {
     expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict).toEqual(no("rolled_back"));
     full = false;
     expect((await checkCard({ ...w.options, rollback })).verdict).toEqual({ status: "withdrawn", scope: "edition" });
-    expect(stored).toMatchObject({ generation: 2 });
+    expect(stored).toMatchObject([{ generation: 2 }]);
   });
 
   it("uses the browser's own timer unless it is given one", async () => {
@@ -558,14 +560,14 @@ describe("edge verifier", () => {
     const { rollback, items } = memoryStorage();
     const kid = w.signer.kid;
     const slow = (async (url: string, init: RequestInit) => {
-      if (url.includes("head.json")) await rollback.save({ kid, generation: 50, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" }, w.keys);
+      if (url.includes("head.json")) await rollback.save([{ kid, generation: 50, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" }]);
       return w.options.fetch!(url, init);
     }) as typeof fetch;
     expect((await checkCard({ ...w.options, rollback, fetch: slow })).verdict).toEqual({
       status: "unavailable",
       reason: "rolled_back",
     });
-    expect(JSON.parse([...items.values()][0]!).generation).toBe(50);
+    expect(JSON.parse([...items.values()][0]!)).toMatchObject([{ generation: 50 }]);
   });
 
   /** One CDN copy from before the withdrawal of alpha, and one from after it. */
@@ -625,14 +627,14 @@ describe("edge verifier", () => {
     const thief = setup();
     await thief.publisher({ signer: leaked, trustedKeys: pin(leaked) }).bootstrap({ generation: 1000 });
     const forged = new Response(thief.r2.objects.get(HEAD_PATH)!.body as Uint8Array<ArrayBuffer>);
-    let stored: EdgeSeenHead | null = null;
-    const rollback = { load: () => stored, save: (seen: EdgeSeenHead) => void (stored = seen) };
+    let stored: readonly EdgeSeenHead[] = [];
+    const rollback = { load: () => stored, save: (marks: readonly EdgeSeenHead[]) => void (stored = marks) };
     const fetchForged = (async (url: string, init: RequestInit) =>
       isHead(url) ? forged.clone() : w.options.fetch!(url, init)) as typeof fetch;
     await checkCard({ ...w.options, rollback, keys: pin(w.signer, leaked), fetch: fetchForged });
-    expect(stored).toMatchObject({ kid: "leaked", generation: 1000 });
+    expect(stored).toMatchObject([{ kid: "leaked", generation: 1000 }]);
     // Another tab, already without the leaked key, saw a newer head than this one gets.
-    stored = { kid: w.signer.kid, generation: 2, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" };
+    stored = [{ kid: w.signer.kid, generation: 2, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" }];
     expect(await w.replay(card, { rollback })).toEqual(no("rolled_back"));
     expect((await checkCard({ ...w.options, rollback })).verdict).toEqual(no("rolled_back"));
   });
@@ -646,7 +648,6 @@ describe("edge verifier", () => {
       digest: "five",
       ...over,
     });
-    const keys = { k: { x: "", y: "" } };
 
     it("a page keeps the newer mark it read from another page, also when storage fails later", async () => {
       const w = await beforeAndAfter();
@@ -681,10 +682,10 @@ describe("edge verifier", () => {
       const started = new Promise<void>((r) => (saving = r));
       const a: EdgeRollbackStore = {
         load: () => inner.load(),
-        save: async (seen, pinned) => {
+        save: async (marks) => {
           saving();
           await held;
-          await inner.save(seen, pinned);
+          await inner.save(marks);
         },
       };
       const slow = checkCard({ ...w.options, rollback: a, fetch: w.stale() });
@@ -692,7 +693,7 @@ describe("edge verifier", () => {
       expect((await checkCard({ ...w.options, rollback: b })).verdict.status).toBe("withdrawn");
       release();
       expect((await slow).verdict).toEqual(no("rolled_back"));
-      expect(JSON.parse([...items.values()][0]!)).toMatchObject({ generation: 2 });
+      expect(JSON.parse([...items.values()][0]!)).toMatchObject([{ generation: 2 }]);
       // A page opened after both.
       const rollback = storageRollbackStore(() => ({ getItem: (k) => items.get(k) ?? null, setItem: () => {} }));
       expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict).toEqual(no("rolled_back"));
@@ -703,27 +704,67 @@ describe("edge verifier", () => {
       ["storage", () => memoryStorage().rollback],
     ])("a save to %s takes the higher of each number", async (_, create) => {
       const store = create();
-      await store.save(mark(), keys);
-      await store.save(mark({ generation: 4, ledgerSeq: 60, digest: "four" }), keys);
-      expect(await store.load()).toEqual(mark({ ledgerSeq: 60 }));
-      await store.save(mark({ generation: 6, ledgerEpoch: 0, ledgerSeq: 1, digest: "six" }), keys);
-      expect(await store.load()).toEqual(mark({ generation: 6, ledgerSeq: 60, digest: "six" }));
-      await store.save(mark({ generation: 6, digest: "other" }), keys);
-      expect(await store.load()).toMatchObject({ digest: "six" });
+      await store.save([mark()]);
+      await store.save([mark({ generation: 4, ledgerSeq: 60, digest: "four" })]);
+      expect(await store.load()).toEqual([mark({ ledgerSeq: 60 })]);
+      await store.save([mark({ generation: 6, ledgerEpoch: 0, ledgerSeq: 1, digest: "six" })]);
+      expect(await store.load()).toEqual([mark({ generation: 6, ledgerSeq: 60, digest: "six" })]);
+      await store.save([mark({ generation: 6, digest: "other" })]);
+      expect(await store.load()).toMatchObject([{ digest: "six" }]);
     });
 
-    it("a stored mark from a key that is not pinned is replaced, not merged", async () => {
-      const { rollback } = memoryStorage();
-      await rollback.save(mark({ kid: "leaked", generation: 900, ledgerSeq: 900 }), { ...keys, leaked: keys.k });
-      await rollback.save(mark(), keys);
-      expect(await rollback.load()).toEqual(mark());
-      expect(newestSeen(mark(), mark({ kid: "leaked", generation: 900 }), keys)).toEqual(mark());
-      expect(newestSeen(null, null, keys)).toBeNull();
+    it("the marks of two keys never mix", () => {
+      const leaked = mark({ kid: "leaked", generation: 900, ledgerSeq: 900 });
+      expect(mergeSeen([mark()], [leaked])).toEqual([mark(), leaked]);
+      expect(mergeSeen([mark(), leaked], [mark({ ledgerSeq: 60 })])).toEqual([mark({ ledgerSeq: 60 }), leaked]);
     });
 
-    it("a store that returns something that is not a mark does not switch the protection off", async () => {
+    it("a player that pins only the old key does not erase the mark of the new one", async () => {
       const w = await beforeAndAfter();
-      const rollback = { load: () => ({ generation: "high" }) as unknown as EdgeSeenHead, save: () => {} };
+      const next = newSigner("next");
+      const both = pin(w.signer, next);
+      await w.publisher({ signer: next, trustedKeys: both }).publish();
+      const { rollback } = memoryStorage();
+      expect((await checkCard({ ...w.options, rollback, keys: both })).verdict.status).toBe("withdrawn");
+      // The old build, served an old copy of the head.
+      await checkCard({ ...w.options, rollback, fetch: w.stale() });
+      const { rollback: newPage } = memoryStorage();
+      await newPage.save(await rollback.load());
+      const later = await checkCard({ ...w.options, rollback: newPage, keys: both, fetch: w.stale() });
+      expect(later.verdict).toEqual(no("rolled_back"));
+    });
+
+    it("a leaked key cannot lock a device out once it is no longer pinned", async () => {
+      const w = await world();
+      const leaked = newSigner("leaked");
+      const { rollback } = memoryStorage();
+      const both = pin(w.signer, leaked);
+      expect((await checkCard({ ...w.options, rollback, keys: both })).verdict.status).toBe("active");
+      const thief = setup();
+      thief.ledger.current = snapshot({ seq: Number.MAX_SAFE_INTEGER });
+      await thief.publisher({ signer: leaked, trustedKeys: pin(leaked) }).bootstrap({ generation: 1 });
+      const forged = thief.r2.objects.get(HEAD_PATH)!.body as Uint8Array<ArrayBuffer>;
+      const attack = {
+        ...w.options,
+        rollback,
+        keys: both,
+        fetch: (async (url: string, init: RequestInit) =>
+          isHead(url) ? new Response(forged) : w.options.fetch!(url, init)) as typeof fetch,
+      };
+      // Current or expired, it raises only the mark of its own key.
+      await checkCard(attack);
+      await checkCard({ ...attack, now: () => T0 + 700_000 });
+      expect((await checkCard({ ...w.options, rollback, keys: both })).verdict).toEqual(no("rolled_back"));
+      expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("active");
+    });
+
+    it.each<[string, unknown]>([
+      ["nothing", null],
+      ["one mark without a list", { generation: 1 }],
+      ["a damaged mark", [{ generation: "high" }, null]],
+    ])("a store that returns %s does not switch the protection off", async (_, value) => {
+      const w = await beforeAndAfter();
+      const rollback = { load: () => value as readonly EdgeSeenHead[], save: () => {} };
       expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("withdrawn");
       expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict).toEqual(no("rolled_back"));
     });
@@ -742,16 +783,29 @@ describe("edge verifier", () => {
 
   it("keeps the newest generation when an asynchronous store is written in parallel", async () => {
     const w = await beforeAndAfter();
-    let stored: EdgeSeenHead | null = null;
+    let stored: readonly EdgeSeenHead[] = [];
     const tick = () => new Promise((r) => setTimeout(r, 2));
     const rollback = {
       load: async () => (await tick(), stored),
-      save: async (seen: EdgeSeenHead) => void (await tick(), (stored = seen)),
+      save: async (marks: readonly EdgeSeenHead[]) => void (await tick(), (stored = marks)),
     };
     await Promise.all([
       checkCard({ ...w.options, rollback }),
       checkCard({ ...w.options, rollback, fetch: w.stale() }),
     ]);
-    expect(stored).toMatchObject({ generation: 2 });
+    expect(stored).toMatchObject([{ generation: 2 }]);
+  });
+
+  it.each([
+    ["unresolved_refs", { k: ["alpha"] }],
+    ["unreadable_rows", { alpha: true }],
+  ])("refuses a shard with a damaged %s", async (member, value) => {
+    const shard = { v: 2, editions: {}, withdrawn_editions: [], unavailable_editions: [], withdrawn_refs: {} };
+    const open = async (content: object) => {
+      const bytes = Buffer.from(JSON.stringify(content));
+      return verifyEdgeShard(bytes, createHash("sha256").update(bytes).digest("hex"));
+    };
+    expect(await open(shard)).toMatchObject({ ok: true });
+    expect(await open({ ...shard, [member]: value })).toEqual({ ok: false, reason: "malformed" });
   });
 });

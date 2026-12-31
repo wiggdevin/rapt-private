@@ -18,7 +18,10 @@ const MAX_HTTP_TRIES = 4;
 const HTTP_TIMEOUT_MS = 10_000;
 /** A longer Retry-After goes to the outbox instead of holding the caller. */
 const MAX_IN_PROCESS_WAIT_MS = 8_000;
-/** Longer than the worst case of one delivery: 4 timeouts, 3 waits and 4 rate limit waits is 96 s. */
+/**
+ * Longer than 4 timeouts, 3 waits and 4 rate limit waits, which is 96 s. The wait for a locked address or a slow store
+ * comes on top and has no limit here, so `LAST_START_MS` is what keeps a late request from starting.
+ */
 const LEASE_MS = 120_000;
 /** No request starts later than this into a lease, so it ends before another worker may take the row. */
 const LAST_START_MS = LEASE_MS - 2 * HTTP_TIMEOUT_MS;

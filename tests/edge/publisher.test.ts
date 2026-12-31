@@ -554,13 +554,47 @@ describe("edge manifest publisher", () => {
       expect(await scan(w, "beta")).toEqual(WITHDRAWN);
       expect(await scan(w, "gift", personalized())).toMatchObject({ status: "active" });
       // Repaired and reinstated.
+      const edition = { kind: "edition", editionId: "alpha", opId: "op-2", commitSeq: 13, witnessed: true } as const;
       w.ledger.current = snapshot({
         seq: 13,
         withdrawnEditionIds: ["beta"],
-        reinstatements: [{ kind: "edition", editionId: "alpha", opId: "op-2", commitSeq: 13, witnessed: true }],
+        reinstatements: [edition, { ...edition, kind: "rows_repaired" }],
       });
       await w.publisher().publish();
       expect(await scan(w, "alpha")).toMatchObject({ status: "active" });
+    });
+
+    it.each<[string, Partial<TestSnapshot>]>([
+      ["copy", { withdrawnCopies: [{ copyId: "copy 9", editionId: "alpha" }] }],
+      ["order", { deletedOrders: [{ orderId: " ", editionId: "alpha", copyIds: ["copy-9"] }] }],
+    ])("a lost %s row that nobody could read is not lifted by reinstating the edition", async (_, bad) => {
+      const lift = (kind: "edition" | "rows_repaired", commitSeq: number, editionId = "alpha") =>
+        ({ kind, editionId, opId: "op", commitSeq, witnessed: true }) as const;
+      const publish = async (seq: number, over: Partial<TestSnapshot>) => {
+        w.ledger.current = snapshot({ seq, ...over });
+        return (await w.publisher().publish()).warnings;
+      };
+      await w.publisher().bootstrap({ generation: 1 });
+      await publish(11, bad);
+      for (let seq = 12; seq < 15; seq++) {
+        expect(await publish(seq, { reinstatements: [lift("edition", seq)] })).toEqual({ reinstatement_rejected: 1 });
+        expect(await scan(w, "alpha", copy("copy-9"))).toEqual(EDITION_OFF);
+      }
+      // About another edition, too old, or while a bad row is still there.
+      await publish(15, { reinstatements: [lift("edition", 15), lift("rows_repaired", 15, "beta")] });
+      expect(await scan(w, "alpha", copy("copy-9"))).toEqual(EDITION_OFF);
+      const old = [lift("rows_repaired", 15)];
+      expect(await publish(16, { reinstatements: old })).toEqual({ restriction_kept: 1, reinstatement_rejected: 1 });
+      await publish(17, { ...bad, reinstatements: [lift("edition", 17), lift("rows_repaired", 17)] });
+      expect(await publish(18, { reinstatements: [lift("edition", 18)] })).toEqual({ reinstatement_rejected: 1 });
+      expect(await scan(w, "alpha", copy("copy-9"))).toEqual(EDITION_OFF);
+
+      const good = { withdrawnCopies: [{ copyId: "copy-9", editionId: "alpha" }] };
+      await publish(19, { ...good, reinstatements: [lift("rows_repaired", 19)] });
+      expect(await scan(w, "alpha")).toEqual(EDITION_OFF);
+      expect(await publish(20, { ...good, reinstatements: [lift("edition", 20)] })).toEqual({});
+      expect(await scan(w, "alpha")).toMatchObject({ status: "active" });
+      expect(await scan(w, "alpha", copy("copy-9"))).toEqual(WITHDRAWN_COPY);
     });
 
     it("an unidentifiable one stops the whole publication until every card is unavailable", async () => {

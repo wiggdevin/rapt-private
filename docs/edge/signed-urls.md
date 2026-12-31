@@ -59,7 +59,8 @@ deletion: {
 
 `transactionDelaySeconds` is needed because the fence reads its start time before it commits DELETING. A grant can be
 minted in between. It must be above zero, and it is only true if a statement or transaction timeout enforces it. Reading
-is not affected. With the fence's own default of five minutes, **every upload is refused**: configure the fence first.
+is not affected. The fence's own default of five minutes leaves only 180 s for the three limits and the delay together.
+With more than that, **every upload is refused** until the fence is configured.
 
 The first two have no default, because this module cannot know them. **They are only true if something enforces them**:
 a timeout on the job, and a limit on the transfer. R2's documentation states no limit for how long an accepted upload may
@@ -73,7 +74,8 @@ The order of events (architecture, section 4):
    so count on two days, not one.
 2. Deletion begins: the order leaves ACTIVE, no new URL is minted and no promotion passes the fence. The grant's clock
    starts **before** the order is read, so a grant that raced the deletion still ends at most 120 s after the change to
-   DELETING was **committed**. The horizon counts from that commit.
+   DELETING was **committed**. The horizon should count from that commit. Today the fence counts from a little earlier, which
+   is what `transactionDelaySeconds` is for.
 3. **First sweep**, right away: objects, versions, multipart uploads and temporary files. The receipt is `PROVISIONAL`.
 4. Wait for the horizon.
 5. **Second sweep**, of the same four. The receipt becomes `FINAL` only when it finds nothing left and every external copy
@@ -90,7 +92,7 @@ there. It stays, in case the store changes.
 This module cannot change the fence. It needs:
 
 - `maxGrantHorizonMs` of at least `1000 * (deletionHorizonSeconds(limits) + transactionDelaySeconds)`, from the same
-  configuration as the minter's `deletion`. Its default of five minutes covers no job and no slow upload.
+  configuration as the minter's `deletion`. Its default of five minutes leaves 180 s for the job, the transfer, the clocks and the delay.
 - A start time read **after** the change to DELETING is committed. Today it is read before, so a slow commit shortens the
   horizon by that time. Until then, `transactionDelaySeconds` must cover it.
 - The first sweep at the start of the deletion, with a `PROVISIONAL` receipt. Today both sweeps run back to back after the

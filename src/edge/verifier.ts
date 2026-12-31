@@ -75,6 +75,8 @@ export interface EdgeShard {
    * `unavailable_editions` too, so a player has nothing to do here. Left out when there are none.
    */
   unresolved_refs?: Record<string, Record<string, string[]>>;
+  /** For the publisher only, as above: editions with a copy or order row that nobody could read. */
+  unreadable_rows?: string[];
 }
 
 export type EdgeUnavailableReason =
@@ -111,7 +113,7 @@ export type EdgeVerdict =
   /** Show "temporarily unavailable". */
   | { status: "unavailable"; reason: EdgeUnavailableReason };
 
-/** The newest signed head this client has read: its high-water mark. The signature is not part of it, see the docs. */
+/** The newest head of one signing key that this client has read: its high-water mark. The signature is not part of it. */
 export interface EdgeSeenHead {
   kid: string;
   generation: number;
@@ -123,13 +125,14 @@ export interface EdgeSeenHead {
 
 /** If either method throws, the verdict is `unavailable`. */
 export interface EdgeRollbackStore {
-  load(): EdgeSeenHead | null | Promise<EdgeSeenHead | null>;
+  /** One mark for each signing key. Empty on a first visit. */
+  load(): readonly EdgeSeenHead[] | Promise<readonly EdgeSeenHead[]>;
   /**
-   * A save never lowers the stored mark: other tabs write to the same place, and their saves can arrive in any order.
-   * So read what is stored, take `newestSeen(stored, seen, keys)` and write that, as one step that nothing can come
-   * between. `keys` are the pinned ones. A stored mark made with any other key does not count and is replaced.
+   * A save never lowers or drops a stored mark: other tabs write to the same place, their saves can arrive in any order,
+   * and an older player may pin other keys. So read what is stored, take `mergeSeen(stored, marks)` and write that, as
+   * one step that nothing can come between.
    */
-  save(seen: EdgeSeenHead, keys: EdgePinnedKeys): void | Promise<void>;
+  save(marks: readonly EdgeSeenHead[]): void | Promise<void>;
 }
 
 /** The answer of the live entitlement check for one personalised card, read from the ledger's primary. */
@@ -408,7 +411,7 @@ async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | n
     const checked = checkHead(read.value, { keys: options.keys, nowMs: latest(got.at), seen });
     // A head that this clock refuses still proves that older ones are out of date.
     if (checked.ok || checked.reason === "not_yet_valid" || checked.reason === "expired") {
-      await saveSeen(options.rollback, seenHead(read.value), options.keys);
+      await saveSeen(options.rollback, seenHead(read.value));
     }
     return checked.ok ? { ok: true, value: { ...checked.value, at: got.at } } : checked;
   };
@@ -570,11 +573,11 @@ async function askEntitlement(
 
 /** Keeps the mark for the life of the page only. Use it where there is no storage at all. */
 export function memoryRollbackStore(): EdgeRollbackStore {
-  let memory: EdgeSeenHead | null = null;
+  let memory: readonly EdgeSeenHead[] = [];
   return {
     load: () => memory,
-    save: (seen, keys) => {
-      memory = newestSeen(memory, seen, keys);
+    save: (marks) => {
+      memory = mergeSeen(memory, marks);
     },
   };
 }
@@ -588,20 +591,19 @@ export function storageRollbackStore(
   storage: () => Pick<Storage, "getItem" | "setItem">,
   key = "rapt.edge.seen.v2",
 ): EdgeRollbackStore {
-  const load = (): EdgeSeenHead | null => {
+  const load = (): EdgeSeenHead[] => {
     try {
-      const value: unknown = JSON.parse(storage().getItem(key) ?? "null");
-      return isSeenHead(value) ? value : null;
+      return seenHeads(JSON.parse(storage().getItem(key) ?? "[]"));
     } catch {
-      return null;
+      return [];
     }
   };
   return {
     load,
-    save: (seen, keys) => {
+    save: (marks) => {
       try {
         // Read and written without a wait in between, so a save from another tab is not undone.
-        storage().setItem(key, JSON.stringify(newestSeen(load(), seen, keys)));
+        storage().setItem(key, JSON.stringify(mergeSeen(load(), marks)));
       } catch {
         // Blocked or full: the copy in memory still protects this page.
       }
@@ -611,8 +613,8 @@ export function storageRollbackStore(
 
 const STORAGE_FAILED = new Error("The rollback store failed");
 
-/** The mark of each store as this page knows it. It holds even when the store cannot save. */
-const marks = new WeakMap<EdgeRollbackStore, EdgeSeenHead>();
+/** The marks of each store as this page knows them. They hold even when the store cannot save. */
+const known = new WeakMap<EdgeRollbackStore, readonly EdgeSeenHead[]>();
 
 const seenHead = ({ head, kid, digest }: OpenedEdgeHead): EdgeSeenHead => ({
   kid,
@@ -622,63 +624,68 @@ const seenHead = ({ head, kid, digest }: OpenedEdgeHead): EdgeSeenHead => ({
   digest,
 });
 
+/** The higher of each number. Key and digest are those of the higher generation, or of `a` when both are equal. */
+const higher = (a: EdgeSeenHead, b: EdgeSeenHead): EdgeSeenHead => ({
+  ...(b.generation > a.generation ? b : a),
+  ledgerEpoch: Math.max(a.ledgerEpoch, b.ledgerEpoch),
+  ledgerSeq: Math.max(a.ledgerSeq, b.ledgerSeq),
+});
+
 /**
- * The high-water mark of two: the higher of each number. The key and the digest are those of the higher generation, or of
- * `a` when both have the same one. A mark made with a key that is not pinned does not count.
+ * Joins two lists of marks. The marks of different keys never mix: whoever has a leaked key can sign any number, and
+ * that must stop counting when the key is no longer pinned.
  */
-export function newestSeen(a: EdgeSeenHead | null, b: EdgeSeenHead, keys: EdgePinnedKeys): EdgeSeenHead;
-export function newestSeen(a: EdgeSeenHead | null, b: EdgeSeenHead | null, keys: EdgePinnedKeys): EdgeSeenHead | null;
-export function newestSeen(a: EdgeSeenHead | null, b: EdgeSeenHead | null, keys: EdgePinnedKeys): EdgeSeenHead | null {
-  if (!a || !has(keys, a.kid)) return b;
-  if (!b || !has(keys, b.kid)) return a;
-  return {
-    ...(b.generation > a.generation ? b : a),
-    ledgerEpoch: Math.max(a.ledgerEpoch, b.ledgerEpoch),
-    ledgerSeq: Math.max(a.ledgerSeq, b.ledgerSeq),
-  };
+export function mergeSeen(a: readonly EdgeSeenHead[], b: readonly EdgeSeenHead[]): EdgeSeenHead[] {
+  const byKid = new Map<string, EdgeSeenHead>();
+  for (const mark of [...a, ...b]) {
+    const before = byKid.get(mark.kid);
+    byKid.set(mark.kid, before ? higher(before, mark) : mark);
+  }
+  return [...byKid.values()];
 }
 
-const sameSeen = (a: EdgeSeenHead | null, b: EdgeSeenHead): boolean =>
+const sameSeen = (a: EdgeSeenHead | undefined, b: EdgeSeenHead): boolean =>
   a?.kid === b.kid &&
   a.digest === b.digest &&
   a.generation === b.generation &&
   a.ledgerEpoch === b.ledgerEpoch &&
   a.ledgerSeq === b.ledgerSeq;
 
-/** What is stored, or null when it is damaged. */
-async function loadStored(store: EdgeRollbackStore): Promise<EdgeSeenHead | null> {
-  let stored: EdgeSeenHead | null;
+/** The marks in a stored value. Damaged ones are left out. */
+const seenHeads = (value: unknown): EdgeSeenHead[] => (Array.isArray(value) ? value.filter(isSeenHead) : []);
+
+async function loadStored(store: EdgeRollbackStore): Promise<EdgeSeenHead[]> {
   try {
-    stored = await store.load();
+    return seenHeads(await store.load());
   } catch {
     throw STORAGE_FAILED;
   }
-  return isSeenHead(stored) ? stored : null;
 }
 
-/** Raises this page's mark. It never goes down, whatever the store says later. */
-function remember(store: EdgeRollbackStore, seen: EdgeSeenHead | null, keys: EdgePinnedKeys): EdgeSeenHead | null {
-  const mark = newestSeen(marks.get(store) ?? null, seen, keys);
-  if (mark) marks.set(store, mark);
-  return mark;
+/** Raises this page's marks. They never go down, whatever the store says later. */
+function remember(store: EdgeRollbackStore, marks: readonly EdgeSeenHead[]): readonly EdgeSeenHead[] {
+  const all = mergeSeen(known.get(store) ?? [], marks);
+  known.set(store, all);
+  return all;
 }
 
-/** The mark of this page and of every other one that shares the store. */
+/** The highest mark over all pinned keys, from this page and every other one that shares the store. */
 async function loadSeen(store: EdgeRollbackStore, keys: EdgePinnedKeys): Promise<EdgeSeenHead | null> {
-  return remember(store, await loadStored(store), keys);
+  const [first, ...rest] = remember(store, await loadStored(store)).filter((mark) => has(keys, mark.kid));
+  return first ? rest.reduce(higher, first) : null;
 }
 
 const saving = new WeakMap<EdgeRollbackStore, Promise<void>>();
 
 /** Load and save are two steps, so saves to one store object run one after another. The store covers other tabs. */
-function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead, keys: EdgePinnedKeys): Promise<void> {
-  remember(store, seen, keys);
+function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead): Promise<void> {
+  remember(store, [seen]);
   const save = async (): Promise<void> => {
     const stored = await loadStored(store);
-    const mark = remember(store, stored, keys);
-    if (!mark || sameSeen(stored, mark)) return;
+    const marks = mergeSeen(stored, remember(store, stored));
+    if (marks.length === stored.length && marks.every((mark, i) => sameSeen(stored[i], mark))) return;
     try {
-      await store.save(mark, keys);
+      await store.save(marks);
     } catch {
       throw STORAGE_FAILED;
     }
@@ -842,7 +849,8 @@ function isShard(s: Record<string, unknown>): s is Record<string, unknown> & Edg
     isStringArray(s["withdrawn_editions"]) &&
     isStringArray(s["unavailable_editions"]) &&
     isRefHashes(s["withdrawn_refs"]) &&
-    (s["unresolved_refs"] === undefined || isRefHashes(s["unresolved_refs"]))
+    (s["unresolved_refs"] === undefined || isRefHashes(s["unresolved_refs"])) &&
+    (s["unreadable_rows"] === undefined || isStringArray(s["unreadable_rows"]))
   );
 }
 

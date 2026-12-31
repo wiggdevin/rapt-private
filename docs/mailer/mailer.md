@@ -131,12 +131,14 @@ Variables: `RESEND_API_KEY`, `RESEND_FROM_DOMAIN`, `RESEND_WEBHOOK_SECRET`.
 
 ## Migration notes
 
+The first two rows compare with the first version of this module, the last two with the version before the lock.
+
 | Before | Now |
 |---|---|
 | `MailSuppressionPort.isSuppressed(address)` | `whileNotSuppressed(address, start)`. The in-memory class still has `isSuppressed` for tests |
-| `InMemoryMailSuppression.suppress` returns nothing | Returns a promise. It applies at once unless the address is locked. New: `transaction` |
+| `MailSuppressionPort.suppress(address, reason, nowMs)` | Gone from the port: `MailWebhookStorePort.record` adds suppressions. The in-memory class has `suppress(address, reason)`, which waits while the address is locked, and `transaction` |
 | `MailWebhookStorePort.record` | Same signature. It must take the lock described above |
-| A complaint during the wait for a rate limit slot stopped the email | It is stored right after the request has started, at most about 8 s later, and stops the next one. During a backoff it still stops the email |
+| A complaint during the wait for a rate limit slot stopped the email | It is stored right after that request has started, and after those of other emails that already wait for the same address: up to about 8 s for each. It stops every later one. During a backoff it still stops the email |
 
 ## Not tested against the real service
 

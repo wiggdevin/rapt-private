@@ -28,7 +28,12 @@ export type LedgerReinstatement = {
   commitSeq: number;
   /** True only when both the log and the witness hold the COMMIT and no ABORT exists. */
   witnessed: boolean;
-} & ({ kind: "edition" } | { kind: "copy"; copyId: string });
+} & (
+  | { kind: "edition" }
+  | { kind: "copy"; copyId: string }
+  /** Every copy and order row of this edition that could not be read has been repaired. Only a person can know that. */
+  | { kind: "rows_repaired" }
+);
 
 export interface LedgerPosition {
   epoch: number;
@@ -78,6 +83,11 @@ export interface EdgeContent {
    * be told about them, so their edition is off for as long as one of them is here.
    */
   unresolvedRefs: RefHashes;
+  /**
+   * Editions with a copy or order row that could not be read. Nobody knows which card it was about, so the edition is
+   * off for as long as it is here.
+   */
+  unreadableRows: Set<string>;
 }
 
 export interface EdgeShardObject {
@@ -112,6 +122,7 @@ const committed = { editionId: publicId, opId: ledgerId, commitSeq: count, witne
 const reinstatementSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("edition"), ...committed }),
   z.object({ kind: z.literal("copy"), copyId: ledgerId, ...committed }),
+  z.object({ kind: z.literal("rows_repaired"), ...committed }),
 ]);
 
 const editionSchema = z.object({
@@ -162,12 +173,13 @@ export function buildEdgeContent(
 ): EdgeContent {
   const withdrawnEditions = new Set<string>();
   const unavailableEditions = new Set<string>();
+  const unreadableRows = new Set<string>();
   const withdrawnRefs: RefHashes = new Map(refs.map((r) => [r.refKid, new Map<string, Set<string>>()]));
 
-  const malformed = (row: unknown): void => {
+  const malformed = (row: unknown, off: Set<string>): void => {
     const id = identifyEdition(row);
     if (id === null) throw new EdgePublishRefusedError("restriction_unreadable");
-    unavailableEditions.add(id);
+    off.add(id);
     warn(warnings, "restriction_malformed");
   };
   const restrict = (editionId: string, refsOf: (deriver: EdgeRefDeriver) => string[]): void => {
@@ -179,16 +191,16 @@ export function buildEdgeContent(
   for (const id of restrictionRows(snapshot.withdrawnEditionIds)) {
     const parsed = publicId.safeParse(id);
     if (parsed.success) withdrawnEditions.add(parsed.data);
-    else malformed({ editionId: id });
+    else malformed({ editionId: id }, unavailableEditions);
   }
   for (const row of restrictionRows(snapshot.withdrawnCopies)) {
     const { data } = copySchema.safeParse(row);
     if (data) restrict(data.editionId, (r) => [r.copyRef(data.copyId)]);
-    else malformed(row);
+    else malformed(row, unreadableRows);
   }
   for (const row of restrictionRows(snapshot.deletedOrders)) {
     const { data } = orderSchema.safeParse(row);
-    if (!data) malformed(row);
+    if (!data) malformed(row, unreadableRows);
     else {
       restrict(data.editionId, (r) => [
         r.orderRef(data.orderId),
@@ -219,7 +231,14 @@ export function buildEdgeContent(
     }
     if (id !== null) seen.add(id);
   }
-  return withdrawalWins({ editions, withdrawnEditions, unavailableEditions, withdrawnRefs, unresolvedRefs: new Map() });
+  return withdrawalWins({
+    editions,
+    withdrawnEditions,
+    unavailableEditions,
+    withdrawnRefs,
+    unresolvedRefs: new Map(),
+    unreadableRows,
+  });
 }
 
 function restrictionRows(rows: unknown): readonly unknown[] {
@@ -227,11 +246,12 @@ function restrictionRows(rows: unknown): readonly unknown[] {
   return rows;
 }
 
-/** The one place that turns an edition off for its unresolved restrictions, so nothing can forget to. */
+/** The one place that turns an edition off for restrictions that name no card, so nothing can forget to. */
 function withdrawalWins(content: EdgeContent): EdgeContent {
   for (const byEdition of content.unresolvedRefs.values()) {
     for (const id of byEdition.keys()) content.unavailableEditions.add(id);
   }
+  for (const id of content.unreadableRows) content.unavailableEditions.add(id);
   for (const id of [...content.withdrawnEditions, ...content.unavailableEditions]) content.editions.delete(id);
   return content;
 }
@@ -260,7 +280,7 @@ function* eachRef(all: RefHashes): Generator<RefPath> {
  *
  * Reinstating an edition lifts what was said about the edition itself, never a restriction on one of its copies or
  * orders. An unresolved one keeps the edition off in every later generation until its row is back, or its copy is
- * reinstated.
+ * reinstated. A row that could not be read keeps it off until a `rows_repaired`.
  *
  * At an unchanged ledger position, grants cannot grow either. This covers a withdrawal that is blocking but not yet
  * durable, and stops a stray database edit from granting playback without a ledger entry.
@@ -286,6 +306,7 @@ export function carryRestrictions(
       ]),
     ),
     unresolvedRefs: new Map(),
+    unreadableRows: new Set(next.unreadableRows),
   };
   const keep = (from: ReadonlySet<string>, to: Set<string>): void => {
     for (const id of from) {
@@ -329,8 +350,12 @@ export function carryRestrictions(
   }
   const unresolved = [...eachRef(result.unresolvedRefs)];
   warn(warnings, "restriction_unmatched", unresolved.length);
-  const unresolvedEditions = new Set(unresolved.map(([, editionId]) => editionId));
-  warn(warnings, "reinstatement_rejected", [...unresolvedEditions].filter(editionLifted).length);
+  const unreadable = [...published.unreadableRows].filter(
+    (id) => !next.unreadableRows.has(id) && !lifted.some((r) => r.kind === "rows_repaired" && r.editionId === id),
+  );
+  for (const id of unreadable) result.unreadableRows.add(id);
+  const stillOff = new Set([...unresolved.map(([, editionId]) => editionId), ...unreadable]);
+  warn(warnings, "reinstatement_rejected", [...stillOff].filter(editionLifted).length);
   withdrawalWins(result);
 
   // Someone reinstated this and it stays off, so say so. Unless the ledger itself restricts it again.
@@ -340,6 +365,7 @@ export function carryRestrictions(
       const before = published.withdrawnEditions.has(id) || published.unavailableEditions.has(id);
       return before && !next.withdrawnEditions.has(id) && !next.unavailableEditions.has(id);
     }
+    if (r.kind === "rows_repaired") return unreadable.includes(r.editionId);
     return refs.some((deriver) => {
       const ref = deriver.copyRef(r.copyId);
       return (
@@ -407,11 +433,13 @@ export function mergeShards(shards: readonly EdgeShard[]): EdgeContent {
     unavailableEditions: new Set(),
     withdrawnRefs: new Map(),
     unresolvedRefs: new Map(),
+    unreadableRows: new Set(),
   };
   for (const shard of shards) {
     for (const [id, e] of Object.entries(shard.editions)) content.editions.set(id, e);
     for (const id of shard.withdrawn_editions) content.withdrawnEditions.add(id);
     for (const id of shard.unavailable_editions) content.unavailableEditions.add(id);
+    for (const id of shard.unreadable_rows ?? []) content.unreadableRows.add(id);
     for (const [kid, byEdition] of Object.entries(shard.withdrawn_refs)) {
       if (!content.withdrawnRefs.has(kid)) content.withdrawnRefs.set(kid, new Map());
       for (const [id, hashes] of Object.entries(byEdition)) {
@@ -463,6 +491,7 @@ export function edgeShardsAt(content: EdgeContent, bits: number): Array<EdgeShar
     if (edition) shard.editions[id] = orderEdition(edition);
     if (content.withdrawnEditions.has(id)) shard.withdrawn_editions.push(id);
     if (content.unavailableEditions.has(id)) shard.unavailable_editions.push(id);
+    if (content.unreadableRows.has(id)) (shard.unreadable_rows ??= []).push(id);
     for (const [kid, byEdition] of content.withdrawnRefs) {
       const hashes = byEdition.get(id);
       const target = shard.withdrawn_refs[kid];
