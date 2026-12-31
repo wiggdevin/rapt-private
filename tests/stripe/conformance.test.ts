@@ -210,8 +210,8 @@ const VARIANTS: [variant: string, Breakage][] = [
       const { inbox } = parts;
       return {
         inbox: {
-          ensurePending(pending: Restriction) {
-            const repair = atStep().then(() => inbox.ensurePending(pending));
+          ensurePending(eventId: string, delivered: Restriction | null) {
+            const repair = atStep().then(() => inbox.ensurePending(eventId, delivered));
             const done = repair.catch(() => undefined).then(() => (locks.repair = undefined));
             locks.repair = done;
             return repair;
@@ -313,7 +313,11 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     "sets the pending restriction again although the permanent one is in",
     "a repeated delivery changes nothing",
     ({ restrictions }) => ({
-      inbox: { ensurePending: async (pending: Restriction) => restrictions.addPending(pending) },
+      inbox: {
+        ensurePending: async (_: string, delivered: Restriction | null) => {
+          if (delivered) restrictions.addPending(delivered);
+        },
+      },
     }),
   ],
   [
@@ -341,10 +345,10 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     "a handover in the middle of a repair",
     ({ restrictions }, atStep) => ({
       inbox: {
-        async ensurePending(pending: Restriction) {
-          if (restrictions.isPermanent(pending.eventId)) return;
+        async ensurePending(_: string, delivered: Restriction | null) {
+          if (!delivered || restrictions.isPermanent(delivered)) return;
           await atStep();
-          restrictions.addPending(pending);
+          restrictions.addPending(delivered);
         },
       },
     }),
@@ -368,8 +372,8 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     "a repeat in the middle of the handover",
     (parts, atStep) => ({
       inbox: {
-        async ensurePending(pending: Restriction) {
-          if (parts.row(pending.eventId).lane === "restricting") parts.restrictions.addPending(pending);
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          if (delivered && parts.row(eventId).lane === "restricting") parts.restrictions.addPending(delivered);
         },
         async moveToAccounting(claimed: ClaimedEvent) {
           parts.restrictions.dropPending(claimed.event.eventId);
@@ -440,6 +444,8 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
       inbox: {
         insertIfNew: (event: InboxEvent, pending: Restriction | null) =>
           inbox.insertIfNew({ ...event, eventId: event.eventId.slice(0, 64) }, pending),
+        ensurePending: (eventId: string, delivered: Restriction | null) =>
+          inbox.ensurePending(eventId.slice(0, 64), delivered),
       },
     }),
   ],
@@ -693,8 +699,8 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
       inbox: {
         insertIfNew: (event: InboxEvent, pending: Restriction | null) =>
           inbox.insertIfNew(event, pending?.paymentIntentId ? pending : null),
-        ensurePending: async (pending: Restriction) => {
-          if (pending.paymentIntentId) await inbox.ensurePending(pending);
+        ensurePending: async (eventId: string, delivered: Restriction | null) => {
+          if (delivered?.paymentIntentId) await inbox.ensurePending(eventId, delivered);
         },
       },
     }),
@@ -746,8 +752,8 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
       return {
         inbox: {
           insertIfNew: (event: InboxEvent) => inbox.insertIfNew(event, null),
-          async ensurePending(pending: Restriction) {
-            restrictions.addPending({ ...pending, eventId: pending.chargeId ?? "" });
+          async ensurePending(_: string, delivered: Restriction | null) {
+            if (delivered) restrictions.addPending({ ...delivered, eventId: delivered.chargeId ?? "" });
           },
           async moveToAccounting(claimed: ClaimedEvent) {
             restrictions.dropPending(keyOf(claimed.event));
@@ -1329,6 +1335,9 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
           } catch {
             return "duplicate";
           }
+        },
+        ensurePending: async (eventId: string, delivered: Restriction | null) => {
+          if (inbox.get(eventId)) await inbox.ensurePending(eventId, delivered);
         },
       },
     }),

@@ -38,16 +38,22 @@ export interface WebhookInbox {
    */
   insertIfNew(event: InboxEvent, pending: Restriction | null): Promise<"inserted" | "duplicate">;
   /**
-   * Makes sure that a stored event has its restriction: sets the pending one if it is missing, and
-   * changes nothing once a permanent one with the same event id exists. Called on every delivery of
-   * a refund or dispute, duplicates too, before the delivery is acknowledged. So if the restriction
-   * was ever lost, the next delivery repairs it.
+   * Makes sure that a stored event has its restriction, if it needs one. Called on every delivery of
+   * every event, duplicates too, before the delivery is acknowledged. So if the restriction was ever
+   * lost, the next delivery repairs it. Throw if the event is not stored.
    *
-   * It can run at the same moment as `moveToAccounting`. A repeat during or after the handover must
-   * never leave a pending restriction behind: nobody would drop it, and the card would stay off even
-   * after an owner has reinstated it.
+   * The stored event decides, not the delivery: set the pending restriction that `restrictionOf`
+   * gives for the row. Only if the row calls for none, set the `delivered` one, if there is one. That
+   * happens when an earlier release ignored the type, or when the stored event names no payment. Only
+   * add, and never replace: if the event has a pending restriction, or its permanent one is in
+   * (`sameRestriction`), change nothing.
+   *
+   * It can run at the same moment as `moveToAccounting`. If the row calls for a restriction, a repeat
+   * during or after the handover must never leave a pending one behind: nobody would drop it, and the
+   * card would stay off even after an owner has reinstated it. A `delivered` one is never handed over.
+   * It stays until a person removes it.
    */
-  ensurePending(pending: Restriction): Promise<void>;
+  ensurePending(eventId: string, delivered: Restriction | null): Promise<void>;
   /**
    * Leases up to `limit` events of one lane that are due, and raises their `attempt`. Earliest due
    * time first, then the order they were stored in. An event is due when it is new, when its retry
@@ -58,9 +64,10 @@ export interface WebhookInbox {
   /**
    * Hands over from the `restricting` lane: drops the event's pending restriction and makes it due
    * now in the `accounting` lane, in one step. Called after `withdraw_playback` has committed the
-   * permanent restriction, so there is no moment without one. Do not trust the caller on that: if
-   * the event sets a restriction and there is no permanent one with its event id, return false and
-   * change nothing.
+   * permanent restriction, so there is no moment without one. Do not trust the caller on that, or
+   * the event it hands in. Take the restriction that `restrictionOf` gives for the stored row. If the
+   * permanent one is not in, or names another payment (`sameRestriction`), return false and change
+   * nothing. If the row calls for none, just move it, and leave a pending restriction where it is.
    */
   moveToAccounting(claimed: ClaimedEvent): Promise<boolean>;
   /** Finishes an event. */

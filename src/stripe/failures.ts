@@ -1,3 +1,6 @@
+import { z } from "zod";
+import type { Clock } from "./ports.js";
+
 export type StripeApiErrorKind =
   /** The key was used before with different parameters. */
   | "idempotency_mismatch"
@@ -66,7 +69,7 @@ export function failureCodeOf(error: unknown): FailureCode {
 /**
  * Every call to a port goes through here. Whatever the adapter throws, the caller gets a new
  * `PortError`. That includes one of our own error classes: an adapter can build those too, and put
- * anything in them.
+ * anything in them. Read what the adapter returned in here as well, because reading it can throw.
  */
 export async function acrossPort<T>(call: () => T | Promise<T>): Promise<T> {
   try {
@@ -89,4 +92,9 @@ export function callPort<T>(call: () => Promise<T>, timeoutMs: number): Promise<
       clearTimeout(timer);
     }
   });
+}
+
+/** The time in milliseconds. */
+export function readClock(clock: Clock): Promise<number> {
+  return acrossPort(() => z.number().parse(clock.now().getTime()));
 }

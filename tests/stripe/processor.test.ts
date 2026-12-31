@@ -734,7 +734,7 @@ describe("crashes and retries", () => {
       },
       wrapInbox: (inbox: WebhookInbox): WebhookInbox => ({
         insertIfNew: (event, pending) => step(() => inbox.insertIfNew(event, pending)),
-        ensurePending: (pending) => step(() => inbox.ensurePending(pending)),
+        ensurePending: (eventId, delivered) => step(() => inbox.ensurePending(eventId, delivered)),
         claim: (request) => step(() => inbox.claim(request)),
         moveToAccounting: (claimed) => step(() => inbox.moveToAccounting(claimed)),
         complete: (claimed, outcome) => step(() => inbox.complete(claimed, outcome)),
@@ -794,9 +794,9 @@ describe("crashes and retries", () => {
         crashes += 1;
       }
     }
-    // 3 inserts, 2 checks of the restriction, 7 claims, 1 lookup, 5 commands, 2 moves and 3
+    // 3 inserts, 3 checks of the restriction, 7 claims, 1 lookup, 5 commands, 2 moves and 3
     // completions, before and after each.
-    expect(crashes).toBe(46);
+    expect(crashes).toBe(48);
   });
 
   it("gives a dead worker's event to another once the lease runs out, and ignores the dead one", async () => {

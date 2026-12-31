@@ -1,6 +1,7 @@
+import { z } from "zod";
 import { StripeWebhookConfigSchema, type StripeWebhookConfig } from "./config.js";
 import { toInboxEvent, UnexpectedEventShapeError, type InboxEvent } from "./events.js";
-import { acrossPort } from "./failures.js";
+import { acrossPort, PortError, readClock } from "./failures.js";
 import { systemClock, type Clock, type WebhookInbox } from "./ports.js";
 import { restrictionOf } from "./restrictions.js";
 import { StripeSignatureError, verifyStripeWebhookSignature } from "./webhooks.js";
@@ -24,6 +25,8 @@ export interface IntakeReceipt {
   apiVersionMatches: boolean;
 }
 
+const StoredAnswer = z.enum(["inserted", "duplicate"]);
+
 /**
  * Stores a verified event, and with a refund or dispute its restriction. Do the same for an event
  * that did not come from a webhook, such as one read back from Stripe after an outage. Once this
@@ -34,9 +37,15 @@ export async function storeEvent(
   event: InboxEvent,
 ): Promise<"inserted" | "duplicate"> {
   const pending = event.handled ? restrictionOf(event) : null;
-  const stored = await acrossPort(() => inbox.insertIfNew(event, pending));
-  // On a duplicate too: an earlier try may have stored the row and then failed on the restriction.
-  if (pending) await acrossPort(() => inbox.ensurePending(pending));
+  // The adapter gets copies, so it cannot change what is read here afterwards.
+  const stored = await acrossPort(
+    async () => StoredAnswer.safeParse(await inbox.insertIfNew({ ...event }, pending && { ...pending })).data,
+  );
+  // On every delivery, whatever it says and whatever the store just answered. An earlier try may have
+  // stored the row and then failed on the restriction, and only the stored event says if it needs one.
+  await acrossPort(async () => void (await inbox.ensurePending(event.eventId, pending)));
+  // Last, so that the card is off by now even if the store answers something it never should.
+  if (!stored) throw new PortError("port_failed");
   return stored;
 }
 
@@ -58,7 +67,7 @@ export class StripeWebhookIntake {
 
   async receive(rawBody: Uint8Array, signatureHeader: string | null): Promise<IntakeReceipt> {
     const { signingSecret, previousSigningSecret, livemode } = this.config;
-    const nowMs = await acrossPort(() => this.clock.now().getTime());
+    const nowMs = await readClock(this.clock);
     const verified = verifyStripeWebhookSignature(
       rawBody,
       signatureHeader,
