@@ -172,6 +172,8 @@ describeWithDatabase("publication approvals", (test) => {
   it("limits each person's requests, so the audit log cannot be flooded", async () => {
     for (let i = 0; i < CEREMONY_LIMITS.client.max; i++) expect((await operator.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(404);
     expect((await operator.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(429);
+    const { rows } = await test.sql.query("select action, actor_kind, actor_role from audit_log where reason_code = 'rate_limited'");
+    expect(rows).toEqual([{ action: "publication.deny", actor_kind: "human", actor_role: "operator" }]);
     expect((await owner.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(404);
   });
 

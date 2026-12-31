@@ -13,6 +13,8 @@ export interface SessionReader {
 export interface GuardOptions {
   /** Refuse a session older than this, for actions that need the person at the keyboard now. */
   maxSessionAgeSeconds?: number;
+  /** With `protect`: the audit log's name for a refusal raised inside the handler. */
+  action?: string;
 }
 
 /**
@@ -99,7 +101,7 @@ export function createGuard(deps: { database: PlaneCDatabase; sessions: SessionR
       } catch (error) {
         // Access that ended while the request ran, such as a session revoked before it could manage users.
         if (!(error instanceof AccessDeniedError)) throw error;
-        await auditDenial(database, error, { action: "access.check", actor: { id: principal.userId, kind: "human", role: principal.role } });
+        await auditDenial(database, error, { action: options?.action ?? "access.check", actor: { id: principal.userId, kind: "human", role: principal.role } });
         return deniedResponse(error);
       }
     },

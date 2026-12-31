@@ -99,8 +99,8 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     return response;
   }
 
-  const count = async (key: string, limit: RateLimit, actor?: AccessDeniedError["actor"]) => {
-    if (!(await withinRateLimit(database.db, key, limit))) throw new AccessDeniedError("rate_limited", actor);
+  const count = async (key: string, limit: RateLimit) => {
+    if (!(await withinRateLimit(database.db, key, limit))) throw new AccessDeniedError("rate_limited");
   };
   async function limitStranger(request: Request, route: string): Promise<void> {
     const address = deps.clientAddress?.(request);
@@ -112,7 +112,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     }
   }
   const limitPerson = (principal: HumanPrincipal, route: string) =>
-    count(`${route}:person:${principal.userId}`, CEREMONY_LIMITS.client, { id: principal.userId, kind: "human", role: principal.role });
+    count(`${route}:person:${principal.userId}`, CEREMONY_LIMITS.client);
 
   /** A valid invite has its own limit, so strangers cannot use up the one its holder needs. */
   const checkInvite = async (request: Request, route: string) => {
@@ -191,7 +191,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
       run: guard.protect(["owner"], async (request, principal) => {
         await limitPerson(principal, "approval-options");
         return json(await beginApproval(database, config, principal, approvalIdFrom(await readJson(request))));
-      }),
+      }, { action: "publication.approve" }),
     },
     "POST /approvals/approve": {
       action: "publication.approve",
@@ -200,7 +200,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
         const body = await readJson(request);
         const response = body["response"] as AuthenticationResponseJSON;
         return json(await finishApproval(database, config, principal, approvalIdFrom(body), response));
-      }),
+      }, { action: "publication.approve" }),
     },
     "POST /approvals/deny": {
       action: "publication.deny",
@@ -209,7 +209,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
         const approvalId = approvalIdFrom(await readJson(request));
         await denyPublication(database, principal, approvalId);
         return json({ approvalId, status: "denied" });
-      }),
+      }, { action: "publication.deny" }),
     },
     "POST /approvals/withdraw": {
       action: "publication.withdraw",
@@ -218,7 +218,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
         const approvalId = approvalIdFrom(await readJson(request));
         await withdrawApproval(database, principal, approvalId);
         return json({ approvalId, status: "revoked" });
-      }),
+      }, { action: "publication.withdraw" }),
     },
   };
 
@@ -232,7 +232,7 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
       return await match.run(request);
     } catch (error) {
       if (error instanceof AccessDeniedError) {
-        await auditDenial(database, error, { action: match.action, ...(error.actor ? { actor: error.actor } : {}) });
+        await auditDenial(database, error, { action: match.action });
         return deniedResponse(error);
       }
       if (error instanceof ApprovalError) return json({ error: error.code }, APPROVAL_STATUS[error.code] ?? 403);
