@@ -36,6 +36,7 @@ export const crmContacts = pgTable(
       "crm_contacts_email_check",
       sql`email is null or (customer_id is null and email = lower(email))`,
     ),
+    check("crm_contacts_erased_check", sql`erased_at is null or (display_name = 'Erased contact' and company is null and email is null)`),
   ],
 );
 

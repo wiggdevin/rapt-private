@@ -651,7 +651,8 @@ CREATE TABLE "crm_contacts" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "crm_contacts_kind_check" CHECK ("kind" in ('customer', 'retailer', 'press', 'partner', 'other')),
-	CONSTRAINT "crm_contacts_email_check" CHECK (email is null or (customer_id is null and email = lower(email)))
+	CONSTRAINT "crm_contacts_email_check" CHECK (email is null or (customer_id is null and email = lower(email))),
+	CONSTRAINT "crm_contacts_erased_check" CHECK (erased_at is null or (display_name = 'Erased contact' and company is null and email is null))
 );
 --> statement-breakpoint
 CREATE TABLE "crm_interactions" (

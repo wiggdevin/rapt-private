@@ -740,10 +740,15 @@ begin
     if not exists (select 1 from print_job_items where print_job_id = new.id) then
       perform rapt_refuse('print_jobs_need_items', 'a print job needs at least one line before it is submitted');
     end if;
-    -- Lock first, then look: a withdrawal that was committing is then seen.
-    perform 1 from edition_pointers where edition_id in (
-      select l.edition_id from print_job_items i join order_items l on l.id = i.order_item_id where i.print_job_id = new.id
-    ) order by edition_id for share;
+    -- Lock first, then look. A claim gives way instead of waiting: it already holds the job, which the
+    -- transaction that is withdrawing the edition may be about to cancel.
+    begin
+      perform 1 from edition_pointers where edition_id in (
+        select l.edition_id from print_job_items i join order_items l on l.id = i.order_item_id where i.print_job_id = new.id
+      ) order by edition_id for share nowait;
+    exception when lock_not_available then
+      raise exception using errcode = 'serialization_failure', message = 'an edition in this job is being changed; claim the job again';
+    end;
     if exists (select 1 from print_job_items i join order_items l on l.id = i.order_item_id
                join edition_pointers e on e.edition_id = l.edition_id
                where i.print_job_id = new.id and e.status <> 'active' and e.restricted_at is not null) then
@@ -1323,7 +1328,7 @@ begin
   delete from order_recipients where order_id in (select id from orders where customer_id = new.id);
 
   select coalesce(array_agg(id), '{}') into contacts from crm_contacts where customer_id = new.id or email = old.email;
-  update crm_contacts set display_name = 'Erased contact', company = null, email = null, erased_at = new.erased_at where id = any (contacts);
+  update crm_contacts set display_name = 'Erased contact', company = null, email = null, erased_at = coalesce(erased_at, new.erased_at) where id = any (contacts);
   delete from crm_notes where contact_id = any (contacts);
   delete from crm_contact_tags where contact_id = any (contacts);
   update crm_interactions set summary = '[erased]'

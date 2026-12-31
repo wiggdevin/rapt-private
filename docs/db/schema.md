@@ -94,7 +94,8 @@ A rule refuses with SQLSTATE 23514 and a constraint name; unique and foreign key
   quantity and personalisation of those order lines until the job fails or is cancelled, and the address
   while a job is `submitting`, `accepted` or `in_production`. The status moves forward only and never back
   to `queued`, because after a timeout the vendor may have it. Vendor updates and cancelling are always
-  allowed. An order line can be in only one open job, across all vendors. A withdrawn card does not stop
+  allowed. A claim that meets an edition somebody is changing fails with 40001; `withTransaction` tries it
+  again. An order line can be in only one open job, across all vendors. A withdrawn card does not stop
   a reprint of its line.
 - **Mode B jobs** go `queued`, `running`, `qa_passed` or `qa_flagged`, `promoted`. A failed job can be
   queued again. Every step that moves work forward needs an ACTIVE order on the job's generation;
@@ -138,7 +139,7 @@ A rule refuses with SQLSTATE 23514 and a constraint name; unique and foreign key
 | `auth_users` | Staff name and email | Kept, because the audit log refers to it |
 | `auth_passkeys`, `auth_sessions`, `auth_enrollment_invites` | Staff credentials, session times, invites | Revoked, ended or expired |
 | `auth_verifications` | Temporary sign-in and enrolment challenges, with the staff member's id, name and email during enrolment | 5 minutes, then the next `pruneExpiredAuthRows` |
-| `auth_rate_limits` | Digest of a client's network address, and ids of staff and invites | The window ends, then the next `pruneExpiredAuthRows` |
+| `auth_rate_limits` | Digest of a client's network address, and ids of staff and agent identities | The window ends, then the next `pruneExpiredAuthRows` |
 | `content_revisions`, `content_items` | Text written for publication. No customer data | Kept |
 
 How long the rows that are kept stay is the owner's decision and is not set here.

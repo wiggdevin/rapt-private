@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import type pg from "pg";
 import { describe, expect, it } from "vitest";
 import {
@@ -40,7 +41,7 @@ const tools = (t: TestDatabase) => {
       await t.second(async (client) => {
         await q("begin");
         await first();
-        const running = second(client).then(() => "committed", (e: unknown) => (e as { constraint?: string }).constraint ?? String(e));
+        const running = second(client).then(() => "committed", (e: unknown) => (e as pg.DatabaseError).constraint ?? (e as pg.DatabaseError).code ?? String(e));
         await t.waitingOrDone(client, running);
         await q("commit");
         outcome = await running;
@@ -207,9 +208,43 @@ describeWithDatabase("nothing stopped comes back", (t) => {
 
     it("does not let a submission slip past a withdrawal that is committing", async () => {
       const [a, b] = [await job(), await job()];
-      expect(await race(() => q(set, [a.editionId, "withdrawn"]), (c) => claimPrintJob(c, a.jobId))).toBe("print_jobs_edition_restricted");
+      expect(await race(() => q(set, [a.editionId, "withdrawn"]), (c) => claimPrintJob(c, a.jobId))).toBe("40001"); // to be tried again
+      await expectRefused(claimPrintJob(t.sql, a.jobId), "print_jobs_edition_restricted");
       expect(await race(() => claimPrintJob(t.sql, b.jobId), (c) => c.query(set, [b.editionId, "withdrawn"]))).toBe("committed");
     });
+  });
+
+  it("lets the transaction that withdraws an edition cancel its job, while a worker claims it", async () => {
+    const { orderId } = await seedOrder(t.sql);
+    const { jobId, itemId } = await seedPrintJob(t.sql, orderId);
+    const edition = (await one("select edition_id from order_items where id = $1", [itemId]))!["edition_id"];
+    const claimed = await race(
+      () => q("update edition_pointers set status = 'withdrawn' where edition_id = $1", [edition]),
+      async (c) => {
+        await expect(claimPrintJob(c, jobId)).rejects.toMatchObject({ code: "40001" });
+        await t.second(async (other) => {
+          // Nothing the claim held is left in the way.
+          await other.query("set lock_timeout = '1s'");
+          await other.query("select 1 from print_jobs where id = $1 for update", [jobId]);
+        });
+      },
+    );
+    expect(claimed).toBe("committed");
+    await q("update print_jobs set status = 'cancelled' where id = $1", [jobId]);
+  });
+
+  it("retries a claim that met a change to its edition", async () => {
+    const { orderId } = await seedOrder(t.sql);
+    const { jobId, itemId } = await seedPrintJob(t.sql, orderId);
+    const edition = (await one("select edition_id from order_items where id = $1", [itemId]))!["edition_id"];
+    let tries = 0;
+    await q("begin");
+    await q("update edition_pointers set min_shell_version = '1.0.1' where edition_id = $1", [edition]);
+    await t.database.withTransaction(async (tx) => {
+      if (++tries === 2) await q("commit");
+      await tx.execute(sql`update print_jobs set status = 'submitting', attempts = attempts + 1, lease_owner = 'w', lease_expires_at = now() + interval '1 minute' where id = ${jobId}`);
+    });
+    expect(tries).toBe(2);
   });
 
   describe("editions and cards", () => {

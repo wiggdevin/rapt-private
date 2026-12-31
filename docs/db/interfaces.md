@@ -42,8 +42,8 @@ Shared types and helpers:
 - If the vendor's time is before `registered_at`, that answer does not cover the copy. Ask again; never
   change the vendor's time.
 - Insert the `deletion_receipt` email after the receipt, with `order_generation` and
-  `deletion_receipt_id`. Erase the customer only when that email is `sent`: erasure cancels one that is
-  still waiting or being sent.
+  `deletion_receipt_id`. Erase the customer once that email is `sent`, or has ended as `failed`,
+  `suppressed` or `canceled`: erasure cancels one that is still `pending` or `sending`.
 
 ## Notes for payments
 

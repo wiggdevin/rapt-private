@@ -837,6 +837,20 @@ describeWithDatabase("schema rules", (t) => {
       await q("update crm_contacts set kind = 'other' where id = $1", [sharing]);
     });
 
+    it("erases a customer whose contact was erased before, and marks no contact erased that still says something", async () => {
+      const [a, b] = [await seedOrder(t.sql), await seedOrder(t.sql)];
+      const contact = uid("con");
+      await insert(t.sql, "crm_contacts", { id: contact, kind: "press", display_name: "Jamie", email: `${a.customerId.toLowerCase()}@example.test` });
+      await refuse("crm_contacts_erased_check", "update crm_contacts set erased_at = now() where id = $1", [contact]);
+      const erase = (customerId: string) => q("update customers set erased_at = now(), email = null, name = null where id = $1", [customerId]);
+      await erase(a.customerId);
+      const at = async () => (await q("select erased_at from crm_contacts where id = $1", [contact])).rows[0].erased_at as Date;
+      const first = await at();
+      await q("update crm_contacts set customer_id = $2 where id = $1", [contact, b.customerId]);
+      await erase(b.customerId);
+      expect(await at()).toEqual(first);
+    });
+
     it("leaves no note behind that was being written while the contact was erased", async () => {
       const operator = await seedUser(t.sql, "operator");
       for (const first of ["erasure", "note"]) {

@@ -1,6 +1,6 @@
 {
-  "id": "f4250352-0632-43c8-85f3-69ce65f1646c",
-  "prevId": "29c4df1a-e07f-40e8-9a74-dd2a055cdb57",
+  "id": "a21ee756-086a-4bbd-9b55-c8886c2a6611",
+  "prevId": "59ba948d-03db-4cf0-bb4a-5dafc328427d",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -5870,6 +5870,10 @@
         "crm_contacts_email_check": {
           "name": "crm_contacts_email_check",
           "value": "email is null or (customer_id is null and email = lower(email))"
+        },
+        "crm_contacts_erased_check": {
+          "name": "crm_contacts_erased_check",
+          "value": "erased_at is null or (display_name = 'Erased contact' and company is null and email is null)"
         }
       },
       "isRLSEnabled": false
