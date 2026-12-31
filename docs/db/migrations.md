@@ -25,8 +25,10 @@ with `DATABASE_DIRECT_URL`.
    | `deletable` | read, insert, update and delete |
    | `derived` | read. Only triggers write it |
 
-   In a table with an identity column the database gives the value. An insert that chooses its own is refused as
-   `generated_id`, for every role. To load rows with their old ids, the owner disables that trigger first.
+   In a table with an identity column a trigger gives every new row the next number of the table's sequence, for
+   every role. A number that the insert supplies is replaced without an error, and `returning` gives the stored one.
+   An insert loses the number that the column's default had drawn, so there are gaps. To load rows with their old
+   ids, the owner disables that trigger first.
    Call `rapt_close('function <name>(<types>)')` for a `security definer` function.
 
 3. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from

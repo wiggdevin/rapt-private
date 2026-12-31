@@ -158,6 +158,10 @@ function identifyEdition(row: unknown): string | null {
   return parsed.success ? parsed.data : null;
 }
 
+function requireRefKey(refs: readonly EdgeRefDeriver[]): void {
+  if (!Array.isArray(refs) || refs.length === 0) throw new EdgePublishRefusedError("ref_key_unknown");
+}
+
 /**
  * Rows that grant and rows that restrict fail in opposite ways:
  * - A bad grant is left out, together with every other grant for that edition.
@@ -172,7 +176,7 @@ export function buildEdgeContent(
   refs: readonly EdgeRefDeriver[],
   warnings: EdgeWarnings = {},
 ): EdgeContent {
-  if (refs.length === 0) throw new EdgePublishRefusedError("ref_key_unknown");
+  requireRefKey(refs);
   const withdrawnEditions = new Set<string>();
   const unavailableEditions = new Set<string>();
   const unreadableRows = new Set<string>();
@@ -296,6 +300,7 @@ export function carryRestrictions(
   warnings: EdgeWarnings = {},
 ): EdgeContent {
   const { snapshot, refs } = at;
+  requireRefKey(refs);
   const { lifted, tooOld } = readReinstatements(snapshot, at.published, warnings);
   const editionLifted = (id: string) => lifted.some((r) => r.kind === "edition" && r.editionId === id);
 
@@ -324,7 +329,7 @@ export function carryRestrictions(
 
   const shared = refs.filter((r) => published.withdrawnRefs.has(r.refKid));
   const hasRefs = [...published.withdrawnRefs.values()].some((byEdition) => byEdition.size > 0);
-  if (refs.length === 0 || (hasRefs && shared.length === 0)) throw new EdgePublishRefusedError("ref_key_unknown");
+  if (hasRefs && shared.length === 0) throw new EdgePublishRefusedError("ref_key_unknown");
   const addsKey = shared.length < refs.length;
   const wasRestricted = (deriver: EdgeRefDeriver, editionId: string, ref: string): boolean =>
     [published.withdrawnRefs, published.unresolvedRefs].some((all) => hasRef(all, deriver.refKid, editionId, hashOf(ref)));

@@ -94,21 +94,15 @@ begin
   return new;
 end $$;
 --> statement-breakpoint
--- Refuses an identity value that the caller chose, also with OVERRIDING SYSTEM VALUE or COPY: a generated value
--- is the one that the sequence has just given to this session. Column rights cannot do this, because Drizzle
--- names the column in every insert (as DEFAULT). It runs as the owner, because rapt_app may not read a sequence.
+-- Gives every new row the next number of its table's own sequence. A number that the caller supplied, also with
+-- OVERRIDING SYSTEM VALUE or COPY, is replaced without an error. An insert loses one number, because the column's own
+-- default has already drawn it, so there are gaps. Column rights cannot do this, because Drizzle names the
+-- column in every insert (as DEFAULT). It runs as the owner, because rapt_app may not use a sequence.
 create function rapt_generated_id() returns trigger
 language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
 begin
-  if (to_jsonb(new) ->> tg_argv[0])::bigint
-    is distinct from currval(pg_get_serial_sequence(format('%I.%I', tg_table_schema, tg_table_name), tg_argv[0])) then
-    raise object_not_in_prerequisite_state;
-  end if;
-  return new;
-exception when object_not_in_prerequisite_state then
-  -- currval raises the same when the sequence has given this session no value yet.
-  perform rapt_refuse('generated_id', format('%s.%s is given by the database', tg_table_name, tg_argv[0]));
-  return null;
+  return jsonb_populate_record(new, jsonb_build_object(tg_argv[0],
+    nextval(pg_get_serial_sequence(format('%I.%I', tg_table_schema, tg_table_name), tg_argv[0]))));
 end $$;
 --> statement-breakpoint
 CREATE TABLE "audit_log" (
