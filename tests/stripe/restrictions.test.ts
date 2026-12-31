@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  InMemoryRestrictions,
   restrictionOf,
   samePayment,
   StripeInboxProcessor,
   toInboxEvent,
   type HandledEvent,
   type OrderCommand,
+  type WebhookInbox,
 } from "../../src/stripe/index.js";
 import {
   charge,
@@ -168,6 +170,138 @@ describe("a card is off from the moment the refund is acknowledged", () => {
     expect(h.restrictions.holdsOn(THIS_PAYMENT)).toEqual([]);
   });
 
+  const establishing = [
+    ["refund.created", refund({ status: "pending" }), "refund"],
+    ["refund.updated", refund(), "refund"],
+    ["refund.failed", refund({ status: "failed" }), "refund"],
+    ["charge.refunded", charge(), "refund"],
+    ["charge.dispute.created", dispute({ status: "warning_needs_response" }), "inquiry"],
+    ["charge.dispute.created", dispute(), "dispute"],
+    ["charge.dispute.closed", dispute({ status: "won" }), "dispute"],
+  ] as const;
+
+  /** An adapter that commits the row, then fails on the restriction, and calls every repeat a duplicate. */
+  function halfStored(failures: number) {
+    return (inbox: WebhookInbox): WebhookInbox =>
+      Object.assign(Object.create(inbox) as WebhookInbox, {
+        insertIfNew: async (event: Parameters<WebhookInbox["insertIfNew"]>[0]) => {
+          const stored = await inbox.insertIfNew(event, null);
+          if (stored === "inserted" && failures-- > 0) throw new Error("restriction not written");
+          return stored;
+        },
+      });
+  }
+
+  it.each(establishing)(
+    "once a delivery is acknowledged, even if the row went in without its hold: %s (%#)",
+    async (type, object, hold) => {
+      for (const paidFirst of [true, false]) {
+        // One payment and one refund, and only the refund can fail.
+        const h = harness({ wrapInbox: halfStored(paidFirst ? 2 : 1) });
+        const event = stripeEvent(type, object);
+        const payment = paid();
+        if (paidFirst) {
+          expect((await h.deliver(payment)).status).toBe(500);
+          expect((await h.deliver(payment)).code).toBe("duplicate");
+          await h.processor.drain();
+          expect(await h.playable()).toBe(true);
+        }
+        expect(await h.deliver(event)).toEqual({ status: 500, code: "not_stored" });
+        expect(h.inbox.get(event.id)?.status).toBe("waiting");
+        expect(h.restrictions.holdsOn(THIS_PAYMENT)).toEqual([]);
+
+        expect(await h.deliver(event)).toEqual({ status: 200, code: "duplicate" });
+        expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([hold]);
+        expect(await h.playable()).toBe(false);
+
+        if (!paidFirst) await h.deliver(payment);
+        await h.processor.drain();
+        expect(h.orders.orderStatus(ORDER_ID)).toBe("paid");
+        expect(await h.playable()).toBe(false);
+        expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([]);
+        expect(h.restrictions.holdsOn(THIS_PAYMENT, "permanent")).toEqual([hold]);
+      }
+    },
+  );
+
+  it("on the first delivery too, if the adapter forgot the hold and did not say so", async () => {
+    const h = harness({ wrapInbox: halfStored(0) });
+    await h.deliver(paid());
+    await h.processor.drain();
+    expect(await h.deliver(refunded())).toEqual({ status: 200, code: "stored" });
+    expect(await h.playable()).toBe(false);
+  });
+
+  it("or it is not acknowledged: every delivery fails until the hold is in", async () => {
+    let down = true;
+    const h = harness({
+      wrapInbox: (inbox) =>
+        Object.assign(Object.create(halfStored(1)(inbox)) as WebhookInbox, {
+          ensurePending: async (pending: Parameters<WebhookInbox["ensurePending"]>[0]) => {
+            if (down) throw new Error("restriction not written");
+            await inbox.ensurePending(pending);
+          },
+        }),
+    });
+    const event = refunded();
+    for (let tries = 0; tries < 3; tries++) {
+      expect(await h.deliver(event)).toEqual({ status: 500, code: "not_stored" });
+    }
+    down = false;
+    expect(await h.deliver(event)).toEqual({ status: 200, code: "duplicate" });
+    expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual(["refund"]);
+  });
+
+  it.each(establishing)(
+    "or nothing is stored: the in-memory inbox keeps no row when the hold fails: %s (%#)",
+    async (type, object, hold) => {
+      const h = harness();
+      await h.deliver(paid());
+      await h.processor.drain();
+      const addPending = h.restrictions.addPending.bind(h.restrictions);
+      h.restrictions.addPending = () => {
+        h.restrictions.addPending = addPending;
+        throw new Error("restriction not written");
+      };
+      const event = stripeEvent(type, object);
+      expect(await h.deliver(event)).toEqual({ status: 500, code: "not_stored" });
+      expect(h.inbox.get(event.id)).toBeUndefined();
+      expect(h.restrictions.holdsOn(THIS_PAYMENT)).toEqual([]);
+
+      expect(await h.deliver(event)).toEqual({ status: 200, code: "stored" });
+      expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([hold]);
+      expect(await h.playable()).toBe(false);
+    },
+  );
+
+  it("and is not handed over before the permanent restriction is really there", async () => {
+    let lying = true;
+    const h = harness({
+      wrapOrders: (orders) => ({
+        apply: async (command) =>
+          lying && command.kind === "withdraw_playback" ? { outcome: "applied" } : orders.apply(command),
+      }),
+    });
+    await h.deliver(paid());
+    const event = refunded();
+    await h.deliver(event);
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, leaseLost: 1 });
+    expect(h.inbox.get(event.id)).toMatchObject({ lane: "restricting", status: "leased" });
+    expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual(["refund"]);
+    expect(await h.playable()).toBe(false);
+    lying = false;
+    h.clock.advance(60_000);
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, leaseLost: 0 });
+    expect(h.restrictions.holdsOn(THIS_PAYMENT, "permanent")).toEqual(["refund"]);
+    expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([]);
+  });
+
+  it("keeps each hold under its own event id", () => {
+    const restrictions = new InMemoryRestrictions();
+    restrictions.addPermanent({ eventId: "evt_1", ...THIS_PAYMENT, hold: "refund" });
+    expect(["evt_1", "evt_2"].map((id) => restrictions.isPermanent(id))).toEqual([true, false]);
+  });
+
   it("does not set the pending restriction again when the event is delivered again", async () => {
     const h = harness();
     const event = refunded();
@@ -254,6 +388,11 @@ describe("refunds and disputes that are only partly readable", () => {
     ["no status field", "refund.updated", refund({ status: undefined })],
     ["an unreadable reason", "charge.dispute.created", dispute({ reason: 7 })],
     ["another API version", "charge.dispute.created", dispute({ currency: undefined, balance: { currency: "usd" } })],
+    ["no dispute status", "charge.dispute.created", dispute({ status: undefined })],
+    ["no amount of the charge itself", "charge.refunded", charge({ amount: undefined })],
+    ["a charge that says it is a refund", "charge.refunded", charge({ object: "refund" })],
+    ["a refund that says it is a charge", "refund.updated", refund({ object: "charge" })],
+    ["a dispute that says it is a charge", "charge.dispute.created", dispute({ object: "charge" })],
   ])("still hold the card with %s", async (_, type, object) => {
     const h = harness();
     await h.deliver(paid());
@@ -304,6 +443,32 @@ describe("the kind of hold", () => {
     }
     for (const status of ["needs_response", "under_review", "won", "lost", "prevented", "new_status", 7]) {
       expect(holdOf("charge.dispute.created", dispute({ status }))).toBe("dispute");
+    }
+  });
+
+  it.each([
+    ["an unreadable reason", { reason: 7 }],
+    ["no currency", { currency: undefined }],
+    ["an unreadable amount", { amount: "all of it" }],
+    ["an unreadable id", { id: null }],
+    ["no payment intent as well", { currency: undefined, payment_intent: null }],
+  ])("is still an inquiry with %s", async (_, overrides) => {
+    for (const [type, status] of [
+      ["charge.dispute.created", "warning_needs_response"],
+      ["charge.dispute.closed", "warning_closed"],
+    ] as const) {
+      const h = harness();
+      await h.deliver(paid());
+      await h.processor.drain();
+      const event = stripeEvent(type, dispute({ status, ...overrides }));
+      await h.deliver(event);
+      expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual(["inquiry"]);
+      expect((await h.processor.drain()).needsReview).toEqual([
+        { eventId: event.id, reason: "unreadable_details", hold: "inquiry" },
+      ]);
+      expect(h.inbox.get(event.id)).toMatchObject({ note: "unreadable_details", hold: "inquiry" });
+      expect(h.restrictions.holdsOn(THIS_PAYMENT, "permanent")).toEqual(["inquiry"]);
+      expect(await h.playable()).toBe(false);
     }
   });
 

@@ -8,7 +8,7 @@ import {
   type CheckoutCurrency,
 } from "./config.js";
 import { OrderIdSchema, type Money } from "./events.js";
-import { StripeApiError, stripeErrorKindOf } from "./failures.js";
+import { acrossPort, StripeApiError, stripeErrorKindOf } from "./failures.js";
 import { systemClock, type CheckoutOrder, type Clock, type OrderCommands, type StripeApi } from "./ports.js";
 
 /**
@@ -68,6 +68,8 @@ export class CheckoutError extends Error {
     super(detail ? `${code}: ${detail}` : code);
   }
 }
+
+const UNUSABLE_SESSION = "unexpected session shape";
 
 const CheckoutLineSchema = z.object({
   description: z.string().trim().min(1).max(250),
@@ -132,16 +134,18 @@ export class CheckoutService {
 
   /**
    * A `StripeApiError` of kind `unavailable` means we do not know whether a page is open. Call again
-   * for the same order. Do not make a new one, or the buyer could pay twice.
+   * for the same order. Do not make a new one, or the buyer could pay twice. The same goes for a
+   * `PortError`, which means that our own store failed, perhaps after Stripe had opened the page.
    */
   async start(orderId: string): Promise<{ sessionId: string; url: string; expiresAt: Date }> {
-    const order = OrderIdSchema.safeParse(orderId).success ? await this.orders.getCheckoutOrder(orderId) : null;
+    if (!OrderIdSchema.safeParse(orderId).success) throw new CheckoutError("order_not_found");
+    const order = await acrossPort(() => this.orders.getCheckoutOrder(orderId));
     if (!order) throw new CheckoutError("order_not_found");
     if (!order.payable) throw new CheckoutError("order_not_payable");
     const priced = priceOrder(order);
 
     const { request, session: saved } = order.checkout ?? (await this.saveRequest(order, priced));
-    if (this.secondsUntil(request.expiresAt) <= 0) throw new CheckoutError("checkout_window_closed");
+    if ((await this.secondsUntil(request.expiresAt)) <= 0) throw new CheckoutError("checkout_window_closed");
 
     const session = saved ?? (await this.send(request));
     if (
@@ -152,33 +156,39 @@ export class CheckoutService {
     ) {
       throw new CheckoutError("session_mismatch");
     }
-    if (!saved && !(await this.orders.saveCheckoutSession(order.orderId, session))) {
+    if (!saved && !(await acrossPort(() => this.orders.saveCheckoutSession(order.orderId, session)))) {
       throw new CheckoutError("session_mismatch", "tied to another order");
     }
     return { sessionId: session.id, url: session.url, expiresAt: new Date(session.expiresAt * 1000) };
   }
 
-  private secondsUntil(unixSeconds: number): number {
-    return unixSeconds - this.clock.now().getTime() / 1000;
+  private async secondsUntil(unixSeconds: number): Promise<number> {
+    return unixSeconds - (await acrossPort(() => this.clock.now().getTime())) / 1000;
   }
 
   private async saveRequest(order: CheckoutOrder, priced: PricedOrder): Promise<CheckoutAttempt> {
     const expiresAt = Math.floor(order.createdAt.getTime() / 1000) + CHECKOUT_WINDOW_SECONDS;
     // Written so that an invalid date closes the window.
-    if (!(this.secondsUntil(expiresAt) >= SHORTEST_SESSION_SECONDS)) throw new CheckoutError("checkout_window_closed");
+    if (!((await this.secondsUntil(expiresAt)) >= SHORTEST_SESSION_SECONDS)) {
+      throw new CheckoutError("checkout_window_closed");
+    }
     const { successUrl, cancelUrl } = this.config;
-    return this.orders.saveCheckoutRequest({ orderId: order.orderId, ...priced, successUrl, cancelUrl, expiresAt });
+    const request = { orderId: order.orderId, ...priced, successUrl, cancelUrl, expiresAt };
+    return acrossPort(() => this.orders.saveCheckoutRequest(request));
   }
 
   private async send(request: CreateCheckoutSessionParams): Promise<StripeCheckoutSession> {
     try {
       return await this.stripe.createCheckoutSession(request, checkoutIdempotencyKey(request.orderId));
     } catch (error) {
-      // From `parseCheckoutSessionResponse`: Stripe answered, but not with a session we can use.
-      if (error instanceof CheckoutError) throw error;
+      // From `parseCheckoutSessionResponse`: Stripe answered, but not with a session we can use. A new
+      // error, because the one we caught passed through the adapter.
+      if (error instanceof CheckoutError && error.code === "session_mismatch") {
+        throw new CheckoutError("session_mismatch", UNUSABLE_SESSION);
+      }
       const kind = stripeErrorKindOf(error);
       // Too late to open a page. Stripe would have repeated the first answer if there was one.
-      if (kind === "rejected" && this.secondsUntil(request.expiresAt) < SHORTEST_SESSION_SECONDS) {
+      if (kind === "rejected" && (await this.secondsUntil(request.expiresAt)) < SHORTEST_SESSION_SECONDS) {
         throw new CheckoutError("checkout_window_closed");
       }
       throw new StripeApiError(kind);
@@ -253,7 +263,7 @@ const SessionResponseSchema = z
 /** Reads Stripe's reply to `buildCheckoutSessionRequest`. */
 export function parseCheckoutSessionResponse(body: unknown): StripeCheckoutSession {
   const session = SessionResponseSchema.safeParse(body);
-  if (!session.success) throw new CheckoutError("session_mismatch", "unexpected session shape");
+  if (!session.success) throw new CheckoutError("session_mismatch", UNUSABLE_SESSION);
   return session.data;
 }
 

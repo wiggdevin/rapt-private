@@ -256,11 +256,21 @@ describe("what the inbox keeps", () => {
     expect(toInboxEvent(paid())).toMatchObject({
       lane: "standard",
       createdAt: START_SECONDS,
-      facts: { kind: "checkout_session", orderId: "ord_100", paymentStatus: "paid", amount: money },
+      facts: {
+        kind: "checkout_session",
+        orderId: "ord_100",
+        sessionStatus: "complete",
+        paymentStatus: "paid",
+        amount: money,
+      },
     });
     expect(toInboxEvent(stripeEvent("charge.refunded", charge()))).toMatchObject({
       lane: "restricting",
-      facts: { kind: "charge_refunded", ...payment, details: { refundedTotal: money, fullyRefunded: true } },
+      facts: {
+        kind: "charge_refunded",
+        ...payment,
+        details: { charged: money, refundedTotal: money, fullyRefunded: true },
+      },
     });
     for (const type of ["refund.created", "refund.updated", "refund.failed"]) {
       expect(toInboxEvent(stripeEvent(type, refund({ status: null })))).toMatchObject({
@@ -273,7 +283,8 @@ describe("what the inbox keeps", () => {
       facts: {
         kind: "dispute",
         ...payment,
-        details: { disputeId: "du_100", amount: money, status: "needs_response", reason: "fraudulent" },
+        status: "needs_response",
+        details: { disputeId: "du_100", amount: money, reason: "fraudulent" },
       },
     });
     expect(toInboxEvent(stripeEvent("charge.dispute.closed", dispute()))).toMatchObject({ lane: "restricting" });
@@ -291,6 +302,15 @@ describe("what the inbox keeps", () => {
       "refund.failed",
       "refund.updated",
     ]);
+  });
+
+  it.each([undefined, null, "charge", 7])("refuses a checkout event whose object says it is %s", async (object) => {
+    const failures: IntakeFailure[] = [];
+    const h = harness({ handler: { onFailure: (failure) => failures.push(failure) } });
+    const event = stripeEvent("checkout.session.completed", session({ object }));
+    expect(await h.deliver(event)).toEqual({ status: 500, code: "unexpected_event_shape" });
+    expect(failures).toMatchObject([{ eventId: event.id, fields: ["data.object.object"] }]);
+    expect(h.inbox.all()).toEqual([]);
   });
 
   it.each([18.99, -1, "1899", Number.MAX_SAFE_INTEGER + 1, null])("refuses %s as an amount", (amount) => {

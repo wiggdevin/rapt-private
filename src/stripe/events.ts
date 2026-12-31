@@ -16,12 +16,14 @@ const stripeId = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
 const statusCode = z.string().regex(/^[a-z_]{1,64}$/);
 
 const RefundTotalDetails = z.object({
+  /** What the charge was for. It has to be the whole payment. */
+  charged: MoneySchema,
   /** Total refunded so far on the charge, not the size of the latest refund. */
   refundedTotal: MoneySchema,
   fullyRefunded: z.boolean(),
 });
 const RefundDetails = z.object({ refundId: stripeId, amount: MoneySchema, status: statusCode.nullable() });
-const DisputeDetails = z.object({ disputeId: stripeId, amount: MoneySchema, status: statusCode, reason: statusCode });
+const DisputeDetails = z.object({ disputeId: stripeId, amount: MoneySchema, reason: statusCode });
 const reference = { paymentIntentId: stripeId.nullable(), chargeId: stripeId.nullable() };
 
 /**
@@ -29,13 +31,16 @@ const reference = { paymentIntentId: stripeId.nullable(), chargeId: stripeId.nul
  * name, email and address, so it is never stored. All values survive JSON unchanged.
  *
  * Refunds and disputes keep `details: null` when only the payment could be read. That is enough to
- * take the card off.
+ * take the card off. A dispute's status stands apart, because it tells an inquiry from a chargeback
+ * even when the rest is unreadable.
  */
 export const StripeFactsSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("checkout_session"),
     sessionId: stripeId,
     mode: statusCode,
+    /** `complete` once the buyer is through. A page that is still open, or ran out, was not paid on. */
+    sessionStatus: statusCode.nullable(),
     paymentStatus: statusCode,
     orderId: OrderIdSchema.nullable(),
     paymentIntentId: stripeId.nullable(),
@@ -43,7 +48,12 @@ export const StripeFactsSchema = z.discriminatedUnion("kind", [
   }),
   z.object({ kind: z.literal("charge_refunded"), ...reference, details: RefundTotalDetails.nullable() }),
   z.object({ kind: z.literal("refund"), ...reference, details: RefundDetails.nullable() }),
-  z.object({ kind: z.literal("dispute"), ...reference, details: DisputeDetails.nullable() }),
+  z.object({
+    kind: z.literal("dispute"),
+    ...reference,
+    status: statusCode.nullable(),
+    details: DisputeDetails.nullable(),
+  }),
 ]);
 export type StripeFacts = z.infer<typeof StripeFactsSchema>;
 
@@ -118,8 +128,10 @@ const orderIdFromMetadata = z
 /** All or nothing. A payment event we cannot read in full must not grant anything. */
 const CheckoutSessionFacts = z
   .object({
+    object: z.literal("checkout.session"),
     id: stripeId,
     mode: statusCode,
+    status: statusCode.nullable(),
     payment_status: statusCode,
     payment_intent: stripeId.nullable(),
     amount_total: amount.nullable(),
@@ -131,6 +143,7 @@ const CheckoutSessionFacts = z
       kind: "checkout_session",
       sessionId: session.id,
       mode: session.mode,
+      sessionStatus: session.status,
       paymentStatus: session.payment_status,
       orderId: session.metadata,
       paymentIntentId: session.payment_intent,
@@ -160,9 +173,11 @@ function readReference(
   return found;
 }
 
+// An `object` that says it is something else makes the details unreadable. It still holds the card.
 const ChargeRefundedDetails = z
-  .object({ amount_refunded: amount, currency, refunded: z.boolean() })
+  .object({ object: z.literal("charge"), amount, amount_refunded: amount, currency, refunded: z.boolean() })
   .transform((charge) => ({
+    charged: { amountMinor: charge.amount, currency: charge.currency },
     refundedTotal: { amountMinor: charge.amount_refunded, currency: charge.currency },
     fullyRefunded: charge.refunded,
   }));
@@ -175,7 +190,7 @@ const ChargeRefundedFacts = StripeObject.transform(
 );
 
 const RefundEventDetails = z
-  .object({ id: stripeId, amount, currency, status: statusCode.nullable() })
+  .object({ object: z.literal("refund"), id: stripeId, amount, currency, status: statusCode.nullable() })
   .transform((refund) => ({
     refundId: refund.id,
     amount: { amountMinor: refund.amount, currency: refund.currency },
@@ -190,39 +205,44 @@ const RefundFacts = StripeObject.transform(
 );
 
 const DisputeEventDetails = z
-  .object({ id: stripeId, amount, currency, status: statusCode, reason: statusCode })
+  .object({ object: z.literal("dispute"), id: stripeId, amount, currency, reason: statusCode })
   .transform((dispute) => ({
     disputeId: dispute.id,
     amount: { amountMinor: dispute.amount, currency: dispute.currency },
-    status: dispute.status,
     reason: dispute.reason,
   }));
 const DisputeFacts = StripeObject.transform(
   (dispute, ctx): StripeFacts => ({
     kind: "dispute",
     ...readReference(dispute, "charge", ctx),
+    status: statusCode.safeParse(dispute["status"]).data ?? null,
     details: DisputeEventDetails.safeParse(dispute).data ?? null,
   }),
 );
 
 interface Handling {
   lane: HandledEvent["lane"];
+  kind: StripeFacts["kind"];
   // The four schemas by name: Zod 3 and Zod 4 disagree on the type arguments of a general one.
   facts: typeof CheckoutSessionFacts | typeof ChargeRefundedFacts | typeof RefundFacts | typeof DisputeFacts;
 }
 
+const PAYMENT = { lane: "standard", kind: "checkout_session", facts: CheckoutSessionFacts } as const;
+const REFUND = { lane: "restricting", kind: "refund", facts: RefundFacts } as const;
+const DISPUTE = { lane: "restricting", kind: "dispute", facts: DisputeFacts } as const;
+
 const HANDLED = {
-  "checkout.session.completed": { lane: "standard", facts: CheckoutSessionFacts },
-  "checkout.session.async_payment_succeeded": { lane: "standard", facts: CheckoutSessionFacts },
-  "checkout.session.async_payment_failed": { lane: "standard", facts: CheckoutSessionFacts },
-  "charge.refunded": { lane: "restricting", facts: ChargeRefundedFacts },
+  "checkout.session.completed": PAYMENT,
+  "checkout.session.async_payment_succeeded": PAYMENT,
+  "checkout.session.async_payment_failed": PAYMENT,
+  "charge.refunded": { lane: "restricting", kind: "charge_refunded", facts: ChargeRefundedFacts },
   // The first word of a refund. It can be days before it changes or settles.
-  "refund.created": { lane: "restricting", facts: RefundFacts },
-  "refund.updated": { lane: "restricting", facts: RefundFacts },
+  "refund.created": REFUND,
+  "refund.updated": REFUND,
   // How Stripe announces a refund that did not go through.
-  "refund.failed": { lane: "restricting", facts: RefundFacts },
-  "charge.dispute.created": { lane: "restricting", facts: DisputeFacts },
-  "charge.dispute.closed": { lane: "restricting", facts: DisputeFacts },
+  "refund.failed": REFUND,
+  "charge.dispute.created": DISPUTE,
+  "charge.dispute.closed": DISPUTE,
 } as const satisfies Record<string, Handling>;
 
 export type HandledEventType = keyof typeof HANDLED;
@@ -230,6 +250,15 @@ export type HandledEventType = keyof typeof HANDLED;
 export const HANDLED_EVENT_TYPES = Object.keys(HANDLED) as HandledEventType[];
 
 const handlingFor = new Map<string, Handling>(Object.entries(HANDLED));
+
+/**
+ * Whether a stored event still says one thing: its type, the kind of its facts and its lane belong
+ * together. Intake cannot store anything else, but a row can be edited or come from another release.
+ */
+export function isConsistent({ type, lane, facts }: HandledEvent): boolean {
+  const handling = handlingFor.get(type);
+  return handling !== undefined && handling.lane === lane && handling.kind === facts.kind;
+}
 
 function fieldsOf(error: z.ZodError, prefix = ""): string[] {
   return [...new Set(error.issues.map((issue) => prefix + (issue.path.join(".") || "(root)")))];

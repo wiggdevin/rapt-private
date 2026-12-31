@@ -26,7 +26,7 @@ export function samePayment(a: PaymentReference, b: PaymentReference): boolean {
 function holdOf({ facts }: HandledEvent): HoldKind | null {
   if (facts.kind === "checkout_session") return null;
   if (facts.kind !== "dispute") return "refund";
-  return facts.details?.status.startsWith("warning_") ? "inquiry" : "dispute";
+  return facts.status?.startsWith("warning_") ? "inquiry" : "dispute";
 }
 
 /**

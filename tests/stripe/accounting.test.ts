@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isChargeable, refundFits, type AccountingCommand, type OrderCommands } from "../../src/stripe/index.js";
+import {
+  isChargeable,
+  refundFits,
+  refundsExceed,
+  type AccountingCommand,
+  type OrderCommands,
+} from "../../src/stripe/index.js";
 import {
   charge,
   CHARGE_ID,
@@ -27,6 +33,9 @@ const MISFITS: [string, string, Record<string, unknown>][] = [
   ["a total of nothing", "charge.refunded", charge({ amount_refunded: 0, refunded: false })],
   ["a part that says it is all", "charge.refunded", charge({ amount_refunded: 500, refunded: true })],
   ["all that says it is a part", "charge.refunded", charge({ refunded: false })],
+  ["a total for a smaller charge", "charge.refunded", charge({ amount: 5, amount_refunded: 100, refunded: false })],
+  ["all of a smaller charge", "charge.refunded", charge({ amount: 500, amount_refunded: 500 })],
+  ["a part of a larger charge", "charge.refunded", charge({ amount: 1900, amount_refunded: 500, refunded: false })],
   ["one refund in another currency", "refund.updated", refund({ currency: "eur" })],
   ["one refund above the payment", "refund.updated", refund({ amount: 1900 })],
 ];
@@ -65,6 +74,102 @@ describe("refund accounting", () => {
     expect(h.orders.unmatched()).toEqual([]);
     // The one that fits is not lost with it.
     expect(h.orders.payment(ORDER_ID)).toMatchObject({ refundedTotal: usd(400), fullyRefunded: false, refunds: {} });
+  });
+
+  const oneRefund = (id: string, amount: number, overrides: Record<string, unknown> = {}, at = 0) =>
+    stripeEvent("refund.updated", refund({ id, amount, ...overrides }), { created: START_SECONDS + at });
+
+  it.each([
+    [1899, 1],
+    [1000, 900],
+    [1, 1899],
+  ])("sends successful refunds of %i and %i to a person, whenever the payment arrives", async (first, second) => {
+    const refunds = [oneRefund("re_1", first), oneRefund("re_2", second)];
+    const recorded = { re_1: { amount: usd(first) }, re_2: { amount: usd(second) } };
+
+    const after = harness();
+    await after.deliver(paid());
+    for (const event of refunds) await after.deliver(event);
+    expect((await after.processor.drain()).needsReview).toEqual([
+      { eventId: refunds[1]?.id, reason: "refunds_exceed_payment", hold: "refund" },
+    ]);
+    expect(after.orders.payment(ORDER_ID)?.refunds).toMatchObject(recorded);
+
+    const before = harness();
+    for (const event of refunds) await before.deliver(event);
+    expect(await before.processor.drain()).toMatchObject({ processed: 2, needsReview: [] });
+    const payment = paid();
+    await before.deliver(payment);
+    expect((await before.processor.drain()).needsReview).toEqual([
+      { eventId: payment.id, reason: "refunds_exceed_payment", hold: null },
+    ]);
+    expect(before.orders.payment(ORDER_ID)?.refunds).toMatchObject(recorded);
+    for (const h of [after, before]) expect(await h.playable()).toBe(false);
+  });
+
+  it("counts each refund once, and only the ones that went through", async () => {
+    const h = harness();
+    await h.deliver(paid());
+    for (const event of [
+      oneRefund("re_1", 1000),
+      // The same refund again, and the total of the charge, are not more money.
+      oneRefund("re_1", 1000, {}, 1),
+      stripeEvent("charge.refunded", charge({ amount_refunded: 1000, refunded: false })),
+      oneRefund("re_2", 1000, { status: "pending" }),
+      oneRefund("re_3", 899),
+      stripeEvent("charge.refunded", charge()),
+    ]) {
+      await h.deliver(event);
+      expect((await h.processor.drain()).needsReview).toEqual([]);
+    }
+    // Now the pending one goes through as well.
+    const last = oneRefund("re_2", 1000, {}, 2);
+    await h.deliver(last);
+    expect((await h.processor.drain()).needsReview).toMatchObject([
+      { eventId: last.id, reason: "refunds_exceed_payment" },
+    ]);
+    // News about another refund is reported as what it is.
+    await h.deliver(stripeEvent("refund.failed", refund({ id: "re_4", amount: 1, status: "failed" })));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "refund_did_not_complete" }]);
+  });
+
+  it("ends with the same books whether a failed refund is heard of before or after its replacement", async () => {
+    const wentOut = oneRefund("re_1", 1899);
+    const failed = refund({ id: "re_1", status: "failed" });
+    const cameBack = stripeEvent("refund.failed", failed, { created: START_SECONDS + 5 });
+    const again = oneRefund("re_2", 1899, {}, 6);
+    const books = new Set<string>();
+    for (const sequence of [
+      [wentOut, cameBack, again],
+      [wentOut, again, cameBack],
+      [again, wentOut, cameBack],
+    ]) {
+      const h = harness();
+      await h.deliver(paid());
+      for (const event of sequence) {
+        await h.deliver(event);
+        await h.processor.drain();
+      }
+      const { re_1, re_2 } = h.orders.payment(ORDER_ID)?.refunds ?? {};
+      books.add(JSON.stringify([re_1?.status, re_2?.status]));
+
+      // The same three before the payment. Nothing is wrong once all of them are known.
+      const early = harness();
+      for (const event of sequence) await early.deliver(event);
+      await early.processor.drain();
+      await early.deliver(paid());
+      expect((await early.processor.drain()).needsReview).toEqual([]);
+    }
+    expect([...books]).toEqual(['["failed","succeeded"]']);
+  });
+
+  it("adds up successful refunds against the payment", () => {
+    const entry = (status: string, amountMinor: number) => ({ status, amount: usd(amountMinor) });
+    expect(refundsExceed([], TOTAL)).toBe(false);
+    expect(refundsExceed([entry("succeeded", 1000), entry("succeeded", 899)], TOTAL)).toBe(false);
+    expect(refundsExceed([entry("succeeded", 1000), entry("succeeded", 900)], TOTAL)).toBe(true);
+    const others = ["pending", "requires_action", "failed", "canceled", "new"].map((status) => entry(status, 1899));
+    expect(refundsExceed([entry("succeeded", 1899), ...others], TOTAL)).toBe(false);
   });
 
   it("asks for the same review again when the worker died after the payment was applied", async () => {
@@ -150,6 +255,19 @@ describe("refund accounting", () => {
     expect(refundFits(command, TOTAL)).toBe(true);
     expect(refundFits({ ...command, amount: usd(1) }, TOTAL)).toBe(true);
     expect(refundFits({ ...command, amount: usd(0) }, TOTAL)).toBe(false);
+  });
+
+  it("accepts a refund total only from a charge for exactly the payment", () => {
+    const fits = (charged: { amountMinor: number; currency: string }) => {
+      const base = { commandId: "c", eventId: "evt_1", occurredAt: START_SECONDS };
+      const payment = { paymentIntentId: PAYMENT_ID, chargeId: CHARGE_ID };
+      const total = { kind: "record_refund_total", refundedTotal: usd(100), fullyRefunded: false } as const;
+      return refundFits({ ...base, ...payment, ...total, charged }, TOTAL);
+    };
+    expect(fits(TOTAL)).toBe(true);
+    for (const charged of [usd(100), usd(1898), usd(1900), { ...TOTAL, currency: "EUR" }]) {
+      expect(fits(charged)).toBe(false);
+    }
   });
 });
 

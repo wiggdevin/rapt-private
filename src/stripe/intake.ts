@@ -1,5 +1,6 @@
 import { StripeWebhookConfigSchema, type StripeWebhookConfig } from "./config.js";
-import { toInboxEvent, UnexpectedEventShapeError } from "./events.js";
+import { toInboxEvent, UnexpectedEventShapeError, type InboxEvent } from "./events.js";
+import { acrossPort } from "./failures.js";
 import { systemClock, type Clock, type WebhookInbox } from "./ports.js";
 import { restrictionOf } from "./restrictions.js";
 import { StripeSignatureError, verifyStripeWebhookSignature } from "./webhooks.js";
@@ -24,9 +25,25 @@ export interface IntakeReceipt {
 }
 
 /**
+ * Stores a verified event, and with a refund or dispute its restriction. Do the same for an event
+ * that did not come from a webhook, such as one read back from Stripe after an outage. Once this
+ * resolves the card is off. If it throws, a `PortError`, nothing is certain: store the event again.
+ */
+export async function storeEvent(
+  inbox: Pick<WebhookInbox, "insertIfNew" | "ensurePending">,
+  event: InboxEvent,
+): Promise<"inserted" | "duplicate"> {
+  const pending = event.handled ? restrictionOf(event) : null;
+  const stored = await acrossPort(() => inbox.insertIfNew(event, pending));
+  // On a duplicate too: an earlier try may have stored the row and then failed on the restriction.
+  if (pending) await acrossPort(() => inbox.ensurePending(pending));
+  return stored;
+}
+
+/**
  * First half of the webhook: verify, then store. A refund or dispute takes its card off in the
  * same step. No command is issued here, so once this resolves the delivery can be acknowledged,
- * and until it does Stripe keeps retrying.
+ * and until it does Stripe keeps retrying. A port that fails gives a `PortError`.
  */
 export class StripeWebhookIntake {
   private readonly config: StripeWebhookConfig;
@@ -41,17 +58,18 @@ export class StripeWebhookIntake {
 
   async receive(rawBody: Uint8Array, signatureHeader: string | null): Promise<IntakeReceipt> {
     const { signingSecret, previousSigningSecret, livemode } = this.config;
+    const nowMs = await acrossPort(() => this.clock.now().getTime());
     const verified = verifyStripeWebhookSignature(
       rawBody,
       signatureHeader,
       previousSigningSecret === undefined ? [signingSecret] : [signingSecret, previousSigningSecret],
-      Math.floor(this.clock.now().getTime() / 1000),
+      Math.floor(nowMs / 1000),
     );
     const event = toInboxEvent(verified);
     // A test payment must never mark a real order paid.
     if (event.livemode !== livemode) throw new WrongStripeModeError();
 
-    const stored = await this.inbox.insertIfNew(event, event.handled ? restrictionOf(event) : null);
+    const stored = await storeEvent(this.inbox, event);
     return {
       eventId: event.eventId,
       eventType: event.type,
@@ -67,8 +85,8 @@ export type IntakeFailure =
   | { code: "method_not_allowed" | "body_too_large" | "body_unreadable" }
   | { code: "unexpected_event_shape"; eventId: string | null; eventType: string | null; fields: string[] }
   /**
-   * The event could not be written to the inbox, or `onStored` failed after it was. The error itself
-   * is not passed on, because it can quote the data it failed on. Log it in the adapter.
+   * The event or its restriction could not be written, or `onStored` failed after they were. The
+   * error itself is not passed on, because it can quote the data it failed on. Log it in the adapter.
    */
   | { code: "not_stored" | "processing_not_started" };
 

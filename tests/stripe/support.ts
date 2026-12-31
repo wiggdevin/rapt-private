@@ -9,6 +9,7 @@ import {
   STRIPE_API_VERSION,
   StripeInboxProcessor,
   StripeWebhookIntake,
+  type CheckoutConfig,
   type InMemoryOrder,
   type OrderCommands,
   type ProcessorOptions,
@@ -27,6 +28,13 @@ export const START = new Date("2027-01-20T12:00:00.000Z");
 export const START_SECONDS = START.getTime() / 1000;
 
 export const WEBHOOK_CONFIG: StripeWebhookConfig = { signingSecret: SECRET, livemode: false };
+
+/** The site's real order-status and cart pages. */
+export const CHECKOUT_CONFIG: CheckoutConfig = {
+  successUrl: "https://raptcards.com/order-status/?session_id={CHECKOUT_SESSION_ID}",
+  cancelUrl: "https://raptcards.com/cart/",
+  livemode: false,
+};
 
 export const sign = (body: string | Uint8Array, secret: string, seconds: number | string): string =>
   createHmac("sha256", secret).update(`${seconds}.`).update(body).digest("hex");

@@ -19,13 +19,17 @@ import {
   type InMemoryOrder,
   type StripeCheckoutSession,
 } from "../../src/stripe/index.js";
-import { CHARGE_ID, order, ORDER_ID, PAYMENT_ID, START, START_SECONDS, TOTAL } from "./support.js";
+import {
+  CHARGE_ID,
+  CHECKOUT_CONFIG as CONFIG,
+  order,
+  ORDER_ID,
+  PAYMENT_ID,
+  START,
+  START_SECONDS,
+  TOTAL,
+} from "./support.js";
 
-const CONFIG: CheckoutConfig = {
-  successUrl: "https://raptcards.com/thanks?session_id={CHECKOUT_SESSION_ID}",
-  cancelUrl: "https://raptcards.com/cart",
-  livemode: false,
-};
 const usd = (amountMinor: number) => ({ amountMinor, currency: "USD" });
 
 function setup(overrides: Partial<InMemoryOrder> = {}, options: { config?: CheckoutConfig } = {}) {
@@ -150,7 +154,7 @@ describe("starting checkout", () => {
     const { checkout, stripe, orders, clock, calls } = setup();
     stripe.loseNextReply = true;
     expect(await codeOf(checkout.start(ORDER_ID))).toBe("unavailable");
-    const config = { ...CONFIG, successUrl: "https://raptcards.com/new-thanks" };
+    const config = { ...CONFIG, successUrl: "https://raptcards.com/new-order-status/" };
     const redeployed = new CheckoutService({ config, orders, stripe, clock });
     expect((await redeployed.start(ORDER_ID)).sessionId).toBe(stripe.sessions[0]?.id);
     expect((await orders.getCheckoutOrder(ORDER_ID))?.checkout?.request).toEqual(calls[0]?.params);
@@ -159,7 +163,7 @@ describe("starting checkout", () => {
   it("keeps the first request when two are saved at once", async () => {
     const { orders } = setup();
     const first = paramsFor(ORDER_ID);
-    const second = { ...first, cancelUrl: "https://raptcards.com/other" };
+    const second = { ...first, cancelUrl: "https://raptcards.com/other/" };
     const saved = await Promise.all([orders.saveCheckoutRequest(first), orders.saveCheckoutRequest(second)]);
     expect(saved).toEqual([
       { request: first, session: null },
@@ -331,18 +335,28 @@ describe("pricing rules", () => {
 });
 
 describe("return URLs", () => {
+  it("sends the buyer to the order-status page, and back to the cart on cancel", async () => {
+    const { checkout, calls } = setup();
+    await checkout.start(ORDER_ID);
+    const [call] = calls;
+    const sent = new URLSearchParams(call && (buildCheckoutSessionRequest(call.params, call.key).body ?? ""));
+    // Stripe fills in the placeholder, so it has to arrive as written.
+    expect(sent.get("success_url")).toBe("https://raptcards.com/order-status/?session_id={CHECKOUT_SESSION_ID}");
+    expect(sent.get("cancel_url")).toBe("https://raptcards.com/cart/");
+  });
+
   it.each([
-    "http://raptcards.com/thanks",
-    "https://raptcards.com.evil.example/thanks",
+    "http://raptcards.com/order-status/",
+    "https://raptcards.com.evil.example/order-status/",
     "https://evil.example/?next=https://raptcards.com",
-    "https://www.raptcards.com/thanks",
-    "https://user:pw@raptcards.com/thanks",
-    "https://user@raptcards.com/thanks",
-    "https://raptcards.com:8443/thanks",
-    "https://raptcards.com/thanks#code",
+    "https://www.raptcards.com/order-status/",
+    "https://user:pw@raptcards.com/order-status/",
+    "https://user@raptcards.com/order-status/",
+    "https://raptcards.com:8443/order-status/",
+    "https://raptcards.com/order-status/#code",
     "https://raptcards.com@evil.example/",
     "javascript:alert(1)//raptcards.com",
-    "/thanks",
+    "/order-status/",
     "",
   ])("refuses %s", (url) => {
     expect(() => setup({}, { config: { ...CONFIG, successUrl: url } })).toThrow(/raptcards\.com/);

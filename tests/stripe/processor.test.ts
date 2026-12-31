@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  CheckoutService,
   disputeSupersedes,
   DrainIncompleteError,
   planEvent,
@@ -19,6 +20,7 @@ import {
 import {
   charge,
   CHARGE_ID,
+  CHECKOUT_CONFIG,
   dispute,
   harness,
   order,
@@ -126,6 +128,10 @@ describe("payments", () => {
     ["no_payment_required", { payment_status: "no_payment_required", amount_total: 0, payment_intent: null }],
     ["unexpected_event_state", { payment_status: "partially_paid" }],
     ["unexpected_event_state", { mode: "new_mode" }],
+    ["unexpected_event_state", { status: "expired" }],
+    ["unexpected_event_state", { status: "open" }],
+    ["unexpected_event_state", { status: null }],
+    ["unexpected_event_state", { status: "new_status" }],
   ])("sends %s to a person instead of marking the order paid", async (reason, overrides) => {
     const h = harness();
     const event = completed(overrides);
@@ -156,6 +162,41 @@ describe("payments", () => {
       expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "unexpected_event_state" }]);
       expect(h.orders.applied).toEqual([]);
     }
+  });
+
+  it.each(["expired", "open", null])("takes no payment on the page we opened while it is %s", async (status) => {
+    const h = harness();
+    const { sessionId } = await new CheckoutService({
+      config: CHECKOUT_CONFIG,
+      orders: h.orders,
+      stripe: h.stripe,
+      clock: h.clock,
+    }).start(ORDER_ID);
+    const event = stripeEvent("checkout.session.async_payment_succeeded", session({ id: sessionId, status }));
+    await h.deliver(event);
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "unexpected_event_state" }]);
+    expect(h.orders.applied).toEqual([]);
+    expect(await h.playable()).toBe(false);
+  });
+
+  it("plans a payment only for the two types that report one", () => {
+    const event = toInboxEvent(completed()) as HandledEvent;
+    for (const type of ["checkout.session.expired", "charge.refunded", "", "constructor"]) {
+      expect(planEvent({ ...event, type })).toEqual({ withdraw: null, settle: null, review: "unexpected_event_state" });
+    }
+  });
+
+  it("asks Stripe about the payment in the event, so a hold by charge alone finds any order", async () => {
+    const h = harness();
+    h.orders.addOrder(order({ orderId: "ord_200" }));
+    h.stripe.setCharge("pi_200", "ch_of_another_name");
+    await h.deliver(completed({ id: "cs_test_200", payment_intent: "pi_200", metadata: { order_id: "ord_200" } }));
+    await h.processor.drain();
+    expect(await h.playable("ord_200")).toBe(true);
+    await h.deliver(stripeEvent("refund.created", refund({ payment_intent: null, charge: "ch_of_another_name" })));
+    expect(await h.playable("ord_200")).toBe(false);
+    await h.processor.drain();
+    expect(await h.playable("ord_200")).toBe(false);
   });
 
   it("does not mark an order paid until Stripe has named the charge", async () => {
@@ -282,6 +323,62 @@ describe("one payment, one order", () => {
     );
     expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "session_bound_to_another_order" }]);
     expect(h.orders.orderStatus("ord_200")).toBe("pending_payment");
+  });
+});
+
+describe("a payment that comes back with other facts", () => {
+  /** The same order and payment intent as the first event each time, so the same command id. */
+  const variants: [string, Record<string, unknown>, string | null, string][] = [
+    ["session", { id: "cs_test_200" }, null, "order_bound_to_another_session"],
+    ["amount", { amount_total: 1 }, null, "amount_mismatch"],
+    ["currency", { currency: "eur" }, null, "currency_mismatch"],
+    ["charge", {}, "ch_200", "payment_has_another_charge"],
+  ];
+
+  it.each(variants)("goes to a person when it has another %s", async (_, overrides, otherCharge, reason) => {
+    for (const together of [true, false]) {
+      let lookups = 0;
+      const h = harness({
+        wrapStripe: (stripe) => ({
+          getChargeId: async (id) => {
+            const usual = await stripe.getChargeId(id);
+            lookups += 1;
+            return lookups > 1 && otherCharge !== null ? otherCharge : usual;
+          },
+        }),
+      });
+      await h.deliver(completed());
+      if (!together) await h.processor.drain();
+      const again = completed(overrides);
+      await h.deliver(again);
+      expect((await h.processor.drain()).needsReview).toEqual([{ eventId: again.id, reason, hold: null }]);
+      expect(paidCount(h)).toBe(1);
+      expect(h.orders.payment(ORDER_ID)).toMatchObject({ paid: TOTAL, chargeId: CHARGE_ID });
+      expect(await h.playable()).toBe(true);
+      // The real one is still recognised.
+      await h.deliver(asyncSucceeded());
+      if (otherCharge === null) expect(await h.processor.drain()).toMatchObject({ processed: 1, needsReview: [] });
+    }
+  });
+
+  it.each(variants)("is turned away with another %s when both run at once", async (_, overrides, charge, reason) => {
+    const h = harness();
+    const command = (event: StripeEventJson, chargeId: string) =>
+      ({ ...planEvent(toInboxEvent(event) as HandledEvent).settle, chargeId }) as OrderCommand;
+    const results = await Promise.all([
+      h.orders.apply(command(completed(), CHARGE_ID)),
+      h.orders.apply(command(completed(overrides), charge ?? CHARGE_ID)),
+    ]);
+    expect(results).toEqual([{ outcome: "applied" }, { outcome: "rejected", reason }]);
+  });
+
+  it("is told apart after the order was closed too", async () => {
+    const h = harness();
+    await h.deliver(completed());
+    await h.processor.drain();
+    h.orders.closeOrder(ORDER_ID);
+    await h.deliver(completed({ id: "cs_test_200" }));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "order_bound_to_another_session" }]);
   });
 });
 
@@ -558,6 +655,7 @@ describe("crashes and retries", () => {
       },
       wrapInbox: (inbox: WebhookInbox): WebhookInbox => ({
         insertIfNew: (event, pending) => step(() => inbox.insertIfNew(event, pending)),
+        ensurePending: (pending) => step(() => inbox.ensurePending(pending)),
         claim: (request) => step(() => inbox.claim(request)),
         moveToAccounting: (claimed) => step(() => inbox.moveToAccounting(claimed)),
         complete: (claimed, outcome) => step(() => inbox.complete(claimed, outcome)),
@@ -617,8 +715,9 @@ describe("crashes and retries", () => {
         crashes += 1;
       }
     }
-    // 3 inserts, 6 claims, 1 lookup, 5 commands, 2 moves and 3 completions, before and after each.
-    expect(crashes).toBe(40);
+    // 3 inserts, 2 checks of the restriction, 6 claims, 1 lookup, 5 commands, 2 moves and 3
+    // completions, before and after each.
+    expect(crashes).toBe(44);
   });
 
   it("gives a dead worker's event to another once the lease runs out, and ignores the dead one", async () => {
@@ -761,6 +860,46 @@ describe("crashes and retries", () => {
     expect(await h.processor.drain()).toMatchObject({ processed: 1, retried: 0 });
   });
 
+  it.each<[string, () => StripeEventJson, Partial<HandledEvent>]>([
+    ["a payment under a type we ignore", completed, { type: "customer.created" }],
+    ["a payment under a type that takes a card off", completed, { type: "charge.refunded" }],
+    ["a refund under a payment type", refunded, { type: "checkout.session.completed" }],
+    ["a refund under the type of another refund object", refunded, { type: "refund.updated" }],
+    ["a refund that would skip its withdrawal", refunded, { lane: "standard" }],
+    ["a payment in the lane for withdrawals", completed, { lane: "restricting" }],
+  ])("refuses a stored row that contradicts itself before any command runs: %s", async (_, original, changes) => {
+    const h = harness();
+    const event = toInboxEvent(original()) as HandledEvent;
+    await h.inbox.insertIfNew({ ...event, ...changes }, restrictionOf(event));
+    expect(await h.processor.drain()).toMatchObject({ processed: 0, needsReview: [], retried: 1 });
+    expect(h.inbox.get(event.eventId)).toMatchObject({ status: "waiting", note: "stored_event_unreadable" });
+    expect(h.orders.applied).toEqual([]);
+    const held = h.restrictions.holdsOn({ paymentIntentId: PAYMENT_ID, chargeId: CHARGE_ID }, "pending");
+    expect(held).toEqual(event.facts.kind === "checkout_session" ? [] : ["refund"]);
+  });
+
+  it("refuses a row that was claimed from a lane it does not belong in", async () => {
+    for (const [event, from, to] of [
+      [refunded(), "restricting", "standard"],
+      [completed(), "standard", "accounting"],
+      [completed(), "standard", "restricting"],
+    ] as const) {
+      const h = harness({
+        wrapInbox: (inbox) =>
+          Object.assign(Object.create(inbox) as WebhookInbox, {
+            claim: async (request: Parameters<WebhookInbox["claim"]>[0]) =>
+              request.lane === to
+                ? (await inbox.claim({ ...request, lane: from })).map((claimed) => ({ ...claimed, lane: to }))
+                : [],
+          }),
+      });
+      await h.deliver(event);
+      expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1 });
+      expect(h.inbox.get(event.id)?.note).toBe("stored_event_unreadable");
+      expect(h.orders.applied).toEqual([]);
+    }
+  });
+
   it("backs off, retries refunds within the minute, and never gives up", async () => {
     const h = harness({
       wrapOrders: intercept(() => {
@@ -821,17 +960,31 @@ describe("crashes and retries", () => {
   it.each([
     ["batchSize", { batchSize: 0 }],
     ["batchSize", { batchSize: 1.5 }],
+    ["batchSize", { batchSize: 101 }],
     ["batchSize", { batchSize: Number.POSITIVE_INFINITY }],
     ["callTimeoutMs", { callTimeoutMs: 0 }],
     ["callTimeoutMs", { callTimeoutMs: Number.NaN }],
     // A timer longer than 24.8 days fires at once.
     ["callTimeoutMs", { callTimeoutMs: 2 ** 31, leaseMs: 2 ** 33 }],
+    ["callTimeoutMs", { callTimeoutMs: 300_001, leaseMs: 3_600_000 }],
     ["leaseMs", { leaseMs: -1 }],
     ["leaseMs", { leaseMs: 30_000, callTimeoutMs: 10_000 }],
+    ["leaseMs", { leaseMs: 3_600_001 }],
     ["stuckAfterAttempts", { stuckAfterAttempts: 0 }],
+    ["stuckAfterAttempts", { stuckAfterAttempts: 1_001 }],
   ])("refuses a %s that would stop it from working", (name, options) => {
     const { inbox, orders, stripe } = harness();
     expect(() => new StripeInboxProcessor({ inbox, orders, stripe, options })).toThrow(new RegExp(name));
+  });
+
+  it("accepts every option at its highest and lowest", () => {
+    const { inbox, orders, stripe } = harness();
+    for (const options of [
+      { batchSize: 100, leaseMs: 3_600_000, callTimeoutMs: 300_000, stuckAfterAttempts: 1_000 },
+      { batchSize: 1, leaseMs: 4, callTimeoutMs: 1, stuckAfterAttempts: 1 },
+    ]) {
+      expect(() => new StripeInboxProcessor({ inbox, orders, stripe, options })).not.toThrow();
+    }
   });
 
   it("treats an option left undefined as not given", async () => {

@@ -1,4 +1,4 @@
-import type { HandledEvent, Money, StripeFacts } from "./events.js";
+import type { HandledEvent, HandledEventType, Money, StripeFacts } from "./events.js";
 import { restrictionOf, type HoldKind, type PaymentReference } from "./restrictions.js";
 
 interface CommandBase {
@@ -30,6 +30,8 @@ export interface WithdrawPlaybackCommand extends CommandBase, PaymentReference {
 }
 export interface RecordRefundTotalCommand extends CommandBase, PaymentReference {
   kind: "record_refund_total";
+  /** What the charge was for. */
+  charged: Money;
   refundedTotal: Money;
   fullyRefunded: boolean;
 }
@@ -69,6 +71,8 @@ export const REVIEW_REASONS = [
   "payment_bound_to_another_order",
   "session_bound_to_another_order",
   "order_bound_to_another_session",
+  // The payment we already have for this order comes back with another charge.
+  "payment_has_another_charge",
   // Stripe says a payment failed on an order that is already paid.
   "already_paid",
   // The type and the status do not go together, or the status is one we do not know.
@@ -81,6 +85,8 @@ export const REVIEW_REASONS = [
   "unreadable_details",
   // The card is off, but this refund cannot belong to the payment, so it was not recorded.
   "refund_does_not_fit_payment",
+  // The card is off. Each refund was recorded, but together they come to more than was paid.
+  "refunds_exceed_payment",
   // The card is off because the bank asked a question. It is not a chargeback yet.
   "inquiry_opened",
   // The buyer kept paying for the card, and playback is off. Only a person may turn it back on.
@@ -156,18 +162,25 @@ function planRecord(
       };
     }
     case "dispute": {
-      const { status } = facts.details;
+      const { status } = facts;
+      if (status === null) return "unreadable_details";
       const closed = event.type === "charge.dispute.closed";
       // A dispute can be lost the moment it is opened, but not won.
       const inOurFavour = DISPUTE_CLOSED_IN_OUR_FAVOUR.has(status);
       if (closed ? !DISPUTE_CLOSED.has(status) : inOurFavour) return "unexpected_event_state";
       const kind = "record_dispute";
-      const settle: AccountingCommand = { ...baseFor(event, kind), kind, ...payment, ...facts.details };
+      const settle: AccountingCommand = { ...baseFor(event, kind), kind, ...payment, ...facts.details, status };
       if (inOurFavour) return { settle, review: "dispute_closed_in_our_favour" };
       return { settle, review: status.startsWith("warning_") ? "inquiry_opened" : null };
     }
   }
 }
+
+/** The only types that can lead to a payment. */
+const PAID_EVENTS: ReadonlySet<string> = new Set<HandledEventType>([
+  "checkout.session.completed",
+  "checkout.session.async_payment_succeeded",
+]);
 
 function planCheckoutSession(
   event: HandledEvent,
@@ -187,6 +200,8 @@ function planCheckoutSession(
     return { ...nothing, settle: { ...baseFor(event, kind), kind, orderId, checkoutSessionId: sessionId } };
   }
 
+  // Both types mean that the buyer is through. A session that says otherwise proves no payment.
+  if (!PAID_EVENTS.has(event.type) || session.sessionStatus !== "complete") return ask("unexpected_event_state");
   // A delayed payment method completes the session first. The async event decides the outcome.
   if (paymentStatus === "unpaid" && event.type === "checkout.session.completed") return nothing;
   // Every order has a price, so a free session was not priced by us.
@@ -211,15 +226,45 @@ function planCheckoutSession(
 }
 
 /**
+ * Compares a repeated `mark_paid` with the one that was applied under the same command id. Null if
+ * they are the same payment. Otherwise it is not a repeat, and has to be rejected with this reason.
+ */
+export function paymentConflict(
+  applied: MarkPaidCommand,
+  repeat: MarkPaidCommand,
+): Extract<
+  ReviewReason,
+  "order_bound_to_another_session" | "currency_mismatch" | "amount_mismatch" | "payment_has_another_charge"
+> | null {
+  if (repeat.checkoutSessionId !== applied.checkoutSessionId) return "order_bound_to_another_session";
+  if (repeat.amount.currency !== applied.amount.currency) return "currency_mismatch";
+  if (repeat.amount.amountMinor !== applied.amount.amountMinor) return "amount_mismatch";
+  return repeat.chargeId === applied.chargeId ? null : "payment_has_another_charge";
+}
+
+/**
  * Whether a refund can belong to a payment: the same currency, more than nothing, and no more than
- * was paid. Not for disputes, which may be in the bank's currency.
+ * was paid. A total comes with its charge, which has to be for the whole payment. Not for disputes,
+ * which may be in the bank's currency.
  */
 export function refundFits(refund: AccountingCommand, paid: Money): boolean {
   if (refund.kind === "record_dispute") return true;
   const returned = refund.kind === "record_refund_total" ? refund.refundedTotal : refund.amount;
   if (returned.currency !== paid.currency) return false;
   if (returned.amountMinor <= 0 || returned.amountMinor > paid.amountMinor) return false;
-  return refund.kind === "record_refund" || refund.fullyRefunded === (returned.amountMinor === paid.amountMinor);
+  if (refund.kind === "record_refund") return true;
+  if (refund.charged.currency !== paid.currency || refund.charged.amountMinor !== paid.amountMinor) return false;
+  return refund.fullyRefunded === (returned.amountMinor === paid.amountMinor);
+}
+
+/**
+ * Whether the successful refunds of one payment, one entry per refund id, come to more than was
+ * paid. Leave out the totals from `record_refund_total`: they count the same money again.
+ */
+export function refundsExceed(refunds: Iterable<{ status: string; amount: Money }>, paid: Money): boolean {
+  let returned = 0;
+  for (const { status, amount } of refunds) if (status === "succeeded") returned += amount.amountMinor;
+  return returned > paid.amountMinor;
 }
 
 const REFUND_RANK: Record<string, number> = { requires_action: 1, pending: 2, succeeded: 3, canceled: 4, failed: 5 };

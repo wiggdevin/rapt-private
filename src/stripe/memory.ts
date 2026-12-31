@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import type { CheckoutAttempt, CreateCheckoutSessionParams, StripeCheckoutSession } from "./checkout.js";
 import {
   disputeSupersedes,
+  paymentConflict,
   refundFits,
+  refundsExceed,
   refundSupersedes,
   type AccountingCommand,
   type MarkPaidCommand,
@@ -24,7 +26,7 @@ import type {
   StripeApi,
   WebhookInbox,
 } from "./ports.js";
-import { samePayment, type HoldKind, type PaymentReference, type Restriction } from "./restrictions.js";
+import { restrictionOf, samePayment, type HoldKind, type PaymentReference, type Restriction } from "./restrictions.js";
 
 /** In-memory ports for tests and local development. Nothing here is durable. */
 
@@ -60,6 +62,9 @@ export class InMemoryRestrictions {
   addPermanent(restriction: Restriction): void {
     this.permanent.set(restriction.eventId, copy(restriction));
   }
+  isPermanent(eventId: string): boolean {
+    return this.permanent.has(eventId);
+  }
   /** Why a payment's card is off. Empty if nothing holds it. */
   holdsOn(payment: PaymentReference, stage: "pending" | "permanent" | "either" = "either"): HoldKind[] {
     const found = [
@@ -94,7 +99,7 @@ export class InMemoryWebhookInbox implements WebhookInbox {
 
   async insertIfNew(event: InboxEvent, pending: Restriction | null): Promise<"inserted" | "duplicate"> {
     if (this.rows.has(event.eventId)) return "duplicate";
-    this.rows.set(event.eventId, {
+    const row: InboxRow = {
       event: copy(event),
       lane: event.handled ? event.lane : null,
       status: event.handled ? "waiting" : "ignored",
@@ -102,9 +107,15 @@ export class InMemoryWebhookInbox implements WebhookInbox {
       dueAtMs: this.nowMs(),
       note: null,
       hold: null,
-    });
+    };
+    // The restriction first: if it fails there is no row, and nothing after it can fail.
     if (pending) this.restrictions.addPending(pending);
+    this.rows.set(event.eventId, row);
     return "inserted";
+  }
+
+  async ensurePending(pending: Restriction): Promise<void> {
+    if (!this.restrictions.isPermanent(pending.eventId)) this.restrictions.addPending(pending);
   }
 
   async claim(request: { lane: InboxLane; limit: number; leaseMs: number }): Promise<ClaimedEvent[]> {
@@ -127,11 +138,13 @@ export class InMemoryWebhookInbox implements WebhookInbox {
   async moveToAccounting(claimed: ClaimedEvent): Promise<boolean> {
     const row = this.leasedRow(claimed);
     if (!row) return false;
+    const { eventId } = row.event;
+    if (row.event.handled && restrictionOf(row.event) && !this.restrictions.isPermanent(eventId)) return false;
     row.lane = "accounting";
     row.status = "waiting";
     row.dueAtMs = this.nowMs();
     row.note = null;
-    this.restrictions.dropPending(row.event.eventId);
+    this.restrictions.dropPending(eventId);
     return true;
   }
 
@@ -204,8 +217,8 @@ export class InMemoryOrderCommands implements OrderCommands {
   private readonly orders = new Map<string, OrderState>();
   /** Refunds and disputes whose payment is not known yet. */
   private aside: AccountingCommand[] = [];
-  /** The review each finished command asked for, so a repeat after a crash asks again. */
-  private readonly finished = new Map<string, RejectionReason | undefined>();
+  /** Each finished command, and the review it asked for, so a repeat after a crash asks again. */
+  private readonly finished = new Map<string, { command: OrderCommand; review: RejectionReason | undefined }>();
   /** Every command that had an effect, in order. */
   readonly applied: OrderCommand[] = [];
 
@@ -259,10 +272,16 @@ export class InMemoryOrderCommands implements OrderCommands {
   }
 
   async apply(command: OrderCommand): Promise<CommandResult> {
-    if (this.finished.has(command.commandId)) return withReview("duplicate", this.finished.get(command.commandId));
+    const before = this.finished.get(command.commandId);
+    if (before) {
+      const { command: applied, review } = before;
+      const conflict =
+        applied.kind === "mark_paid" && command.kind === "mark_paid" ? paymentConflict(applied, command) : null;
+      return conflict ? reject(conflict) : withReview("duplicate", review);
+    }
     const result = this.run(command);
     if (result.outcome !== "rejected") {
-      this.finished.set(command.commandId, result.review);
+      this.finished.set(command.commandId, { command: copy(command), review: result.review });
       if (result.outcome === "applied") this.applied.push(copy(command));
     }
     return result;
@@ -300,7 +319,7 @@ export class InMemoryOrderCommands implements OrderCommands {
     const { orderId, checkoutSessionId, paymentIntentId, chargeId, amount } = command;
     const state = this.orders.get(orderId);
     if (!state) return reject("unknown_order");
-    // A repeat of the same payment has the same command id, so it never gets here.
+    // The same payment has the same command id, so it never gets here.
     if (state.payment) return reject("paid_by_another_payment");
     if (state.status === "closed") return reject("order_closed");
     const conflict = this.sessionConflict(state, checkoutSessionId);
@@ -313,7 +332,7 @@ export class InMemoryOrderCommands implements OrderCommands {
 
     state.status = "paid";
     state.sessionId = checkoutSessionId;
-    state.payment = {
+    const payment: PaymentRecord = {
       orderId,
       paymentIntentId,
       chargeId,
@@ -323,10 +342,13 @@ export class InMemoryOrderCommands implements OrderCommands {
       refunds: {},
       disputes: {},
     };
+    state.payment = payment;
     const waiting = this.aside.filter((entry) => samePayment(entry, command));
     this.aside = this.aside.filter((entry) => !samePayment(entry, command));
     const leftOut = waiting.filter((entry) => this.record(entry).outcome === "rejected");
-    return withReview("applied", leftOut.length > 0 ? "refund_does_not_fit_payment" : undefined);
+    if (leftOut.length > 0) return withReview("applied", "refund_does_not_fit_payment");
+    // Only now that all are in: on the way there, one that failed later can still count as paid out.
+    return withReview("applied", this.overRefunded(payment));
   }
 
   private markPaymentFailed({ orderId, checkoutSessionId }: MarkPaymentFailedCommand): CommandResult {
@@ -361,7 +383,7 @@ export class InMemoryOrderCommands implements OrderCommands {
         const { refundId, status, amount } = command;
         if (!refundSupersedes(command, payment.refunds[refundId])) return { outcome: "duplicate" };
         payment.refunds[refundId] = { status, occurredAt, amount };
-        return { outcome: "applied" };
+        return withReview("applied", status === "succeeded" ? this.overRefunded(payment) : undefined);
       }
       case "record_dispute": {
         const { disputeId, status, amount, reason } = command;
@@ -372,6 +394,9 @@ export class InMemoryOrderCommands implements OrderCommands {
     }
   }
 
+  private overRefunded({ refunds, paid }: PaymentRecord): RejectionReason | undefined {
+    return refundsExceed(Object.values(refunds), paid) ? "refunds_exceed_payment" : undefined;
+  }
   private attemptOf({ checkoutRequest, checkoutSession }: OrderState): CheckoutAttempt | null {
     return checkoutRequest && copy({ request: checkoutRequest, session: checkoutSession });
   }

@@ -17,22 +17,25 @@ export class StripeApiError extends Error {
  * Everything we ever say about a failure in a port. A database or HTTP error can quote the row or
  * request it failed on, so its name, message and cause stay with the adapter, which may log them.
  */
-export type FailureCode =
-  | "port_failed"
-  | "call_timeout"
-  | "stripe_idempotency_mismatch"
-  | "stripe_rejected"
-  | "stripe_unavailable"
-  /** The stored facts do not match what this release expects. */
-  | "stored_event_unreadable"
+export const FAILURE_CODES = [
+  /** Anything that is not one of the others. */
+  "port_failed",
+  "call_timeout",
+  "stripe_idempotency_mismatch",
+  "stripe_rejected",
+  "stripe_unavailable",
+  /** The stored facts do not match what this release expects, or the event type they are stored under. */
+  "stored_event_unreadable",
   /** The commands port turned a withdrawal away, which it never may. */
-  | "withdrawal_refused";
+  "withdrawal_refused",
+] as const;
+export type FailureCode = (typeof FAILURE_CODES)[number];
 
-/** A failure found by this module itself. */
-export class CodedFailure extends Error {
-  override readonly name = "CodedFailure";
+/** A port failed. Holds a code from the fixed list and nothing the adapter said. */
+export class PortError extends Error {
+  override readonly name = "PortError";
   constructor(readonly code: FailureCode) {
-    super(code);
+    super(`A port failed: ${code}`);
   }
 }
 
@@ -42,8 +45,22 @@ export function stripeErrorKindOf(error: unknown): StripeApiErrorKind {
   return kind === "idempotency_mismatch" || kind === "rejected" ? kind : "unavailable";
 }
 
+/** The fixed code for anything thrown. A code that is not on the list becomes `port_failed`. */
 export function failureCodeOf(error: unknown): FailureCode {
-  if (error instanceof CodedFailure) return error.code;
+  if (error instanceof PortError) return FAILURE_CODES.find((known) => known === error.code) ?? "port_failed";
   if (error instanceof StripeApiError) return `stripe_${stripeErrorKindOf(error)}`;
   return "port_failed";
+}
+
+/**
+ * Every call to a port goes through here. Whatever the adapter throws, the caller gets a new
+ * `PortError`. That includes one of our own error classes: an adapter can build those too, and put
+ * anything in them.
+ */
+export async function acrossPort<T>(call: () => T | Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    throw new PortError(failureCodeOf(error));
+  }
 }

@@ -1,16 +1,36 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  CheckoutError,
   CheckoutService,
   DrainIncompleteError,
   FakeStripeApi,
+  PortError,
   REVIEW_REASONS,
   StripeApiError,
+  StripeSignatureError,
+  StripeWebhookIntake,
+  UnexpectedEventShapeError,
+  type CheckoutErrorCode,
   type CommandResult,
+  type FailureCode,
   type IntakeFailure,
+  type OrderCommands,
   type StripeApiErrorKind,
+  type StripeSignatureErrorCode,
   type WebhookInbox,
 } from "../../src/stripe/index.js";
-import { charge, harness, order, ORDER_ID, session, stripeEvent, type HarnessOptions } from "./support.js";
+import {
+  charge,
+  CHECKOUT_CONFIG,
+  harness,
+  order,
+  ORDER_ID,
+  session,
+  signatureHeader,
+  stripeEvent,
+  WEBHOOK_CONFIG,
+  type HarnessOptions,
+} from "./support.js";
 
 /** Stands for anything personal an adapter could put in an error. */
 const MARKER = "jane.doe@example.com";
@@ -34,8 +54,31 @@ const paid = () => stripeEvent("checkout.session.completed", session());
 const refunded = () => stripeEvent("charge.refunded", charge());
 
 /** One failure per method of the inbox. */
-const broken = (method: keyof WebhookInbox): HarnessOptions["wrapInbox"] =>
-  (inbox) => Object.assign(Object.create(inbox) as WebhookInbox, { [method]: fails });
+const broken = (method: keyof WebhookInbox, fail: () => Promise<never> = fails): HarnessOptions["wrapInbox"] =>
+  (inbox) => Object.assign(Object.create(inbox) as WebhookInbox, { [method]: fail });
+
+const withMarker = (error: Error): Error => Object.assign(error, { cause: { row: MARKER }, note: MARKER });
+
+/**
+ * Our own error classes, thrown by an adapter. They are exported, so it can. The type checker stops
+ * most of these, but nothing does at run time.
+ */
+const forged: [string, () => unknown, FailureCode][] = [
+  ["a plain error", leaky, "port_failed"],
+  ["a string", () => MARKER, "port_failed"],
+  ["nothing", () => undefined, "port_failed"],
+  ["a shape error", () => withMarker(new UnexpectedEventShapeError(MARKER, MARKER, [MARKER])), "port_failed"],
+  [
+    "a signature error",
+    () => withMarker(new StripeSignatureError(MARKER as StripeSignatureErrorCode, MARKER)),
+    "port_failed",
+  ],
+  ["a checkout error", () => withMarker(new CheckoutError("order_not_found", MARKER)), "port_failed"],
+  ["a port error with a code of its own", () => withMarker(new PortError(MARKER as FailureCode)), "port_failed"],
+  ["a port error with a code that is no text", () => new PortError({ row: MARKER } as never), "port_failed"],
+  ["a port error with a known code", () => withMarker(new PortError("call_timeout")), "call_timeout"],
+  ["a Stripe error", () => withMarker(new StripeApiError("rejected")), "stripe_rejected"],
+];
 
 describe("what a failing adapter says stays with the adapter", () => {
   it.each([
@@ -89,10 +132,110 @@ describe("what a failing adapter says stays with the adapter", () => {
     await vi.waitFor(() => expect(failures).toEqual([{ code: "not_stored" }, { code: "processing_not_started" }]));
   });
 
+  it.each(forged)("turns %s from the commands port into a known code", async (_, thrown, failure) => {
+    const h = harness({
+      wrapOrders: () => ({ apply: () => Promise.reject(thrown()) }),
+      processor: { stuckAfterAttempts: 1 },
+    });
+    const event = refunded();
+    await h.deliver(event);
+    const report = await h.processor.drain();
+    expect(report.stuck).toEqual([{ eventId: event.id, attempt: 1, failure }]);
+    expect(h.inbox.get(event.id)?.note).toBe(failure);
+    expect(dump(report) + dump(h.inbox.all())).not.toContain(MARKER);
+  });
+
+  it.each(forged)("turns %s from the inbox into a known code, wherever it surfaces", async (_, thrown, failure) => {
+    const claims = harness({ wrapInbox: broken("claim", () => Promise.reject(thrown())) });
+    const stopped: unknown = await claims.processor.drain().catch((reason: unknown) => reason);
+    expect(stopped).toMatchObject({ name: "DrainIncompleteError", failure });
+    expect(dump(stopped)).not.toContain(MARKER);
+
+    for (const method of ["insertIfNew", "ensurePending"] as const) {
+      const failures: IntakeFailure[] = [];
+      const wrapInbox = broken(method, () => Promise.reject(thrown()));
+      const h = harness({ wrapInbox, handler: { onFailure: (reported) => failures.push(reported) } });
+      expect(await h.deliver(refunded())).toEqual({ status: 500, code: "not_stored" });
+      expect(failures).toEqual([{ code: "not_stored" }]);
+
+      const body = JSON.stringify(refunded());
+      const inbox = wrapInbox?.(h.inbox) ?? h.inbox;
+      const intake = new StripeWebhookIntake({ config: WEBHOOK_CONFIG, inbox, clock: h.clock });
+      const received = intake.receive(Buffer.from(body), signatureHeader(body));
+      const direct: unknown = await received.catch((reason: unknown) => reason);
+      expect(direct).toBeInstanceOf(PortError);
+      expect(direct).toMatchObject({ code: failure, message: `A port failed: ${failure}` });
+      expect((direct as Error).cause).toBeUndefined();
+      expect(dump(direct)).not.toContain(MARKER);
+    }
+  });
+
+  it.each(["getCheckoutOrder", "saveCheckoutRequest", "saveCheckoutSession"] as const)(
+    "turns everything %s can throw at checkout into a known code",
+    async (method) => {
+      for (const [, thrown, failure] of forged) {
+        const h = harness();
+        const orders = Object.assign(Object.create(h.orders) as OrderCommands, {
+          [method]: () => Promise.reject(thrown()),
+        });
+        const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, orders, stripe: h.stripe, clock: h.clock });
+        const error: unknown = await checkout.start(ORDER_ID).catch((reason: unknown) => reason);
+        expect(error).toBeInstanceOf(PortError);
+        expect(error).toMatchObject({ code: failure });
+        expect((error as Error).cause).toBeUndefined();
+        expect(dump(error)).not.toContain(MARKER);
+        // The store works again. There is one page, and it is found.
+        const page = await new CheckoutService({ config: CHECKOUT_CONFIG, ...h, clock: h.clock }).start(ORDER_ID);
+        expect(h.stripe.sessions.map(({ id }) => id)).toEqual([page.sessionId]);
+      }
+    },
+  );
+
+  it("turns everything Stripe's adapter can throw at checkout into one of our own errors", async () => {
+    const start = async (thrown: unknown): Promise<unknown> => {
+      const h = harness();
+      const stripe = { createCheckoutSession: () => Promise.reject(thrown) };
+      const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, orders: h.orders, stripe, clock: h.clock });
+      return checkout.start(ORDER_ID).catch((reason: unknown) => reason);
+    };
+    for (const [name, thrown] of forged) {
+      const error = await start(thrown());
+      const kind = name === "a Stripe error" ? "rejected" : "unavailable";
+      expect(error).toMatchObject({ name: "StripeApiError", kind });
+      expect((error as Error).cause).toBeUndefined();
+      expect(dump(error)).not.toContain(MARKER);
+    }
+    // What `parseCheckoutSessionResponse` throws, and the same thing with more in it.
+    const mismatch = await start(withMarker(new CheckoutError("session_mismatch", MARKER)));
+    expect(mismatch).toMatchObject({ code: "session_mismatch", message: "session_mismatch: unexpected session shape" });
+    expect((mismatch as Error).cause).toBeUndefined();
+    expect(dump(mismatch)).not.toContain(MARKER);
+    const unknown = await start(new CheckoutError(MARKER as CheckoutErrorCode));
+    expect(unknown).toMatchObject({ name: "StripeApiError", kind: "unavailable" });
+  });
+
+  it("says nothing of a clock that fails", async () => {
+    const h = harness();
+    const clock = {
+      now: () => {
+        throw leaky();
+      },
+    };
+    const intake = new StripeWebhookIntake({ config: WEBHOOK_CONFIG, inbox: h.inbox, clock });
+    const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, orders: h.orders, stripe: h.stripe, clock });
+    for (const work of [intake.receive(Buffer.from("{}"), null), checkout.start(ORDER_ID)]) {
+      const error: unknown = await work.catch((reason: unknown) => reason);
+      expect(error).toMatchObject({ name: "PortError", code: "port_failed" });
+      expect(dump(error)).not.toContain(MARKER);
+    }
+  });
+
   it("keeps a reason that is not on the list out of the inbox", async () => {
     const answers = [
       { outcome: "rejected", reason: MARKER },
+      { outcome: "rejected" },
       { outcome: "applied", review: MARKER },
+      { outcome: "duplicate", review: MARKER },
     ] as unknown as CommandResult[];
     for (const answer of answers) {
       const h = harness({ wrapOrders: () => ({ apply: async () => answer }) });
@@ -108,7 +251,7 @@ describe("what a failing adapter says stays with the adapter", () => {
   it("keeps checkout errors clean", async () => {
     const h = harness();
     const checkout = new CheckoutService({
-      config: { successUrl: "https://raptcards.com/thanks", cancelUrl: "https://raptcards.com/cart", livemode: false },
+      config: CHECKOUT_CONFIG,
       orders: h.orders,
       stripe: { createCheckoutSession: fails },
       clock: h.clock,
@@ -146,8 +289,8 @@ describe("what is stored from an event or a request", () => {
       orderId: ORDER_ID,
       currency: "USD" as const,
       lines: [{ description, unitAmountMinor: 1899, quantity: 1 }],
-      successUrl: "https://raptcards.com/thanks",
-      cancelUrl: "https://raptcards.com/cart",
+      successUrl: CHECKOUT_CONFIG.successUrl,
+      cancelUrl: CHECKOUT_CONFIG.cancelUrl,
       expiresAt: order().createdAt.getTime() / 1000 + 3600,
     });
     const first = await stripe.createCheckoutSession(request(`Card for ${MARKER}`), "key");

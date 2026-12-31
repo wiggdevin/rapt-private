@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { planEvent, REVIEW_REASONS, type ReviewReason } from "./commands.js";
-import { StripeFactsSchema, type HandledEvent, type InboxLane } from "./events.js";
-import { CodedFailure, failureCodeOf, type FailureCode } from "./failures.js";
+import { isConsistent, StripeFactsSchema, type HandledEvent, type InboxLane } from "./events.js";
+import { acrossPort, failureCodeOf, PortError, type FailureCode } from "./failures.js";
 import type { ClaimedEvent, InboxOutcome, OrderCommands, StripeApi, WebhookInbox } from "./ports.js";
 import { restrictionOf, type HoldKind } from "./restrictions.js";
 
@@ -32,7 +32,10 @@ export interface DrainReport {
   retried: number;
   /** The retried events that have failed often enough to alert on. */
   stuck: { eventId: string; attempt: number; failure: FailureCode }[];
-  /** Finished after the lease ran out. The event will be, or is being, done again. */
+  /**
+   * The inbox did not take the result: the lease ran out, or a withdrawal left no permanent
+   * restriction behind. The event will be, or is being, done again.
+   */
   leaseLost: number;
 }
 
@@ -61,7 +64,7 @@ const LONGEST_RETRY_MS: Record<InboxLane, number> = {
 async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new CodedFailure("call_timeout")), timeoutMs);
+    timer = setTimeout(() => reject(new PortError("call_timeout")), timeoutMs);
   });
   try {
     return await Promise.race([work, timeout]);
@@ -76,12 +79,16 @@ function retryDelayMs(lane: InboxLane, attempt: number): number {
 
 /**
  * The facts were stored as JSON, perhaps by another release. Checked per event, and not in `claim`,
- * so that a row we cannot read is retried on its own and does not stop its whole batch.
+ * so that a row we cannot read is retried on its own and does not stop its whole batch. A row whose
+ * type, facts and lane do not belong together is refused too, before any command is made from it.
  */
-function readStored(event: HandledEvent): HandledEvent {
-  const facts = StripeFactsSchema.safeParse(event.facts);
-  if (!facts.success) throw new CodedFailure("stored_event_unreadable");
-  return { ...event, facts: facts.data };
+function readStored({ event: stored, lane }: ClaimedEvent): HandledEvent {
+  const facts = StripeFactsSchema.safeParse(stored.facts);
+  if (!facts.success) throw new PortError("stored_event_unreadable");
+  const event = { ...stored, facts: facts.data };
+  const inItsLane = lane === event.lane || (lane === "accounting" && event.lane === "restricting");
+  if (!inItsLane || !isConsistent(event)) throw new PortError("stored_event_unreadable");
+  return event;
 }
 
 const knownReason = (reason: string): ReviewReason =>
@@ -135,7 +142,7 @@ export class StripeInboxProcessor {
   private async drainLane(lane: InboxLane, report: DrainReport): Promise<void> {
     const { batchSize, leaseMs } = this.options;
     for (;;) {
-      const batch = await this.call(this.inbox.claim({ lane, limit: batchSize, leaseMs }));
+      const batch = await this.call(() => this.inbox.claim({ lane, limit: batchSize, leaseMs }));
       if (batch.length === 0) return;
       const settled = await Promise.allSettled(batch.map((claimed) => this.process(claimed, report)));
       // Only the inbox itself can fail here.
@@ -152,7 +159,8 @@ export class StripeInboxProcessor {
       outcome = lane === "restricting" ? await this.withdraw(claimed) : await this.settle(claimed);
     } catch (error) {
       const failure = failureCodeOf(error);
-      const held = await this.call(this.inbox.release(claimed, { delayMs: retryDelayMs(lane, attempt), failure }));
+      const retry = { delayMs: retryDelayMs(lane, attempt), failure };
+      const held = await this.call(() => this.inbox.release(claimed, retry));
       if (!held) {
         report.leaseLost += 1;
         return;
@@ -161,45 +169,46 @@ export class StripeInboxProcessor {
       if (attempt >= this.options.stuckAfterAttempts) report.stuck.push({ eventId: event.eventId, attempt, failure });
       return;
     }
-    if (outcome === "withdrawn") {
-      if (!(await this.call(this.inbox.moveToAccounting(claimed)))) report.leaseLost += 1;
-    } else if (!(await this.call(this.inbox.complete(claimed, outcome)))) {
-      report.leaseLost += 1;
-    } else if (outcome.status === "needs_review") {
+    const taken = await this.call(() =>
+      outcome === "withdrawn" ? this.inbox.moveToAccounting(claimed) : this.inbox.complete(claimed, outcome),
+    );
+    if (!taken) report.leaseLost += 1;
+    else if (outcome === "withdrawn") return;
+    else if (outcome.status === "needs_review") {
       const { reason, hold } = outcome;
       report.needsReview.push({ eventId: event.eventId, reason, hold });
     } else report.processed += 1;
   }
 
   /** Makes the restriction permanent. Until the caller moves the event on, the pending one stands too. */
-  private async withdraw({ event }: ClaimedEvent): Promise<"withdrawn"> {
-    const { withdraw } = planEvent(readStored(event));
+  private async withdraw(claimed: ClaimedEvent): Promise<"withdrawn"> {
+    const { withdraw } = planEvent(readStored(claimed));
     if (withdraw) {
-      const result = await this.call(this.orders.apply(withdraw));
+      const result = await this.call(() => this.orders.apply(withdraw));
       // There is no valid reason to turn a withdrawal away, so keep trying.
-      if (result.outcome === "rejected") throw new CodedFailure("withdrawal_refused");
+      if (result.outcome === "rejected") throw new PortError("withdrawal_refused");
     }
     return "withdrawn";
   }
 
-  private async settle({ event: stored }: ClaimedEvent): Promise<InboxOutcome> {
-    const event = readStored(stored);
+  private async settle(claimed: ClaimedEvent): Promise<InboxOutcome> {
+    const event = readStored(claimed);
     const { settle, review } = planEvent(event);
     let reason: ReviewReason | null = review;
     if (settle) {
       const command =
         settle.kind === "mark_paid"
-          ? { ...settle, chargeId: await this.call(this.stripe.getChargeId(settle.paymentIntentId)) }
+          ? { ...settle, chargeId: await this.call(() => this.stripe.getChargeId(settle.paymentIntentId)) }
           : settle;
-      const result = await this.call(this.orders.apply(command));
-      const found = result.outcome === "rejected" ? result.reason : result.review;
-      if (found !== undefined) reason = knownReason(found);
+      const result = await this.call(() => this.orders.apply(command));
+      if (result.outcome === "rejected") reason = knownReason(result.reason);
+      else if (result.review !== undefined) reason = knownReason(result.review);
     }
     if (reason === null) return { status: "processed" };
     return { status: "needs_review", reason, hold: restrictionOf(event)?.hold ?? null };
   }
 
-  private call<T>(work: Promise<T>): Promise<T> {
-    return withTimeout(work, this.options.callTimeoutMs);
+  private call<T>(work: () => Promise<T>): Promise<T> {
+    return acrossPort(() => withTimeout(work(), this.options.callTimeoutMs));
   }
 }

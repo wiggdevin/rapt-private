@@ -38,6 +38,17 @@ export interface WebhookInbox {
    */
   insertIfNew(event: InboxEvent, pending: Restriction | null): Promise<"inserted" | "duplicate">;
   /**
+   * Makes sure that a stored event has its restriction: sets the pending one if it is missing, and
+   * changes nothing once a permanent one with the same event id exists. Called on every delivery of
+   * a refund or dispute, duplicates too, before the delivery is acknowledged. So if the restriction
+   * was ever lost, the next delivery repairs it.
+   *
+   * It can run at the same moment as `moveToAccounting`. A repeat during or after the handover must
+   * never leave a pending restriction behind: nobody would drop it, and the card would stay off even
+   * after an owner has reinstated it.
+   */
+  ensurePending(pending: Restriction): Promise<void>;
+  /**
    * Leases up to `limit` events of one lane that are due, and raises their `attempt`. Earliest due
    * time first, then the order they were stored in. An event is due when it is new, when its retry
    * delay is over, or when its lease ran out, which is how a crashed worker's events come back.
@@ -46,8 +57,10 @@ export interface WebhookInbox {
   claim(request: { lane: InboxLane; limit: number; leaseMs: number }): Promise<ClaimedEvent[]>;
   /**
    * Hands over from the `restricting` lane: drops the event's pending restriction and makes it due
-   * now in the `accounting` lane, in one step. Called only after `withdraw_playback` has committed
-   * the permanent restriction, so there is no moment without one.
+   * now in the `accounting` lane, in one step. Called after `withdraw_playback` has committed the
+   * permanent restriction, so there is no moment without one. Do not trust the caller on that: if
+   * the event sets a restriction and there is no permanent one with its event id, return false and
+   * change nothing.
    */
   moveToAccounting(claimed: ClaimedEvent): Promise<boolean>;
   /** Finishes an event. */
@@ -66,10 +79,12 @@ export type RejectionReason = Extract<
   | "payment_bound_to_another_order"
   | "session_bound_to_another_order"
   | "order_bound_to_another_session"
+  | "payment_has_another_charge"
   /** The order was canceled, or its deletion has started, before the buyer paid. */
   | "order_closed"
   | "already_paid"
   | "refund_does_not_fit_payment"
+  | "refunds_exceed_payment"
 >;
 
 export type CommandResult =
@@ -101,6 +116,9 @@ export interface OrderCommands {
    * Applies one command atomically. Must hold:
    *
    * - The same command twice has one effect. An order is marked paid at most once.
+   * - A `mark_paid` with a known command id is a duplicate only if it is the same payment in full.
+   *   Keep the session, charge, amount and currency that were applied, and compare them with
+   *   `paymentConflict`. If they differ, reject with the reason it gives.
    * - A payment intent, a charge and a checkout session each belong to one order for good, and an
    *   order to one of each. A command that says otherwise is rejected and changes neither order.
    *   Two of them at the same moment must not both pass.
@@ -114,6 +132,9 @@ export interface OrderCommands {
    * - A refund goes in the books only if it fits the payment (`refundFits`). If the payment is not
    *   known yet, keep the refund or dispute aside. `mark_paid` then checks and records it, and
    *   reports `refund_does_not_fit_payment` in `review` if it had to leave one out.
+   * - If the successful refunds of a payment come to more than was paid (`refundsExceed`), record the
+   *   refund and report `refunds_exceed_payment` in `review`. `mark_paid` does the same for refunds
+   *   that came first. Two refunds of one payment must not both miss the other.
    * - A status older than the one on record is dropped (`refundSupersedes`, `disputeSupersedes`),
    *   and a refund total only grows.
    *
