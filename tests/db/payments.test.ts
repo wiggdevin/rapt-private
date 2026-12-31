@@ -311,21 +311,21 @@ describeWithDatabase("payments", (t) => {
             const [intent, charge] = [uid("pi"), uid("ch")];
             const half = known === "intent" ? ([intent, null] as const) : ([null, charge] as const);
             const rest = known === "intent" ? ([null, charge] as const) : ([intent, null] as const);
-            const first = make(...half, said[table]);
+            const first = make(half[0], half[1], said[table]);
             await insert(t.sql, table, first);
             const stored = async () => (await q(`select * from ${table} where ${id} = $1`, [first[id]])).rows[0] as Row;
             // One second older than the stored one, with another value in every column.
             const older = (pi: string | null, ch: string | null) =>
               report({ ...first, ...late[table], amount_cents: 1, currency: "EUR", occurred_at: "2026-01-01T00:00:09Z", stripe_payment_intent_id: pi, stripe_charge_id: ch });
             const before = await stored();
-            expect((await older(...half)).rowCount, label).toBe(0);
+            expect((await older(half[0], half[1])).rowCount, label).toBe(0);
             await expectRefused(known === "intent" ? older("pi_other", charge) : older(intent, "ch_other"), "write_once");
             expect(await stored(), label).toEqual(before);
-            expect((await older(...rest)).rowCount, label).toBe(1);
+            expect((await older(rest[0], rest[1])).rowCount, label).toBe(1);
             const after = { ...before, stripe_payment_intent_id: intent, stripe_charge_id: charge, updated_at: expect.any(Date) };
             expect(await stored(), label).toEqual(after);
             expect((await older(intent, charge)).rowCount, label).toBe(0);
-            for (const other of [["pi_other", null], [null, "ch_other"]] as const) await expectRefused(older(...other), "write_once");
+            for (const other of [["pi_other", null], [null, "ch_other"]] as const) await expectRefused(older(other[0], other[1]), "write_once");
             expect(await stored(), label).toEqual(after);
             const details = { payment_id: intent, amount_cents: 900, currency: "USD", ...said[table] };
             expect(await auditOf(first[id] as string), label).toEqual([
