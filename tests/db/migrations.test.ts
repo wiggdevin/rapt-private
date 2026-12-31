@@ -138,6 +138,15 @@ describe("migration files", () => {
     ["do $$ begin if true then drop index a; else drop view b; end if; for i in 1..2 loop drop rule r on t; end loop; end $$;", null],
     ["do $$ begin drop trigger t on orders; execute 'drop function f()'; end $$;", null],
     ["do $$ begin execute E'select 1 -- first\\n; drop table orders'; end $$;", "DROP TABLE"],
+    // The escapes of an E'' string: white space, a quote, and characters by their number.
+    ["do $$ begin execute E'DELETE\\nFROM orders'; end $$;", "DELETE FROM"],
+    ["do $$ begin execute E'drop\\ttable orders'; end $$;", "DROP TABLE"],
+    ["do $$ begin execute E'\\x44ELETE\\40FROM orders'; end $$;", "DELETE FROM"],
+    ["do $$ begin execute E'\\u0044ROP\\U00000020TABLE orders'; end $$;", "DROP TABLE"],
+    ["do $$ begin execute E'do \\'begin delete from orders; end\\''; end $$;", "DELETE FROM"],
+    ["do $$ begin execute E'\\UFFFFFFFF; drop table orders'; end $$;", "DROP TABLE"],
+    // In an ordinary string the backslash is only a character.
+    ["do $$ begin raise notice 'delete\\nfrom'; end $$;", null],
     ["do $$ begin execute 'do $x$ begin delete from orders; end $x$'; end $$;", "DELETE FROM"],
     ["do $$ begin execute format('truncate %I', t); end $$;", "TRUNCATE"],
     ["do $$ begin execute 'create trigger t before truncate on orders execute function f()'; end $$;", null],
