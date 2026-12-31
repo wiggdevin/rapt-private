@@ -406,6 +406,8 @@ not built: the publication is refused with `shard_too_large` and the old head st
 card is "temporarily unavailable", so act within 10 minutes. Withdrawing the edition does not help on its own, because
 its copies are still listed. Withdraw the edition **and** leave the copies that are not public yet out of the ledger's answer. The
 edition's withdrawal covers them. Do not reinstate it before the format has changed and those copies are listed again.
+This includes the copies of deleted orders: after a reinstatement, a copy whose hash was not published has no protection,
+even when the hash of its order is listed. Restore the copy list of every deleted order first.
 
 A heartbeat is one PUT and one GET of the head, and one HEAD and one GET of every shard. A publication also reads each
 shard that changes and writes its successor.
@@ -507,7 +509,8 @@ If you write a store of your own:
      it is how `reinstatement_rejected` can report one that came too late. `witnessed` is true only for a dual-witnessed
      commit. Raise the sequence when the witness confirms, and use that number as `commitSeq`.
    - `deletedOrders`: orders in **DELETING** as well as DELETED. `DELETING` can last for hours.
-   - `deletedOrders[].copyIds`: all copies of that order. An empty list means it had none.
+   - `deletedOrders[].copyIds`: all copies of that order. An empty list means it had none. The hash of the order does not
+     cover a copy that is missing here.
 2. Raise the ledger sequence with every change that grants something. A grant without a new sequence is held back.
 3. Call `publishNow(position)` after each commit that changes entitlement, and `publish()` from a job every 60 s.
 4. Implement the live entitlement check for personalised media. It answers

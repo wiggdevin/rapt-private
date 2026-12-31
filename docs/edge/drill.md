@@ -89,12 +89,13 @@ What stays under the prefix:
 | End of the run | Left behind |
 |---|---|
 | Exit code 0 | One head and one or more shards |
-| The request is refused, or a setting is missing or wrong | Nothing. No request was sent |
+| The request is refused, or a setting is missing or malformed | Nothing. No request was sent |
+| A well-formed setting is wrong, for example the credential | Nothing. One request was sent and refused |
 | The prefix already has a head (`pointer_untrusted`) | Nothing new. What the earlier run left is still there |
 | The first read of the bucket fails | Nothing |
 | A shard cannot be written | No head. None, some or all of the shards |
-| The write of the head is refused, for example with a 403 | All shards, no head |
-| The write of the head gets no reply or a 5xx, until the script gives up | All shards, and perhaps a head: the write can have landed |
+| The write of the head is refused, for example with a 403 | All shards, and no head unless an earlier write of the head had an uncertain outcome |
+| The write of the head gets no reply or a 5xx, whatever a later attempt answers | All shards, and perhaps a head: the write can have landed |
 | The head cannot be read back, or is not the one that was sent | All shards, and whatever head is there now |
 | The process is stopped from outside | Any of these |
 
