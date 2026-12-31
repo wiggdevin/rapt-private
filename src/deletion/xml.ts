@@ -10,6 +10,10 @@ const TOKEN =
   /<\/([A-Za-z][\w.-]*)\s*>|<([A-Za-z][\w.-]*)((?:\s+[A-Za-z][\w:.-]*="[^"<]*")*)\s*(\/?)>|([^<]+)/y;
 /** Everything that XML 1.0 does not allow, not even as a reference. Half of a surrogate pair is one of them. */
 const NOT_ALLOWED = /[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/u;
+const IDENTIFIERS = new Set([
+  "Key", "Prefix", "StartAfter", "VersionId", "UploadId", "DeleteMarkerVersionId", "ContinuationToken", "NextContinuationToken",
+  "KeyMarker", "NextKeyMarker", "VersionIdMarker", "NextVersionIdMarker", "UploadIdMarker", "NextUploadIdMarker",
+]);
 const NAMED: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 
 /**
@@ -26,6 +30,8 @@ export function parseXml(source: string): XmlElement {
     if (!token || !current) throw new Error("Malformed XML");
     if (text !== undefined) {
       if (current === top && text.trim() !== "") throw new Error("Malformed XML");
+      // A raw CR would be folded to LF by XML. A numeric reference preserves the exact key or id.
+      if (text.includes("\r") && IDENTIFIERS.has(current.name)) throw new Error("Ambiguous XML value");
       current.text += decode(text);
     } else if (opened !== undefined) {
       if (attributes) decode(attributes);

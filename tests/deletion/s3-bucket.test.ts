@@ -145,6 +145,7 @@ describe("a listing", () => {
     ["answers for another page", page(complete + tag("ContinuationToken", "b")), 200, "UnusableReply"],
     ["starts after a key", page(complete + tag("StartAfter", "b")), 200, "UnusableReply"],
     ["groups its keys", page(complete + tag("Delimiter", "/")), 200, "UnusableReply"],
+    ["has a zero limit on an empty page", page(complete + tag("MaxKeys", "0")), 200, "UnusableReply"],
     ["has a limit that is no number", page(complete + tag("MaxKeys", "all")), 200, "UnusableReply"],
     ["writes its keys in an encoding", page(complete + tag("EncodingType", "url")), 200, "UnusableReply"],
     ["has an object without a key", page(`${complete}<Contents/>`), 200, "UnusableReply"],
@@ -250,6 +251,51 @@ describe("a listing", () => {
     await expect(listed(versioned.bucket)).rejects.toEqual(failure("list", 501, "NotImplemented"));
   });
 
+  it("stops before requesting page 10,001", { timeout: 20_000 }, async () => {
+    const { connect } = open(R2);
+    let count = 0;
+    const bucket = connect({ fetch: async input => {
+      if (new URL(String(input)).searchParams.has("uploads")) return xml("ListMultipartUploadsResult", complete);
+      count++;
+      return xml("ListBucketResult", count > 10_000 ? complete : truncated + tag("NextContinuationToken", String(count)));
+    } });
+    await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "TooManyPages"));
+    expect(count).toBe(10_000);
+  });
+
+  it.each([
+    [R2, "ListBucketResult", "<Contents><Key>a\rb</Key></Contents>", 0],
+    [R2, "ListBucketResult", "<Contents><Key>a\r\nb</Key></Contents>", 0],
+    [VERSIONED, "ListVersionsResult", "<Version><Key>a</Key><VersionId>v\r1</VersionId></Version>", 0],
+    [R2, "ListMultipartUploadsResult", "<Upload><Key>a</Key><UploadId>\r</UploadId></Upload>", 1],
+  ] as const)("refuses a literal carriage return in a key or id (%#)", async (server, root, entry, skip) => {
+    const { bucket, s3 } = open(server);
+    s3.answerNext(() => xml(root, complete + entry), skip);
+    await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "UnusableReply"));
+  });
+
+  it("distinguishes escaped carriage returns from line endings between elements", async () => {
+    const { bucket, s3 } = open(VERSIONED);
+    s3.answerNext(() => xml("ListVersionsResult", complete +
+      "\r\n<Version>\r\n<Key>a&#13;b</Key>\r\n<VersionId>v&#xD;1</VersionId>\r\n</Version>\r\n" +
+      "<DeleteMarker>\r\n<Key>b</Key>\r\n<VersionId>v2</VersionId>\r\n</DeleteMarker>\r\n"));
+    expect(await listed(bucket)).toEqual([
+      { kind: "version", key: "a\rb", id: "v\r1" },
+      { kind: "delete_marker", key: "b", id: "v2" },
+    ]);
+  });
+
+  it("keeps canonically equivalent keys distinct when listing and deleting", async () => {
+    const { s3, bucket } = open(R2);
+    const composed = "caf\u00e9";
+    const decomposed = "cafe\u0301";
+    for (const key of [composed, decomposed]) s3.put(key);
+    const files = await listed(bucket);
+    expect(files.map(file => file.key)).toEqual([decomposed, composed]);
+    await bucket.removeMedia(files.slice(0, 1));
+    expect(s3.entries.map(file => file.key)).toEqual([composed]);
+  });
+
   it("is an error when the pages go round in a circle", async () => {
     const { s3, bucket } = open(R2);
     for (const [skip, token] of ["a", "b", "a"].entries()) {
@@ -336,6 +382,55 @@ describe("removing", () => {
     await expect(removal).rejects.toEqual(failure("remove", 200, "UnusableReply"));
   });
 
+  it.each([
+    "", "<Key>other</Key>", "<Key>a</Key>", "<Key>p/a</Key><Code>AccessDenied</Code>",
+    "<Key>p/a</Key>failed", "<Key>p/a</Key><Error/>", "<Key>p/a</Key><VersionId>v<Error/></VersionId>",
+    "<Key>p/a</Key><Key>p/a</Key>", "<Key>p/a</Key><VersionId>v</VersionId><VersionId>v</VersionId>",
+    "<Key>p/a</Key><DeleteMarker>failed</DeleteMarker>", "<Key>p/a</Key><DeleteMarkerVersionId/>",
+  ])("rejects an invalid Deleted acknowledgement (%#)", async fields => {
+    const { s3, connect } = open(VERSIONED);
+    s3.answerNext(() => xml("DeleteResult", "<Deleted>" + fields + "</Deleted>"));
+    const request = connect({ keyPrefix: "p/" }).removeMedia([{ kind: "version", key: "a", id: "v" }]);
+    await expect(request).rejects.toEqual(failure("remove", 200, "UnusableReply"));
+  });
+
+  it("allows the documented fields for a key in this batch", async () => {
+    const { s3, connect } = open(VERSIONED);
+    s3.answerNext(() => xml("DeleteResult", "<Deleted><Key>p/a</Key><VersionId>v</VersionId>" +
+      "<DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>v</DeleteMarkerVersionId></Deleted>"));
+    await connect({ keyPrefix: "p/" }).removeMedia([{ kind: "delete_marker", key: "a", id: "v" }]);
+  });
+
+  it("does not credit a consumed abort error as an empty success", async () => {
+    const { bucket, s3 } = open(R2);
+    s3.startUpload("a");
+    const items = await listed(bucket);
+    const reply = error(200, "AccessDenied");
+    await reply.body!.cancel();
+    s3.answerNext(() => reply);
+    await expect(bucket.removeMedia(items)).rejects.toBeInstanceOf(BucketError);
+    expect(s3.uploads).toHaveLength(1);
+  });
+
+  it("does not accept nested errors as proof of a missing upload", async () => {
+    const { bucket, s3 } = open(R2);
+    s3.answerNext(() => xml("Error", "<Code>NoSuchUpload</Code><Error/>", 404));
+    const request = bucket.removeMedia([{ kind: "multipart_upload", key: "a", id: "1" }]);
+    await expect(request).rejects.toEqual(failure("abort", 404, "Unknown"));
+  });
+
+  it("reports an unsignable abort after trying the remaining uploads", async () => {
+    const { bucket, s3 } = open(R2);
+    for (const key of ["opaque-key/../a", "opaque-key/./b", "z-valid"]) s3.startUpload(key);
+    const items = await listed(bucket);
+    s3.requests.length = 0;
+    const result = await bucket.removeMedia(items).catch(e => e);
+    expect(result).toEqual(failure("abort", null, "InvalidRequest"));
+    expect(inspect(result)).not.toContain("opaque-key/");
+    expect(s3.requests).toHaveLength(1);
+    expect(s3.uploads.map(item => item.key)).toEqual(["opaque-key/../a", "opaque-key/./b"]);
+  });
+
   it("takes a reply that names what was removed, although it asked for errors only", async () => {
     const { s3, bucket } = open(R2);
     s3.answerNext(() => xml("DeleteResult", `<Deleted>${tag("Key", "a")}</Deleted>`));
@@ -385,6 +480,12 @@ describe("a copy", () => {
     ["an error inside a 200", () => error(200, "InternalError"), 200, "InternalError"],
     ["a 200 without a result", () => new Response(""), 200, "UnusableReply"],
     ["a result with an embedded error", () => xml("CopyObjectResult", '<ETag>"a"</ETag><Error/>'), 200, "UnusableReply"],
+    ["a weak result ETag", () => xml("CopyObjectResult", '<ETag>W/"a"</ETag>'), 200, "UnusableReply"],
+    ["stray copy text", () => xml("CopyObjectResult", '<ETag>"a"</ETag>failed'), 200, "UnusableReply"],
+    ["a nested missing key error", () => xml("Error", "<Code>NoSuchKey</Code><Details><Error/></Details>", 404), 404, "Unknown"],
+    ["a contradictory 412", () => xml("CopyObjectResult", '<ETag>"a"</ETag>', 412), 412, "Unknown"],
+    ["an unrelated 412", () => error(412, "AccessDenied"), 412, "AccessDenied"],
+    ["an empty 412", () => new Response(null, { status: 412 }), 412, "Unknown"],
     ["a malformed 404", () => new Response("<Error><Code>NoSuchKey</Code>", { status: 404 }), 404, "Unknown"],
     ["a result without an ETag", () => xml("CopyObjectResult", ""), 200, "UnusableReply"],
     ["a missing bucket", () => error(404, "NoSuchBucket"), 404, "NoSuchBucket"],
@@ -400,6 +501,45 @@ describe("a copy", () => {
 });
 
 describe("the bucket", () => {
+  it("requires a complete R2 host suffix to omit versions", async () => {
+    const { s3, bucket } = open({ ...VERSIONED, host: "other-r2.cloudflarestorage.com" });
+    s3.put("a", null);
+    expect(await listed(bucket)).toEqual([{ kind: "delete_marker", key: "a", id: expect.any(String) }]);
+  });
+
+  it("validates endpoint settings and timer bounds at construction without echoing input", () => {
+    const { s3, connect } = open(R2);
+    for (const host of ["", " ", "127.1", "BAD", "a..b", "a.", "-a", "a-", "a:443", "a/b", "a@b",
+      "https://example.test", "a?private", "a".repeat(64), Array(5).fill("a".repeat(55)).join(".")]) {
+      expect(() => connect({ host })).toThrow(/^Invalid bucket settings$/);
+    }
+    for (const region of ["", "  ", "private\nregion"]) {
+      expect(() => connect({ region })).toThrow(/^Invalid bucket settings$/);
+    }
+    for (const timeoutMs of [-1, 0, NaN, Infinity, 0.5, 2 ** 31, Number.MAX_SAFE_INTEGER]) {
+      expect(() => connect({ timeoutMs })).toThrow(/^Invalid bucket settings$/);
+    }
+    for (const timeoutMs of [1, 2 ** 31 - 1]) expect(() => connect({ timeoutMs })).not.toThrow();
+    expect(s3.requests).toEqual([]);
+  });
+
+  it("reports construction and signing errors without sending a request or exposing the key", async () => {
+    const { s3, bucket, connect } = open(R2);
+    const condition = { sourceEtag: '"a"' };
+    for (const request of [
+      () => bucket.copyObject("hidden/./a", "to", condition),
+      () => bucket.copyObject("from", "hidden/../b", condition),
+      () => connect({ now: () => { throw new Error("hidden/value"); } }).copyObject("from", "to", condition),
+    ]) {
+      const result = await request().catch(e => e);
+      expect(result).toEqual(failure("copy", null, "InvalidRequest"));
+      expect(inspect(result)).not.toContain("hidden/");
+    }
+    await expect(listed(bucket, "\ud800")).rejects.toEqual(failure("list", null, "InvalidRequest"));
+    await expect(bucket.removeMedia([{ kind: "object", key: "\ud800" }])).rejects.toEqual(failure("remove", null, "InvalidRequest"));
+    expect(s3.requests).toEqual([]);
+  });
+
   it("keeps to its key prefix and never shows it", async () => {
     const { s3, connect } = open(VERSIONED);
     const bucket = connect({ keyPrefix: "drills/42/" });
@@ -526,6 +666,7 @@ describe("complete replies", () => {
   });
 
   it.each([
+    ["content-range", "bytes 0-68/200"], ["content-range", ""],
     ["content-length", String(body.length + 1)], ["content-length", "0"], ["content-length", "1e2"],
     ["content-length", body.length + ", " + body.length], ["content-encoding", "gzip"], ["content-encoding", ""],
   ])("rejects %s=%s even for otherwise complete XML", async (name, value) => {

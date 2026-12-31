@@ -22,15 +22,12 @@ export interface S3MediaBucketOptions {
 }
 
 type Operation = "list" | "remove" | "abort" | "copy";
-type Method = "GET" | "PUT" | "POST" | "DELETE";
+const METHODS = { list: "GET", remove: "POST", abort: "DELETE", copy: "PUT" };
 type Query = ReadonlyArray<readonly [string, string]>;
-interface Reply {
-  status: number;
-  /** Null when it is not UTF-8. */
-  body: string | null;
-}
+type Reply = { status: number; body: string | null };
+type Page = { media: StoredMedia[]; next: Query | null };
+type Prepare = () => { headers: Record<string, string>; body?: string };
 
-/** One kind of listing: what asks for it, and the names that its reply uses. */
 interface Listing {
   root: string;
   query: Query;
@@ -40,10 +37,6 @@ interface Listing {
   /** For each part of a position: the parameter that sends it, its echo, and the element with the next one. */
   position: ReadonlyArray<readonly [parameter: string, echo: string, next: string]>;
   limit: string;
-}
-interface Page {
-  media: StoredMedia[];
-  next: Query | null;
 }
 
 const OBJECTS: Listing = {
@@ -114,6 +107,12 @@ export class S3MediaBucket implements MediaBucket {
   constructor(options: S3MediaBucketOptions) {
     if (!supportsStorage(globalThis.process?.versions?.node)) throw new Error("Unsupported Node.js version for storage");
     const own = Object.freeze({ ...options, credentials: Object.freeze({ ...options.credentials }) });
+    const { host, region, timeoutMs = 60_000 } = own;
+    const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+    const url = typeof host === "string" ? "https://" + host + "/" : "";
+    if (typeof host !== "string" || host.length > 253 || !host.split(".").every(part => label.test(part)) ||
+        !URL.canParse(url) || new URL(url).host !== host || typeof region !== "string" || !/^\S+$/.test(region) ||
+        !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new Error("Invalid bucket settings");
     assertBucketName(own.bucket);
     this.#keyPrefix = own.keyPrefix ?? "";
     if (!/^(?:[A-Za-z0-9_-]+\/)*$/.test(this.#keyPrefix)) throw new Error("The key prefix is not a list of folders");
@@ -139,17 +138,15 @@ export class S3MediaBucket implements MediaBucket {
     if (failure !== undefined) throw failure;
   }
 
-  async copyObject(
-    sourceKey: string,
-    targetKey: string,
-    { sourceEtag }: { sourceEtag: string },
-  ): Promise<CopyObjectResult> {
+  async copyObject(sourceKey: string, targetKey: string, { sourceEtag }: { sourceEtag: string }): Promise<CopyObjectResult> {
     if (!isExactEtag(sourceEtag)) throw new BucketError("copy", null, "InvalidEtag");
-    const reply = await this.request("copy", "PUT", targetKey, [], {
-      "x-amz-copy-source": encodeS3Path(this.pathOf(sourceKey)),
-      "x-amz-copy-source-if-match": sourceEtag,
-    });
-    if (reply.status === 412) return { copied: false, reason: "source_changed" };
+    const reply = await this.request("copy", targetKey, [], () => ({
+      headers: {
+        "x-amz-copy-source": encodeS3Path(this.pathOf(sourceKey)),
+        "x-amz-copy-source-if-match": sourceEtag,
+      },
+    }));
+    if (reply.status === 412 && codeOf(reply) === "PreconditionFailed") return { copied: false, reason: "source_changed" };
     if (reply.status === 404 && codeOf(reply) === "NoSuchKey") return { copied: false, reason: "source_missing" };
     // S3 may send 200 first and the error later, in the body.
     this.read("copy", reply, "CopyObjectResult", (result) => {
@@ -167,7 +164,7 @@ export class S3MediaBucket implements MediaBucket {
       if (seen.size >= 10_000) throw new BucketError("list", 200, "TooManyPages");
       const position: Query = start;
       const query: Query = [...listing.query, ["prefix", this.#keyPrefix + prefix], ...position];
-      const reply = await this.request("list", "GET", null, query);
+      const reply = await this.request("list", null, query);
       const page = this.read("list", reply, listing.root, (root) => this.pageOf(listing, root, prefix, position));
       start = page.next;
       const next = sha256Hex(JSON.stringify(start));
@@ -177,10 +174,7 @@ export class S3MediaBucket implements MediaBucket {
     }
   }
 
-  /**
-   * Refuses a page that has anything the S3 API does not describe, or that contradicts the request or itself. It may
-   * leave out what only repeats the request, because not every provider sends all of that.
-   */
+  // Check echoed fields and page structure. The provider determines which items a marker covers.
   private pageOf(listing: Listing, root: XmlElement, prefix: string, start: Query): Page {
     const entries = root.children.filter(({ name }) => Object.hasOwn(listing.entries, name));
     const isTruncated = textOf(root, "IsTruncated");
@@ -226,28 +220,38 @@ export class S3MediaBucket implements MediaBucket {
       if (hidesOne || NEVER_INSIDE_AN_ENTRY.has(name)) throw new Error(`Unexpected ${name}`);
     }
     if (entry.text.trim() !== "") throw new Error("Unexpected text");
-    const key = this.keyOf(entry, prefix);
+    const fullKey = textOf(entry, "Key");
+    if (!fullKey.startsWith(this.#keyPrefix + prefix)) throw new BucketError("list", 200, "KeyOutsidePrefix");
+    const key = fullKey.slice(this.#keyPrefix.length);
     const kind = listing.entries[entry.name]!;
     return kind === "object" ? { kind, key } : { kind, key, id: textOf(entry, listing.id!) };
   }
 
   private async removeBatch(batch: readonly StoredMedia[]): Promise<void> {
-    const objects = batch.map((item) => {
-      const version = item.kind === "object" ? "" : `<VersionId>${escapeXml(item.id)}</VersionId>`;
-      return `<Object><Key>${escapeXml(this.#keyPrefix + item.key)}</Key>${version}</Object>`;
+    const keys = new Set<string>();
+    const reply = await this.request("remove", null, [["delete", ""]], () => {
+      const objects = batch.map(item => {
+        const key = this.#keyPrefix + item.key;
+        keys.add(key);
+        const version = item.kind === "object" ? "" : `<VersionId>${escapeXml(item.id)}</VersionId>`;
+        return `<Object><Key>${escapeXml(key)}</Key>${version}</Object>`;
+      });
+      const body = `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet>${objects.join("")}</Delete>`;
+      const digest = createHash("md5").update(body).digest("base64");
+      return { body, headers: { "content-md5": digest, "content-type": "application/xml" } };
     });
-    // Quiet: the reply names only what could not be removed.
-    const content = `<Quiet>true</Quiet>${objects.join("")}`;
-    const body = `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${content}</Delete>`;
-    const headers = {
-      "content-md5": createHash("md5").update(body).digest("base64"),
-      "content-type": "application/xml",
-    };
-    const reply = await this.request("remove", "POST", null, [["delete", ""]], headers, body);
     const [failed] = this.read("remove", reply, "DeleteResult", (result) => {
-      const isKnown = result.children.every(({ name, children }) => name === "Error" ||
-        (name === "Deleted" && children.every(c => !c.children.length && c.name !== "Error")));
-      if (!isKnown || result.text.trim() !== "") throw new Error("Unexpected reply");
+      if (result.text.trim()) throw new Error();
+      for (const entry of result.children) {
+        if (entry.name === "Error") continue;
+        if (entry.name !== "Deleted" || entry.text.trim()) throw new Error();
+        const fields = new Set(["Key", "VersionId", "DeleteMarker", "DeleteMarkerVersionId"]);
+        for (const { name, children, text } of entry.children) {
+          if (!fields.delete(name) || children.length || !text) throw new Error();
+          if (name === "DeleteMarker" && text !== "true" && text !== "false") throw new Error();
+        }
+        if (!keys.has(textOf(entry, "Key"))) throw new Error();
+      }
       return childrenOf(result, "Error");
     });
     if (failed) throw new BucketError("remove", 200, knownCode(childrenOf(failed, "Code")[0]?.text));
@@ -255,19 +259,12 @@ export class S3MediaBucket implements MediaBucket {
 
   /** A part that is still being uploaded can outlive this. The next listing shows it, and the horizon outlasts it. */
   private async abortUpload(key: string, uploadId: string): Promise<void> {
-    const reply = await this.request("abort", "DELETE", key, [["uploadId", uploadId]]);
+    const reply = await this.request("abort", key, [["uploadId", uploadId]]);
     if (reply.status === 204 || (reply.status === 200 && reply.body === "")) return;
     // A 200 can still carry an error. Whatever else it says, it does not say that the upload is gone.
     if (reply.status === 200) this.read("abort", reply, "Error", () => null);
     const code = codeOf(reply);
     if (reply.status !== 404 || code !== "NoSuchUpload") throw new BucketError("abort", reply.status, code);
-  }
-
-  /** What is listed is removed, so a key that was not asked for must never get through. */
-  private keyOf(entry: XmlElement, prefix: string): string {
-    const key = textOf(entry, "Key");
-    if (!key.startsWith(this.#keyPrefix + prefix)) throw new BucketError("list", 200, "KeyOutsidePrefix");
-    return key.slice(this.#keyPrefix.length);
   }
 
   private read<T>(operation: Operation, reply: Reply, root: string, pick: (element: XmlElement) => T): T {
@@ -286,26 +283,23 @@ export class S3MediaBucket implements MediaBucket {
     return `/${this.#options.bucket}${key === null ? "" : `/${this.#keyPrefix}${key}`}`;
   }
 
-  private async request(
-    operation: Operation,
-    method: Method,
-    key: string | null,
-    query: Query,
-    extraHeaders: Record<string, string> = {},
-    body = "",
-  ): Promise<Reply> {
-    const { host, region, credentials, now = Date.now, timeoutMs = 60_000 } = this.#options;
-    const timestampMs = now();
-    const path = this.pathOf(key);
-    const payloadHash = sha256Hex(body);
-    const headers = { ...extraHeaders, "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate(timestampMs) };
-    const authorization = signHeaders(
-      { method, path, query, headers: { ...headers, host }, payloadHash },
-      { credentials, region, timestampMs },
-    );
-    const search = query.map(([name, value]) => `${encodeRfc3986(name)}=${encodeRfc3986(value)}`).join("&");
-    const url = `https://${host}${encodeS3Path(path)}${search && `?${search}`}`;
+  private async request(operation: Operation, key: string | null, query: Query, prepare?: Prepare): Promise<Reply> {
+    let code = "InvalidRequest";
     try {
+      const method = METHODS[operation];
+      const { headers: extraHeaders, body = "" } = prepare?.() ?? { headers: {} };
+      const { host, region, credentials, now = Date.now, timeoutMs = 60_000 } = this.#options;
+      const timestampMs = now();
+      const path = this.pathOf(key);
+      const payloadHash = sha256Hex(body);
+      const headers = { ...extraHeaders, "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate(timestampMs) };
+      const authorization = signHeaders(
+        { method, path, query, headers: { ...headers, host }, payloadHash },
+        { credentials, region, timestampMs },
+      );
+      const search = query.map(([name, value]) => `${encodeRfc3986(name)}=${encodeRfc3986(value)}`).join("&");
+      const url = `https://${host}${encodeS3Path(path)}${search && `?${search}`}`;
+      code = "NetworkError";
       const signal = AbortSignal.timeout(timeoutMs);
       const response = await (this.#options.fetch ?? fetch)(url, {
         method, signal, redirect: "error",
@@ -317,7 +311,7 @@ export class S3MediaBucket implements MediaBucket {
       try { return { status, body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) }; }
       catch { return { status, body: null }; }
     } catch {
-      throw new BucketError(operation, null, "NetworkError");
+      throw new BucketError(operation, null, code);
     }
   }
 }
@@ -326,12 +320,14 @@ async function completeBody(response: Response, signal: AbortSignal) {
   const limit = 16 * 1024 * 1024;
   const length = response.headers.get("content-length");
   const encoding = response.headers.get("content-encoding");
+  if (response.bodyUsed) throw new Error("Body already consumed");
   const reader = response.body?.getReader();
   const cancel = () => { void reader?.cancel().catch(() => {}); };
   signal.addEventListener("abort", cancel, { once: true });
   try {
     signal.throwIfAborted();
-    if ((encoding !== null && encoding.toLowerCase() !== "identity") ||
+    if ((response.status === 200 && response.headers.has("content-range")) ||
+        (encoding !== null && encoding.toLowerCase() !== "identity") ||
         (length !== null && (!/^\d+$/.test(length) || Number(length) > limit))) throw new Error("Invalid headers");
     const chunks: Uint8Array[] = [];
     let size = 0;

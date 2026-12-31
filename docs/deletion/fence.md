@@ -127,8 +127,9 @@ the keys returned to the fence.
 R2 listing or either B2 listing, including continuation markers, access permissions and actual response shapes.
 
 Grant list, delete and multipart abort permissions on each bucket, including version access where applicable. The
-primary bucket also needs permission to copy with a source ETag condition. An unavailable listing, inconsistent
-page, out-of-prefix key or unreadable XML fails the sweep. The adapter never falls back to a narrower listing.
+primary bucket also needs permission to copy with a source ETag condition. The adapter checks listing structure,
+echoed request fields, object counts when supplied, key prefixes and repeated continuation markers. An unavailable
+listing or a failed check stops the sweep. The adapter never falls back to a narrower listing.
 It tries all delete batches and aborts before reporting the first error. If retention prevents deletion, retry
 the sweep after retention ends. A copy may still finish after a timeout.
 
@@ -176,6 +177,13 @@ Check `isSendableDeletionReceipt(receipt)` before `toDeletionReceiptInput`: the 
 - **Two calls at the same moment.** A sweep reads the state of the order, or records what it found, right before it
   removes what it listed. If another call finishes the deletion between those two steps, a file that arrives in that
   moment under a listed key can be removed without a record.
+- **Provider page markers.** The fence follows the provider's continuation markers. A marker that skips an item
+  can leave media behind even when both listings agree and the receipt reaches FINAL. The adapter cannot infer
+  the boundary from the last returned item. Before the live drill, check how the provider paginates a known set
+  of fixtures and record whether any items are skipped. Keep raw keys, IDs and tokens out of the report.
+- **B2 batch deletes.** The [B2 Delete Objects example](https://www.backblaze.com/apidocs/s3-delete-objects)
+  shows HTTP 204 alongside an XML body. The actual response remains unverified. The adapter requires HTTP 200
+  with a readable `DeleteResult` and fails the sweep on 204.
 - **Listings that lag behind.** The fence believes a complete listing. If storage answers with an old state, only the
   orphan scan finds the rest.
 - **A clock that jumps while a process runs.** `clockSkewSeconds` covers a steady difference between clocks, not a jump
