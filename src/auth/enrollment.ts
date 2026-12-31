@@ -4,7 +4,7 @@ import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "../db/client.js";
 import { newId } from "../db/ids.js";
 import { authEnrollmentInvites, authPasskeys, authSessions, authUsers, consumedApprovals, publicationApprovals } from "../db/schema.js";
-import { AccessDeniedError, type ConsoleRole, type HumanPrincipal } from "./principal.js";
+import { assertPrincipalCurrent, type ConsoleRole, type CurrentPrincipalOptions, type HumanPrincipal } from "./principal.js";
 
 const INVITE_MINUTES = 30;
 
@@ -17,8 +17,10 @@ export interface EnrollmentInvite {
 
 export const inviteTokenDigest = (token: string): string => createHash("sha256").update(token).digest("hex");
 
-async function issueInvite(tx: PlaneCTransaction, userId: string, createdBy: string | null): Promise<EnrollmentInvite> {
-  const token = randomBytes(32).toString("base64url");
+/** Stores one invite for an enabled person. Returns when it expires. */
+export async function storeInvite(tx: PlaneCTransaction, userId: string, tokenSha256: string, createdBy: string | null): Promise<Date> {
+  const [user] = await tx.select({ disabledAt: authUsers.disabledAt }).from(authUsers).where(eq(authUsers.id, userId)).for("share");
+  if (!user || user.disabledAt !== null) throw new Error("No such enabled user");
   // Only the newest invite for a person works.
   await tx
     .update(authEnrollmentInvites)
@@ -26,15 +28,14 @@ async function issueInvite(tx: PlaneCTransaction, userId: string, createdBy: str
     .where(and(eq(authEnrollmentInvites.userId, userId), isNull(authEnrollmentInvites.consumedAt)));
   const [row] = await tx
     .insert(authEnrollmentInvites)
-    .values({
-      id: newId("inv"),
-      tokenSha256: inviteTokenDigest(token),
-      userId,
-      createdBy,
-      expiresAt: sql`now() + make_interval(mins => ${INVITE_MINUTES})`,
-    })
+    .values({ id: newId("inv"), tokenSha256, userId, createdBy, expiresAt: sql`now() + make_interval(mins => ${INVITE_MINUTES})` })
     .returning({ expiresAt: authEnrollmentInvites.expiresAt });
-  return { userId, token, expiresAt: row!.expiresAt };
+  return row!.expiresAt;
+}
+
+async function issueInvite(tx: PlaneCTransaction, userId: string, createdBy: string | null): Promise<EnrollmentInvite> {
+  const token = randomBytes(32).toString("base64url");
+  return { userId, token, expiresAt: await storeInvite(tx, userId, inviteTokenDigest(token), createdBy) };
 }
 
 /** The live invite for a token, or null. Does not spend it. */
@@ -75,6 +76,9 @@ export async function consumeInvite(db: PlaneCQueryable, token: string, userId: 
 /**
  * Creates the first owner and an invite for their first passkey. Refused as soon as any owner has
  * a passkey, so it cannot be used later to take over. Can be re-run while nobody has enrolled.
+ *
+ * A disabled owner cannot sign in, so their passkey does not count: another address can still be
+ * bootstrapped. A disabled address itself is never given an invite.
  */
 export function bootstrapFirstOwner(database: PlaneCDatabase, owner: { name: string; email: string }): Promise<EnrollmentInvite> {
   return database.withTransaction(async (tx) => {
@@ -83,7 +87,7 @@ export function bootstrapFirstOwner(database: PlaneCDatabase, owner: { name: str
       .select({ id: authPasskeys.id })
       .from(authPasskeys)
       .innerJoin(authUsers, eq(authUsers.id, authPasskeys.userId))
-      .where(eq(authUsers.role, "owner"))
+      .where(and(eq(authUsers.role, "owner"), isNull(authUsers.disabledAt)))
       .limit(1);
     if (enrolled.length > 0) throw new Error("An owner is already enrolled; ask them for an invite");
     const email = owner.email.trim().toLowerCase();
@@ -98,27 +102,25 @@ export function bootstrapFirstOwner(database: PlaneCDatabase, owner: { name: str
 }
 
 /** Changes to people take turns, so that two owners removing each other cannot both succeed. */
-const lockPeople = (tx: PlaneCTransaction) => tx.execute(sql`select pg_advisory_xact_lock(hashtext('rapt.auth.bootstrap'))`);
+export const lockPeople = (tx: PlaneCTransaction) => tx.execute(sql`select pg_advisory_xact_lock(hashtext('rapt.auth.bootstrap'))`);
 
 /**
- * Runs `work` for an owner, checking again under the lock that they still are one and that their
- * session still exists: a request already on its way when their passkey was revoked must not count.
+ * Runs `work` for an owner, checking again in the transaction that they may still do it: a request
+ * already on its way when their access ended must not count.
  */
-function asOwner<T>(database: PlaneCDatabase, actor: HumanPrincipal, work: (tx: PlaneCTransaction) => Promise<T>): Promise<T> {
-  if (actor.role !== "owner") throw new Error("Only an owner can manage users");
+function asOwner<T>(database: PlaneCDatabase, actor: HumanPrincipal, work: (tx: PlaneCTransaction) => Promise<T>, options?: CurrentPrincipalOptions): Promise<T> {
   return database.withTransaction(async (tx) => {
     await lockPeople(tx);
-    const [current] = await tx.select({ role: authUsers.role, disabledAt: authUsers.disabledAt }).from(authUsers).where(eq(authUsers.id, actor.userId));
-    if (!current || current.disabledAt !== null) throw new AccessDeniedError("account_disabled");
-    if (current.role !== "owner") throw new AccessDeniedError("role_not_allowed");
-    const [session] = await tx
-      .select({ id: authSessions.id })
-      .from(authSessions)
-      .where(and(eq(authSessions.id, actor.sessionId), eq(authSessions.userId, actor.userId), gt(authSessions.expiresAt, sql`clock_timestamp()`)));
-    if (!session) throw new AccessDeniedError("not_signed_in");
+    await assertPrincipalCurrent(tx, actor, ["owner"], options);
     return work(tx);
   });
 }
+
+/** Taking access away never asks for a fresh sign-in. */
+const RESTRICTING: CurrentPrincipalOptions = { maxSessionMinutes: null };
+
+/** For actions that add access: how recently the owner must have signed in. Default 15 minutes. */
+type Freshness = { maxSessionMinutes?: number };
 
 /** There is no way in without an owner passkey, so the last one stays. */
 async function requireOwnerPasskeyLeft(tx: PlaneCTransaction): Promise<void> {
@@ -132,7 +134,7 @@ async function requireOwnerPasskeyLeft(tx: PlaneCTransaction): Promise<void> {
 }
 
 /** Spends the open invites a person has issued: whoever was using their session may hold the tokens. */
-const cancelInvitesFrom = (tx: PlaneCTransaction, userId: string) =>
+export const cancelInvitesFrom = (tx: PlaneCTransaction, userId: string) =>
   tx
     .update(authEnrollmentInvites)
     .set({ consumedAt: sql`now()` })
@@ -141,38 +143,48 @@ const cancelInvitesFrom = (tx: PlaneCTransaction, userId: string) =>
 const auditActor = (actor: HumanPrincipal) => ({ id: actor.userId, kind: "human" as const, role: actor.role });
 
 /** Adds a person. They cannot sign in until they use an invite. */
-export function createConsoleUser(database: PlaneCDatabase, actor: HumanPrincipal, user: { name: string; email: string; role: ConsoleRole }): Promise<string> {
-  return createUser(database, actor, user);
+export function createConsoleUser(
+  database: PlaneCDatabase,
+  actor: HumanPrincipal,
+  user: { name: string; email: string; role: ConsoleRole },
+  options?: Freshness,
+): Promise<string> {
+  return createUser(database, actor, user, options);
 }
 
 /** Adds an agent identity, used only as the proposer of approvals. Postgres refuses it any sign-in. */
-export function createAgentIdentity(database: PlaneCDatabase, actor: HumanPrincipal, agent: { name: string; email: string }): Promise<string> {
-  return createUser(database, actor, { ...agent, role: "agent" });
+export function createAgentIdentity(database: PlaneCDatabase, actor: HumanPrincipal, agent: { name: string; email: string }, options?: Freshness): Promise<string> {
+  return createUser(database, actor, { ...agent, role: "agent" }, options);
 }
 
-function createUser(database: PlaneCDatabase, actor: HumanPrincipal, user: { name: string; email: string; role: ConsoleRole | "agent" }): Promise<string> {
+function createUser(
+  database: PlaneCDatabase,
+  actor: HumanPrincipal,
+  user: { name: string; email: string; role: ConsoleRole | "agent" },
+  options?: Freshness,
+): Promise<string> {
   return asOwner(database, actor, async (tx) => {
     const id = newId("usr");
     await tx.insert(authUsers).values({ id, name: user.name, email: user.email.trim().toLowerCase(), role: user.role });
     await writeAudit(tx, { actor: auditActor(actor), action: "auth.create_user", outcome: "allowed", target: { type: "user", id }, details: { role: user.role } });
     return id;
-  });
+  }, options);
 }
 
 /** Invite for a new person, or for a second passkey on an existing account. */
-export function createEnrollmentInvite(database: PlaneCDatabase, actor: HumanPrincipal, userId: string): Promise<EnrollmentInvite> {
+export function createEnrollmentInvite(database: PlaneCDatabase, actor: HumanPrincipal, userId: string, options?: Freshness): Promise<EnrollmentInvite> {
   return asOwner(database, actor, async (tx) => {
     const invite = await issueInvite(tx, userId, actor.userId);
     await writeAudit(tx, { actor: auditActor(actor), action: "auth.create_invite", outcome: "allowed", target: { type: "user", id: userId } });
     return invite;
-  });
+  }, options);
 }
 
 /** Withdraws a person's approvals that nobody has spent yet. `credentialId` limits it to one passkey. */
-async function withdrawUnspentApprovals(tx: PlaneCTransaction, actor: HumanPrincipal, approverId: string, credentialId?: string): Promise<number> {
+export async function withdrawUnspentApprovals(tx: PlaneCTransaction, revokedBy: string, approverId: string, credentialId?: string): Promise<number> {
   const withdrawn = await tx
     .update(publicationApprovals)
-    .set({ status: "revoked", revokedAt: sql`clock_timestamp()`, revokedBy: actor.userId })
+    .set({ status: "revoked", revokedAt: sql`clock_timestamp()`, revokedBy })
     .where(
       and(
         eq(publicationApprovals.approverId, approverId),
@@ -190,15 +202,15 @@ async function withdrawUnspentApprovals(tx: PlaneCTransaction, actor: HumanPrinc
  * withdraws their unspent approvals. Takes effect on the next request.
  */
 export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, userId: string): Promise<void> {
-  if (actor.userId === userId) throw new Error("An owner cannot disable their own account");
   return asOwner(database, actor, async (tx) => {
+    if (actor.userId === userId) throw new Error("An owner cannot disable their own account");
     await tx.update(authUsers).set({ disabledAt: sql`now()` }).where(eq(authUsers.id, userId));
     await tx.delete(authSessions).where(eq(authSessions.userId, userId));
     await tx.delete(authPasskeys).where(eq(authPasskeys.userId, userId));
     await tx.delete(authEnrollmentInvites).where(eq(authEnrollmentInvites.userId, userId));
     await cancelInvitesFrom(tx, userId);
     await requireOwnerPasskeyLeft(tx);
-    const withdrawn = await withdrawUnspentApprovals(tx, actor, userId);
+    const withdrawn = await withdrawUnspentApprovals(tx, actor.userId, userId);
     await writeAudit(tx, {
       actor: auditActor(actor),
       action: "auth.disable_user",
@@ -206,7 +218,7 @@ export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, use
       target: { type: "user", id: userId },
       details: { withdrawn_approvals: withdrawn },
     });
-  });
+  }, RESTRICTING);
 }
 
 /**
@@ -215,18 +227,24 @@ export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, use
  */
 export function revokePasskey(database: PlaneCDatabase, actor: HumanPrincipal, passkeyId: string): Promise<void> {
   return asOwner(database, actor, async (tx) => {
-    const [removed] = await tx.delete(authPasskeys).where(eq(authPasskeys.id, passkeyId)).returning({ userId: authPasskeys.userId, credentialId: authPasskeys.credentialID });
-    if (!removed) throw new Error("No such passkey");
+    const [key] = await tx
+      .select({ userId: authPasskeys.userId, credentialId: authPasskeys.credentialID })
+      .from(authPasskeys)
+      .where(eq(authPasskeys.id, passkeyId));
+    if (!key) throw new Error("No such passkey");
+    // User, then sessions, then passkey: the order finishing an approval takes them in.
+    await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, key.userId)).for("no key update");
+    await tx.delete(authSessions).where(eq(authSessions.userId, key.userId));
+    await tx.delete(authPasskeys).where(eq(authPasskeys.id, passkeyId));
     await requireOwnerPasskeyLeft(tx);
-    await cancelInvitesFrom(tx, removed.userId);
-    await tx.delete(authSessions).where(eq(authSessions.userId, removed.userId));
-    const withdrawn = await withdrawUnspentApprovals(tx, actor, removed.userId, removed.credentialId);
+    await cancelInvitesFrom(tx, key.userId);
+    const withdrawn = await withdrawUnspentApprovals(tx, actor.userId, key.userId, key.credentialId);
     await writeAudit(tx, {
       actor: auditActor(actor),
       action: "auth.revoke_passkey",
       outcome: "allowed",
-      target: { type: "user", id: removed.userId },
+      target: { type: "user", id: key.userId },
       details: { passkey_id: passkeyId, withdrawn_approvals: withdrawn },
     });
-  });
+  }, RESTRICTING);
 }

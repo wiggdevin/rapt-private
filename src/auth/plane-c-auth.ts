@@ -18,6 +18,6 @@ export function createPlaneCAuth(
   options: Pick<AuthHandlerDeps, "clientAddress"> = {},
 ): PlaneCAuth {
   const auth = createBetterAuth(database, config);
-  const guard = createGuard({ database, sessions: sessionReader(auth), origin: config.origin });
+  const guard = createGuard({ database, sessions: sessionReader(auth, database, config.sessionIdleMinutes), origin: config.origin });
   return { guard, handler: createAuthHandler({ database, config, auth, guard, ...options }) };
 }

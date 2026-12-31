@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { isIPv6 } from "node:net";
-import { sql } from "drizzle-orm";
+import { and, eq, gt, gte, sql } from "drizzle-orm";
 import type { PlaneCQueryable } from "../db/client.js";
 import { authRateLimits } from "../db/schema.js";
 
@@ -26,9 +26,18 @@ export async function withinRateLimit(db: PlaneCQueryable, key: string, limit: R
   return row !== undefined && row.count <= limit.max;
 }
 
+/** Whether `key` has nothing left in its current window. Counts nothing and stores nothing. */
+export async function isExhausted(db: PlaneCQueryable, key: string, limit: RateLimit): Promise<boolean> {
+  const rows = await db
+    .select({ key: authRateLimits.key })
+    .from(authRateLimits)
+    .where(and(eq(authRateLimits.key, key), gt(authRateLimits.windowEndsAt, sql`clock_timestamp()`), gte(authRateLimits.count, limit.max)));
+  return rows.length > 0;
+}
+
 /** One customer connection usually gets a whole IPv6 /64, so that is what counts as one client. */
 export function clientNetwork(address: string): string {
-  const plain = address.trim().replace(/%.*$/, "").toLowerCase();
+  const plain = address.trim().replace(/^\[(.*)\]$/, "$1").replace(/%.*$/, "").toLowerCase();
   if (!isIPv6(plain)) return plain;
   const canonical = new URL(`http://[${plain}]`).hostname.slice(1, -1); // hex groups, "::" at most once
   const [head = "", tail] = canonical.split("::");

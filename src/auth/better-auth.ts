@@ -9,6 +9,7 @@ import { authAccounts, authPasskeys, authSessions, authUsers, authVerifications 
 import type { AuthConfig } from "./config.js";
 import { consumeInvite, findInviteUser } from "./enrollment.js";
 import type { SessionReader } from "./guard.js";
+import { useSession } from "./maintenance.js";
 
 export const AUTH_BASE_PATH = "/api/auth";
 export const ENROLLMENT_HEADER = "x-enrollment-token";
@@ -47,8 +48,10 @@ export function createBetterAuth(database: PlaneCDatabase, config: AuthConfig) {
     // rate-limit.ts covers every route, including the ones better-auth does not know about.
     rateLimit: { enabled: false },
     advanced: {
-      cookiePrefix: "rapt",
-      useSecureCookies: secure,
+      // __Host- stops a sibling subdomain from setting our cookies. better-auth's own switch would
+      // prepend __Secure- instead, so the prefix is part of the name and `secure` is set below.
+      cookiePrefix: secure ? "__Host-rapt" : "rapt",
+      useSecureCookies: false,
       defaultCookieAttributes: { httpOnly: true, sameSite: "strict", secure, path: "/" },
       // Stated, because better-auth turns these checks off when it believes it is under test.
       disableOriginCheck: false,
@@ -101,13 +104,14 @@ export function createBetterAuth(database: PlaneCDatabase, config: AuthConfig) {
 
 export type BetterAuthInstance = ReturnType<typeof createBetterAuth>;
 
-export function sessionReader(auth: BetterAuthInstance): SessionReader {
+export function sessionReader(auth: BetterAuthInstance, database: PlaneCDatabase, idleMinutes: number): SessionReader {
   return {
     async read(headers) {
       const cookie = headers.get("cookie");
       if (!cookie) return null;
       const found = await auth.api.getSession({ headers: new Headers({ cookie }), query: { disableCookieCache: true, disableRefresh: true } });
-      return found ? { sessionId: found.session.id, userId: found.session.userId, createdAt: found.session.createdAt } : null;
+      if (!found || !(await useSession(database, found.session.id, idleMinutes))) return null;
+      return { sessionId: found.session.id, userId: found.session.userId, createdAt: found.session.createdAt };
     },
   };
 }

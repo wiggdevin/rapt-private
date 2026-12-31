@@ -1,9 +1,9 @@
-import { eq } from "drizzle-orm";
+import { eq, like, lt, and, sql } from "drizzle-orm";
 import { writeAudit } from "../db/audit.js";
-import type { PlaneCDatabase } from "../db/client.js";
-import { authUsers } from "../db/schema.js";
+import type { PlaneCDatabase, PlaneCTransaction } from "../db/client.js";
+import { authRateLimits, authUsers } from "../db/schema.js";
+import { rolesFor, type ActionName } from "./actions.js";
 import { AccessDeniedError, CONSOLE_ROLES, deniedResponse, type ConsoleRole, type Handler, type HumanPrincipal } from "./principal.js";
-import { withinRateLimit } from "./rate-limit.js";
 
 /** Resolves a request's session cookie. The guard never trusts more than the ids it returns. */
 export interface SessionReader {
@@ -13,25 +13,27 @@ export interface SessionReader {
 export interface GuardOptions {
   /** Refuse a session older than this, for actions that need the person at the keyboard now. */
   maxSessionAgeSeconds?: number;
-  /** With `protect`: the audit log's name for a refusal raised inside the handler. */
-  action?: string;
 }
 
 /**
  * The one gate in front of every Plane C console and data endpoint. Handlers call
- * `requireRole` / `requireHuman`, or are wrapped with `protect`, before reading or writing.
+ * `requireRole`, or are wrapped with `protect`, before reading or writing. The action says who may
+ * pass, and is what a refusal is recorded under.
  */
 export interface Guard {
-  requireHuman(request: Request, options?: GuardOptions): Promise<HumanPrincipal>;
-  requireRole(request: Request, roles: readonly ConsoleRole[], options?: GuardOptions): Promise<HumanPrincipal>;
-  /** Runs `handler` only for the given roles and turns a denial into its response. */
-  protect(roles: readonly ConsoleRole[], handler: (request: Request, principal: HumanPrincipal) => Promise<Response>, options?: GuardOptions): Handler;
+  requireRole(request: Request, action: ActionName, options?: GuardOptions): Promise<HumanPrincipal>;
+  /** Runs `handler` only for who may take the action and turns a denial into its response. */
+  protect(action: ActionName, handler: (request: Request, principal: HumanPrincipal) => Promise<Response>, options?: GuardOptions): Handler;
 }
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const MACHINE_HEADERS = ["authorization", "proxy-authorization", "x-api-key"];
-/** The audit log cannot be pruned, so one person, or all strangers together, may add this many a minute. */
+/**
+ * The audit log cannot be pruned, so one person, or all strangers together for one reason, may add
+ * this many refusals a minute. The rest are counted, and the count is recorded.
+ */
 const DENIAL_AUDIT_LIMIT = { max: 60, windowSeconds: 60 };
+const DENIAL_KEY = "audit:denials:";
 
 /** People use a browser with cookies on the console's own origin. Anything else is refused. */
 export function assertConsoleBrowser(request: Request, origin: string): void {
@@ -75,23 +77,26 @@ export function createGuard(deps: { database: PlaneCDatabase; sessions: SessionR
     return { kind: "human", userId: user.id, role, sessionId: session.sessionId, signedInAt: session.createdAt };
   }
 
-  async function requireRole(request: Request, roles: readonly ConsoleRole[], options: GuardOptions = {}): Promise<HumanPrincipal> {
+  async function requireRole(request: Request, action: ActionName, options: GuardOptions = {}): Promise<HumanPrincipal> {
     const seen: Parameters<typeof check>[3] = {};
+    const roles = rolesFor(action);
     try {
+      if (!roles) throw new AccessDeniedError("unknown_action");
       return await check(request, roles, options, seen);
     } catch (error) {
-      if (error instanceof AccessDeniedError) await auditDenial(database, error, { action: "access.check", ...(seen.user ? { actor: seen.user } : {}) });
+      // A name that is not in the table is the caller's own string, so it is not recorded.
+      const entry = { action: roles ? action : "access.check", ...(seen.user ? { actor: seen.user } : {}) };
+      if (error instanceof AccessDeniedError) await auditDenial(database, error, entry);
       throw error;
     }
   }
 
   return {
     requireRole,
-    requireHuman: (request, options) => requireRole(request, CONSOLE_ROLES, options),
-    protect: (roles, handler, options) => async (request) => {
+    protect: (action, handler, options) => async (request) => {
       let principal: HumanPrincipal;
       try {
-        principal = await requireRole(request, roles, options);
+        principal = await requireRole(request, action, options);
       } catch (error) {
         if (error instanceof AccessDeniedError) return deniedResponse(error);
         throw error;
@@ -101,7 +106,7 @@ export function createGuard(deps: { database: PlaneCDatabase; sessions: SessionR
       } catch (error) {
         // Access that ended while the request ran, such as a session revoked before it could manage users.
         if (!(error instanceof AccessDeniedError)) throw error;
-        await auditDenial(database, error, { action: options?.action ?? "access.check", actor: { id: principal.userId, kind: "human", role: principal.role } });
+        await auditDenial(database, error, { action, actor: { id: principal.userId, kind: "human", role: principal.role } });
         return deniedResponse(error);
       }
     },
@@ -113,6 +118,47 @@ export async function auditDenial(
   error: AccessDeniedError,
   entry: { action: string; actor?: { id: string; kind: "human" | "agent"; role: string } },
 ): Promise<void> {
-  if (!(await withinRateLimit(database.db, `audit:denials:${entry.actor?.id ?? "anonymous"}`, DENIAL_AUDIT_LIMIT))) return;
+  const bucket = entry.actor ? `${entry.actor.kind}:${entry.actor.id}` : `anonymous:${error.reason}`;
+  if (!(await countRefusal(database, `${DENIAL_KEY}${bucket}`))) return;
   await writeAudit(database.db, { actor: entry.actor ?? null, action: entry.action, outcome: "denied", reasonCode: error.reason });
+}
+
+/** Counts one refusal and says whether it gets its own row. Also closes a window that has ended. */
+function countRefusal(database: PlaneCDatabase, key: string): Promise<boolean> {
+  const windowEnd = sql`clock_timestamp() + make_interval(secs => ${DENIAL_AUDIT_LIMIT.windowSeconds})`;
+  return database.withTransaction(async (tx) => {
+    // The update locks the counter until commit, so one caller alone sees that the window has ended.
+    const [row] = await tx
+      .insert(authRateLimits)
+      .values({ key, count: 1, windowEndsAt: windowEnd })
+      .onConflictDoUpdate({ target: authRateLimits.key, set: { count: sql`${authRateLimits.count} + 1` } })
+      .returning({ count: authRateLimits.count, over: sql<boolean>`${authRateLimits.windowEndsAt} <= clock_timestamp()` });
+    if (!row!.over) return row!.count <= DENIAL_AUDIT_LIMIT.max;
+    await recordSuppressed(tx, key, row!.count - 1);
+    await tx.update(authRateLimits).set({ count: 1, windowEndsAt: windowEnd }).where(eq(authRateLimits.key, key));
+    return true;
+  });
+}
+
+async function recordSuppressed(tx: PlaneCTransaction, key: string, count: number): Promise<void> {
+  const suppressed = count - DENIAL_AUDIT_LIMIT.max;
+  if (suppressed <= 0) return;
+  const [kind, subject = ""] = key.slice(DENIAL_KEY.length).split(":");
+  await writeAudit(tx, {
+    actor: kind === "human" || kind === "agent" ? { id: subject, kind } : null,
+    action: "access.refusals_suppressed",
+    outcome: "denied",
+    details: { suppressed, window_seconds: DENIAL_AUDIT_LIMIT.windowSeconds, ...(kind === "anonymous" ? { reason: subject } : {}) },
+  });
+}
+
+/** Records and drops the refusal counters whose window ended with no later refusal to close it. */
+export function closeRefusalWindows(database: PlaneCDatabase): Promise<void> {
+  return database.withTransaction(async (tx) => {
+    const ended = await tx
+      .delete(authRateLimits)
+      .where(and(like(authRateLimits.key, `${DENIAL_KEY}%`), lt(authRateLimits.windowEndsAt, sql`clock_timestamp()`)))
+      .returning({ key: authRateLimits.key, count: authRateLimits.count });
+    for (const { key, count } of ended) await recordSuppressed(tx, key, count);
+  });
 }

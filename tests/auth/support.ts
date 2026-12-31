@@ -9,6 +9,7 @@ export const testConfig = (): AuthConfig => ({
   origin: ORIGIN,
   rpId: RP_ID,
   rpName: "Test console",
+  sessionIdleMinutes: 30,
 });
 
 /** One person's browser: keeps cookies and sends the headers a browser sends. */
@@ -54,6 +55,6 @@ export class Browser {
   }
 
   principal(auth: PlaneCAuth): Promise<HumanPrincipal> {
-    return auth.guard.requireHuman(this.request("GET", "/session"));
+    return auth.guard.requireRole(this.request("GET", "/session"), "auth.session");
   }
 }

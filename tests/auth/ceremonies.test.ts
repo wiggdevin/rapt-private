@@ -58,7 +58,7 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
     expect(signedIn.body).toEqual({ user: { id: userId, role: "operator" } });
 
     const cookie = browser.lastSetCookie.find((c) => c.includes("session_token"))!;
-    expect(cookie).toMatch(/^__Secure-rapt\./);
+    expect(cookie).toMatch(/^__Host-rapt\./);
     for (const attribute of ["HttpOnly", "Secure", "SameSite=Strict", "Path=/"]) expect(cookie).toContain(attribute);
     const { rows } = await test.sql.query("select s.token, s.ip_address, p.user_id as passkey_owner from auth_sessions s join auth_passkeys p on p.id = s.passkey_id where s.user_id = $1", [userId]);
     expect(rows[0].passkey_owner).toBe(userId);
@@ -80,7 +80,7 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
     expect((await browser.send("GET", "/session")).status).toBe(401);
   });
 
-  it("uses an invite once, even when two devices race", async () => {
+  it("uses an invite once, even when six devices race", async () => {
     const { userId, invite } = await person();
     const results = await Promise.all(Array.from({ length: 6 }, () => new Browser(auth.handler).enroll(invite)));
     expect(results.filter((r) => r.status === 200)).toHaveLength(1);
@@ -233,9 +233,12 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
   it("gives an agent identity no way to enrol, and only owners manage people", async () => {
     const agentId = await createAgentIdentity(test.database, ownerPrincipal, { name: "Agent", email: `${uid("a")}@example.test` });
     await expectRefused(createEnrollmentInvite(test.database, ownerPrincipal, agentId), "auth_enrollment_invites_human_user_fk");
-    const operator: HumanPrincipal = { ...ownerPrincipal, role: "operator" };
-    expect(() => createEnrollmentInvite(test.database, operator, agentId)).toThrow(/Only an owner/);
-    expect(() => createConsoleUser(test.database, operator, { name: "x", email: "x@example.test", role: "owner" })).toThrow(/Only an owner/);
+    const { invite, browser } = await person();
+    await browser.enroll(invite);
+    await browser.signIn();
+    const operator = await browser.principal(auth);
+    await expect(createEnrollmentInvite(test.database, operator, agentId)).rejects.toMatchObject({ reason: "role_not_allowed" });
+    await expect(createConsoleUser(test.database, operator, { name: "x", email: "x@example.test", role: "owner" })).rejects.toMatchObject({ reason: "role_not_allowed" });
   });
 
   it("refuses cross-site and machine requests on every route", async () => {

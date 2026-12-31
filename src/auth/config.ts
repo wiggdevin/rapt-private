@@ -5,12 +5,16 @@ export class AuthConfigError extends Error {
   override readonly name = "AuthConfigError";
 }
 
+/** A session left unused this long ends. */
+export const DEFAULT_IDLE_MINUTES = 30;
+
 export interface AuthConfig {
   readonly secret: string;
   /** Origin of the console, e.g. `https://console.example`. Also the only origin allowed to write. */
   readonly origin: string;
   readonly rpId: string;
   readonly rpName: string;
+  readonly sessionIdleMinutes: number;
 }
 
 export function authConfigFromEnv(env: Env = process.env): AuthConfig {
@@ -45,5 +49,12 @@ export function authConfigFromEnv(env: Env = process.env): AuthConfig {
   if (!/^[a-z0-9.-]+$/.test(rpId) || (host !== rpId && !host.endsWith(`.${rpId}`)) || (!local && !rpId.includes("."))) {
     throw new AuthConfigError("PASSKEY_RP_ID must be the host in BETTER_AUTH_URL or a parent domain of it");
   }
-  return { secret, origin: parsed.origin, rpId, rpName };
+  // Nor for an IP address, whole or in part.
+  if (/^[0-9.]+$/.test(rpId)) throw new AuthConfigError("PASSKEY_RP_ID must be a domain name, not an IP address or a number");
+  const idle = env["AUTH_SESSION_IDLE_MINUTES"] || String(DEFAULT_IDLE_MINUTES);
+  const sessionIdleMinutes = Number(idle);
+  if (!/^\d+$/.test(idle) || sessionIdleMinutes < 5 || sessionIdleMinutes > 60) {
+    throw new AuthConfigError("AUTH_SESSION_IDLE_MINUTES must be a whole number from 5 to 60");
+  }
+  return { secret, origin: parsed.origin, rpId, rpName, sessionIdleMinutes };
 }

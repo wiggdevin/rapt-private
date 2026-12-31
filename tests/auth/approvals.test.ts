@@ -1,4 +1,6 @@
 import { verifyAuthenticationResponse } from "@simplewebauthn/server";
+import pg from "pg";
+import { eq } from "drizzle-orm";
 import { beforeAll, beforeEach, expect, it } from "vitest";
 import {
   bootstrapFirstOwner,
@@ -14,7 +16,9 @@ import {
   type PlaneCAuth,
   type PublicationEnvelope,
 } from "../../src/auth/index.js";
+import { approvalDigest } from "../../src/auth/approvals.js";
 import { CEREMONY_LIMITS } from "../../src/auth/handler.js";
+import { publicationApprovals } from "../../src/db/schema.js";
 import { sha256, uid } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
 import { Browser, ORIGIN, RP_ID, testConfig } from "./support.js";
@@ -222,5 +226,111 @@ describeWithDatabase("publication approvals", (test) => {
     await test.sql.query("update publication_approvals set decided_at = now() - interval '5 hours', expires_at = now() - interval '1 hour' where approval_id = $1", [approvalId]);
     await test.sql.query("alter table publication_approvals enable trigger publication_approvals_guard");
     await expect(consume(approvalId)).rejects.toMatchObject({ code: "expired" });
+  });
+
+  it.each(["nonce", "approver", "expiry"])("signs a different digest for another %s", async (part) => {
+    const approvalId = await propose();
+    const rows = await test.database.db.select().from(publicationApprovals).where(eq(publicationApprovals.approvalId, approvalId));
+    const row = rows[0]!;
+    const digest = approvalDigest(row, "usr_a", 1000);
+    const other = {
+      nonce: () => approvalDigest({ ...row, nonce: "other" }, "usr_a", 1000),
+      approver: () => approvalDigest(row, "usr_b", 1000),
+      expiry: () => approvalDigest(row, "usr_a", 2000),
+    }[part]!();
+    expect(other.equals(digest)).toBe(false);
+  });
+
+  it("is finished only by the session that began it", async () => {
+    const approvalId = await propose();
+    const { options } = (await owner.send("POST", "/approvals/options", { approvalId })).body;
+    const elsewhere = new Browser(auth.handler);
+    const { challenge } = (await elsewhere.send("GET", "/passkey/generate-authenticate-options")).body;
+    expect((await elsewhere.send("POST", "/passkey/verify-authentication", { response: sign(challenge) })).status).toBe(200);
+    const response = sign(options.challenge);
+    expect((await elsewhere.send("POST", "/approvals/approve", { approvalId, response })).body).toEqual({ error: "step_up_failed" });
+  });
+
+  it("is not finished after the five-minute ceremony", async () => {
+    const approvalId = await propose();
+    const { options } = (await owner.send("POST", "/approvals/options", { approvalId })).body;
+    await test.sql.query("update auth_verifications set expires_at = now() - interval '1 second' where identifier like $1", [`approval:${approvalId}:%`]);
+    expect((await owner.send("POST", "/approvals/approve", { approvalId, response: sign(options.challenge) })).body).toEqual({ error: "step_up_failed" });
+  });
+
+  it("is not proposed by a disabled identity", async () => {
+    const gone = await createAgentIdentity(test.database, ownerPrincipal, { name: "Gone", email: `${uid("a")}@example.test` });
+    await disableUser(test.database, ownerPrincipal, gone);
+    await expect(propose(gone)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("records the consumption against the same approval", async () => {
+    const approvalId = await propose();
+    await approve(approvalId);
+    await consume(approvalId);
+    const { rows } = await test.sql.query("select action from audit_log where target_id = $1 and outcome = 'allowed' order by id", [approvalId]);
+    expect(rows.map((r) => r.action)).toEqual(["publication.propose", "publication.approve", "publication.consume_approval"]);
+  });
+
+  /** Another owner, whose authenticator counter a test can drive. */
+  const counting = async () => {
+    const userId = await createConsoleUser(test.database, ownerPrincipal, { name: "Counting", email: `${uid("c")}@example.test`, role: "owner" });
+    const browser = new Browser(auth.handler);
+    await browser.enroll(await createEnrollmentInvite(test.database, ownerPrincipal, userId));
+    await browser.signIn();
+    const stored = async () => Number((await test.sql.query("select counter from auth_passkeys where user_id = $1", [userId])).rows[0].counter);
+    const begin = async (counter: number) => {
+      const approvalId = await propose();
+      const { options } = (await browser.send("POST", "/approvals/options", { approvalId })).body;
+      browser.authenticator.counter = counter;
+      const response = browser.authenticator.authenticate({ challenge: options.challenge, origin: ORIGIN, rpId: RP_ID });
+      return () => browser.send("POST", "/approvals/approve", { approvalId, response });
+    };
+    return { userId, browser, stored, begin };
+  };
+
+  it("stores the counter an approval signed, and refuses one that does not increase", async () => {
+    const { browser, stored, begin } = await counting();
+    expect((await (await begin(7))()).status).toBe(200);
+    expect(await stored()).toBe(7);
+    expect((await (await begin(7))()).body).toEqual({ error: "step_up_failed" });
+    expect((await (await begin(6))()).body).toEqual({ error: "step_up_failed" });
+    expect((await browser.signIn()).status).toBe(401); // still signing 6
+    expect(await stored()).toBe(7);
+  });
+
+  it("accepts a synced passkey, whose counter stays at zero", async () => {
+    const { userId, browser, stored, begin } = await counting();
+    await test.sql.query("alter table auth_passkeys disable trigger auth_passkeys_guard");
+    await test.sql.query("update auth_passkeys set counter = 0 where user_id = $1", [userId]);
+    await test.sql.query("alter table auth_passkeys enable trigger auth_passkeys_guard");
+    browser.authenticator.counter = 0;
+    for (let i = 0; i < 2; i++) expect((await (await begin(0))()).status).toBe(200);
+    expect(await stored()).toBe(0);
+  });
+
+  it("never moves the counter back when a sign-in and an approval finish out of order", async () => {
+    const { userId, stored, begin } = await counting();
+    const finish = await begin(6);
+    const signingIn = new pg.Client(test.connection());
+    await signingIn.connect();
+    try {
+      // A sign-in with a later counter, stored but not yet committed.
+      await signingIn.query("begin");
+      await signingIn.query("update auth_passkeys set counter = 10 where user_id = $1", [userId]);
+      const running = finish();
+      for (let i = 0; i < 200; i++) {
+        const { rows } = await test.sql.query("select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'");
+        if (rows.length > 0) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await signingIn.query("commit");
+      expect((await running).body).toEqual({ error: "step_up_failed" });
+      // The other order: a sign-in that read the counter earlier writes its lower one last.
+      await signingIn.query("update auth_passkeys set counter = 3 where user_id = $1", [userId]);
+    } finally {
+      await signingIn.end();
+    }
+    expect(await stored()).toBe(10);
   });
 });

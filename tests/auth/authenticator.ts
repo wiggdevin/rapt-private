@@ -18,7 +18,9 @@ export class SoftwareAuthenticator {
   readonly credentialId = randomBytes(32);
   readonly #privateKey: KeyObject;
   readonly #cose: Uint8Array;
-  #counter = 0;
+  /** Set to sign exactly this counter (0 is what synced passkeys send). Unset, it counts up from the last one signed. */
+  counter: number | undefined;
+  #signed = 0;
 
   constructor() {
     const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -38,7 +40,7 @@ export class SoftwareAuthenticator {
   #authData(ceremony: Ceremony, attested: boolean): Buffer {
     const flags = 0x01 | (ceremony.userVerified === false ? 0 : 0x04) | (attested ? 0x40 : 0);
     const counter = Buffer.alloc(4);
-    counter.writeUInt32BE(attested ? 0 : ++this.#counter);
+    counter.writeUInt32BE(attested ? 0 : (this.#signed = this.counter ?? this.#signed + 1));
     const parts = [sha256(ceremony.rpId), Buffer.from([flags]), counter];
     if (attested) {
       const length = Buffer.alloc(2);

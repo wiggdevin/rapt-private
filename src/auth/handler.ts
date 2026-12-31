@@ -1,13 +1,15 @@
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
+import { eq } from "drizzle-orm";
 import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase } from "../db/client.js";
+import { authSessions, authUsers } from "../db/schema.js";
 import { ApprovalError, beginApproval, denyPublication, finishApproval, withdrawApproval, type ApprovalErrorCode } from "./approvals.js";
 import { AUTH_BASE_PATH, ENROLLMENT_HEADER, type BetterAuthInstance } from "./better-auth.js";
 import type { AuthConfig } from "./config.js";
 import { findInviteUser } from "./enrollment.js";
 import { assertConsoleBrowser, auditDenial, type Guard } from "./guard.js";
 import { AccessDeniedError, deniedResponse, json, type Handler, type HumanPrincipal } from "./principal.js";
-import { clientKey, withinRateLimit, type RateLimit } from "./rate-limit.js";
+import { clientKey, isExhausted, withinRateLimit, type RateLimit } from "./rate-limit.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 /** Per route and minute. */
@@ -37,7 +39,7 @@ export interface AuthHandlerDeps {
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown>> {
-  if (!request.headers.get("content-type")?.startsWith("application/json")) throw new BadRequestError();
+  if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) throw new BadRequestError();
   const reader = request.body?.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -58,6 +60,15 @@ async function readJson(request: Request): Promise<Record<string, unknown>> {
     // Reported as a bad request below.
   }
   throw new BadRequestError();
+}
+
+/** Deletes the row itself, because better-auth reports a sign-out even when its delete failed. */
+function endSession(database: PlaneCDatabase, sessionId: string): Promise<void> {
+  return database.withTransaction(async (tx) => {
+    await tx.delete(authSessions).where(eq(authSessions.id, sessionId));
+    const left = await tx.select({ id: authSessions.id }).from(authSessions).where(eq(authSessions.id, sessionId));
+    if (left.length > 0) throw new Error("the session survived sign-out");
+  });
 }
 
 function approvalIdFrom(body: Record<string, unknown>): string {
@@ -103,8 +114,10 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
     if (!(await withinRateLimit(database.db, key, limit))) throw new AccessDeniedError("rate_limited");
   };
   async function limitStranger(request: Request, route: string): Promise<void> {
-    const address = deps.clientAddress?.(request);
+    const address = deps.clientAddress?.(request)?.trim();
     if (address) {
+      // Looked at first: once it is used up, no further address may add a row.
+      if (await isExhausted(database.db, `${route}:backstop`, CEREMONY_LIMITS.backstop)) throw new AccessDeniedError("rate_limited");
       await count(`${route}:client:${clientKey(config.secret, address)}`, CEREMONY_LIMITS.client);
       await count(`${route}:backstop`, CEREMONY_LIMITS.backstop);
     } else {
@@ -166,59 +179,68 @@ export function createAuthHandler(deps: AuthHandlerDeps): Handler {
         const { response, name } = await readJson(request);
         const body = { response, ...(typeof name === "string" ? { name: name.slice(0, 80) } : {}) };
         const upstream = await forward(request, "/passkey/verify-registration", { body, dropSession: true });
-        if (!upstream.ok) throw new AccessDeniedError("ceremony_failed");
-        await writeAudit(database.db, { actor: { id: user.id, kind: "human" }, action: "auth.enroll_passkey", outcome: "allowed" });
+        // The database stores the passkey together with its audit row, and only for an enabled person.
+        if (!upstream.ok) {
+          const [now] = await database.db.select({ disabledAt: authUsers.disabledAt }).from(authUsers).where(eq(authUsers.id, user.id));
+          if (now?.disabledAt) throw new AccessDeniedError("account_disabled");
+          if (upstream.status >= 500) throw new Error("the passkey was not stored");
+          throw new AccessDeniedError("ceremony_failed");
+        }
         return reply(upstream, { enrolled: true });
       },
     },
     "GET /session": {
       action: "auth.session",
-      run: guard.protect(["owner", "operator"], async (_request, principal) =>
+      run: guard.protect("auth.session", async (_request, principal) =>
         json({ user: { id: principal.userId, role: principal.role }, signedInAt: principal.signedInAt }),
       ),
     },
     "POST /sign-out": {
       action: "auth.sign_out",
-      run: guard.protect(["owner", "operator"], async (request, principal) => {
+      run: guard.protect("auth.sign_out", async (request, principal) => {
+        await endSession(database, principal.sessionId);
         const upstream = await forward(request, "/sign-out");
         if (!upstream.ok) throw new Error("sign-out failed");
-        await writeAudit(database.db, { actor: { id: principal.userId, kind: "human", role: principal.role }, action: "auth.sign_out", outcome: "allowed" });
+        // The session is already gone, so a record that cannot be written does not undo the sign-out.
+        await writeAudit(database.db, { actor: { id: principal.userId, kind: "human", role: principal.role }, action: "auth.sign_out", outcome: "allowed" }).catch(
+          () => console.error("auth: a sign-out was not recorded"),
+        );
         return reply(upstream, { signedOut: true });
       }),
     },
     "POST /approvals/options": {
       action: "publication.approve",
-      run: guard.protect(["owner"], async (request, principal) => {
+      run: guard.protect("publication.approve", async (request, principal) => {
         await limitPerson(principal, "approval-options");
         return json(await beginApproval(database, config, principal, approvalIdFrom(await readJson(request))));
-      }, { action: "publication.approve" }),
+      }),
     },
     "POST /approvals/approve": {
       action: "publication.approve",
-      run: guard.protect(["owner"], async (request, principal) => {
+      run: guard.protect("publication.approve", async (request, principal) => {
         await limitPerson(principal, "approval");
         const body = await readJson(request);
         const response = body["response"] as AuthenticationResponseJSON;
         return json(await finishApproval(database, config, principal, approvalIdFrom(body), response));
-      }, { action: "publication.approve" }),
+      }),
     },
     "POST /approvals/deny": {
       action: "publication.deny",
-      run: guard.protect(["owner", "operator"], async (request, principal) => {
+      run: guard.protect("publication.deny", async (request, principal) => {
         await limitPerson(principal, "approval-deny");
         const approvalId = approvalIdFrom(await readJson(request));
         await denyPublication(database, principal, approvalId);
         return json({ approvalId, status: "denied" });
-      }, { action: "publication.deny" }),
+      }),
     },
     "POST /approvals/withdraw": {
       action: "publication.withdraw",
-      run: guard.protect(["owner"], async (request, principal) => {
+      run: guard.protect("publication.withdraw", async (request, principal) => {
         await limitPerson(principal, "approval-withdraw");
         const approvalId = approvalIdFrom(await readJson(request));
         await withdrawApproval(database, principal, approvalId);
         return json({ approvalId, status: "revoked" });
-      }, { action: "publication.withdraw" }),
+      }),
     },
   };
 

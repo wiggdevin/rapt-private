@@ -8,7 +8,7 @@ import { violatesConstraint } from "../db/errors.js";
 import { newId } from "../db/ids.js";
 import { authPasskeys, authUsers, authVerifications, consumedApprovals, publicationApprovals } from "../db/schema.js";
 import type { AuthConfig } from "./config.js";
-import type { HumanPrincipal } from "./principal.js";
+import { assertPrincipalCurrent, CONSOLE_ROLES, type HumanPrincipal } from "./principal.js";
 
 const digest64 = z.string().regex(/^[0-9a-f]{64}$/);
 const id = z.string().min(1).max(200);
@@ -35,7 +35,6 @@ const CEREMONY_MINUTES = 5;
 export type ApprovalErrorCode =
   | "not_found"
   | "already_decided"
-  | "owner_required"
   | "same_person"
   | "no_passkey"
   | "step_up_failed"
@@ -98,8 +97,8 @@ export async function proposePublication(
   });
 }
 
-async function openProposal(database: PlaneCDatabase, approvalId: string, principal: HumanPrincipal): Promise<ApprovalRow> {
-  const [row] = await database.db.select().from(publicationApprovals).where(eq(publicationApprovals.approvalId, approvalId));
+async function openProposal(tx: PlaneCTransaction, approvalId: string, principal: HumanPrincipal): Promise<ApprovalRow> {
+  const [row] = await tx.select().from(publicationApprovals).where(eq(publicationApprovals.approvalId, approvalId));
   if (!row) throw new ApprovalError("not_found");
   if (row.status !== "proposed") throw new ApprovalError("already_decided");
   if (row.proposerId === principal.userId) throw new ApprovalError("same_person");
@@ -131,27 +130,29 @@ async function auditRefusal<T>(
 // Tied to the session, so another tab or person cannot finish someone else's ceremony.
 const ceremonyKey = (approvalId: string, principal: HumanPrincipal) => `approval:${approvalId}:${principal.sessionId}`;
 
+// Publication keeps its own signed step-up, and the other decisions only make things safer.
+const ANY_SESSION_AGE = { maxSessionMinutes: null };
+
 /** Step 1: WebAuthn options whose challenge is the digest of exactly this envelope. */
 export function beginApproval(database: PlaneCDatabase, config: AuthConfig, principal: HumanPrincipal, approvalId: string) {
   return auditRefusal(database, principal, approvalId, async () => {
-    if (principal.role !== "owner") throw new ApprovalError("owner_required");
-    const row = await openProposal(database, approvalId, principal);
-    const passkeys = await database.db.select().from(authPasskeys).where(eq(authPasskeys.userId, principal.userId));
-    if (passkeys.length === 0) throw new ApprovalError("no_passkey");
-
-    const expiresAtMs = await database.withTransaction(async (tx) => {
+    const { row, passkeys, expiresAtMs } = await database.withTransaction(async (tx) => {
+      await assertPrincipalCurrent(tx, principal, ["owner"], ANY_SESSION_AGE);
+      const row = await openProposal(tx, approvalId, principal);
+      const passkeys = await tx.select().from(authPasskeys).where(eq(authPasskeys.userId, principal.userId));
+      if (passkeys.length === 0) throw new ApprovalError("no_passkey");
       // The database clock sets the expiry, because the database is what enforces it.
       const clock = await tx.execute<{ ms: string }>(sql`select floor(extract(epoch from clock_timestamp()) * 1000)::text as ms`);
-      const expiry = Number(clock.rows[0]!.ms) + APPROVAL_HOURS * 3_600_000;
+      const expiresAtMs = Number(clock.rows[0]!.ms) + APPROVAL_HOURS * 3_600_000;
       const identifier = ceremonyKey(approvalId, principal);
       await tx.delete(authVerifications).where(eq(authVerifications.identifier, identifier));
       await tx.insert(authVerifications).values({
         id: newId("cer"),
         identifier,
-        value: String(expiry),
+        value: String(expiresAtMs),
         expiresAt: sql`clock_timestamp() + make_interval(mins => ${CEREMONY_MINUTES})`,
       });
-      return expiry;
+      return { row, passkeys, expiresAtMs };
     });
     const options = await generateAuthenticationOptions({
       rpID: config.rpId,
@@ -173,35 +174,42 @@ export function finishApproval(
   response: AuthenticationResponseJSON,
 ): Promise<{ approvalId: string; expiresAt: Date }> {
   return auditRefusal(database, principal, approvalId, async () => {
-    if (principal.role !== "owner") throw new ApprovalError("owner_required");
-    // Deleting the ceremony is what makes it single-use, including for a failed attempt.
+    // Deleting the ceremony is what makes it single-use. It commits on its own, so a failed attempt spends it too.
     const ceremonies = await database.db
       .delete(authVerifications)
       .where(and(eq(authVerifications.identifier, ceremonyKey(approvalId, principal)), gt(authVerifications.expiresAt, sql`clock_timestamp()`)))
       .returning({ value: authVerifications.value });
-    if (ceremonies.length === 0) throw new ApprovalError("step_up_failed");
-    const expiresAtMs = Math.max(...ceremonies.map((c) => Number(c.value)));
-    const row = await openProposal(database, approvalId, principal);
 
-    const [passkey] = await database.db
-      .select()
-      .from(authPasskeys)
-      .where(and(eq(authPasskeys.credentialID, String(response?.id)), eq(authPasskeys.userId, principal.userId)));
-    if (!passkey) throw new ApprovalError("step_up_failed");
-    const digest = approvalDigest(row, principal.userId, expiresAtMs);
-    const verification = await verifyAuthenticationResponse({
-      response,
-      expectedChallenge: digest.toString("base64url"),
-      expectedOrigin: config.origin,
-      expectedRPID: config.rpId,
-      requireUserVerification: true,
-      credential: { id: passkey.credentialID, publicKey: new Uint8Array(Buffer.from(passkey.publicKey, "base64")), counter: passkey.counter },
-    }).catch(() => null);
-    if (!verification?.verified) throw new ApprovalError("step_up_failed");
+    return database.withTransaction(async (tx) => {
+      // Locks are taken in the order user, session, passkey, approval.
+      await assertPrincipalCurrent(tx, principal, ["owner"], ANY_SESSION_AGE);
+      if (ceremonies.length === 0) throw new ApprovalError("step_up_failed");
+      const expiresAtMs = Math.max(...ceremonies.map((c) => Number(c.value)));
+      const row = await openProposal(tx, approvalId, principal);
 
-    const expiresAt = new Date(expiresAtMs);
-    const record = database.withTransaction(async (tx) => {
-      await tx.update(authPasskeys).set({ counter: verification.authenticationInfo.newCounter }).where(eq(authPasskeys.id, passkey.id));
+      // Locked, so the counter checked here is still the stored one when it is written.
+      const [passkey] = await tx
+        .select()
+        .from(authPasskeys)
+        .where(and(eq(authPasskeys.credentialID, String(response?.id)), eq(authPasskeys.userId, principal.userId)))
+        .for("no key update");
+      if (!passkey) throw new ApprovalError("step_up_failed");
+      const digest = approvalDigest(row, principal.userId, expiresAtMs);
+      const verification = await verifyAuthenticationResponse({
+        response,
+        expectedChallenge: digest.toString("base64url"),
+        expectedOrigin: config.origin,
+        expectedRPID: config.rpId,
+        requireUserVerification: true,
+        credential: { id: passkey.credentialID, publicKey: new Uint8Array(Buffer.from(passkey.publicKey, "base64")), counter: passkey.counter },
+      }).catch(() => null);
+      if (!verification?.verified) throw new ApprovalError("step_up_failed");
+
+      const expiresAt = new Date(expiresAtMs);
+      await tx
+        .update(authPasskeys)
+        .set({ counter: sql`greatest(${authPasskeys.counter}, ${verification.authenticationInfo.newCounter})` })
+        .where(eq(authPasskeys.id, passkey.id));
       const decided = await tx
         .update(publicationApprovals)
         .set({
@@ -223,20 +231,17 @@ export function finishApproval(
         .returning({ id: publicationApprovals.approvalId });
       if (decided.length === 0) throw new ApprovalError("already_decided");
       await writeAudit(tx, { ...auditEntry(principal, approvalId), action: "publication.approve", outcome: "allowed" });
+      return { approvalId, expiresAt };
     });
-    await record.catch((error: unknown) => {
-      // The person was disabled, or this passkey removed, while they were signing.
-      throw violatesConstraint(error, "publication_approvals_current_owner") ? new ApprovalError("step_up_failed") : error;
-    });
-    return { approvalId, expiresAt };
   });
 }
 
 /** Refuses a proposal. Any person except its proposer can; no step-up, because it only makes things safer. */
 export function denyPublication(database: PlaneCDatabase, principal: HumanPrincipal, approvalId: string): Promise<void> {
-  const deny = async () => {
-    await openProposal(database, approvalId, principal);
-    await database.withTransaction(async (tx) => {
+  const deny = () =>
+    database.withTransaction(async (tx) => {
+      await assertPrincipalCurrent(tx, principal, CONSOLE_ROLES, ANY_SESSION_AGE);
+      await openProposal(tx, approvalId, principal);
       const denied = await tx
         .update(publicationApprovals)
         .set({ status: "denied", approverId: principal.userId, decidedAt: sql`clock_timestamp()` })
@@ -245,32 +250,31 @@ export function denyPublication(database: PlaneCDatabase, principal: HumanPrinci
       if (denied.length === 0) throw new ApprovalError("already_decided");
       await writeAudit(tx, { ...auditEntry(principal, approvalId), action: "publication.deny", outcome: "allowed" });
     });
-  };
   return auditRefusal(database, principal, approvalId, deny, "publication.deny");
 }
 
 /** Takes back an approval nobody has spent yet. Any owner can; no step-up, because it only makes things safer. */
 export function withdrawApproval(database: PlaneCDatabase, principal: HumanPrincipal, approvalId: string): Promise<void> {
-  const withdraw = async () => {
-    if (principal.role !== "owner") throw new ApprovalError("owner_required");
-    const [row] = await database.db
-      .select({ status: publicationApprovals.status })
-      .from(publicationApprovals)
-      .where(eq(publicationApprovals.approvalId, approvalId));
-    if (!row) throw new ApprovalError("not_found");
-    const done = database.withTransaction(async (tx) => {
-      const withdrawn = await tx
-        .update(publicationApprovals)
-        .set({ status: "revoked", revokedAt: sql`clock_timestamp()`, revokedBy: principal.userId })
-        .where(and(eq(publicationApprovals.approvalId, approvalId), eq(publicationApprovals.status, "approved")))
-        .returning({ id: publicationApprovals.approvalId });
-      if (withdrawn.length === 0) throw new ApprovalError("not_approved");
-      await writeAudit(tx, { ...auditEntry(principal, approvalId), action: "publication.withdraw", outcome: "allowed" });
-    });
-    await done.catch((error: unknown) => {
-      throw violatesConstraint(error, "publication_approvals_consumed") ? new ApprovalError("already_consumed") : error;
-    });
-  };
+  const withdraw = () =>
+    database
+      .withTransaction(async (tx) => {
+        await assertPrincipalCurrent(tx, principal, ["owner"], ANY_SESSION_AGE);
+        const [row] = await tx
+          .select({ status: publicationApprovals.status })
+          .from(publicationApprovals)
+          .where(eq(publicationApprovals.approvalId, approvalId));
+        if (!row) throw new ApprovalError("not_found");
+        const withdrawn = await tx
+          .update(publicationApprovals)
+          .set({ status: "revoked", revokedAt: sql`clock_timestamp()`, revokedBy: principal.userId })
+          .where(and(eq(publicationApprovals.approvalId, approvalId), eq(publicationApprovals.status, "approved")))
+          .returning({ id: publicationApprovals.approvalId });
+        if (withdrawn.length === 0) throw new ApprovalError("not_approved");
+        await writeAudit(tx, { ...auditEntry(principal, approvalId), action: "publication.withdraw", outcome: "allowed" });
+      })
+      .catch((error: unknown) => {
+        throw violatesConstraint(error, "publication_approvals_consumed") ? new ApprovalError("already_consumed") : error;
+      });
   return auditRefusal(database, principal, approvalId, withdraw, "publication.withdraw");
 }
 

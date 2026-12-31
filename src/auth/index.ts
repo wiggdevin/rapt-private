@@ -1,3 +1,4 @@
+export { ACTION_ROLES, type ActionName } from "./actions.js";
 export {
   ApprovalError,
   beginApproval,
@@ -23,4 +24,14 @@ export {
 export type { Guard, GuardOptions } from "./guard.js";
 export { pruneExpiredAuthRows } from "./maintenance.js";
 export { createPlaneCAuth, type PlaneCAuth } from "./plane-c-auth.js";
-export { AccessDeniedError, type ConsoleRole, type DenialReason, type Handler, type HumanPrincipal } from "./principal.js";
+export {
+  AccessDeniedError,
+  assertPrincipalCurrent,
+  FRESH_SESSION_MINUTES,
+  type ConsoleRole,
+  type CurrentPrincipalOptions,
+  type DenialReason,
+  type Handler,
+  type HumanPrincipal,
+} from "./principal.js";
+export { createOwnerRecoveryInvite, recoverOwner, type OwnerRecovery } from "./recovery.js";

@@ -171,7 +171,7 @@ export const authEnrollmentInvites = pgTable(
     tokenSha256: text("token_sha256").notNull(),
     userId: text("user_id").notNull(),
     userKind: text("user_kind").notNull().default("human"),
-    /** Null only for the first-owner bootstrap. */
+    /** Null only for the first-owner bootstrap and owner recovery. */
     createdBy: text("created_by").references(() => authUsers.id),
     createdAt: createdAtColumn(),
     expiresAt: tstz("expires_at").notNull(),
