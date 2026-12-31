@@ -15,8 +15,8 @@ it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(openStore), 120_000);
 
 `openStore` returns a new, empty `StripeStore`. Every case opens at least one and closes it. The ones
 that let a worker die at every step open one per step, so make it quick: truncate the tables instead of
-creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in about a minute, and
-the slowest case in 10 to 20 seconds.
+creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in about a minute and
+a half, and the slowest case in 20 seconds.
 
 **A case never hangs.** If nothing happens for 10 seconds, neither a step nor the end of a call, it fails and
 names the calls that did not end. That is as long as the processor waits for one call. If a single statement
@@ -130,4 +130,4 @@ payment nor by a may-play read.
   have it. The kit asks the port, and does not look behind it.
 - **How long rows are kept.** An event whose row was deleted is a new one to every adapter.
 - **An order that no session was saved for, and the books of a refund that names two payments.** The rules
-  for both are about to change. The kit gets these two cases once the new ones are in.
+  for both are newer than the kit. Their cases still have to be added.
