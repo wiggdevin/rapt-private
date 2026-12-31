@@ -2,6 +2,7 @@ import { expect } from "vitest";
 import {
   atEveryPoint,
   checksOf,
+  cutOff,
   HORIZON_MS,
   newOrder,
   preparedOrder,
@@ -109,10 +110,14 @@ const CASES: readonly StoreCase[] = [
   },
 ];
 
-async function sweep(order: OrderCalls, leftovers = 0) {
-  const begun = (await order.sweeps()).length;
+async function secondTicket(order: OrderCalls): Promise<number> {
   const decision = await order.ticket("second");
   if (!decision.ok) throw new Error(decision.reason);
+  return decision.ticket.seq;
+}
+async function sweep(order: OrderCalls, leftovers = 0) {
+  const begun = (await order.sweeps()).length;
+  await secondTicket(order);
   return order.record(begun + 1, leftovers);
 }
 const status = async (order: OrderCalls) => (await order.receipt())?.status;
@@ -156,7 +161,7 @@ const RULES: readonly StoreCheck[] = [
         const { order } = await preparedOrder(fixture, [create, begin]);
         await fixture.store.recordDurableDeleteOrder(order.orderId, 1);
         await expect(order.mark()).rejects.toThrow();
-        const reached = await fixture.cut(() => order.log().catch(() => undefined), point);
+        const reached = await cutOff(fixture, () => order.log(), point);
         const isMarked = await order.mark().then(
           () => true,
           () => false,
@@ -236,7 +241,8 @@ const RULES: readonly StoreCheck[] = [
       expect(await sweep(order)).toEqual({ ok: true, receipt });
       expect(await other.order()).toEqual(deleted);
       expect(await other.revisions()).toEqual([first, receipt]);
-      expect((await other.sweeps()).map(({ kind, result: { leftovers } = {} }) => [kind, leftovers])).toEqual([
+      const sweeps = (await other.sweeps()).map(({ kind, result: { leftovers } = {} }) => [kind, leftovers]);
+      expect(sweeps.sort()).toEqual([
         ["first", 0],
         ["second", 0],
         ["second", 0],
@@ -246,9 +252,9 @@ const RULES: readonly StoreCheck[] = [
   {
     name: "a ticket belongs to one order and counts once, and only with a real number of leftovers",
     async run(fixture) {
-      const { order } = await preparedOrder(fixture, [...ready, second]);
+      const { order } = await preparedOrder(fixture, ready);
       const { order: stranger } = await preparedOrder(fixture, [create, begin]);
-      const seq = (await order.sweeps()).at(-1)!.seq;
+      const seq = await secondTicket(order);
       const before = await order.look();
       await expect(fixture.store.recordSweep({ orderId: stranger.orderId, seq, leftovers: 0 })).rejects.toThrow();
       await expect(fixture.store.recordSweep({ orderId: order.orderId, seq: 999_999, leftovers: 0 })).rejects.toThrow();
@@ -282,13 +288,15 @@ const RULES: readonly StoreCheck[] = [
         },
       };
       for (const [reason, spoiler] of Object.entries(spoilers)) {
-        const { order } = await preparedOrder(fixture, [...ready, second, spoiler]);
+        const { order } = await preparedOrder(fixture, ready);
+        const seq = await secondTicket(order);
+        await spoiler(order);
         const before = await order.look();
         expect(await order.record(2)).toEqual(refused(reason));
         const after = await order.look();
         expect(after).toEqual({ ...before, sweeps: after["sweeps"] });
         const recorded = { leftovers: 0, recordedAtMs: clock.nowMs(), refusal: reason };
-        expect((await order.sweeps())[1]?.result).toEqual(recorded);
+        expect((await order.sweeps()).find((known) => known.seq === seq)?.result).toEqual(recorded);
         await clock.advance(HORIZON_MS);
         expect(await order.record(2)).toEqual(refused("ticket_already_used"));
         expect(await order.order()).toMatchObject({ deletionState: "DELETING" });

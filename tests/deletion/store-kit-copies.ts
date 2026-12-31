@@ -1,15 +1,18 @@
 import { expect } from "vitest";
 import { finalPrefixFor } from "../../src/deletion/keys.js";
+import { EXTERNAL_COPY_KINDS } from "../../src/deletion/ports.js";
 import {
   atEveryPoint,
   checksOf,
   HORIZON_MS,
   newOrder,
+  overlapped,
   preparedOrder,
   type OrderCalls,
   type Step,
   type StoreCase,
   type StoreCheck,
+  WHOLE_DELETION,
 } from "./store-kit.js";
 
 const ok = { ok: true };
@@ -18,25 +21,13 @@ const refused = (reason: string) => ({ ok: false, reason });
 const create: Step = (order) => order.create();
 const begin: Step = (order) => order.begin();
 const print: Step = (order) => order.print();
-/** A whole deletion, up to the second sweep. */
-const toTheEnd: readonly Step[] = [
-  begin,
-  (order) => order.log(),
-  (order) => order.mark(),
-  (order) => order.ticket("first"),
-  (order) => order.record(1),
-  (order) => order.close(),
-  (order) => order.advance(HORIZON_MS),
-  (order) => order.ticket("second"),
-  (order) => order.record(2),
-];
 
 const CASES: readonly StoreCase[] = [
   {
     name: "registerPromotion during a whole deletion",
     prepare: [create],
     call: (order) => order.promote(),
-    meanwhile: toTheEnd,
+    meanwhile: WHOLE_DELETION,
   },
   {
     name: "registerPromotion during its own release",
@@ -56,7 +47,7 @@ const CASES: readonly StoreCase[] = [
     call: (order) => order.release(),
     meanwhile: [(order) => order.promote()],
   },
-  { name: "authorizeExternalCopy during a whole deletion", prepare: [create], call: print, meanwhile: toTheEnd },
+  { name: "authorizeExternalCopy during a whole deletion", prepare: [create], call: print, meanwhile: WHOLE_DELETION },
   {
     name: "authorizeExternalCopy during another one with the same id",
     prepare: [create],
@@ -83,13 +74,17 @@ const CASES: readonly StoreCase[] = [
   },
 ];
 
-/** What an order that is being deleted, or is deleted, answers to the three calls that need an ACTIVE one. */
+/**
+ * What an order that is being deleted, or is deleted, answers to the three calls that need an ACTIVE one. With the old
+ * generation both refusals are true, and `ports.ts` does not say which one comes first.
+ */
 async function expectAllRefused(order: OrderCalls, reason: string): Promise<void> {
   const before = await order.look();
-  for (const generation of [1, 2]) {
-    expect(await order.promote("late", "late.png", generation)).toEqual(refused(reason));
-    expect(await order.print("late", "ai_vendor", generation)).toEqual(refused(reason));
-  }
+  expect(await order.promote("late", "late.png", 2)).toEqual(refused(reason));
+  expect(await order.print("late", "ai_vendor", 2)).toEqual(refused(reason));
+  const either = [refused(reason), refused("stale_generation")];
+  expect(either).toContainEqual(await order.promote("late", "late.png", 1));
+  expect(either).toContainEqual(await order.print("late", "ai_vendor", 1));
   expect(await order.grant()).toEqual(refused(reason));
   expect(await order.look()).toEqual(before);
 }
@@ -99,7 +94,7 @@ const RULES: readonly StoreCheck[] = [
     name: "nothing is allowed any more once the deletion has started, nor after it",
     async run(fixture) {
       const { order } = await preparedOrder(fixture, [create]);
-      const [start, ...rest] = toTheEnd;
+      const [start, ...rest] = WHOLE_DELETION;
       await start!(order);
       await expectAllRefused(order, "order_state_DELETING");
       for (const step of rest) await step(order);
@@ -156,6 +151,29 @@ const RULES: readonly StoreCheck[] = [
     },
   },
   {
+    name: "a promotion id belongs to one order, so its release leaves the same id of another order alone",
+    async run(fixture) {
+      const { order: a } = await preparedOrder(fixture, [create]);
+      const { order: b } = await preparedOrder(fixture, [create]);
+      const promotionId = a.id("shared");
+      const register = ({ orderId }: OrderCalls) =>
+        fixture.store.registerPromotion({
+          orderId,
+          generation: 1,
+          promotionId,
+          finalKey: `${finalPrefixFor(orderId)}a.png`,
+        });
+      expect(await register(a)).toEqual(ok);
+      expect(await register(b)).toEqual(ok);
+      const before = await b.look();
+      await fixture.store.releasePromotion(a.orderId, promotionId);
+      expect(await a.promotions()).toEqual([]);
+      expect(await b.look()).toEqual(before);
+      expect(await register(a)).toEqual(refused("id_already_used"));
+      expect(await register(b)).toEqual(ok);
+    },
+  },
+  {
     name: "an external copy keeps its first time and its first confirmation, and then its id is used up",
     async run(fixture) {
       const { order, other } = await preparedOrder(fixture, [create]);
@@ -184,6 +202,65 @@ const RULES: readonly StoreCheck[] = [
       await expect(order.confirm("c2", "free text")).rejects.toThrow();
       await expect(order.confirm("c2", "proof-1", "Free Text")).rejects.toThrow();
       await expect(order.print("c4", "somewhere" as never)).rejects.toThrow();
+    },
+  },
+  {
+    name: "an external copy belongs to one order, and no other order can allow or confirm it",
+    async run(fixture) {
+      const { order } = await preparedOrder(fixture, [create, print]);
+      const { order: stranger } = await preparedOrder(fixture, [create]);
+      const before = [await order.look(), await stranger.look()];
+      const copyId = order.id("c1");
+      const copy = { orderId: stranger.orderId, copyId };
+      const again = { ...copy, generation: 1, kind: "print_vendor" as const };
+      expect(await fixture.store.authorizeExternalCopy(again)).toEqual(refused("id_already_used"));
+      const proof = { confirmedBy: "vendor-1", evidenceRef: "proof-1" };
+      await expect(fixture.store.confirmExternalCopy({ ...copy, ...proof })).rejects.toThrow();
+      expect([await order.look(), await stranger.look()]).toEqual(before);
+    },
+  },
+  {
+    name: "every kind of external copy can be allowed and declared, and the receipt states it until all are confirmed",
+    async run(fixture) {
+      const none = Object.fromEntries(EXTERNAL_COPY_KINDS.map((kind) => [kind, "not_applicable"]));
+      for (const kind of EXTERNAL_COPY_KINDS) {
+        const { order, other } = await preparedOrder(fixture, [create]);
+        expect(await order.print("c1", kind)).toEqual(ok);
+        await order.begin();
+        await order.declare(["c2"], kind);
+        expect((await other.copies()).copies.map((copy) => copy.kind)).toEqual([kind, kind]);
+        const [first] = await other.revisions();
+        expect(first?.externalCopies).toEqual({ ...none, [kind]: "outstanding" });
+        await order.confirm("c1");
+        expect((await other.receipt())?.externalCopies).toEqual({ ...none, [kind]: "outstanding" });
+        await order.confirm("c2");
+        expect((await other.receipt())?.externalCopies).toEqual({ ...none, [kind]: "confirmed" });
+      }
+    },
+  },
+  {
+    name: "a copy declared after FINAL opens a correction, and a new sweep after its confirmation closes it",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create, ...WHOLE_DELETION]);
+      const old = await other.revisions();
+      expect(old.map(({ status }) => status)).toEqual(["PROVISIONAL", "FINAL"]);
+      await fixture.clock.advance(1_000);
+      await order.declare(["late"]);
+      expect((await other.copies()).copies).toMatchObject([{ copyId: order.id("late") }]);
+      const correction = { correctsRevision: 2, correctionOpenedAt: new Date(fixture.clock.nowMs()).toISOString() };
+      const opened = await other.receipt();
+      const outstanding = { print_vendor: "outstanding" };
+      expect(opened).toMatchObject({ revision: 3, status: "PROVISIONAL", externalCopies: outstanding, ...correction });
+      expect(opened).not.toHaveProperty("finalizedAt");
+      await order.confirm("late");
+      expect(await other.receipt()).toMatchObject({ status: "PROVISIONAL", ...correction });
+      await order.ticket("second");
+      expect(await order.record(3)).toMatchObject({ ok: true, receipt: { status: "FINAL", ...correction } });
+      const all = await other.revisions();
+      expect(all.slice(0, 3)).toEqual([...old, opened]);
+      const confirmed = { print_vendor: "confirmed" };
+      expect(all.at(-1)).toMatchObject({ status: "FINAL", externalCopies: confirmed, ...correction });
+      expect(await other.order()).toMatchObject({ deletionState: "DELETED", orderGeneration: 2 });
     },
   },
   {
@@ -228,7 +305,7 @@ const RULES: readonly StoreCheck[] = [
     },
   },
   {
-    name: "one external copy id is never given to two orders, whichever call comes first",
+    name: "two orders declare the same two copy ids at the same time: one gets both, the other none",
     async run(fixture) {
       await atEveryPoint(async (point) => {
         const { order: a } = await preparedOrder(fixture, [create]);
@@ -241,7 +318,8 @@ const RULES: readonly StoreCheck[] = [
             .catch(() => undefined);
         };
         // In opposite order, so that a store that locks the ids one by one can meet a deadlock.
-        const reached = await fixture.overlap(
+        const reached = await overlapped(
+          fixture,
           () => declare(a.orderId, ids),
           () => declare(b.orderId, [...ids].reverse()),
           point,

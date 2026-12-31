@@ -47,7 +47,10 @@ export interface ExternalCopyId {
 }
 
 export interface ExternalCopyConfirmation {
-  /** Who says that the copy is gone, and the ticket or request that proves it. References only, no customer data. */
+  /**
+   * Who says that the copy is gone, and the reference that proves it. An open ticket or a cancellation proves nothing:
+   * the copy may still exist. References only, no customer data.
+   */
   confirmedBy: string;
   evidenceRef: string;
 }
