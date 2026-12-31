@@ -73,6 +73,9 @@ describe("migration files", () => {
     ["alter table orders drop trigger;", "DROP TRIGGER"],
     ["alter table orders add note text, drop index;", "DROP INDEX"],
     ["alter table orders alter column a drop default, drop policy;", "DROP POLICY"],
+    // The semicolon is part of a string, so this is still the same ALTER TABLE.
+    ["ALTER TABLE orders ADD COLUMN separator text DEFAULT ';', DROP trigger;", "DROP TRIGGER"],
+    ["do $$ begin execute 'alter table orders add separator text default '';'', drop index'; end $$;", "DROP INDEX"],
     ["alter table orders drop constraint orders_money_check;", null],
     ["alter table orders drop constraint if exists orders_money_check;", null],
     ["drop trigger t on orders;", null],
@@ -125,10 +128,15 @@ describe("migration files", () => {
     ["do $$ begin delete from orders; end $$;", "DELETE FROM"],
     ["do $$ begin execute 'drop table orders'; end $$;", "DROP TABLE"],
     ["do $$ begin execute 'alter table ' || t || ' drop ' || c; end $$;", "DROP"],
+    ["do $$ begin execute 'alter table ' || t || ' drop trigger'; end $$;", "DROP TRIGGER"],
     ["do $$ begin execute 'drop function ' || f || ' cascade'; end $$;", "DROP ... CASCADE"],
     ["do $$ begin execute 'alter table t alter c type ' || kind || ' using null'; end $$;", "ALTER COLUMN TYPE ... USING"],
     [`do $$ begin execute 'alter table "' || t || '" drop column "' || c || '"'; end $$;`, "DROP COLUMN"],
     [`do $$ begin execute 'select ''--''; drop table orders'; end $$;`, "DROP TABLE"],
+    ["DO $$ BEGIN EXECUTE 'DELETE /* stale */ FROM orders WHERE id = 1'; END $$;", "DELETE FROM"],
+    ["do $$ begin execute 'alter table orders /* a */ drop /* b */ status'; end $$;", "DROP STATUS"],
+    ["do $$ begin if true then drop index a; else drop view b; end if; for i in 1..2 loop drop rule r on t; end loop; end $$;", null],
+    ["do $$ begin drop trigger t on orders; execute 'drop function f()'; end $$;", null],
     ["do $$ begin execute E'select 1 -- first\\n; drop table orders'; end $$;", "DROP TABLE"],
     ["do $$ begin execute 'do $x$ begin delete from orders; end $x$'; end $$;", "DELETE FROM"],
     ["do $$ begin execute format('truncate %I', t); end $$;", "TRUNCATE"],
@@ -360,6 +368,7 @@ describeWithDatabase("migration runner", (t) => {
   it.each([
     ["ERROR", "40003"],
     ["ERROR", "08007"],
+    ["ERROR", "57P01"],
     ["FATAL", "XX000"],
   ])("calls the result unknown when a stored COMMIT is answered with %s %s", async (severity, code) => {
     await migrate();
