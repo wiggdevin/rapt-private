@@ -30,13 +30,13 @@ export function checkSweepRecords(open: () => Promise<{ store: DurableDeletionSt
     const now = () => new Date(clock.nowMs());
     const media = new InMemoryMediaBucket(now);
     const backup = new InMemoryMediaBucket(now, { keepsVersions: true });
-    const listingWith = (listMedia: MediaBucket["listMedia"]) => {
+    const listingWith = (listMedia: MediaBucket["listMedia"], usedStore = store) => {
       const bucket: MediaBucket = {
         listMedia,
         removeMedia: (items) => media.removeMedia(items),
         copyObject: (...args) => media.copyObject(...args),
       };
-      return new RaceFreeDeletionFence({ media: bucket, others: [backup] }, store, { limits: LIMITS });
+      return new RaceFreeDeletionFence({ media: bucket, others: [backup] }, usedStore, { limits: LIMITS });
     };
     const fence = listingWith((prefix) => media.listMedia(prefix));
     await fence.registerActiveOrder(orderId);
@@ -92,6 +92,9 @@ export function checkSweepRecords(open: () => Promise<{ store: DurableDeletionSt
       if (isLate) await media.putObject(`orders/${orderId}/late.jpg`, "late");
       resume();
 
+      // The paused sweep used its own ticket up, and took no other one.
+      await outcome;
+      expect((await store.listSweeps(orderId)).filter(({ result }) => !result)).toEqual([]);
       if (isLate) {
         const error = await outcome;
         expect(error).toBeInstanceOf(OrphanedMediaError);
@@ -107,6 +110,66 @@ export function checkSweepRecords(open: () => Promise<{ store: DurableDeletionSt
         expect(await store.listIncidents(orderId)).toEqual([]);
         expect(await store.getReceipt(orderId)).toMatchObject({ status: "FINAL", revision });
       }
+    },
+  );
+
+  it.each(["sweep", "scan"] as const)(
+    "a %s that recorded a file leaves one that came after that to the next scan",
+    async (kind) => {
+      const orderId = `later-${kind}`;
+      const { store, clock, media, fence, listingWith, start, finish, keys } = await openFence(orderId);
+      let resume!: () => void;
+      let arrive!: () => void;
+      const resumed = new Promise<void>((resolve) => (resume = resolve));
+      const arrived = new Promise<void>((resolve) => (arrive = resolve));
+      const pausing = new Proxy(store, {
+        get(target, name) {
+          const value: unknown = Reflect.get(target, name, target);
+          if (typeof value !== "function") return value;
+          if (name !== "recordSweep") return value.bind(target);
+          return async (...args: Parameters<DurableDeletionStore["recordSweep"]>) => {
+            const result = await target.recordSweep(...args);
+            arrive();
+            await resumed;
+            return result;
+          };
+        },
+      });
+      const waiting = listingWith((prefix) => media.listMedia(prefix), pausing);
+      const late = `orders/${orderId}/late.jpg`;
+      const later = `orders/${orderId}/later.jpg`;
+      await start();
+      await finish();
+      // The scan makes the receipt PROVISIONAL again. Only then does another sweep look at storage.
+      await media.putObject(late, "late");
+      expect(await fence.scanForOrphans()).toMatchObject({ cleaned: [orderId] });
+      await media.putObject(late, "late");
+
+      const paused = kind === "scan" ? waiting.scanForOrphans() : waiting.finalizeSweepAndIssueReceipt({ orderId });
+      const outcome = paused.catch((error: unknown) => error);
+      await arrived;
+      expect(await fence.scanForOrphans()).toMatchObject({ cleaned: [orderId] });
+      await clock.advance(1_000);
+      await finish();
+      const { revision } = (await store.getReceipt(orderId))!;
+      const before = (await store.listIncidents(orderId)).length;
+      await media.putObject(later, "later");
+      resume();
+
+      if (kind === "scan") expect(await outcome).toMatchObject({ cleaned: [], failed: [orderId] });
+      else {
+        expect(await outcome).toBeInstanceOf(OrphanedMediaError);
+        expect(await outcome).toMatchObject({ removed: false });
+      }
+      expect(await keys()).toEqual([later]);
+      expect(await store.listIncidents(orderId)).toHaveLength(before);
+
+      expect(await fence.scanForOrphans()).toMatchObject({ cleaned: [orderId] });
+      expect(await keys()).toEqual([]);
+      expect((await store.listIncidents(orderId)).slice(before)).toMatchObject([
+        { contradictsRevision: revision, leftovers: 1 },
+      ]);
+      expect(await store.getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", correctsRevision: revision });
     },
   );
 

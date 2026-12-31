@@ -252,19 +252,46 @@ describe("promotion", () => {
     it("three times gives an error with what it takes to release it, and says what became of the file", async () => {
       const staged = await stagedPhoto();
       const missing: MediaBucket["copyObject"] = async () => ({ copied: false, reason: "source_missing" });
-      const cases = [
+      const answerLost: DurableDeletionStore["registerPromotion"] = async (request) => {
+        await store.registerPromotion(request);
+        throw new Error("answer lost");
+      };
+      const cases: {
+        ports: Parameters<typeof fenceWith>[1];
+        over?: { jobGeneration: number; orderId: string; stagingKey: string };
+        copied: boolean | null;
+        text: string;
+        operationError?: Error;
+      }[] = [
         { ports: {}, copied: true, text: "was copied" },
         { ports: { media: { copyObject: missing } }, copied: false, text: "was not copied" },
-        { ports: { media: { copyObject: fail } }, copied: null, text: "may have been copied" },
-        { ports: {}, over: { jobGeneration: 1, orderId: "unknown", stagingKey: "staging/unknown/1/1" }, copied: false, text: "was not copied" },
+        {
+          ports: { media: { copyObject: () => Promise.reject(new Error("copy failed")) } },
+          copied: null,
+          text: "may have been copied",
+          operationError: new Error("copy failed"),
+        },
+        {
+          ports: {},
+          over: { jobGeneration: 1, orderId: "unknown", stagingKey: "staging/unknown/1/1" },
+          copied: false,
+          text: "was not copied",
+        },
+        {
+          ports: { store: { registerPromotion: answerLost } },
+          copied: false,
+          text: "was not copied",
+          operationError: new Error("answer lost"),
+        },
       ];
-      for (const { ports, over, copied, text } of cases) {
+      for (const { ports, over, copied, text, operationError } of cases) {
         const releasePromotion = releaseFailing(Infinity, "before");
-        const failing = fenceWith({ pauseAfter }, { ...ports, store: { releasePromotion } });
+        const failing = fenceWith({ pauseAfter }, { ...ports, store: { ...ports?.store, releasePromotion } });
         const error = await promote(staged, over, failing).catch((caught: unknown) => caught);
         if (!(error instanceof PromotionReleaseError)) throw error;
         expect(error).toMatchObject({ orderId: over?.orderId ?? ORDER, copied, cause: new Error("connection lost") });
         expect(error.message).toContain(text);
+        expect(error.operationError).toEqual(operationError);
         expect(releasePromotion).toHaveBeenCalledTimes(3);
         expect(releasePromotion).toHaveBeenLastCalledWith(error.orderId, error.promotionId);
         if (over) continue;

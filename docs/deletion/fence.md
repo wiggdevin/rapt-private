@@ -92,7 +92,8 @@ else can know that its copy will not land. `store.listPromotions` shows when it 
 
 **A promotion whose release failed,** while its process is alive, has the same effect. The fence tries the release three
 times with the same id and then throws `PromotionReleaseError`. It has `orderId`, `promotionId`, and in `copied` whether
-the file was copied, or null if storage gave no answer. Call `store.releasePromotion(orderId, promotionId)` when the store
+the file was copied, or null if storage gave no answer. If the registration or the copy had failed before that, its error
+is in `operationError`. Call `store.releasePromotion(orderId, promotionId)` when the store
 answers again. There is no need to wait. Another promotion gets another id and does not release this one.
 
 **A copy whose answer was lost** is released right away, although storage may still finish the copy. Only
@@ -116,13 +117,14 @@ empty one does not win.
 After the second sweep, media can only come back if one of the limits did not hold. `scanForOrphans` looks for it in every
 bucket. While the receipt of a `DELETED` order is still PROVISIONAL, a repeated second sweep and a confirmation look too,
 and throw `OrphanedMediaError`. After FINAL only the scan looks, and a sweep that was already running when another call
-finished the deletion. That one throws the same error, also from `initiateDeletion`. The finding is recorded first and the
-media removed after that.
+finished the deletion. That one throws the same error, also from `initiateDeletion`. The finding is recorded first, and
+only what was recorded is removed after that. A file that arrives in the meantime stays for the next scan, which records
+it.
 
 | Result of the scan | Meaning |
 |---|---|
 | `cleaned` | Media of a `DELETED` order, recorded and removed. Find out which limit did not hold |
-| `failed` | It could not be recorded or not be removed. Scan again |
+| `failed` | It could not be recorded or not be removed, or more media came in the meantime. Scan again |
 | `unclear` | The first listing had media and the second had none. Nothing was recorded. Scan again |
 | `unknownOrders` | Folders without an order in the store. Never deleted here |
 
@@ -146,9 +148,9 @@ Check `isSendableDeletionReceipt(receipt)` before `toDeletionReceiptInput`: the 
 
 - **A copy abandoned at the storage provider.** After a lost answer or a dead process, nothing proves that storage will
   not still finish the copy. The fence relies on `maxJobRuntimeSeconds` for that, and does not ask storage.
-- **Two calls at the same moment.** A sweep reads the state of the order right before it removes what it listed. If another
-  call finishes the deletion between those two steps, a file that arrives in that moment under a listed key can be removed
-  without a record.
+- **Two calls at the same moment.** A sweep reads the state of the order, or records what it found, right before it
+  removes what it listed. If another call finishes the deletion between those two steps, a file that arrives in that
+  moment under a listed key can be removed without a record.
 - **Listings that lag behind.** The fence believes a complete listing. If storage answers with an old state, only the
   orphan scan finds the rest.
 - **A clock that jumps while a process runs.** `clockSkewSeconds` covers a steady difference between clocks, not a jump

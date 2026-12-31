@@ -93,6 +93,8 @@ export class PromotionReleaseError extends Error {
     readonly promotionId: string,
     /** Whether the file was copied. Null if storage gave no answer. */
     readonly copied: boolean | null,
+    /** What failed before the release: the registration or the copy. Undefined if neither did. */
+    readonly operationError: unknown,
     options: ErrorOptions,
   ) {
     const copy = copied === null ? "may have been copied" : copied ? "was copied" : "was not copied";
@@ -193,6 +195,7 @@ export class RaceFreeDeletionFence {
     const finalKey = `${finalPrefixFor(orderId)}${finalFilename}`;
     const promotionId = randomUUID();
     let copied: boolean | null = false;
+    let operationError: unknown;
     // Inside the `try`: if the answer to the registration is lost, it may still have been stored.
     try {
       const registered = await this.store.registerPromotion({ orderId, generation, promotionId, finalKey });
@@ -201,18 +204,23 @@ export class RaceFreeDeletionFence {
       const copy = await this.media.copyObject(stagingKey, finalKey, { sourceEtag: verifiedEtag });
       copied = copy.copied;
       return copy.copied ? { promoted: true } : { promoted: false, reason: copy.reason };
+    } catch (error) {
+      operationError = error;
+      throw error;
     } finally {
-      await this.release(orderId, promotionId, copied);
+      await this.release(orderId, promotionId, copied, operationError);
     }
   }
 
   /** The same id each time, so it does not matter whether a try that failed was stored. */
-  private async release(orderId: string, promotionId: string, copied: boolean | null): Promise<void> {
+  private async release(orderId: string, promotionId: string, copied: boolean | null, operationError: unknown): Promise<void> {
     for (let failures = 1; ; failures++) {
       try {
         return await this.store.releasePromotion(orderId, promotionId);
       } catch (cause) {
-        if (failures === RELEASE_TRIES) throw new PromotionReleaseError(orderId, promotionId, copied, { cause });
+        if (failures === RELEASE_TRIES) {
+          throw new PromotionReleaseError(orderId, promotionId, copied, operationError, { cause });
+        }
       }
       await this.pauseAfter(failures);
     }
@@ -302,22 +310,23 @@ export class RaceFreeDeletionFence {
     if (order.deletionState !== "DELETED") return null;
     // Listed again, because the order may have become DELETED since the first listing. Then this was no orphan.
     const ticket = await this.beginSweep(orderId, "second");
-    const found = countOf(await this.listOrder(orderId));
-    if (found === 0) return "unclear"; // An empty listing that disagrees with another one. Not recorded.
+    const found = await this.listOrder(orderId);
+    if (countOf(found) === 0) return "unclear"; // An empty listing that disagrees with another one. Not recorded.
     return (await this.recordOrphans(orderId, ticket, found)) ? "cleaned" : "failed";
   }
 
   /** For an order that was already proven empty: it looks before it removes, so that a finding is never lost. */
   private async checkAgain(orderId: string, begun?: SweepTicket): Promise<DeletionReceiptRecord> {
     const ticket = begun ?? (await this.beginSweep(orderId, "second"));
-    const found = countOf(await this.listOrder(orderId));
-    if (found > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, found));
+    const found = await this.listOrder(orderId);
+    if (countOf(found) > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, found));
     return this.recordClean(orderId, ticket);
   }
 
-  private async recordOrphans(orderId: string, { seq }: SweepTicket, leftovers: number): Promise<boolean> {
-    await this.store.recordSweep({ orderId, seq, leftovers });
-    return (await this.empty(orderId, await this.listOrder(orderId))).leftovers === 0;
+  /** Removes only what it recorded. Anything that came after that stays for the next scan, which records it. */
+  private async recordOrphans(orderId: string, { seq }: SweepTicket, found: readonly FoundMedia[]): Promise<boolean> {
+    await this.store.recordSweep({ orderId, seq, leftovers: countOf(found) });
+    return (await this.empty(orderId, found)).leftovers === 0;
   }
 
   /** Removes everything, lists again and records what is left. */
