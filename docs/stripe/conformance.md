@@ -1,0 +1,73 @@
+# Conformance kit for the Stripe ports
+
+`src/stripe/conformance.ts` checks that an implementation of the inbox and restriction ports keeps the
+promises in `ports.ts`. The in-memory ports pass it in `tests/stripe/conformance.test.ts`. The Postgres
+adapter has to pass the same list before it goes live.
+
+It needs no test framework. `STRIPE_PORT_CONFORMANCE` is a list of cases, each with a `name` and a
+`run` that throws. It is not part of `index.ts`, so import it by its path.
+
+```ts
+import { STRIPE_PORT_CONFORMANCE } from "../../src/stripe/conformance.js";
+
+it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(openStore), 120_000);
+```
+
+`openStore` returns a new, empty `StripeStore`. Every case opens at least one and closes it. The ones
+that let a worker die at every step open one per step, so make it quick: truncate the tables instead of
+creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in 12 seconds.
+
+## What the store has to offer
+
+| Member | On Postgres |
+|---|---|
+| `worker(atStep)` | The ports as a new process has them: a pool of its own, and nothing shared in memory |
+| `addOrder` | Insert an order that waits for its payment |
+| `elapse(ms)` | `update <inbox> set due_at = due_at - ms`. No test sleeps, and the database clock stays as it is |
+| `inboxRow` | Select lane, status, attempt, note and hold |
+| `holds(payment, stage)` | Select the kinds of restriction that name the payment intent or the charge |
+| `close` | End every pool that `worker` opened |
+
+**`atStep` is what makes the kit worth running.** Await it before every statement goes out and again when
+its reply is in, `begin` and `commit` included. The kit uses it to stop a worker at each of those points
+in turn, to hold it up there, and to look at the store from outside. If it throws, that process died:
+send nothing more, not even `rollback`, close the connection and let the error through.
+
+```ts
+async function query(client: PoolClient, text: string, values?: unknown[]) {
+  await atStep(); // the process dies before the statement is sent
+  const result = await client.query(text, values);
+  await atStep(); // it is done, and the reply is lost
+  return result;
+}
+// Around the whole unit of work: if atStep threw, client.release(true) and no more statements.
+```
+
+An adapter that never calls it fails, so the cases cannot pass by accident.
+
+## What it checks
+
+- **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
+  dies. A repeat changes nothing, in any state, also when it arrives in the middle of the first one.
+  Every field comes back as it went in.
+- **Claiming.** Lanes, due times, order, limits, leases and retry delays. Two workers never get one
+  event. A worker that lost its lease can change nothing, not even after the event has moved on.
+- **Restricting.** Any one id is enough, and a missing id matches nothing. Every event holds on its own. A
+  withdrawal is never turned away. The card is off at every moment of the handover, also for a read that
+  the handover happens in the middle of.
+- **Arriving in any order.** All 24 orders of a payment, two refund events and a lost dispute end the
+  same. A card refunded before it was paid never plays. A withdrawal does not wait for a payment that is
+  held up.
+- **Crashing.** A payment, a refund and a dispute go through intake and processor. The process dies at
+  every step in turn, and the next one finishes the work.
+
+## What it does not check
+
+- **The books and checkout.** Refund amounts, statuses, prices, and who owns a session. Those are rules of
+  `OrderCommands` with their own tests in `tests/stripe`.
+- **The exact millisecond a lease ends.** A database clock does not stand still for a test.
+- **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
+- **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
+- **The ledger.** `withdraw_playback` counts as applied only once Log A, Witness B and the decision file
+  have it. The kit asks the port, and does not look behind it.
+- **How long rows are kept.** See [the sweep](sweep.md#keep-the-inbox-rows).
