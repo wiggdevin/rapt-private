@@ -108,6 +108,9 @@ says `inquiry` until the next event for it arrives.
 | `accounting` | The bookkeeping of the same events, afterwards | 30 minutes |
 | `standard` | Payments | 30 minutes |
 
+The lanes run side by side and none waits for another. The books are looked at again after every batch of
+withdrawals, so they are kept even while withdrawals never stop coming.
+
 Each lane goes by due time, then by the order the events were stored in. So an event that keeps failing
 goes to the back of its lane and cannot keep a new one waiting. The first retry comes after 5 seconds,
 and the wait doubles from there. Nothing is ever given up.
