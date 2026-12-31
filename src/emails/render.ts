@@ -1,6 +1,7 @@
 import { z } from "zod/v3";
 import { singleLine } from "./escape.js";
 import { renderLayoutHtml, renderLayoutText } from "./layout.js";
+import { isRecipientAddress } from "./recipient.js";
 import { isScanLink, namesStoreHost } from "./scan-link.js";
 import type { LayoutInput } from "./layout.js";
 import {
@@ -185,7 +186,11 @@ export class EmailValidationError extends Error {
   }
 }
 
+/** For the addresses in the send config, which are ours. */
 const mailbox = z.string().max(254).email();
+
+/** Checkout's rule, so that whoever could pay can be written to. */
+const recipientAddress = z.string().refine(isRecipientAddress, { message: "is not an accepted email address" });
 
 /** True for the sending domain and anything under it. */
 const onSendingDomain = (address: string): boolean => {
@@ -448,7 +453,7 @@ export function toResendRequest(
   email: RenderedEmail,
   to: string,
 ): { payload: ResendEmailPayload; headers: Record<string, string> } {
-  const recipient = parse(mailbox, to, "recipient address");
+  const recipient = parse(recipientAddress, to, "recipient address");
   const payload: ResendEmailPayload = {
     from: email.from,
     to: [recipient],

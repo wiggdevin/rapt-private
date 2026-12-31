@@ -49,3 +49,4 @@ export type {
 export { canonicalize, isScanLink, namesStoreHost, normalise } from "./scan-link.js";
 export { escapeHtml, safeHttpsUrl, singleLine } from "./escape.js";
 export { formatDate, formatDateTime, formatMoney } from "./format.js";
+export { isRecipientAddress } from "./recipient.js";
