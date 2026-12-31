@@ -270,6 +270,16 @@ const requestOf = (orderId: string, total: Money = TOTAL): CreateCheckoutSession
   expiresAt: CREATED + 60 * 60,
 });
 
+/** What the contract names in a request. An answer may carry more. */
+const namedIn = ({ lines, ...request }: CreateCheckoutSessionParams): CreateCheckoutSessionParams => ({
+  orderId: request.orderId,
+  currency: request.currency,
+  lines: lines.map(({ description, unitAmountMinor, quantity }) => ({ description, unitAmountMinor, quantity })),
+  successUrl: request.successUrl,
+  cancelUrl: request.cancelUrl,
+  expiresAt: request.expiresAt,
+});
+
 /** An order whose buyer can pay now: checkout has saved the session it opened. */
 async function openOrder(
   store: StripeStore,
@@ -679,6 +689,39 @@ const STORING: ConformanceCase[] = [
     await store.elapse(YEAR);
     await repeat("finished long ago");
     await nothingDue(ports, "a finished event after a repeat");
+  }),
+
+  conformanceCase("a repeated delivery does not move the time when an event is due", async (store) => {
+    const ports = await store.worker();
+    const lanes = ["restricting", "accounting", "standard"] as const;
+    const eventsOf = (lane: InboxLane): HandledEvent[] =>
+      [`${lane}_held`, `${lane}_postponed`].map((name) => (lane === "standard" ? purchase(name).paid : refunded(name, name)));
+    const heldIn = (lane: InboxLane): HandledEvent => eventsOf(lane)[0] as HandledEvent;
+    for (const lane of lanes) {
+      for (const [at, event] of eventsOf(lane).entries()) {
+        await receive(ports, event);
+        if (lane === "accounting") await withdraw(ports, event);
+        const claimed = await mustClaim(ports, lane, event);
+        if (at === 1) assert.equal(await ports.inbox.release(claimed, { delayMs: 3 * LEASE_MS, failure: "port_failed" }), true);
+      }
+    }
+    // Minutes lie between each look and the time it is about, so a slow database does not matter.
+    await store.elapse(5 * MINUTE);
+    for (const event of lanes.flatMap(eventsOf)) assert.equal(await receive(ports, event), "duplicate");
+    await store.elapse(2 * MINUTE);
+    await nothingDue(ports, "an event sooner because of a repeat");
+    await store.elapse(4 * MINUTE);
+    // Now the leases have run out, and the delays have not.
+    for (const event of lanes.map(heldIn)) assert.equal(await receive(ports, event), "duplicate");
+    for (const lane of lanes) await mustClaim(ports, lane, heldIn(lane));
+    await store.elapse(6 * MINUTE);
+    await nothingDue(ports, "a postponed event one lease after a repeat");
+    await store.elapse(15 * MINUTE);
+    for (const lane of lanes) {
+      const due = [await claimOne(ports, lane), await claimOne(ports, lane)].map((again) => again?.event.eventId);
+      const late = `a repeat kept an event of the ${lane} lane from being handed out again`;
+      assert.deepEqual(due.sort(), eventsOf(lane).map(({ eventId }) => eventId), late);
+    }
   }),
 
   conformanceCase("an event delivered many times at once is stored once", async (store) => {
@@ -1313,6 +1356,7 @@ const RESTRICTING: ConformanceCase[] = [
         handled(`closed_${name}`, "charge.dispute.closed", disputeOf(name, { status: "warning_closed" })),
       failed: (name: string) => handled(`failed_${name}`, "refund.failed", refundOf(name, { status: "failed" })),
       canceled: (name: string) => handled(`canceled_${name}`, "refund.updated", refundOf(name, { status: "canceled" })),
+      updated: (name: string) => handled(`updated_${name}`, "charge.dispute.updated", disputeOf(name, { status: "won" })),
     };
     for (const [name, ending] of Object.entries(endings)) {
       const bought = purchase(name);
@@ -1680,6 +1724,23 @@ const closing = (store: StripeStore, orderId: string, why: "canceled" | "deletin
 };
 
 const PAYING: ConformanceCase[] = [
+  conformanceCase("a session that was never saved cannot pay or fail its order", async (store) => {
+    const { orders } = await store.worker();
+    // The answer to the request was lost, or there was no request. The event names the order, and no more.
+    for (const asked of [true, false]) {
+      for (const report of [payment, failure]) {
+        const bought = purchase(`${report.name}_${asked}`);
+        await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+        if (asked) await orders.saveCheckoutRequest(requestOf(bought.orderId));
+        isRejected(await orders.apply(report(bought)), "unknown_session", report.name);
+        await orders.saveCheckoutRequest(requestOf(bought.orderId));
+        const own = `${bought.sessionId}_own`;
+        assert.equal(await orders.saveCheckoutSession(bought.orderId, pageOf(own)), true, "the order kept the other session");
+        isDone(await orders.apply({ ...payment(bought), checkoutSessionId: own }), "applied");
+      }
+    }
+  }),
+
   conformanceCase("a session cannot pay or fail an order that another one was saved for", async (store) => {
     const ports = await store.worker();
     const { orders } = ports;
@@ -1689,7 +1750,10 @@ const PAYING: ConformanceCase[] = [
     await openOrder(store, ports, a);
     for (const command of [payment(b), failed]) {
       const taken = { ...command, checkoutSessionId: a.sessionId };
-      isRejected(await orders.apply(taken), "session_bound_to_another_order", command.kind);
+      const answer = await orders.apply(taken);
+      // Both are true: this order has no session yet, and that one is taken.
+      if (answer.outcome === "rejected" && answer.reason === "unknown_session") continue;
+      isRejected(answer, "session_bound_to_another_order", command.kind);
     }
     assert.equal(await orders.saveCheckoutSession(b.orderId, pageOf(b.sessionId)), true, "nothing took the order");
     const { session } = await orders.saveCheckoutRequest(requestOf(b.orderId));
@@ -1786,13 +1850,28 @@ const PAYING: ConformanceCase[] = [
 
   atEveryStep("two checkouts of one order at the same moment send the same request", async (store, moment) => {
     await store.addOrder({ orderId: a.orderId, total: TOTAL });
+    // They differ in all that two checkouts of one order can differ in, so a mix of them shows.
+    const sent = (name: string, minutes: number, extras: number): CreateCheckoutSessionParams => ({
+      ...requestOf(a.orderId),
+      lines: [
+        { description: name, unitAmountMinor: TOTAL.amountMinor - 100 * extras * extras, quantity: 1 },
+        ...Array.from({ length: extras }, (_, at) => ({ description: `${name} ${at}`, unitAmountMinor: 100, quantity: extras })),
+      ],
+      successUrl: `https://raptcards.com/${name}/?session_id={CHECKOUT_SESSION_ID}`,
+      cancelUrl: `https://raptcards.com/${name}/`,
+      expiresAt: CREATED + minutes * 60,
+    });
+    const [first, second, later] = [sent("first", 60, 0), sent("second", 61, 1), sent("later", 62, 2)];
     const save =
-      (cancelUrl: string) =>
+      (request: CreateCheckoutSessionParams) =>
       ({ orders }: StripePorts) =>
-        orders.saveCheckoutRequest({ ...requestOf(a.orderId), cancelUrl });
-    const [one, two] = await meet(store, moment, save("https://raptcards.com/a/"), save("https://raptcards.com/b/"));
-    assert.deepEqual(one.request, two.request);
-    assert.deepEqual([one.session, two.session], [null, null]);
+        orders.saveCheckoutRequest(request);
+    const [one, two] = await meet(store, moment, save(first), save(second));
+    const kept = one.request.cancelUrl === first.cancelUrl ? first : second;
+    for (const { request, session } of [one, two, await save(later)(await store.worker())]) {
+      assert.deepEqual(namedIn(request), kept, "this is not the one request that was kept");
+      assert.equal(session, null);
+    }
   }),
 
   conformanceCase("an order that was canceled or is being deleted is never paid and never plays", async (store) => {
@@ -1941,14 +2020,19 @@ const BOOKING: ConformanceCase[] = [
   conformanceCase("the latest status of a refund counts, whichever report came first", async (store) => {
     const ports = await store.worker();
     const { orders } = ports;
-    for (const [older, newer] of [
-      ["pending", "succeeded"],
-      ["succeeded", "failed"],
+    // Within one second, the status that comes later in the life of a refund counts.
+    for (const [older, newer, apart] of [
+      ["pending", "succeeded", 1],
+      ["succeeded", "failed", 1],
+      ["pending", "succeeded", 0],
+      ["succeeded", "failed", 0],
+      ["succeeded", "canceled", 0],
+      ["requires_action", "succeeded", 0],
     ] as const) {
       for (const inOrder of [true, false]) {
         for (const early of [true, false]) {
-          const name = [older, newer, inOrder ? "in_order" : "turned_round", early ? "early" : "late"].join("_");
-          const [bought, reports] = [purchase(name), [older, newer].map((status, at) => reported(name, "all", WHOLE, status, at))];
+          const name = [older, newer, apart, inOrder ? "in_order" : "turned_round", early ? "early" : "late"].join("_");
+          const [bought, reports] = [purchase(name), [older, newer].map((status, at) => reported(name, "all", WHOLE, status, at * apart))];
           await openOrder(store, ports, bought);
           if (!early) isDone(await orders.apply(payment(bought)), "applied");
           for (const report of inOrder ? reports : reports.reverse()) {
@@ -1956,8 +2040,65 @@ const BOOKING: ConformanceCase[] = [
           }
           if (early) isDone(await orders.apply(payment(bought)), "applied");
           // It went back to us, so there is room for another one.
-          if (newer === "failed") isDone(await orders.apply(succeeded(name, "again", WHOLE)), "applied", undefined, name);
+          if (newer !== "succeeded") isDone(await orders.apply(succeeded(name, "again", WHOLE)), "applied", undefined, name);
           await isBooked(ports, name, name);
+        }
+      }
+    }
+  }),
+
+  conformanceCase("the total of a charge does not count on top of its refunds", async (store) => {
+    const ports = await store.worker();
+    for (const amount of [WHOLE, 1]) {
+      for (const totalFirst of [true, false]) {
+        for (const early of [true, false]) {
+          const name = `${totalFirst ? "total" : "refund"}_${early ? "early" : "late"}_${amount}`;
+          const twice = `the same money counted twice: ${name}`;
+          const charge = chargeOf(name, { amount_refunded: amount, refunded: amount === WHOLE });
+          const [total, refund] = [booking(handled(`total_${name}`, "charge.refunded", charge)), succeeded(name, "all", amount)];
+          await openOrder(store, ports, purchase(name));
+          if (!early) isDone(await ports.orders.apply(payment(purchase(name))), "applied");
+          for (const command of totalFirst ? [total, refund] : [refund, total]) {
+            isDone(await ports.orders.apply(command), "applied", undefined, twice);
+          }
+          if (early) isDone(await ports.orders.apply(payment(purchase(name))), "applied", undefined, twice);
+          if (amount < WHOLE) isDone(await ports.orders.apply(succeeded(name, "rest", WHOLE - amount)), "applied", undefined, twice);
+          await isBooked(ports, name, name);
+        }
+      }
+    }
+  }),
+
+  conformanceCase("the books of two payments leave out a refund or dispute that names both", async (store) => {
+    const ports = await store.worker();
+    const { orders } = ports;
+    const reason = "payment_reference_conflict";
+    for (const what of [refunded, disputed]) {
+      // Which of the two is paid when it comes.
+      for (const [when, isPaid] of Object.entries({ none: [], one: [0], other: [1], both: [0, 1] })) {
+        const name = `${what.name}_${when}`;
+        const both = [`${name}_a`, `${name}_b`] as const;
+        const overrides = { charge: `ch_${both[1]}`, ...(what === refunded && { status: "succeeded" }) };
+        const mixed = booking(what(name, both[0], overrides));
+        for (const bought of both) await openOrder(store, ports, purchase(bought));
+        const pay = async (bought: string, review?: RejectionReason): Promise<void> => {
+          isDone(await orders.apply(payment(purchase(bought))), "applied", review, name);
+          isDone(await orders.apply(payment(purchase(bought))), "duplicate", review, "a repeat has to say it again");
+        };
+        for (const at of isPaid) await pay(both[at] as string);
+        // A good refund of each payment, which leaves one cent.
+        for (const bought of both) isDone(await orders.apply(succeeded(bought, "most", WHOLE - 1)), "applied");
+        if (when === "none") {
+          isDone(await orders.apply(mixed), "applied", undefined, "its payment is not known yet");
+          for (const bought of both) await pay(bought, reason);
+        } else {
+          isRejected(await orders.apply(mixed), reason);
+          // Someone was asked, so the payment that comes later may say it again or not.
+          for (const bought of both) await orders.apply(payment(purchase(bought)));
+        }
+        for (const bought of both) {
+          isDone(await orders.apply(succeeded(bought, "last_cent", 1)), "applied", undefined, `${name} was booked`);
+          await isBooked(ports, bought, `the good refund was left out with the one that names both: ${name}`);
         }
       }
     }

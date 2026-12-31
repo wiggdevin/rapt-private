@@ -75,7 +75,8 @@ may-play reads too, also for a delivery that has stored its event by then. These
 
 - **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
   dies and whichever statement fails. A repeat changes nothing that the kit can read, in any state, also
-  when it arrives in the middle of the first one. Every field comes back as it went in.
+  when it arrives in the middle of the first one, and it does not move the time when an event is due. Every
+  field comes back as it went in.
 - **Repairing.** If the restriction was lost, the next delivery sets it again, and if that fails at any
   one statement, the one after it does, also if there is a permanent one of another event or for another
   payment. The event as stored says for which payment. A repeat with the same id that names another
@@ -98,19 +99,22 @@ may-play reads too, also for a delivery that has stored its event by then. These
 - **Arriving in any order.** All 24 orders of a payment, two refund events and a lost dispute end the
   same. A card refunded before it was paid never plays. If a payment and a withdrawal meet, the
   withdrawal does not wait and wins, whichever of them is held up.
-- **Paying.** A session cannot pay or fail an order that another one was saved for. An order is paid only
-  with its own price, if Stripe can charge it. A late failure does not undo a payment, not even one that it
-  meets. A payment intent, a charge and a session each count for one order, and an order for one of each,
-  also when two claims meet. A repeat with other facts is no repeat. An order that was canceled or is being
-  deleted is not paid and does not play, not even if that happens in the middle of its payment. A failed
-  payment for it is a duplicate: it does not open the order again and does not tie a session to it.
-- **Booking.** A refund that cannot belong to its payment, and a total from a charge that was not for this
-  payment, are left out, and a person is asked, again for a repeat. The refunds that do fit are booked all
-  the same. Refunds are added up by refund id, by their latest status, while they are successful. If they
-  come to more than the payment, they all stay on record and a person is asked, also when they came first,
-  and also for an order that was closed. A payment that is turned away leaves them aside for the right one.
-  A payment and its refund never miss each other, and neither do two refunds, even if each names the payment
-  by another id. So the locks on the payment intent, on the charge and on the order all have to be there.
+- **Paying.** Only the session that was saved for an order can pay or fail it. Two checkouts at the same
+  moment send the same request, just as one of them made it. An order is paid only with its own price, if
+  Stripe can charge it. A late failure does not undo a payment, not even one that it meets. A payment
+  intent, a charge and a session each count for one order, and an order for one of each, also when two
+  claims meet. A repeat with other facts is no repeat. An order that was canceled or is being deleted is
+  not paid and does not play, not even if that happens in the middle of its payment. A failed payment for
+  it is a duplicate: it does not open the order again and does not tie a session to it.
+- **Booking.** A refund that cannot belong to its payment, a total from a charge that was not for this
+  payment, and a refund or dispute that names two payments are left out, and a person is asked, again for a
+  repeat. The refunds that do fit are booked all the same. Refunds are added up by refund id, by their
+  latest status, while they are successful. Of two reports from the same second, the one that comes later
+  in the life of a refund counts. The total of a charge does not count on top. If the refunds come to more
+  than the payment, they all stay on record and a person is asked, also when they came first, and also for
+  an order that was closed. A payment that is turned away leaves them aside for the right one. A payment
+  and its refund never miss each other, and neither do two refunds, even if each names the payment by
+  another id. So the locks on the payment intent, on the charge and on the order all have to be there.
 - **Crashing.** A payment, a refund and a dispute are stored as the intake does it, and the real
   processor works them off. At every step in turn the process dies, or that one statement fails. What
   Stripe saw no 2xx for is delivered again. In the end every event is finished, the card is off, each
@@ -119,9 +123,11 @@ may-play reads too, also for a delivery that has stored its event by then. These
 ## What it does not check
 
 - **What is in the books.** The ports have no way to read them, so the kit only sees that a refund counts
-  towards the sum. An adapter that loses the bookkeeping of a dispute passes, in a crash too. Disputes, the
-  totals of `charge.refunded` and `getCheckoutOrder` are tested in `tests/stripe` on the in-memory ports
-  only. The Postgres adapter needs its own tests for them.
+  towards the sum. An adapter that loses the bookkeeping of a dispute passes, in a crash too, and so does
+  one that turns away a dispute that names two payments and books it all the same. Of a total of
+  `charge.refunded`, the kit sees that it does not count on top of the refunds, and not if it is on record.
+  Disputes, those totals and `getCheckoutOrder` are tested in `tests/stripe` on the in-memory ports only. The
+  Postgres adapter needs its own tests for them.
 - **Two later deliveries that name different payments, for an event that was stored without one.** The
   first one counts, and the kit checks that it stays. It does not say if the card of the second goes off
   too. With one restriction for each event it does not. Stripe does not send one id for two payments.
@@ -132,16 +138,10 @@ may-play reads too, also for a delivery that has stored its event by then. These
   commits, Postgres rolls back and reports no error, so it would say `applied` for a withdrawal that is gone.
   Test that with a lock timeout.
 - **The exact millisecond a lease ends.** A database clock does not stand still for a test.
-- **When a lease ends after a repeated delivery.** The delivery must not move that time. The kit does not
-  see it if the lease ends later than it should.
-- **Two reports about one refund from the same second.** Which status counts then is up to
-  `refundSupersedes`, and the kit only compares reports from different seconds.
-- **If the checkout request that was kept is one that was sent.** The kit sees that two requests at the same
-  moment get the same answer. That does not prove that it is either of the two.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
 - **The ledger.** `withdraw_playback` counts as applied only once Log A, Witness B and the decision file
   have it. The kit asks the port, and does not look behind it.
 - **How long rows are kept.** An event whose row was deleted is a new one to every adapter.
-- **An order that no session was saved for, and the books of a refund that names two payments.** The rules
-  for both are newer than the kit. Their cases still have to be added.
+- **One refund or dispute id that comes back with another payment.** Stripe does not send that. The database
+  should have a unique key on those ids.
