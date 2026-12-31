@@ -78,9 +78,9 @@ The kit checks these too. `ports.ts` does not state them, or only by example:
   have 1 to 120 letters, digits, `_`, `.`, `:` or `-`. Anything else throws.
 - The order id is checked before the first statement and before the logs are asked, and that it is a string is part of
   the check: a database would find the order `"12345"` for the number 12345.
-- `receiptId` and the times of a receipt are what the deletion email accepts, see `src/emails/schemas.ts`. A `receiptId`
-  has 1 to 128 letters, digits, `_`, `.`, `:` or `-`, and is not the address of a stored file. A time is in ISO 8601
-  with `Z` or an offset such as `+00:00`, and has at most three decimals.
+- `receiptId` and the times of a receipt are what the deletion email accepts, see `src/emails/schemas.ts`. Every receipt
+  has a `receiptId`. It has 1 to 128 letters, digits, `_`, `.`, `:` or `-`, and is not the address of a stored file. A
+  time is in ISO 8601 with `Z` or an offset such as `+00:00`, and has at most three decimals.
 - `markDurableDeleteRecorded` never writes to a log. If an entry is missing, it throws, and the entry stays missing.
 - A generation that is not exactly the current number, such as `null` or the text `"1"`, is refused as
   `stale_generation`. Do not let the database convert it.
@@ -162,7 +162,7 @@ one write and gives three checks:
 | `overlap` | Runs `call` on the connection of `store` and holds it at its n-th pause point. Then it starts `meanwhile` from there, inside the store's own method, and lets `call` go on when `meanwhile` has ended or waits for a lock. `pg_blocking_pids` shows the wait |
 | `cut` | Ends the connection of `call` at its n-th pause point. The next call gets a new connection |
 | `lookups` | How often `store` has looked for something. Count the statements in the wrapper with the pause points, and the calls to the logs |
-| `deleteOrderLogs` | Reads the entries of `DELETE_ORDER` from each of the two logs itself, not through the store |
+| `deleteOrderLogs` | Reads the entries of `DELETE_ORDER` from each of the two logs itself, not through the store. The logs may come in any order |
 | `dispose` | Closes the connections. The database need not be emptied: every check uses new order ids |
 
 **The pause points are what makes the kit prove something.** Wrap the function through which the store sends its

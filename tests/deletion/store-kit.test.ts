@@ -6,6 +6,7 @@ import type {
   FenceDecision,
   ExternalCopyRecord,
   FencedOrderRecord,
+  SweepResultDecision,
 } from "../../src/deletion/ports.js";
 import { COPY_CHECKS } from "./store-kit-copies.js";
 import { ORDER_CHECKS } from "./store-kit-orders.js";
@@ -167,13 +168,22 @@ describeDeletionStore("The in-memory store in 1971", inMemory(undefined, "1971-0
 /**
  * Correct, but not like the in-memory store where `ports.ts` leaves a choice: rows come in any order, tickets have other
  * numbers, the times of a receipt come in every notation that the email takes, its id has another form, DELETE_ORDER goes
- * into two logs, and a call with an old generation for an order that is not ACTIVE gets one refusal or the other, in turn.
- * The kit may not ask for more.
+ * into two logs that are not always read in the same order, and a call with an old generation for an order that is not
+ * ACTIVE gets one refusal or the other, in turn. The kit may not ask for more.
  */
 class OtherCorrectStore extends TwoLogStore {
   private reads = 0;
   private refusals = 0;
 
+  /** The first ticket is 999,999, and every later one has a lower number. */
+  protected otherNumber(seq: number): number {
+    return 1_000_000 - seq;
+  }
+  protected ownNumber(seq: number): number {
+    return 1_000_000 - seq;
+  }
+
+  override deleteOrderLogs = (orderId: string) => this.inAnyOrder(super.deleteOrderLogs(orderId));
   override listStagingGrants = async (orderId: string) => this.inAnyOrder(await super.listStagingGrants(orderId));
   override listPromotions = async (orderId: string) => this.inAnyOrder(await super.listPromotions(orderId));
   override async listIncidents(orderId: string) {
@@ -183,15 +193,15 @@ class OtherCorrectStore extends TwoLogStore {
   }
   override async listSweeps(orderId: string) {
     const sweeps = await super.listSweeps(orderId);
-    return this.inAnyOrder(sweeps.map((sweep) => ({ ...sweep, seq: otherNumber(sweep.seq) })));
+    return this.inAnyOrder(sweeps.map((sweep) => ({ ...sweep, seq: this.otherNumber(sweep.seq) })));
   }
   override async beginSweep(request: Parameters<DurableDeletionStore["beginSweep"]>[0]) {
     const decision = await super.beginSweep(request);
     if (!decision.ok) return decision;
-    return { ok: true as const, ticket: { ...decision.ticket, seq: otherNumber(decision.ticket.seq) } };
+    return { ok: true as const, ticket: { ...decision.ticket, seq: this.otherNumber(decision.ticket.seq) } };
   }
   override async recordSweep(request: Parameters<DurableDeletionStore["recordSweep"]>[0]) {
-    const decision = await super.recordSweep({ ...request, seq: otherNumber(request.seq) });
+    const decision = await super.recordSweep({ ...request, seq: this.ownNumber(request.seq) });
     return decision.ok ? { ok: true as const, receipt: asWrittenElsewhere(decision.receipt) } : decision;
   }
   override async getReceipt(orderId: string) {
@@ -230,9 +240,6 @@ class OtherCorrectStore extends TwoLogStore {
   }
 }
 
-/** The first ticket is 999,999. */
-const otherNumber = (seq: number) => 1_000_000 - seq;
-
 /** The same instant: in UTC, and in two zones. */
 const NOTATIONS: ReadonlyArray<(ms: number) => string> = [
   (ms) => new Date(ms).toISOString().replace("Z", "+00:00"),
@@ -252,7 +259,19 @@ function asWrittenElsewhere(receipt: DeletionReceiptRecord): DeletionReceiptReco
   return { ...Object.fromEntries(fields), receiptId: `receipt:${receipt.orderId}.${receipt.orderGeneration}` };
 }
 
+/** Correct as well. Its tickets begin at 1001, and it refuses a lower number before it looks for anything. */
+class HighNumbersStore extends OtherCorrectStore {
+  protected override otherNumber = (seq: number) => seq + 1_000;
+  protected override ownNumber = (seq: number) => seq - 1_000;
+
+  override async recordSweep(request: RecordSweep) {
+    if (request.seq <= 1_000) throw new Error("No ticket has this number");
+    return super.recordSweep(request);
+  }
+}
+
 describeDeletionStore("Another correct store", inMemory((now, points) => new OtherCorrectStore(now, points)), CHECKS);
+describeDeletionStore("A store with high numbers", inMemory((now, points) => new HighNumbersStore(now, points)), CHECKS);
 
 /** Stores that do in two steps what has to be one. Between the two they wait, as a second statement would. */
 class FaultyStore extends TwoLogStore {
@@ -294,6 +313,20 @@ class FaultyStore extends TwoLogStore {
     Object.assign(this, { reviseReceipt });
   }
 
+  /** Records a sweep as if some of the confirmations had come long ago. */
+  protected recordIgnoring(
+    request: RecordSweep,
+    choose: (confirmations: Confirmation[]) => Confirmation[],
+  ): Promise<SweepResultDecision> {
+    const copies = [...(this["rows"].get(request.orderId)?.externalCopies.values() ?? [])];
+    const ignored = choose(copies.flatMap(({ confirmation }) => confirmation ?? []));
+    const times = ignored.map(({ recordedAtMs }) => recordedAtMs);
+    for (const confirmation of ignored) confirmation.recordedAtMs = 0;
+    const pending = super.recordSweep(request);
+    ignored.forEach((confirmation, index) => (confirmation.recordedAtMs = times[index]!));
+    return pending;
+  }
+
   /** Runs a call after which a finding outdates the sweeps only if no correction was open. */
   protected async outdatingOnce<T>(orderId: string, call: () => Promise<T>): Promise<T> {
     const row = this["rows"].get(orderId);
@@ -304,6 +337,7 @@ class FaultyStore extends TwoLogStore {
     return result;
   }
 }
+type Confirmation = NonNullable<ExternalCopyRecord["confirmation"]>;
 type Row = NonNullable<ReturnType<InMemoryDeletionStore["rows"]["get"]>>;
 
 type RecordSweep = Parameters<DurableDeletionStore["recordSweep"]>[0];
@@ -315,11 +349,56 @@ const FINDING = "a finding after FINAL adds an incident and a correction, and on
 const OUTSTANDING = "one outstanding copy keeps the receipt PROVISIONAL through any number of clean sweeps";
 const BEFORE_CONFIRMATION =
   "no receipt is FINAL from a time before a confirmation, also when no revision tells of that confirmation";
+const REFUSED = "a clean result that is refused is recorded with the reason, and uses the ticket up";
 const FIRST_RECEIPT = "the first receipt is PROVISIONAL and states every copy that was allowed";
 const WRONG_ID = "an order id that is empty, too long or has a slash, a dot or a colon throws in every method";
 const TERMINAL_GRANTS =
   "no upload grant is given once the deletion has started, nor after it, and the earlier ones stay as they are";
-const FAULTY_STORES: Record<string, { store: typeof FaultyStore; failed: string }> = {
+interface Fault {
+  store: typeof FaultyStore;
+  failed: string;
+}
+
+/** Every receipt that this store gives was changed first. */
+function withReceiptId(change: (receipt: DeletionReceiptRecord) => object): Fault {
+  const changed = (receipt: DeletionReceiptRecord) => change(receipt) as DeletionReceiptRecord;
+  const store = class extends FaultyStore {
+    override async getReceipt(orderId: string) {
+      const receipt = await super.getReceipt(orderId);
+      return receipt && changed(receipt);
+    }
+    override async listReceiptRevisions(orderId: string) {
+      return (await super.listReceiptRevisions(orderId)).map(changed);
+    }
+    override async recordSweep(request: RecordSweep) {
+      const decision = await super.recordSweep(request);
+      return decision.ok ? { ...decision, receipt: changed(decision.receipt) } : decision;
+    }
+  };
+  return { store, failed: FIRST_RECEIPT };
+}
+
+function ignoringConfirmations(choose: (confirmations: Confirmation[]) => Confirmation[]): Fault {
+  const store = class extends FaultyStore {
+    override recordSweep(request: RecordSweep) {
+      return this.recordIgnoring(request, choose);
+    }
+  };
+  return { store, failed: BEFORE_CONFIRMATION };
+}
+
+/** From the second revision on, a receipt states only these copies. */
+function statingOnly(choose: (copies: ExternalCopyRecord[], row: Row) => ExternalCopyRecord[]): Fault {
+  const store = class extends FaultyStore {
+    constructor(now: () => Date, points: PausePoints) {
+      super(now, points);
+      this.stateOnly(choose);
+    }
+  };
+  return { store, failed: OUTSTANDING };
+}
+
+const FAULTY_STORES: Record<string, Fault> = {
   "gives an upload grant after the deletion started": {
     store: class extends FaultyStore {
       override authorizeStagingGrant(request: Parameters<DurableDeletionStore["authorizeStagingGrant"]>[0]) {
@@ -495,27 +574,21 @@ const FAULTY_STORES: Record<string, { store: typeof FaultyStore; failed: string 
     },
     failed: FINDING,
   },
-  "states only the last copy of each kind": {
-    store: class extends FaultyStore {
-      constructor(now: () => Date, points: PausePoints) {
-        super(now, points);
-        this.stateOnly((copies) => [...new Map(copies.map((copy) => [copy.kind, copy])).values()]);
-      }
+  "states only the last copy of each kind": statingOnly((copies) => [
+    ...new Map(copies.map((copy) => [copy.kind, copy])).values(),
+  ]),
+  "forgets a copy that was allowed before the deletion once another one of its kind is declared": statingOnly(
+    (copies, { order }) => {
+      const isDeclared = (copy: ExternalCopyRecord) => copy.registeredAtMs > order.deletionStartedAtMs!;
+      return copies.filter((copy) => isDeclared(copy) || !copies.some((o) => o.kind === copy.kind && isDeclared(o)));
     },
-    failed: OUTSTANDING,
-  },
-  "forgets a copy that was allowed before the deletion once another one of its kind is declared": {
-    store: class extends FaultyStore {
-      constructor(now: () => Date, points: PausePoints) {
-        super(now, points);
-        this.stateOnly((copies, { order }) => {
-          const isDeclared = (copy: ExternalCopyRecord) => copy.registeredAtMs > order.deletionStartedAtMs!;
-          return copies.filter((copy) => isDeclared(copy) || !copies.some((o) => o.kind === copy.kind && isDeclared(o)));
-        });
-      }
-    },
-    failed: OUTSTANDING,
-  },
+  ),
+  "forgets the copies that were allowed before the deletion": statingOnly((copies, { order }) =>
+    copies.filter((copy) => copy.registeredAtMs >= order.deletionStartedAtMs!),
+  ),
+  "forgets a print that was registered after a copy of another kind": statingOnly((copies) =>
+    copies.filter(({ kind }, index) => kind !== "print_vendor" || copies.slice(0, index).every((o) => o.kind === kind)),
+  ),
   "writes a confirmation into the first revision": {
     store: class extends FaultyStore {
       override confirmExternalCopy(request: ConfirmCopy) {
@@ -570,22 +643,10 @@ const FAULTY_STORES: Record<string, { store: typeof FaultyStore; failed: string 
     },
     failed: FIRST_RECEIPT,
   },
-  "gives a receipt an id that the email refuses": {
-    store: class extends FaultyStore {
-      override async getReceipt(orderId: string) {
-        const receipt = await super.getReceipt(orderId);
-        return receipt && { ...receipt, receiptId: "bad/key" };
-      }
-      override async listReceiptRevisions(orderId: string) {
-        return (await super.listReceiptRevisions(orderId)).map((receipt) => ({ ...receipt, receiptId: "bad/key" }));
-      }
-      override async recordSweep(request: RecordSweep) {
-        const decision = await super.recordSweep(request);
-        return decision.ok ? { ...decision, receipt: { ...decision.receipt, receiptId: "bad/key" } } : decision;
-      }
-    },
-    failed: FIRST_RECEIPT,
-  },
+  "gives a receipt an id that the email refuses": withReceiptId((receipt) => ({ ...receipt, receiptId: "bad/key" })),
+  "gives a receipt no id": withReceiptId(({ receiptId, ...receipt }) => receipt),
+  "gives a receipt null as its id": withReceiptId((receipt) => ({ ...receipt, receiptId: null })),
+  "gives a receipt a number as its id": withReceiptId((receipt) => ({ ...receipt, receiptId: 42 })),
   "calls DELETE_ORDER durable when only the first log has it": {
     store: class extends FaultyStore {
       override markDurableDeleteRecorded(orderId: string) {
@@ -607,31 +668,30 @@ const FAULTY_STORES: Record<string, { store: typeof FaultyStore; failed: string 
   },
   "forgets the time of a confirmation while another copy is outstanding": {
     store: class extends FaultyStore {
-      override async recordSweep(request: RecordSweep) {
-        const row = this["rows"].get(request.orderId);
-        const copies = [...(row?.externalCopies.values() ?? [])];
-        if (copies.every((copy) => copy.confirmation)) return super.recordSweep(request);
-        const times = copies.flatMap(({ confirmation }) => (confirmation ? [{ confirmation, at: confirmation.recordedAtMs }] : []));
-        for (const { confirmation } of times) confirmation.recordedAtMs = 0;
-        const pending = super.recordSweep(request);
-        for (const { confirmation, at } of times) confirmation.recordedAtMs = at;
-        return pending;
+      override recordSweep(request: RecordSweep) {
+        const copies = [...(this["rows"].get(request.orderId)?.externalCopies.values() ?? [])];
+        const isOutstanding = copies.some((copy) => !copy.confirmation);
+        return this.recordIgnoring(request, (confirmations) => (isOutstanding ? confirmations : []));
       }
     },
     failed: BEFORE_CONFIRMATION,
   },
-  "compares a clean sweep with the confirmation of the first copy only": {
+  "compares a clean sweep with the confirmation of the first copy only": ignoringConfirmations((all) => all.slice(1)),
+  "compares a clean sweep with two confirmations only, of the first copies": ignoringConfirmations((all) => all.slice(2)),
+  "compares a clean sweep with two confirmations only, of the last copies": ignoringConfirmations((all) => all.slice(0, -2)),
+  "compares a clean sweep with two confirmations only, of the first and the last copy": ignoringConfirmations((all) =>
+    all.slice(1, -1),
+  ),
+  "also records that it accepted a sweep that it refused": {
     store: class extends FaultyStore {
       override async recordSweep(request: RecordSweep) {
-        const copies = [...(this["rows"].get(request.orderId)?.externalCopies.values() ?? [])].slice(1);
-        const times = copies.flatMap(({ confirmation }) => (confirmation ? [{ confirmation, at: confirmation.recordedAtMs }] : []));
-        for (const { confirmation } of times) confirmation.recordedAtMs = 0;
-        const pending = super.recordSweep(request);
-        for (const { confirmation, at } of times) confirmation.recordedAtMs = at;
-        return pending;
+        const sweeps = this["rows"].get(request.orderId)?.sweeps ?? [];
+        const decision = await super.recordSweep(request);
+        for (const { result } of sweeps) if (result?.refusal) Object.assign(result, { accepted: true });
+        return decision;
       }
     },
-    failed: BEFORE_CONFIRMATION,
+    failed: REFUSED,
   },
   "does not record that a sweep was refused because of a confirmation": {
     store: class extends FaultyStore {

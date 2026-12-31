@@ -2,7 +2,13 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
-import type { DurableDeletionStore, ExternalCopyKind, FencedOrderRecord, SweepKind } from "../../src/deletion/ports.js";
+import type {
+  DeletionReceiptRecord,
+  DurableDeletionStore,
+  ExternalCopyKind,
+  FencedOrderRecord,
+  SweepKind,
+} from "../../src/deletion/ports.js";
 import { deletionReceiptSchema, isoTimestamp } from "../../src/emails/schemas.js";
 
 /**
@@ -143,8 +149,11 @@ function callsFor(
     promotions: () => use(store.listPromotions(orderId)),
     copies: () => use(store.listExternalCopies(orderId)),
     sweeps: () => use(store.listSweeps(orderId)),
-    receipt: () => use(store.getReceipt(orderId)),
-    revisions: () => use(store.listReceiptRevisions(orderId)),
+    receipt: async () => {
+      const receipt = await use(store.getReceipt(orderId));
+      return receipt && withValidId(receipt);
+    },
+    revisions: async () => (await use(store.listReceiptRevisions(orderId))).map(withValidId),
     incidents: () => use(store.listIncidents(orderId)),
   };
   return {
@@ -186,10 +195,12 @@ function callsFor(
       if (decision.ok) tickets.push(decision.ticket.seq);
       return decision;
     },
-    record: (ticket: number, leftovers = 0) => {
+    record: async (ticket: number, leftovers = 0) => {
       const seq = tickets[ticket - 1];
-      if (seq === undefined) return Promise.reject(new Error("No such ticket"));
-      return send((request) => store.recordSweep(request), { orderId, seq, leftovers });
+      if (seq === undefined) throw new Error("No such ticket");
+      const decision = await send((request) => store.recordSweep(request), { orderId, seq, leftovers });
+      if (decision.ok) withValidId(decision.receipt);
+      return decision;
     },
     advance: (ms: number) => fixture.clock.advance(ms),
     logs: () => fixture.deleteOrderLogs(orderId),
@@ -234,23 +245,29 @@ async function use<Result>(pending: Promise<Result>): Promise<Result> {
 }
 
 /**
- * The schema of the deletion email decides which times and which `receiptId` a store may give. Only a time that it takes
- * is then written in one notation, so that the same instant is equal in all of them.
+ * The schema of the deletion email decides which times a store may give. Only a time that it takes is then written in one
+ * notation, so that the same instant is equal in all of them.
  */
 function asTheEmailTakesIt<T>(value: T): T {
   if (typeof value !== "object" || value === null) return value;
   for (const [key, entry] of Object.entries(value)) {
     if (typeof entry !== "string") {
       asTheEmailTakesIt(entry);
-    } else if (key === "receiptId") {
-      const issues = deletionReceiptSchema.safeParse({ receiptId: entry }).error?.issues ?? [];
-      expect(issues.filter(({ path }) => path[0] === key), `the email refuses receiptId ${entry}`).toEqual([]);
     } else if (key.endsWith("At")) {
       expect(isoTimestamp.safeParse(entry).success, `the email takes ${key} ${entry}`).toBe(true);
       Reflect.set(value, key, new Date(entry).toISOString());
     }
   }
   return value;
+}
+
+/** The same schema decides about `receiptId`, which every receipt has to have. */
+function withValidId(receipt: DeletionReceiptRecord): DeletionReceiptRecord {
+  const { receiptId } = receipt;
+  const issues = deletionReceiptSchema.safeParse({ receiptId }).error?.issues ?? [];
+  const refusals = issues.filter(({ path }) => path[0] === "receiptId");
+  expect(refusals, `the email refuses the receiptId ${JSON.stringify(receiptId)}`).toEqual([]);
+  return receipt;
 }
 
 function spoil(value: unknown): void {
