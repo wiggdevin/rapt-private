@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { DEFAULT_DELETION_HORIZON_LIMITS, grantSettledAtMs, MAX_DELETION_LIMITS_SUM_SECONDS, resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
 import { isFinalKeyOf } from "../../src/deletion/keys.js";
+import { stagingGrants } from "../../src/db/schema/deletion.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
 
 const LIMITS = JSON.stringify(resolveHorizonLimits());
@@ -90,6 +91,33 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
       await writing;
     } finally {
       await late.close(1_000);
+    }
+  });
+
+  it("the database gives the id of a grant, whatever the caller supplies", async () => {
+    await active("grant-ids");
+    const connection = t.open({ max: 1 });
+    const insert = async (client: Pick<typeof connection.db, "execute">, chosen?: number) => {
+      const [column, value] = chosen === undefined ? ["", ""] : ["id, ", `${chosen}, `];
+      const { rows } = await client.execute(`insert into staging_grants (${column}order_id, order_generation, expires_at, limits)
+        overriding system value values (${value}'grant-ids', 1, now(), '${LIMITS}') returning id`);
+      return Number(rows[0]!.id);
+    };
+    try {
+      const first = await insert(connection.db, 900_000);
+      expect(first).toBeLessThan(1_000);
+      expect(await insert(connection.db, first)).toBeGreaterThan(first);
+      let drawn = 0;
+      await expect(connection.withTransaction(async (tx) => {
+        drawn = await insert(tx);
+        throw new Error("rolled back");
+      })).rejects.toThrow("rolled back");
+      expect(await insert(connection.db, drawn)).toBeGreaterThan(drawn);
+      const grant = { orderId: "grant-ids", orderGeneration: 1, expiresAt: new Date(), limits: resolveHorizonLimits() };
+      const [row] = await connection.db.insert(stagingGrants).values(grant).returning({ id: stagingGrants.id });
+      expect((await q("select max(id)::int as id from staging_grants where order_id = 'grant-ids'")).rows).toEqual([row]);
+    } finally {
+      await connection.close(1_000);
     }
   });
 
