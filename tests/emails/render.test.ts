@@ -3,10 +3,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
-  InMemoryDurableDeletionStore,
+  InMemoryDeletionStore,
   InMemoryMediaBucket,
+  isSendableDeletionReceipt,
   RaceFreeDeletionFence,
 } from "../../src/deletion/fence.js";
+import type { DeletionReceiptRecord, SendableDeletionReceipt } from "../../src/deletion/fence.js";
 import {
   EMAIL_TEMPLATE_NAMES,
   EmailValidationError,
@@ -700,35 +702,56 @@ describe("refund and deletion receipt", () => {
 });
 
 describe("receipts produced by the real deletion fence", () => {
+  function sendable(receipt: DeletionReceiptRecord | null): SendableDeletionReceipt {
+    if (!receipt || !isSendableDeletionReceipt(receipt)) throw new Error("The fence returned no sendable receipt");
+    return receipt;
+  }
+
   async function runFence() {
     let nowMs = Date.parse("2027-01-20T16:00:00.000Z");
     const now = () => new Date(nowMs);
     const bucket = new InMemoryMediaBucket(now);
-    const store = new InMemoryDurableDeletionStore();
-    const fence = new RaceFreeDeletionFence(bucket, store, { now, maxGrantHorizonMs: 5 * 60 * 1000 });
+    const store = new InMemoryDeletionStore(now);
+    const limits = {
+      maxTokenLifeSeconds: 60,
+      maxJobRuntimeSeconds: 90,
+      maxUploadTransferSeconds: 120,
+      clockSkewSeconds: 15,
+      transactionDelaySeconds: 15,
+    };
+    const fence = new RaceFreeDeletionFence({ media: bucket, others: [] }, store, { limits });
     const orderId = "ord_fence_1";
 
     await fence.registerActiveOrder(orderId);
     const grant = await fence.issueSingleKeyStagingGrant(orderId, 1);
-    await bucket.putObject(grant.key, "synthetic-bytes", grant.expiresAtMs);
+    const { etag } = await bucket.putObject(grant.key, "synthetic-bytes", grant.expiresAtMs);
     await fence.promoteStagingToFinal({
       orderId,
       jobGeneration: grant.generation,
       stagingKey: grant.key,
+      verifiedEtag: etag,
       finalFilename: "composite.png",
     });
 
     await fence.initiateDeletion(orderId);
-    nowMs += 6 * 60 * 1000;
-    const provisional = await fence.finalizeSweepAndIssueReceipt({
+    await store.closeExternalCopies({
       orderId,
-      externalCopies: { ai_vendor: "confirmed", downloaded_print_composite: "outstanding", print_vendor: "outstanding" },
+      copies: [
+        { copyId: "ai-1", kind: "ai_vendor" },
+        { copyId: "file-1", kind: "downloaded_print_composite" },
+        { copyId: "print-1", kind: "print_vendor" },
+      ],
     });
+    const confirm = async (copyId: string) =>
+      sendable(await fence.confirmExternalDeletion({ orderId, copyId, confirmedBy: "vendor", evidenceRef: "ref-1" }));
+    await fence.confirmExternalDeletion({ orderId, copyId: "ai-1", confirmedBy: "vendor", evidenceRef: "ref-1" });
+    nowMs += 6 * 60 * 1000;
+    const provisional = sendable(await fence.finalizeSweepAndIssueReceipt({ orderId }));
 
     nowMs += 60 * 60 * 1000;
-    const stillProvisional = await fence.confirmExternalDeletion(orderId, "downloaded_print_composite");
+    const stillProvisional = await confirm("file-1");
     nowMs += 60 * 60 * 1000;
-    const final = await fence.confirmExternalDeletion(orderId, "print_vendor");
+    const final = await confirm("print-1");
     return { provisional, stillProvisional, final };
   }
 

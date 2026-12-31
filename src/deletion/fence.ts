@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { MediaBucket, StoredMedia, SweepableBucket } from "./bucket.js";
 import { effectiveHorizonMs, resolveHorizonLimits, type DeletionHorizonLimits } from "./horizon.js";
 import {
-  assertFencedOrderId,
   finalPrefixFor,
   isExactEtag,
   isFinalFilename,
@@ -126,7 +125,6 @@ export class RaceFreeDeletionFence {
   }
 
   async registerActiveOrder(orderId: string): Promise<FencedOrderRecord> {
-    assertFencedOrderId(orderId);
     const order = await this.store.createActiveOrder(orderId);
     if (order.deletionState !== "ACTIVE") {
       throw new Error(`Order ${orderId} is terminal (${order.deletionState}) and cannot reopen; create a new orderId.`);

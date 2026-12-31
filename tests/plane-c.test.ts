@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
-  InMemoryDurableDeletionStore,
+  InMemoryDeletionStore,
   InMemoryMediaBucket,
   RaceFreeDeletionFence,
 } from "../src/deletion/fence.js";
@@ -10,6 +10,16 @@ import { evaluateAutomatedQaGate } from "../src/qa/gate.js";
 import { verifyStripeWebhookSignature } from "../src/stripe/webhooks.js";
 
 const FAKE_SHA = "a".repeat(64);
+/** A horizon of 60 seconds. */
+const SHORT_LIMITS = {
+  maxTokenLifeSeconds: 30,
+  maxJobRuntimeSeconds: 10,
+  maxUploadTransferSeconds: 10,
+  clockSkewSeconds: 5,
+  transactionDelaySeconds: 5,
+};
+const PRINT = { copyId: "print-1", kind: "print_vendor" } as const;
+const PRINT_CONFIRMATION = { copyId: PRINT.copyId, confirmedBy: "print-partner", evidenceRef: "statement-1" };
 
 describe("rapt-private Hardened Plane C Core", () => {
   it("normalizes extra DB fields before signing and enforces manifest currency (TTL + minRequiredLedgerSeq)", () => {
@@ -59,14 +69,14 @@ describe("rapt-private Hardened Plane C Core", () => {
   it("enforces durable DELETING fence, horizon wait, version+multipart cleanup, non-reopen & zero stray objects past FINAL", async () => {
     let clockMs = Date.UTC(2027, 0, 10, 12, 0, 0);
     const now = () => new Date(clockMs);
-    const bucket = new InMemoryMediaBucket(now);
-    const store = new InMemoryDurableDeletionStore();
-    const fence = new RaceFreeDeletionFence(bucket, store, { now, maxGrantHorizonMs: 60_000 });
+    const bucket = new InMemoryMediaBucket(now, { keepsVersions: true });
+    const store = new InMemoryDeletionStore(now);
+    const fence = new RaceFreeDeletionFence({ media: bucket, others: [] }, store, { limits: SHORT_LIMITS });
 
     await fence.registerActiveOrder("ord-100");
     const grant = await fence.issueSingleKeyStagingGrant("ord-100", 1);
-    await bucket.putObject(grant.key, "rendered-face-clip-bytes", grant.expiresAtMs);
-    bucket.addMultipartUpload("staging/ord-100/1/mp-1");
+    const { etag } = await bucket.putObject(grant.key, "rendered-face-clip-bytes", grant.expiresAtMs);
+    bucket.startMultipartUpload("staging/ord-100/1/mp-1");
 
     // Refund arrives -> terminal DELETING & durable DELETE_ORDER recorded
     const deleting = await fence.initiateDeletion("ord-100");
@@ -79,12 +89,8 @@ describe("rapt-private Hardened Plane C Core", () => {
     expect(retried.orderGeneration).toBe(2);
 
     // Sweeping BEFORE horizon elapses MUST be refused!
-    await expect(
-      fence.finalizeSweepAndIssueReceipt({
-        orderId: "ord-100",
-        externalCopies: { ai_vendor: "confirmed", downloaded_print_composite: "not_applicable", print_vendor: "outstanding" },
-      }),
-    ).rejects.toThrow(/horizon/);
+    await store.closeExternalCopies({ orderId: "ord-100", copies: [PRINT] });
+    await expect(fence.finalizeSweepAndIssueReceipt({ orderId: "ord-100" })).rejects.toThrow(/horizon/);
 
     // Advance clock past storage-enforced grant expiration horizon
     clockMs += 65_000;
@@ -98,24 +104,21 @@ describe("rapt-private Hardened Plane C Core", () => {
           orderId: "ord-100",
           jobGeneration: grant.generation,
           stagingKey: grant.key,
+          verifiedEtag: etag,
           finalFilename: "final.mp4",
         })
       ).promoted,
     ).toBe(false);
 
     // Now sweep cleanly removes objects, versions, and multipart uploads -> issues PROVISIONAL receipt
-    const provisional = await fence.finalizeSweepAndIssueReceipt({
-      orderId: "ord-100",
-      externalCopies: { ai_vendor: "confirmed", downloaded_print_composite: "not_applicable", print_vendor: "outstanding" },
-    });
+    bucket.startMultipartUpload("staging/ord-100/1/mp-2");
+    const provisional = await fence.finalizeSweepAndIssueReceipt({ orderId: "ord-100" });
     expect(provisional.status).toBe("PROVISIONAL");
-    expect(await bucket.listPrefix("staging/ord-100/")).toEqual([]);
-    expect(await bucket.listVersions("staging/ord-100/")).toEqual([]);
-    expect(await bucket.listMultipartUploads("staging/ord-100/")).toEqual([]);
+    expect(await bucket.keys()).toEqual([]);
 
     // Confirming external vendor deletion promotes PROVISIONAL -> FINAL with zero stray objects
-    const finalReceipt = await fence.confirmExternalDeletion("ord-100", "print_vendor");
-    expect(finalReceipt.status).toBe("FINAL");
+    const finalReceipt = await fence.confirmExternalDeletion({ orderId: "ord-100", ...PRINT_CONFIRMATION });
+    expect(finalReceipt?.status).toBe("FINAL");
   });
 
   it("supports Stripe multi-v1 signing-secret rotation and never returns empty QA escalation reasons", () => {
@@ -148,7 +151,7 @@ describe("rapt-private Hardened Plane C Core", () => {
     const bucket = new InMemoryMediaBucket(now);
 
     let failDurableOnce = true;
-    class FaultyStore extends InMemoryDurableDeletionStore {
+    class FaultyStore extends InMemoryDeletionStore {
       override async recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void> {
         if (failDurableOnce) {
           failDurableOnce = false;
@@ -157,12 +160,12 @@ describe("rapt-private Hardened Plane C Core", () => {
         return super.recordDurableDeleteOrder(orderId, orderGeneration);
       }
     }
-    const store = new FaultyStore();
-    const fence = new RaceFreeDeletionFence(bucket, store, { now, maxGrantHorizonMs: 60_000 });
+    const store = new FaultyStore(now);
+    const fence = new RaceFreeDeletionFence({ media: bucket, others: [] }, store, { limits: SHORT_LIMITS });
 
     await fence.registerActiveOrder("ord-race");
     const grant = await fence.issueSingleKeyStagingGrant("ord-race", 1);
-    await bucket.putObject(grant.key, "payload", grant.expiresAtMs);
+    const { etag } = await bucket.putObject(grant.key, "payload", grant.expiresAtMs);
 
     // Exact boundary: now === grant.expiresAtMs MUST be rejected!
     clockMs = grant.expiresAtMs;
@@ -172,17 +175,18 @@ describe("rapt-private Hardened Plane C Core", () => {
     clockMs = Date.UTC(2027, 0, 10, 12, 0, 10);
     let releaseCopy!: () => void;
     const origCopy = bucket.copyObject.bind(bucket);
-    bucket.copyObject = async (s, d) => {
+    bucket.copyObject = async (...args) => {
       await new Promise<void>((r) => {
         releaseCopy = r;
       });
-      return origCopy(s, d);
+      return origCopy(...args);
     };
 
     const promotePromise = fence.promoteStagingToFinal({
       orderId: "ord-race",
       jobGeneration: grant.generation,
       stagingKey: grant.key,
+      verifiedEtag: etag,
       finalFilename: "final.mp4",
     });
 
@@ -192,15 +196,15 @@ describe("rapt-private Hardened Plane C Core", () => {
     // First initiateDeletion transitions ACTIVE -> DELETING, then fails durable log
     await expect(fence.initiateDeletion("ord-race")).rejects.toThrow(/Simulated transient/);
 
-    // Unblock in-flight promotion so it finishes and calls releasePromotionSlot!
+    // Unblock in-flight promotion so it finishes and releases its registration!
     releaseCopy();
     const promoRes = await promotePromise;
     expect(promoRes.promoted).toBe(true);
 
-    // Order MUST STILL be DELETING (never clobbered back to ACTIVE!) and inFlightPromotions === 0
+    // Order MUST STILL be DELETING (never clobbered back to ACTIVE!) and no promotion stays registered
     const afterRace = await store.getOrder("ord-race");
     expect(afterRace?.deletionState).toBe("DELETING");
-    expect(afterRace?.inFlightPromotions).toBe(0);
+    expect(await store.listPromotions("ord-race")).toEqual([]);
     expect(afterRace?.durableDeleteRecorded).toBe(false);
 
     // Retrying initiateDeletion MUST now execute recordDurableDeleteOrder (never silently skipped!)
@@ -210,14 +214,15 @@ describe("rapt-private Hardened Plane C Core", () => {
 
     // Advance past horizon and finalize sweep -> PROVISIONAL
     clockMs += 65_000;
-    const prov = await fence.finalizeSweepAndIssueReceipt({
-      orderId: "ord-race",
-      externalCopies: { ai_vendor: "confirmed", downloaded_print_composite: "not_applicable", print_vendor: "outstanding" },
-    });
+    await store.closeExternalCopies({ orderId: "ord-race", copies: [PRINT] });
+    const prov = await fence.finalizeSweepAndIssueReceipt({ orderId: "ord-race" });
     expect(prov.status).toBe("PROVISIONAL");
 
     // Inject a stray multipart upload -> confirmExternalDeletion MUST refuse FINAL!
-    bucket.addMultipartUpload("staging/ord-race/2/stray-mp");
-    await expect(fence.confirmExternalDeletion("ord-race", "print_vendor")).rejects.toThrow(/Orphaned/);
+    bucket.startMultipartUpload("staging/ord-race/2/stray-mp");
+    await expect(
+      fence.confirmExternalDeletion({ orderId: "ord-race", ...PRINT_CONFIRMATION }),
+    ).rejects.toThrow(/Orphaned/);
+    expect((await store.getReceipt("ord-race"))?.status).toBe("PROVISIONAL");
   });
 });

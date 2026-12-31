@@ -372,6 +372,7 @@ describe("the second sweep", () => {
       await expect(finalize(fenceWith({}, { [name]: { listMedia } }))).rejects.toMatchObject({ code: "media_remains" });
       expect(await receipt()).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
       expect((await order()).deletionState).toBe("DELETING");
+      expect((await store.listSweeps(ORDER)).at(-1)).toMatchObject({ kind: "second", result: { leftovers: 1 } });
       expect((await finalize()).status).toBe("FINAL");
     },
   );
@@ -460,6 +461,15 @@ describe("receipts", () => {
     expect((await finalize()).status).toBe("FINAL");
   });
 
+  it("record media that a repeated second sweep finds, instead of removing it silently", async () => {
+    await waitedOut(PRINT);
+    await finalize();
+    await backup.putObject("orders/ord-1/late", "x");
+    await expect(finalize()).rejects.toMatchObject({ name: "OrphanedMediaError", removed: true });
+    expect((await store.listSweeps(ORDER)).at(-1)).toMatchObject({ result: { leftovers: 1 } });
+    expect(await receipt()).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
+  });
+
   it("carry what the deletion email accepts once they are sendable, and not before", async () => {
     const email = async () => {
       const current = await receipt();
@@ -539,7 +549,6 @@ describe("the orphan scan", () => {
   });
 
   it("fails as a whole when a bucket cannot be listed", async () => {
-    // eslint-disable-next-line require-yield
     const listMedia = async function* (): AsyncIterable<StoredMedia> {
       throw new Error("access denied");
     };
@@ -609,15 +618,13 @@ describe("a crash", () => {
           await prepare(id);
           if (index === crashedStep) {
             const crash = breakingAt(n, when);
-            const before = await receipt(id);
             const failed = await step(crash.broken, id).then(
               () => false,
               () => true,
             );
             reached = crash.reached();
-            // A failure never hides behind an answer, unless the failed call was a delete that the listing made good.
             if (failed) broken++;
-            if (before?.status !== "FINAL" && (await receipt(id))?.status === "FINAL") expect(index).toBe(2);
+            if ((await receipt(id))?.status === "FINAL") expect(await everything()).toEqual([]);
           }
           await step(fence, id);
         }
