@@ -124,6 +124,20 @@ describe("deletion limits", () => {
         expect(reads.sort()).toEqual([...NAMES].sort());
       });
 
+      it("counts a value that the object gives but does not admit to having, and reads it once", () => {
+        const plain = { ...DEFAULT_DELETION_HORIZON_LIMITS, maxTokenLifeSeconds: 3_600 };
+        const reads: PropertyKey[] = [];
+        const hiding = new Proxy(plain, {
+          has: (target, name) => name !== "maxTokenLifeSeconds" && Reflect.has(target, name),
+          get: (target, name) => {
+            reads.push(name);
+            return Reflect.get(target, name);
+          },
+        });
+        expect(minimumOf(hiding)).toBe(minimumOf(plain));
+        expect(reads.sort()).toEqual([...NAMES].sort());
+      });
+
       it.each([
         ["misspelled", { ...DEFAULT_DELETION_HORIZON_LIMITS, maxJobRuntimeSecond: 1_800 }],
         ["misspelled and not enumerable", withName("maxJobRuntimeSecond", { ...DEFAULT_DELETION_HORIZON_LIMITS })],
