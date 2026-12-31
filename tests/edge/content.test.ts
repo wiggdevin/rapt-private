@@ -4,9 +4,11 @@ import {
   buildEdgeContent,
   buildEdgeShards,
   EDGE_SHARD_TARGET_BYTES,
+  edgeShardsAt,
+  type EdgeContent,
   type EdgeWarnings,
 } from "../../src/edge/content.js";
-import { edgeShardIndex, verifyEdgeShard } from "../../src/edge/verifier.js";
+import { EDGE_MAX_SHARD_BYTES, edgeShardIndex, verifyEdgeShard } from "../../src/edge/verifier.js";
 import { edition, newSigner, refs, snapshot, T0, type TestSnapshot } from "./ledger.js";
 
 function build(over: Partial<TestSnapshot>, minBits = 0) {
@@ -86,6 +88,74 @@ describe("edge manifest content", () => {
 
   it("never merges shards back", () => {
     expect(build({}, 3).shardBits).toBe(3);
+  });
+
+  /** Only withdrawn copies, given as finished hashes: making 220,000 of them from ids takes seconds. */
+  const restricting = (byEdition: Record<string, readonly string[]>): EdgeContent => {
+    const content = buildEdgeContent({ readAtMs: T0, ...snapshot({ activeEditions: [] }) }, [refs]);
+    for (const [id, hashes] of Object.entries(byEdition)) content.withdrawnRefs.get(refs.refKid)!.set(id, new Set(hashes));
+    return content;
+  };
+  const hashes = (n: number) => Array.from({ length: n }, (_, i) => String(i).padStart(16, "0"));
+
+  it("the same hashes in another order give the same bytes", () => {
+    const [body, reversed] = [hashes(3), hashes(3).reverse()].map((list) => {
+      const content = restricting({ alpha: list });
+      content.unresolvedRefs.set(refs.refKid, new Map([["alpha", new Set(list)]]));
+      return Buffer.from(edgeShardsAt(content, 0)[0]!.body).toString();
+    });
+    expect(reversed).toBe(body);
+    const sorted = { [refs.refKid]: { alpha: hashes(3) } };
+    expect(JSON.parse(body!)).toMatchObject({ withdrawn_refs: sorted, unresolved_refs: sorted });
+  });
+
+  it.each([-1, 1.5, 9, NaN, Infinity, "2", null])("takes no shard bits of %s", (bits) => {
+    const content = restricting({});
+    expect(() => buildEdgeShards(content, bits as number)).toThrow("whole number from 0 to 8");
+    expect(() => edgeShardsAt(content, bits as number)).toThrow("whole number from 0 to 8");
+  });
+
+  it("takes 8 shard bits", () => {
+    expect(build({}, 8).shards).toHaveLength(256);
+  });
+
+  describe("the size limit of players", () => {
+    /** One edition whose only shard has exactly this many bytes. */
+    const ofSize = (bytes: number): EdgeContent => {
+      const smallest = edgeShardsAt(restricting({ e: hashes(1) }), 0)[0]!.body.length;
+      const more = Math.floor((bytes - smallest) / 19); // A hash with its quotes and comma.
+      return restricting({ ["e".repeat(1 + ((bytes - smallest) % 19))]: hashes(1 + more) });
+    };
+
+    it("a shard at the limit is published, and players take it", async () => {
+      // Players that are out keep this limit, so the builder may not raise it on its own.
+      expect(EDGE_MAX_SHARD_BYTES).toBe(4_194_304);
+      const warnings: EdgeWarnings = {};
+      const { shards } = buildEdgeShards(ofSize(EDGE_MAX_SHARD_BYTES), 0, warnings);
+      expect(shards.map((s) => s.body.length)).toEqual([EDGE_MAX_SHARD_BYTES]);
+      expect(warnings).toEqual({ shard_over_target: 1 });
+      expect((await verifyEdgeShard(shards[0]!.body, shards[0]!.sha256)).ok).toBe(true);
+    });
+
+    it("one byte more is refused by players, so nothing is built", async () => {
+      const content = ofSize(EDGE_MAX_SHARD_BYTES + 1);
+      const [shard] = edgeShardsAt(content, 0);
+      expect(shard!.body).toHaveLength(EDGE_MAX_SHARD_BYTES + 1);
+      expect(await verifyEdgeShard(shard!.body, shard!.sha256)).toEqual({ ok: false, reason: "malformed" });
+      expect(() => buildEdgeShards(content)).toThrow(expect.objectContaining({ code: "shard_too_large" }));
+    });
+
+    it("editions that are too large together are split, and refused only if they cannot be", async () => {
+      const half = hashes(Math.ceil(EDGE_MAX_SHARD_BYTES / 19 / 2));
+      const ids = Array.from({ length: 1000 }, (_, i) => `e-${i}`);
+      const index = await Promise.all(ids.map((id) => edgeShardIndex(id, 8)));
+      const apart = ids[index.findIndex((i) => i >> 7 !== index[0]! >> 7)]!;
+      const together = ids[index.indexOf(index[0]!, 1)]!;
+      expect(edgeShardsAt(restricting({ "e-0": half, [apart]: half }), 0)[0]!.body.length).toBeGreaterThan(EDGE_MAX_SHARD_BYTES);
+      expect(buildEdgeShards(restricting({ "e-0": half, [apart]: half })).shardBits).toBe(1);
+      const stuck = restricting({ "e-0": half, [together]: half });
+      expect(() => buildEdgeShards(stuck)).toThrow(expect.objectContaining({ code: "shard_too_large" }));
+    });
   });
 
   it("publishes no copy id, no order id and no guessable hash of one", () => {

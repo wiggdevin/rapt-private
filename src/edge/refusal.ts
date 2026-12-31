@@ -11,8 +11,10 @@ export type EdgePublishRefusal =
   | "restriction_unreadable"
   /** A published shard that is about to change is gone or damaged, so its restrictions cannot be carried over. */
   | "published_shard_unreadable"
-  /** None of the configured ref keys made the published refs. Pass the old one in `previousRefs`. */
+  /** There is no ref key, or none of them made the published refs. Pass the old one in `previousRefs`. */
   | "ref_key_unknown"
+  /** Players would refuse a shard, and it cannot be split: one edition has too many withdrawn copies and orders. */
+  | "shard_too_large"
   /** No head object. Never created implicitly: see `bootstrap`. */
   | "pointer_missing"
   | "pointer_exists"

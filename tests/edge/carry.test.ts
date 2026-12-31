@@ -271,6 +271,36 @@ describe("restrictions carried from the published manifest", () => {
     });
   });
 
+  describe("no ref key at all", () => {
+    const { withdrawnCopies, deletedOrders } = restricted;
+    const rows = { withdrawnCopies, deletedOrders };
+    beforeEach(() => {
+      m = Manifest.first();
+    });
+
+    it("refuses new restrictions instead of dropping them, over twelve manifests", async () => {
+      const before = m.content;
+      expect(() => m.next(rows, [])).toThrow(expect.objectContaining({ code: "ref_key_unknown" }));
+      expect([m.content, m.seq]).toEqual([before, 10]);
+      // The key is back. From then on the restrictions hold, also after their rows are gone.
+      expect(m.next(rows)).toEqual({});
+      for (let generation = 3; generation <= 12; generation++) {
+        expect(m.next()).toEqual({ restriction_kept: ALL - 1 });
+        expect(await m.scan("alpha", copy("copy-1"))).toEqual(WITHDRAWN_COPY);
+        expect(await m.scan("alpha", copy("copy-7"))).toEqual(WITHDRAWN_COPY);
+        expect(await m.scan("alpha", order)).toEqual(WITHDRAWN_COPY);
+        expect(await m.scan("alpha", copy("copy-2"))).toMatchObject(ACTIVE);
+      }
+    });
+
+    it("refuses at both steps, also when there is nothing to restrict", () => {
+      const ledger = { readAtMs: T0, ...snapshot({ seq: 11 }) };
+      const at = { published: { epoch: 1, seq: 10 }, snapshot: ledger, refs: [] };
+      expect(() => buildEdgeContent(ledger, [])).toThrow("ref_key_unknown");
+      expect(() => carryRestrictions(buildEdgeContent(ledger, [refs]), m.content, at)).toThrow("ref_key_unknown");
+    });
+  });
+
   describe("a changed ref key", () => {
     const newRefs = createEdgeRefDeriver("n".repeat(40));
     const both = [newRefs, refs];

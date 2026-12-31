@@ -45,7 +45,7 @@ export function parseEdgePrivateKey(secret: string): KeyObject {
 
 export function createEdgeSigner(options: { privateKey: KeyObject; kid: string }): EdgeSigner {
   const { privateKey, kid } = options;
-  if (!KID.test(kid)) throw new Error("EDGE_MANIFEST_KID must be 1-64 characters of A-Z a-z 0-9 . _ -");
+  if (typeof kid !== "string" || !KID.test(kid)) throw new Error("EDGE_MANIFEST_KID must be 1-64 characters of A-Z a-z 0-9 . _ -");
   if (!isP256(privateKey)) throw new Error("Edge signing key must be P-256");
   const { x, y } = createPublicKey(privateKey).export({ format: "jwk" });
   if (typeof x !== "string" || typeof y !== "string") throw new Error("Could not derive the P-256 public key");

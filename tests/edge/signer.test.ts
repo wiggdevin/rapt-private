@@ -52,6 +52,10 @@ describe("edge signer", () => {
     }
     expect(() => createEdgeSigner({ privateKey: newKey("P-384"), kid: "k" })).toThrow("must be P-256");
     expect(() => createEdgeSigner({ privateKey: newKey("P-256"), kid: "no spaces" })).toThrow("EDGE_MANIFEST_KID");
+    // Each of these matches the pattern once it is turned into text.
+    for (const kid of [undefined, null, 7, true, ["k"]] as unknown as string[]) {
+      expect(() => createEdgeSigner({ privateKey: newKey("P-256"), kid })).toThrow("EDGE_MANIFEST_KID");
+    }
   });
 
   it("publishes public members only, each key id once, and pins only ES256 signing keys", () => {
