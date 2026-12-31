@@ -289,10 +289,11 @@ export function buildCheckoutSessionRequest(
 const SessionResponseSchema = z
   .object({
     id: z.string().regex(/^cs_[A-Za-z0-9_]{1,250}$/),
+    // Checks the text as it came: `z.url()` would repair an address first, and the repaired one would be stored.
     url: z
       .string()
-      .url()
-      .refine((url) => url.startsWith("https://")),
+      .startsWith("https://")
+      .refine((url) => URL.canParse(url)),
     amount_total: z.number().int().nonnegative().safe(),
     currency: z.string().regex(/^[a-z]{3}$/),
     expires_at: z.number().int().positive().safe(),
