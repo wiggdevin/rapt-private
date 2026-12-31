@@ -392,6 +392,75 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await refuse("fence_deleted", fence(id, DELETED));
   });
 
+  /** Everything but the horizon is right for DELETED. */
+  const provenUntil = async (id: string, grants: Array<[expiresAt: string, limits: DeletionHorizonLimits]>, horizon: string) => {
+    const later = "2027-01-09";
+    await active(id);
+    for (const [expiresAt, limits] of grants) {
+      await q("insert into staging_grants (order_id, order_generation, expires_at, limits) values ($1, 1, $2, $3)", [id, expiresAt, limits]);
+    }
+    await q(fence(id, DELETING.replace("2027-01-02", horizon)));
+    await q(...deleteOrder(id));
+    const { rows } = await q("select horizon_expires_at::text as horizon from order_fences where order_id = $1", [id]);
+    for (const [seq, kind] of [[1, "first"], [2, "second"]] as const) {
+      await q(...begin(id, seq, kind, later, rows[0].horizon));
+      await q(...result(id, seq, 0, null, later));
+      if (seq === 1) await q(fence(id, [DURABLE, FIRST, CLOSED].join(", ")));
+    }
+  };
+  const limitsOf = (life: number, job: number): DeletionHorizonLimits =>
+    ({ maxTokenLifeSeconds: life, maxJobRuntimeSeconds: job, maxUploadTransferSeconds: 5, clockSkewSeconds: 7, transactionDelaySeconds: 11 });
+
+  // The deletion starts at midnight, so a life of 60 seconds ends at 00:01.
+  it.each<[string, Array<[string, DeletionHorizonLimits]>]>([
+    ["a link that expired before the deletion could have stopped it", [["2027-01-01 00:00:59.999", limitsOf(60, 3)]]],
+    ["a link that expires when its life after the start ends", [["2027-01-01 00:01:00", limitsOf(60, 3)]]],
+    ["a link that expires after that", [["2027-01-01 00:01:00.001", limitsOf(60, 3)]]],
+    ["a link that expires much later", [["2027-01-03 12:34:56.789", limitsOf(60, 0)]]],
+    ["a link that expired long ago", [["1970-01-01 00:00:00Z", limitsOf(86_400, 0)]]],
+    ["an expiry with parts of a millisecond that are rounded down", [["2027-01-02 00:00:00.0004", limitsOf(60, 3)]]],
+    ["an expiry with parts of a millisecond that are rounded up", [["2027-01-02 00:00:00.0005", limitsOf(60, 3)]]],
+    ["several links, where the first one takes longest", [["2027-01-02", limitsOf(60, 900)], ["2027-01-02 00:00:01", limitsOf(60, 3)], ["2027-01-01", limitsOf(120, 1)]]],
+    ["no link", []],
+  ])("the horizon waits as long as grantSettledAtMs says, for %s", async (name, grants) => {
+    const id = name.replace(/[^A-Za-z]/g, "-").slice(0, 60);
+    await active(`${id}-0`);
+    for (const [expiresAt, limits] of grants) {
+      await q("insert into staging_grants (order_id, order_generation, expires_at, limits) values ($1, 1, $2, $3)", [`${id}-0`, expiresAt, limits]);
+    }
+    const { rows } = await q("select expires_at, limits from staging_grants where order_id = $1", [`${id}-0`]);
+    const startedAtMs = (await q("select $1::timestamptz as at", [START])).rows[0].at.getTime();
+    const settledMs = Math.max(startedAtMs, ...rows.map((row) => grantSettledAtMs(startedAtMs, { expiresAtMs: row.expires_at.getTime(), limits: row.limits })));
+    // Postgres stores the horizon in whole milliseconds too, and rounds what is given.
+    const micros = (us: number) => new Date(settledMs - 1).toISOString().replace("Z", `${String(us).padStart(3, "0")}Z`);
+    for (const [n, horizon] of [new Date(settledMs).toISOString(), micros(500), new Date(settledMs + 1).toISOString()].entries()) {
+      await provenUntil(`${id}-a${n}`, grants, horizon);
+      await q(fence(`${id}-a${n}`, DELETED));
+    }
+    if (grants.length === 0) return;
+    for (const [n, horizon] of [new Date(settledMs - 1).toISOString(), micros(499)].entries()) {
+      await provenUntil(`${id}-b${n}`, grants, horizon);
+      await refuse("fence_deleted", fence(`${id}-b${n}`, DELETED));
+    }
+  });
+
+  it("a grant whose limits cannot be read refuses the proof", async () => {
+    const id = "unread";
+    await provenUntil(id, [["2027-01-01", limitsOf(60, 3)]], "2027-01-05");
+    const without = (name: string) => ({ ...limitsOf(60, 3), [name]: undefined });
+    const nothing = [null, [], "x", {}, ...LIMIT_NAMES.map(without), ...LIMIT_NAMES.map((name) => ({ ...without(name), [name]: null }))];
+    for (const limits of nothing) {
+      await q("begin");
+      await q("alter table staging_grants disable trigger user");
+      await q("alter table staging_grants drop constraint staging_grants_limits_check");
+      await q("insert into staging_grants (order_id, order_generation, expires_at, limits) values ($1, 1, $2, $3::jsonb)", [id, "2027-01-01", JSON.stringify(limits)]);
+      await refuse("fence_deleted", fence(id, DELETED));
+      await t.sql.query("rollback");
+    }
+    // Without such a grant the same order is DELETED.
+    await q(fence(id, DELETED));
+  });
+
   it("the application cannot start a deletion with a receipt that claims to be verified", async () => {
     await active("v1");
     await addCopy("v1-c1", "v1");

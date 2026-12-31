@@ -91,13 +91,21 @@ end $$;
 --> statement-breakpoint
 -- Null unless a second sweep proved that our storage is empty: begun after the horizon that still holds, recorded as
 -- clean, and not outdated by anything found since it began. Otherwise how many external copies were confirmed when that
--- result was written.
+-- result was written. The horizon has to wait for every grant, as `grantSettledAtMs` in src/deletion/horizon.ts says.
 create function rapt_second_sweep_proof(fence order_fences, proven_at timestamptz) returns integer
 language sql stable set search_path = pg_catalog, public, pg_temp as $$
   select max(confirmed_copies) from deletion_sweeps
   where order_id = fence.order_id and kind = 'second' and leftovers = 0 and refusal is null
     and horizon_expires_at = fence.horizon_expires_at and least(began_at, recorded_at) >= fence.horizon_expires_at
     and seq > fence.outdated_up_to_seq and recorded_at = coalesce(proven_at, recorded_at)
+    and not exists (
+      select 1 from staging_grants, make_interval(secs => (limits ->> 'maxTokenLifeSeconds')::int) as life,
+        make_interval(secs => (limits ->> 'maxJobRuntimeSeconds')::int + (limits ->> 'maxUploadTransferSeconds')::int
+          + (limits ->> 'clockSkewSeconds')::int + (limits ->> 'transactionDelaySeconds')::int) as rest
+      -- `greatest` ignores null, so `life` counts on its own. A limit that is missing refuses the proof.
+      where order_id = fence.order_id
+        and (greatest(fence.deletion_started_at + life, expires_at) + rest <= fence.horizon_expires_at and life is not null) is not true
+    )
 $$;
 --> statement-breakpoint
 -- Whether that proof is for our storage at this time and was recorded after the last of all confirmations. Counted and not

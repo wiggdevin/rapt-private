@@ -363,4 +363,27 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     await order.clock.advance(1);
     await order.insertSweep("second");
   });
+
+  it("refuses the proof of a deletion whose horizon does not wait for every grant", async () => {
+    const orderId = "short";
+    const order = await prepare(orderId);
+    // The first grant decides, although the second one was given later.
+    for (const maxJobRuntimeSeconds of [2, 1]) {
+      const limits = { maxTokenLifeSeconds: 5, maxJobRuntimeSeconds, maxUploadTransferSeconds: 3, clockSkewSeconds: 0, transactionDelaySeconds: 1 };
+      await order.store.authorizeStagingGrant({ orderId, limits });
+    }
+    const settledMs = order.clock.nowMs() + 11_000;
+    const startUntil = (horizon: Date) => async () => {
+      await order.app(sql`update order_fences set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = ${order.now()}, horizon_expires_at = ${horizon} where order_id = ${orderId}`);
+      const receipt = firstReceiptRevision((await order.store.getOrder(orderId))!, [], order.clock.nowMs());
+      await t.database.db.insert(deletionReceiptRevisions).values(receiptRow(receipt));
+    };
+    await order.ready(startUntil(new Date(settledMs - 1)));
+    await order.clock.advance(11_000);
+    await order.app(order.result(await order.begin("second")));
+    await expectRefused(order.app(order.deleted), "fence_deleted");
+    // A repeated start by the store puts the horizon right.
+    expect(await order.start()).toMatchObject({ horizonExpiresAtMs: settledMs });
+    expect(await order.sweep("second")).toMatchObject({ status: "FINAL" });
+  });
 });
