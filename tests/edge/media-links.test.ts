@@ -5,6 +5,7 @@ import { InMemoryDeletionStore } from "../../src/deletion/memory.js";
 import { loadMediaBucket } from "../../src/edge/config.js";
 import {
   MEDIA_LINK_MAX_SECONDS,
+  MEDIA_LINK_MIN_SECONDS,
   mediaLinkScope,
   MediaLinkSigner,
   signMediaLink,
@@ -36,6 +37,27 @@ function coordinatorPermits(allowed: string, link: string): boolean {
     const prefix = rule.slice(slash).replace(/\/+$/, "");
     return prefix !== "" && asset.pathname.startsWith(`${prefix}/`) && asset.pathname.length > prefix.length + 1;
   });
+}
+
+/** What was thrown. Everything in it can be read by a logger: hidden fields, getters, the cause and the stack too. */
+async function thrownBy(run: () => unknown): Promise<Error> {
+  try {
+    await run();
+  } catch (error) {
+    expect(error).toBeInstanceOf(Error);
+    return error as Error;
+  }
+  throw new Error("Nothing was thrown");
+}
+
+/** No part of a link or of the credentials, and no field besides the usual ones and the refusal code. */
+function expectNothingPrivate(error: Error): void {
+  const text = inspect(error, { depth: 9, showHidden: true, getters: true }) + JSON.stringify(error) + String(error);
+  for (const secret of [CREDENTIALS.accessKeyId, CREDENTIALS.secretAccessKey, ACCOUNT, BUCKET, "X-Amz", "https://"]) {
+    expect(text).not.toContain(secret);
+  }
+  const fields = Reflect.ownKeys(error).filter((key) => !["stack", "message", "name", "code"].includes(String(key)));
+  expect(fields).toEqual([]);
 }
 
 describe("links to private media", () => {
@@ -98,19 +120,20 @@ describe("links to private media", () => {
     expect(r2.text(FILE)).toBe("the film");
   });
 
-  it.each<[MediaLinkUse, number]>([
-    ["playback", 300],
-    ["print", 172_800],
-  ])("a %s link lives for %i seconds at most", async (use, max) => {
+  it.each<[MediaLinkUse, number, number]>([
+    ["playback", 1, 300],
+    ["print", 136_800, 172_800],
+  ])("a %s link lives for %i to %i seconds", async (use, min, max) => {
     clock.ms += 999;
     const signedAt = clock.ms - 999;
     const longest = await signer.sign({ ...PLAY, use });
     expect(longest.expiresAtMs).toBe(signedAt + max * 1000);
     expect(await signer.sign({ ...PLAY, use, expiresInSeconds: max })).toEqual(longest);
-    const short = await signer.sign({ ...PLAY, use, expiresInSeconds: 1 });
-    expect(short.expiresAtMs).toBe(signedAt + 1000);
-    for (const expiresInSeconds of [max + 1, 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "60" as never]) {
+    const short = await signer.sign({ ...PLAY, use, expiresInSeconds: min });
+    expect(short.expiresAtMs).toBe(signedAt + min * 1000);
+    for (const expiresInSeconds of [max + 1, min - 1, 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "60" as never]) {
       await expect(signer.sign({ ...PLAY, use, expiresInSeconds })).rejects.toMatchObject({ code: "invalid_expiry" });
+      expect(() => signMediaLink(LOCATION, { ...PLAY, use, expiresInSeconds }, clock.ms)).toThrow(/invalid_expiry/);
     }
     clock.ms = short.expiresAtMs;
     expect(await open(short.url)).toEqual([403, "ExpiredRequest"]);
@@ -127,6 +150,25 @@ describe("links to private media", () => {
     for (const over of [{}, { use: "Print" }, { print: true }, { kind: "print" }, { maxSeconds: 172_800 }]) {
       await expect(signer.sign({ ...PLAY, ...(over as object), expiresInSeconds: 301 })).rejects.toThrow(/refused/);
     }
+  });
+
+  it.each([[["print"]], [[["print"]]], [new String("print")], [{ toString: (): string => "print" }], [["playback"]]])(
+    "takes the use as plain text only, not %o",
+    async (use) => {
+      const request = { ...PLAY, use: use as never };
+      await expect(signer.sign(request)).rejects.toMatchObject({ code: "invalid_use" });
+      expect(() => signMediaLink(LOCATION, request, clock.ms)).toThrow(/invalid_use/);
+    },
+  );
+
+  it("the shortest print link outlasts every retry of the coordinator's queue and its 24 hours", async () => {
+    // Its settings, from src/queue/postgres.ts there: 20 retries, from 2 s doubling to 1 h with jitter up to twice that,
+    // and 300 s for each of the 21 tries.
+    const waits = Array.from({ length: 20 }, (_, retry) => Math.min(3600, 4 * 2 ** retry));
+    const longestWait = waits.reduce((sum, wait) => sum + wait, 0) + 21 * 300;
+    clock.ms += 999;
+    const { expiresAtMs } = await signer.sign({ ...PRINT, expiresInSeconds: MEDIA_LINK_MIN_SECONDS.print });
+    expect(expiresAtMs - (clock.ms + longestWait * 1000)).toBeGreaterThanOrEqual(24 * HOUR_MS);
   });
 
   it("a print link still has the coordinator's 24 hours after the longest wait, at both of its checks", async () => {
@@ -175,6 +217,89 @@ describe("links to private media", () => {
   ])("refuses %o", async (over, code) => {
     const refused = signer.sign({ ...PLAY, ...(over as object) });
     await expect(refused).rejects.toMatchObject({ code, message: `Media link refused: ${code}` });
+  });
+
+  describe("reads the order before and after signing", () => {
+    const ACTIVE = "ACTIVE";
+    /** A signer whose store gives one answer per read, and that counts how often the secret was used. */
+    const scripted = (...answers: Array<string | null | Error>) => {
+      const seen = { reads: 0, signatures: 0, signaturesAtRead: [] as number[] };
+      const signed = newSigner({
+        credentials: {
+          accessKeyId: CREDENTIALS.accessKeyId,
+          get secretAccessKey() {
+            seen.signatures += 1;
+            return CREDENTIALS.secretAccessKey;
+          },
+        },
+        orders: {
+          getOrder: async (id) => {
+            seen.signaturesAtRead.push(seen.signatures);
+            const answer = answers[seen.reads++];
+            if (answer instanceof Error) throw answer;
+            const order = await orders.getOrder(id);
+            return answer && order ? { ...order, deletionState: answer as "ACTIVE" } : null;
+          },
+        },
+      });
+      return { seen, run: () => signed.sign(PRINT) };
+    };
+
+    it("signs once, between the two reads", async () => {
+      const { seen, run } = scripted(ACTIVE, ACTIVE);
+      expect(await open((await run()).url)).toEqual([200, "the film"]);
+      expect(seen).toEqual({ reads: 2, signatures: 1, signaturesAtRead: [0, 1] });
+    });
+
+    it.each([
+      ["DELETING", "order_not_active"],
+      ["DELETED", "order_not_active"],
+      [null, "order_not_found"],
+    ])("computes no signature when the first read says %s", async (state, code) => {
+      const { seen, run } = scripted(state, ACTIVE);
+      const error = await thrownBy(run);
+      expect(error).toMatchObject({ code });
+      expect(seen).toMatchObject({ reads: 1, signatures: 0 });
+      expectNothingPrivate(error);
+    });
+
+    it.each([
+      ["DELETING", "order_not_active"],
+      ["DELETED", "order_not_active"],
+      [null, "order_not_found"],
+    ])("withholds the signed link when the second read says %s", async (state, code) => {
+      const { seen, run } = scripted(ACTIVE, state);
+      const error = await thrownBy(run);
+      expect(error).toMatchObject({ code, message: `Media link refused: ${code}` });
+      expect(seen).toMatchObject({ reads: 2, signatures: 1 });
+      expectNothingPrivate(error);
+    });
+
+    it.each([0, 1])("passes on nothing of a store error at read %i", async (failing) => {
+      const adapter = Object.assign(new Error("connect postgres://app:hunter2@db"), { detail: "jo@example.com" });
+      const answers: Array<string | Error> = [ACTIVE, ACTIVE];
+      answers[failing] = adapter;
+      const error = await thrownBy(scripted(...answers).run);
+      expect(error.message).toBe("The order store could not be read");
+      expect(error).not.toHaveProperty("code");
+      expect(error).not.toHaveProperty("cause");
+      expect(inspect(error, { depth: 9, showHidden: true })).not.toMatch(/postgres|hunter2|jo@example/);
+      expectNothingPrivate(error);
+    });
+  });
+
+  it.each([
+    [{ orderId: "../x" }, "invalid_order_id"],
+    [{ filename: "../x" }, "invalid_filename"],
+    [{ use: "archive" }, "invalid_use"],
+    [{ expiresInSeconds: 0 }, "invalid_expiry"],
+  ])("a refusal of %o shows only its code, from both functions", async (over, code) => {
+    const request = { ...PLAY, ...(over as object) };
+    for (const run of [() => signer.sign(request), () => signMediaLink(LOCATION, request, clock.ms)]) {
+      const error = await thrownBy(run);
+      expect(error.message).toBe(`Media link refused: ${code}`);
+      expectNothingPrivate(error);
+    }
   });
 
   describe("when the order is deleted", () => {
@@ -295,5 +420,6 @@ describe("links to private media", () => {
 
   it("the limits cannot be changed at run time", () => {
     expect(Object.isFrozen(MEDIA_LINK_MAX_SECONDS)).toBe(true);
+    expect(Object.isFrozen(MEDIA_LINK_MIN_SECONDS)).toBe(true);
   });
 });

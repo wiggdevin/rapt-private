@@ -1,5 +1,5 @@
 import { assertFencedOrderId, isFinalFilename } from "../deletion/keys.js";
-import type { DeletionAuthorizationStore } from "../deletion/ports.js";
+import type { DeletionAuthorizationStore, OrderDeletionState } from "../deletion/ports.js";
 import { assertBucketName, R2_REGION, r2Host, type R2Location } from "./r2.js";
 import { presignUrl } from "./sigv4.js";
 
@@ -9,6 +9,11 @@ import { presignUrl } from "./sigv4.js";
  * which must use the same link.
  */
 export const MEDIA_LINK_MAX_SECONDS = Object.freeze({ playback: 300, print: 48 * 60 * 60 });
+/**
+ * The shortest life. For `print` that is the coordinator's 24 hours plus 14 for its queue: 20 retries wait up to 11.2 hours
+ * in all, and 21 tries of 5 minutes take 1.75. A shorter link could run out before the last retry.
+ */
+export const MEDIA_LINK_MIN_SECONDS = Object.freeze({ playback: 1, print: (24 + 14) * 60 * 60 });
 export type MediaLinkUse = keyof typeof MEDIA_LINK_MAX_SECONDS;
 
 export type MediaLinkRefusal =
@@ -37,7 +42,7 @@ export interface MediaLinkRequest {
   filename: string;
   /** Default `playback`. Only `print`, by name, reaches the longer limit. */
   use?: MediaLinkUse;
-  /** Whole seconds, at most the limit of this use, which is also the default. */
+  /** Whole seconds, within the limits of this use. The default is the longest life. */
   expiresInSeconds?: number;
 }
 
@@ -62,15 +67,37 @@ export function mediaLinkScope({ accountId, bucket, keyPrefix = "" }: Omit<Media
  * for the files of real orders use `MediaLinkSigner`. A drill without orders can use this one.
  */
 export function signMediaLink(location: MediaLocation, request: MediaLinkRequest, timestampMs: number): MediaLink {
-  const { orderId, filename, use = "playback" } = request;
+  return signChecked(location, checkRequest(request), timestampMs);
+}
+
+interface CheckedRequest {
+  orderId: string;
+  filename: string;
+  seconds: number;
+}
+
+/** Reads each field once, so that what was checked is what gets signed. */
+function checkRequest(request: MediaLinkRequest): CheckedRequest {
+  const { orderId, filename, use = "playback", expiresInSeconds } = request;
   if (!isOrderId(orderId)) throw new MediaLinkRefusedError("invalid_order_id");
   if (!isFinalFilename(filename)) throw new MediaLinkRefusedError("invalid_filename");
-  if (!Object.hasOwn(MEDIA_LINK_MAX_SECONDS, use)) throw new MediaLinkRefusedError("invalid_use");
-  const max = MEDIA_LINK_MAX_SECONDS[use];
-  const seconds = request.expiresInSeconds ?? max;
-  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > max) {
+  // `Object.hasOwn` turns its argument into text, so `["print"]` would pass as "print".
+  if (typeof use !== "string" || !Object.hasOwn(MEDIA_LINK_MAX_SECONDS, use)) {
+    throw new MediaLinkRefusedError("invalid_use");
+  }
+  const seconds = expiresInSeconds ?? MEDIA_LINK_MAX_SECONDS[use];
+  if (
+    !Number.isSafeInteger(seconds) ||
+    seconds < MEDIA_LINK_MIN_SECONDS[use] ||
+    seconds > MEDIA_LINK_MAX_SECONDS[use]
+  ) {
     throw new MediaLinkRefusedError("invalid_expiry");
   }
+  return { orderId, filename, seconds };
+}
+
+function signChecked(location: MediaLocation, request: CheckedRequest, timestampMs: number): MediaLink {
+  const { orderId, filename, seconds } = request;
   const [host = "", ...folders] = `${mediaLinkScope(location)}${orderId}/${filename}`.split("/");
   return {
     method: "GET",
@@ -114,14 +141,27 @@ export class MediaLinkSigner {
   }
 
   async sign(request: MediaLinkRequest): Promise<MediaLink> {
-    const { orders, now = Date.now } = this.#options;
-    // Checked and signed before the order is read, so that a slow read makes the link shorter and never longer.
-    const { orderId } = request;
-    const link = signMediaLink(this.#options, { ...request, orderId }, now());
-    const order = await orders.getOrder(orderId);
-    if (!order) throw new MediaLinkRefusedError("order_not_found");
-    if (order.deletionState !== "ACTIVE") throw new MediaLinkRefusedError("order_not_active");
+    const checked = checkRequest(request);
+    // Before the order is read, so that a slow read makes the link shorter and never longer.
+    const timestampMs = (this.#options.now ?? Date.now)();
+    // Before signing, so that no link ever exists for an order that is not ACTIVE. After it, for a deletion that began
+    // in between.
+    await this.#requireActive(checked.orderId);
+    const link = signChecked(this.#options, checked, timestampMs);
+    await this.#requireActive(checked.orderId);
     return link;
+  }
+
+  async #requireActive(orderId: string): Promise<void> {
+    let state: OrderDeletionState | undefined;
+    try {
+      state = (await this.#options.orders.getOrder(orderId))?.deletionState;
+    } catch {
+      // The adapter's error may hold a connection string or customer data, so nothing of it goes on, not even as `cause`.
+      throw new Error("The order store could not be read");
+    }
+    if (state === undefined) throw new MediaLinkRefusedError("order_not_found");
+    if (state !== "ACTIVE") throw new MediaLinkRefusedError("order_not_active");
   }
 }
 

@@ -10,10 +10,10 @@ const signer = new MediaLinkSigner({ ...bucket, orders, allowedHosts });
 const { url, expiresAtMs } = await signer.sign({ orderId, filename }); // for playback
 ```
 
-| `use` | Longest life, also when no life is given | For |
-|---|---|---|
-| `playback`, the default | 300 s | A player, right before it loads the file |
-| `print` | 48 h | The `artwork_url` of a print job |
+| `use` | Shortest life | Longest life, also when no life is given | For |
+|---|---|---|---|
+| `playback`, the default | 1 s | 300 s | A player, right before it loads the file |
+| `print` | 38 h | 48 h | The `artwork_url` of a print job |
 
 Only `use: "print"` reaches the longer limit. A larger number without it is refused.
 
@@ -21,7 +21,11 @@ Only `use: "print"` reaches the longer limit. A larger number without it is refu
 Nobody can take the link back in between.
 
 A link reads exactly `orders/<order>/<filename>`. It cannot list, write or delete, and it cannot be changed to another
-file, bucket or lifetime: the store answers 403. The signer refuses any order that is not ACTIVE.
+file, bucket or lifetime: the store answers 403.
+
+`MediaLinkSigner` reads the order before it signs, and refuses any order that is not ACTIVE. It reads the order again after
+signing, in case a deletion began in between. If the order store fails, it throws `The order store could not be read`,
+without the store's own error: look for that one in the store's log.
 
 Links are never in the edge manifest, which is public.
 
@@ -38,6 +42,10 @@ Links are never in the edge manifest, which is public.
 **Life.** The coordinator refuses artwork with less than 24 hours left, when it takes a job and again right before it sends
 the order. So a job may wait one second less than 24 hours after its link was signed. Pass `expiresAtMs` on as the expiry
 of the artwork. Every retry must use the same link, and signing again gives another one.
+
+A life below 38 hours is refused: 24 for the coordinator and 14 for its queue. With the queue's present settings, 20 retries
+wait up to 11.2 hours in all, and 21 tries of 5 minutes take 1.75. If those settings grow, `MEDIA_LINK_MIN_SECONDS` must
+too. A vendor that keeps answering 429 can hold a job longer than any of this.
 
 **A signed link cannot be renewed.** The coordinator's print guide asks for access that can be extended behind the same
 URL, for example when the vendor is down. This link cannot do that: a job that waits longer fails with `artwork_expiring`
@@ -80,8 +88,9 @@ entry for the coordinator is then `mediaLinkScope(location)` too, and ends in `d
   and the second sweep removes what slipped through.
 - Withdrawing an edition does not end a link. Only the removal of the file, the expiry or the end of the R2 token does.
 - Changing the secret of the R2 token should end all links at once, print links too: Cloudflare says that it is
-  [invalid immediately](https://developers.cloudflare.com/r2/api/tokens/). We have not tried it with a link. So when the token is rotated, keep the old one until the last
-  print link signed with it has expired or is no longer needed: up to 48 hours, not 5 minutes.
+  [invalid immediately](https://developers.cloudflare.com/r2/api/tokens/). We have not tried it with a link. So when the
+  token is rotated, keep the old one until the last print link signed with it has expired or is no longer needed: up to 48
+  hours, not 5 minutes.
 
 ## Settings
 
@@ -91,4 +100,5 @@ entry for the coordinator is then `mediaLinkScope(location)` too, and ends in `d
 ## Not tested against the real service
 
 R2 itself has not been called. To measure in staging: 200 for a fresh link, 403 after its expiry and for another method,
-404 right after the file is deleted, 403 after the token is revoked, and what happens to a download that is running at that moment.
+404 right after the file is deleted, 403 after the token is revoked, and what happens to a download that is running at that
+moment.
