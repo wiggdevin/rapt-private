@@ -1517,3 +1517,49 @@ describe("deliberately refused: scan-like sequences after a store hostname", () 
     expect(shipped(rest)).not.toThrow();
   });
 });
+
+describe("a card path followed by dot segments that would remove it", () => {
+  const paths = ["c", "e"].map((prefix) => `raptcards.com/${prefix}/TESTCODE/../..`);
+  const values = [
+    ...paths,
+    ...paths.map((path) => `https://${path}`),
+    "raptcards.com/x/../c/TESTCODE/../..",
+    "raptcards.com/./c/TESTCODE/../..",
+  ];
+
+  const places: Array<[string, (value: string) => unknown]> = [
+    ["sender name", (v) => renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, senderName: v } })],
+    [
+      "brand name",
+      (v) => renderEmail({ template: "card_shipped", data: cardShippedFixture }, { ...TEST_CONFIG, brandName: v }),
+    ],
+    [
+      "footer line",
+      (v) => renderEmail({ template: "card_shipped", data: cardShippedFixture }, { ...TEST_CONFIG, footerLine: v }),
+    ],
+    [
+      "address line",
+      (v) => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, shipTo: [v] } }),
+    ],
+    [
+      "order link",
+      (v) => renderEmail({ template: "order_confirmation", data: { ...orderConfirmationFixture, orderUrl: v } }),
+    ],
+    [
+      "tracking link",
+      (v) => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl: v } }),
+    ],
+  ];
+
+  describe.each(places)("in the %s", (name, render) => {
+    it.each(values)("refuses %s", (value) => {
+      const error = validationError(() => render(value));
+      // A link field refuses a value with no scheme before it looks any further.
+      const expected =
+        name.endsWith(" link") && !value.startsWith("https://")
+          ? "must be an absolute https URL without credentials"
+          : "must not contain a card scan link";
+      expect(error.issues.map((issue) => issue.message)).toContain(expected);
+    });
+  });
+});

@@ -32,15 +32,21 @@ the renderer's input type, or throws if the record is not sendable.
 
 ## What is deliberately refused
 
-The detector checks the link's path on its own, and then also resolves the whole
-remainder of the link as if it were one path. The second check catches a path
-split by an encoded `?` or `#`. It also means that a link which names the store's
-hostname and later, anywhere in the same link, holds a sequence that resolves to
-`/c/...` or `/e/...` is refused, even when that sequence sits in a query string or
-a fragment and the link is not a scan link.
+After the store's hostname, the detector reads the link's path on its own and
+then the whole remainder of the link as if it were one path. A link is refused if
+`c` or `e` is ever the first segment on either reading, as written or after `.`
+and `..` are resolved. The second reading catches a path split by an encoded `?`
+or `#`. It also means that a link which names the store's hostname and later,
+anywhere in the same link, holds a sequence that resolves to `/c/...` or `/e/...`
+is refused, even when that sequence sits in a query string or a fragment and the
+link is not a scan link.
 
-This fails closed: it can block an email, never leak a card. A real carrier link
-would need both the store's hostname and a `/../c/` or `/../e/` sequence to hit
-it. If an operator sees a tracking link refused for this reason, send the
-carrier's plain tracking link instead, without the query string or fragment that
-carries the store address.
+Link fields are also checked against their own origin: a query value or fragment
+that starts with `/` is read as a path on the link's own host, so
+`/help?next=/c/...` on the store's host is refused.
+
+These checks refuse when in doubt, so they can block an email that carried no
+card. A real carrier link would need both the store's hostname and such a
+sequence to hit it. If an operator sees a tracking link refused for this reason,
+send the carrier's plain tracking link instead, without the query string or
+fragment that carries the store address.

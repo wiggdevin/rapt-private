@@ -50,15 +50,27 @@ export function canonicalize(value: string): string | null {
  */
 const STORE_HOST_AND_PATH = /(?<![\p{L}\p{M}\p{N}-])raptcards\.com\.*(?::\d*)?(?=[/\\]([^\s"'<>]*))/gu;
 
-/** First path segment once empty and dot segments are resolved. */
-function firstSegment(path: string): string {
+const isCardSegment = (segment: string): boolean => {
+  const name = segment.split(/[?#]/)[0];
+  return name === "c" || name === "e";
+};
+
+/**
+ * True when `c` or `e` is ever the first segment of the path: as written, before
+ * any later `..` removes it, or once empty and dot segments are resolved. A mail
+ * client links the visible text and can stop short of trailing `..` segments.
+ */
+function reachesCardPath(path: string): boolean {
   const kept: string[] = [];
   for (const segment of path.split(/[/\\]/)) {
     if (segment === "" || segment === ".") continue;
     if (segment === "..") kept.pop();
-    else kept.push(segment);
+    else {
+      kept.push(segment);
+      if (kept.length === 1 && isCardSegment(segment)) return true;
+    }
   }
-  return (kept[0] ?? "").split(/[?#]/)[0] ?? "";
+  return false;
 }
 
 /**
@@ -73,7 +85,7 @@ export function isScanLink(value: string): boolean {
     // The pathname alone first: dot segments in a query or fragment must not
     // remove it. Then the whole capture, for a path split by an encoded delimiter.
     const pathname = captured.split(/[?#]/, 1)[0] ?? "";
-    if ([pathname, captured].map(firstSegment).some((segment) => segment === "c" || segment === "e")) return true;
+    if (reachesCardPath(pathname) || reachesCardPath(captured)) return true;
   }
   return false;
 }
