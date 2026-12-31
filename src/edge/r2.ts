@@ -1,7 +1,10 @@
 import { amzDate, encodeS3Path, sha256Hex, signHeaders, type SigV4Credentials } from "./sigv4.js";
 
-/** `If-None-Match: *` creates only. `If-Match: <etag>` replaces only the version that was read. */
-export type EdgePutCondition = { ifNoneMatch: "*" } | { ifMatch: string };
+/**
+ * `If-None-Match: *` creates only. `If-Match: <etag>` replaces only the version that was read, so it takes one strong
+ * ETag in quotes. Never both.
+ */
+export type EdgePutCondition = { ifNoneMatch: "*"; ifMatch?: never } | { ifMatch: string; ifNoneMatch?: never };
 
 export interface EdgePutOptions {
   contentType: string;
@@ -9,7 +12,8 @@ export interface EdgePutOptions {
   condition: EdgePutCondition;
 }
 
-export type EdgePutResult = { ok: true; etag: string } | { ok: false; reason: "precondition_failed" };
+/** `etag` is null when the object was written but the reply named no usable ETag: read the object to get it. */
+export type EdgePutResult = { ok: true; etag: string | null } | { ok: false; reason: "precondition_failed" };
 
 /** The only storage operations the publisher needs. Every write is conditional on purpose. */
 export interface EdgeObjectStore {
@@ -37,6 +41,7 @@ export class EdgeStoreError extends Error {
   constructor(
     readonly operation: "get" | "put" | "head",
     readonly status: number | null,
+    /** One of ours, or a provider's code from `PROVIDER_CODES`. Never other text from a reply. */
     readonly code: string,
     readonly transient: boolean,
   ) {
@@ -55,14 +60,53 @@ export interface R2ObjectStoreOptions extends R2Location {
   fetch?: typeof fetch;
   now?: () => number;
   timeoutMs?: number;
+  /** A larger object is not read. Default 32 MiB: eight times the largest shard that a player accepts. */
+  maxObjectBytes?: number;
 }
 
 export const R2_REGION = "auto";
+const MAX_OBJECT_BYTES = 32 * 1024 * 1024;
+/** A longer error reply counts as one without a code. */
+const MAX_ERROR_BYTES = 16 * 1024;
 
+/**
+ * What a reply may add to our error messages. Anything else could be a piece of the request, such as its signature.
+ * From https://developers.cloudflare.com/r2/api/error-codes/ and, after the gap, S3's own list.
+ */
+const PROVIDER_CODES: ReadonlySet<string> = new Set([
+  "AccessDenied",
+  "BadDigest",
+  "ClientDisconnect",
+  "EntityTooLarge",
+  "ExpiredRequest",
+  "IncompleteBody",
+  "InternalError",
+  "InvalidBucketName",
+  "InvalidObjectName",
+  "MissingContentLength",
+  "NoSuchBucket",
+  "NoSuchKey",
+  "NotEntitled",
+  "ObjectLockedByBucketPolicy",
+  "PreconditionFailed",
+  "ServiceUnavailable",
+  "SignatureDoesNotMatch",
+  "TooManyRequests",
+  "Unauthorized",
+
+  "InvalidAccessKeyId",
+  "InvalidArgument",
+  "InvalidRequest",
+  "MethodNotAllowed",
+  "NotImplemented",
+  "RequestTimeTooSkewed",
+  "SlowDown",
+]);
+
+/** The host is always `https`, in lower case, without a port or path. An id that would change that is refused. */
 export function r2Host(accountId: string): string {
-  if (!/^[A-Za-z0-9]+$/.test(accountId)) throw new Error("CLOUDFLARE_ACCOUNT_ID is not a bare account id");
-  // Clients send the host in lower case, and the signature covers it.
-  return `${accountId.toLowerCase()}.r2.cloudflarestorage.com`;
+  if (!/^[a-z0-9]{1,63}$/.test(accountId)) throw new Error("CLOUDFLARE_ACCOUNT_ID is not a bare lower-case account id");
+  return `${accountId}.r2.cloudflarestorage.com`;
 }
 
 export function assertBucketName(bucket: string): string {
@@ -93,26 +137,31 @@ export class R2ObjectStore implements EdgeObjectStore, ObjectInfoPort {
       throw new EdgeStoreError("get", 404, code, false);
     }
     if (res.status !== 200) throw await toStoreError("get", res);
-    const etag = res.headers.get("etag");
-    if (!etag) throw new EdgeStoreError("get", 200, "MissingETag", false);
-    return { body: await readBody("get", res), etag };
+    const etag = strongEtag(res);
+    if (etag === null) {
+      drop(res);
+      throw new EdgeStoreError("get", 200, "NoUsableETag", false);
+    }
+    const body = await readAtMost(res, this.#options.maxObjectBytes ?? MAX_OBJECT_BYTES).catch(() => {
+      throw new EdgeStoreError("get", 200, "BodyReadFailed", true);
+    });
+    if (!body) throw new EdgeStoreError("get", 200, "BodyTooLarge", false);
+    return { body, etag };
   }
 
   async put(key: string, body: Uint8Array, options: EdgePutOptions): Promise<EdgePutResult> {
     const res = await this.request("PUT", key, body, {
       "content-type": options.contentType,
       "cache-control": options.cacheControl,
-      ...("ifMatch" in options.condition
-        ? { "if-match": options.condition.ifMatch }
-        : { "if-none-match": options.condition.ifNoneMatch }),
+      ...conditionHeader(options.condition),
     });
     if (res.status === 412) {
-      await res.body?.cancel();
+      drop(res);
       return { ok: false, reason: "precondition_failed" };
     }
     if (res.status !== 200) throw await toStoreError("put", res);
-    await res.body?.cancel();
-    return { ok: true, etag: res.headers.get("etag") ?? "" };
+    drop(res);
+    return { ok: true, etag: strongEtag(res) };
   }
 
   /** Null for 404. A HEAD reply has no body, so a missing bucket looks the same as a missing object. */
@@ -121,9 +170,9 @@ export class R2ObjectStore implements EdgeObjectStore, ObjectInfoPort {
     if (res.status === 404) return null;
     if (res.status !== 200) throw await toStoreError("head", res);
     const length = res.headers.get("content-length");
-    const etag = res.headers.get("etag");
+    const etag = strongEtag(res);
     const lastModifiedMs = Date.parse(res.headers.get("last-modified") ?? "");
-    if (length === null || !/^\d+$/.test(length) || !etag || Number.isNaN(lastModifiedMs)) {
+    if (length === null || !/^\d+$/.test(length) || etag === null || Number.isNaN(lastModifiedMs)) {
       throw new EdgeStoreError("head", 200, "IncompleteReply", false);
     }
     return { size: Number(length), contentType: res.headers.get("content-type") ?? "", etag, lastModifiedMs };
@@ -163,17 +212,56 @@ export class R2ObjectStore implements EdgeObjectStore, ObjectInfoPort {
 
 const OPERATION = { GET: "get", PUT: "put", HEAD: "head" } as const;
 
-async function readBody(operation: "get" | "put" | "head", res: Response): Promise<Uint8Array> {
-  try {
-    return new Uint8Array(await res.arrayBuffer());
-  } catch {
-    throw new EdgeStoreError(operation, res.status, "BodyReadFailed", true);
+/** One strong ETag in quotes. Weak ones, lists and `*` do not name one version. */
+const STRONG_ETAG = /^"[\x21\x23-\x7e]+"$/;
+
+function strongEtag(res: Response): string | null {
+  const etag = res.headers.get("etag");
+  return etag !== null && STRONG_ETAG.test(etag) ? etag : null;
+}
+
+/** The type allows only one of the two. This also holds for callers that the compiler does not see. */
+function conditionHeader({ ifMatch, ifNoneMatch }: EdgePutCondition): Record<string, string> {
+  if (ifMatch === undefined && ifNoneMatch === "*") return { "if-none-match": "*" };
+  if (ifNoneMatch === undefined && typeof ifMatch === "string" && STRONG_ETAG.test(ifMatch)) {
+    return { "if-match": ifMatch };
   }
+  throw new Error('A write needs either ifNoneMatch "*" or ifMatch with one strong quoted ETag');
+}
+
+/** Lets go of a body that nobody reads. The status is known by now, so neither an error nor a delay here matters. */
+function drop(res: Response): void {
+  res.body?.cancel().catch(() => {});
+}
+
+/** Null when there is more. It stops reading there. Throws if the body breaks off. */
+async function readAtMost(res: Response, maxBytes: number): Promise<Uint8Array | null> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = res.body?.getReader();
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > maxBytes) {
+      reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, at);
+    at += chunk.length;
+  }
+  return all;
 }
 
 async function errorCode(res: Response): Promise<string> {
-  const text = await res.text().catch(() => "");
-  return /<Code>([A-Za-z0-9]{1,64})<\/Code>/.exec(text)?.[1] ?? "Unknown";
+  const body = await readAtMost(res, MAX_ERROR_BYTES).catch(() => null);
+  const code = /<Code>([A-Za-z0-9]{1,64})<\/Code>/.exec(new TextDecoder().decode(body ?? undefined))?.[1] ?? "";
+  return PROVIDER_CODES.has(code) ? code : "Unknown";
 }
 
 async function toStoreError(operation: "get" | "put" | "head", res: Response): Promise<EdgeStoreError> {

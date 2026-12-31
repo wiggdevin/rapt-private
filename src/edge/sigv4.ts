@@ -12,11 +12,11 @@ export interface SigV4Credentials {
 
 export interface SigV4Request {
   method: string;
-  /** Decoded absolute path, for example `/bucket/some key`. Encoded here, once, as S3 expects. */
+  /** Decoded absolute path without `.` or `..`, for example `/bucket/some key`. Encoded here, once, as S3 expects. */
   path: string;
   /** Decoded query pairs. */
   query?: ReadonlyArray<readonly [string, string]>;
-  /** Every header listed here is signed. Must include `host`. */
+  /** Every header listed here is signed. Must include `host`: a bare lower-case name, without a port. */
   headers: Readonly<Record<string, string>>;
   /** Hex SHA-256 of the body, or `UNSIGNED-PAYLOAD`. */
   payloadHash: string;
@@ -33,6 +33,8 @@ export interface SigV4Context {
 
 export const UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
 const ALGORITHM = "AWS4-HMAC-SHA256";
+/** Seven days, the longest S3 allows. */
+const MAX_EXPIRY_SECONDS = 604_800;
 
 export function sha256Hex(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
@@ -46,8 +48,24 @@ export function encodeRfc3986(value: string): string {
   );
 }
 
+/** Refuses `.` and `..`: HTTP clients resolve them, so the request would go to another path than the signed one. */
 export function encodeS3Path(path: string): string {
-  return path.split("/").map(encodeRfc3986).join("/");
+  const segments = path.split("/");
+  if (segments.some((s) => s === "." || s === "..")) throw new Error("A path to sign cannot have a . or .. segment");
+  return segments.map(encodeRfc3986).join("/");
+}
+
+/**
+ * A URL parser rewrites a host in capitals, drops `:443` and reads `127.1` as an address. The signature covers the host
+ * as it is sent, so only a host that stays as it is may be signed.
+ */
+function signedHost(headers: ReadonlyArray<readonly [string, string]>): string {
+  const host = headers.find(([k]) => k === "host")?.[1] ?? "";
+  const url = `https://${host}/`;
+  if (!/^[a-z0-9.-]+$/.test(host) || !URL.canParse(url) || new URL(url).host !== host) {
+    throw new Error("The host to sign must be a lower-case name without a port or path");
+  }
+  return host;
 }
 
 /** `20130524T000000Z` */
@@ -67,11 +85,14 @@ function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function canonicalHeaders(headers: Readonly<Record<string, string>>): { block: string; signed: string } {
+function canonicalHeaders(headers: Readonly<Record<string, string>>): { block: string; signed: string; host: string } {
   const entries = Object.entries(headers)
     .map(([k, v]) => [k.toLowerCase(), v.trim().replace(/ +/g, " ")] as const)
     .sort((a, b) => compare(a[0], b[0]));
+  // They would be sent as one header with both values.
+  if (new Set(entries.map(([k]) => k)).size < entries.length) throw new Error("A header to sign is named twice");
   return {
+    host: signedHost(entries),
     block: entries.map(([k, v]) => `${k}:${v}\n`).join(""),
     signed: entries.map(([k]) => k).join(";"),
   };
@@ -119,15 +140,17 @@ export function presignUrl(
   context: SigV4Context,
   expiresInSeconds: number,
 ): string {
-  const host = Object.entries(request.headers).find(([k]) => k.toLowerCase() === "host")?.[1];
-  if (!host) throw new Error("presignUrl needs a host header");
+  if (!Number.isInteger(expiresInSeconds) || expiresInSeconds < 1 || expiresInSeconds > MAX_EXPIRY_SECONDS) {
+    throw new Error("A presigned URL lives for 1 to 604800 whole seconds");
+  }
+  const { host, signed } = canonicalHeaders(request.headers);
   const query: Array<readonly [string, string]> = [
     ...(request.query ?? []),
     ["X-Amz-Algorithm", ALGORITHM],
     ["X-Amz-Credential", `${context.credentials.accessKeyId}/${credentialScope(context)}`],
     ["X-Amz-Date", amzDate(context.timestampMs)],
     ["X-Amz-Expires", String(expiresInSeconds)],
-    ["X-Amz-SignedHeaders", canonicalHeaders(request.headers).signed],
+    ["X-Amz-SignedHeaders", signed],
   ];
   const canonical = buildCanonicalRequest({ ...request, query, payloadHash: UNSIGNED_PAYLOAD });
   const sig = signature(buildStringToSign(canonical, context), context);
