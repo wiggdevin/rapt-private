@@ -64,15 +64,8 @@ export class InMemoryMediaBucket implements MediaBucket {
     }
   }
 
-  async removeMedia(media: StoredMedia): Promise<void> {
-    if (media.kind === "object") return this.deleteObject(media.key);
-    if (media.kind === "multipart_upload") {
-      this.uploads.delete(media.id);
-      return;
-    }
-    const left = (this.versions.get(media.key) ?? []).filter(({ id }) => id !== media.id);
-    if (left.length > 0) this.versions.set(media.key, left);
-    else this.versions.delete(media.key);
+  async removeMedia(media: readonly StoredMedia[]): Promise<void> {
+    for (const item of media) this.remove(item);
   }
 
   /** Every key that something is stored under, for assertions. */
@@ -80,6 +73,17 @@ export class InMemoryMediaBucket implements MediaBucket {
     const keys = new Set<string>();
     for await (const { key } of this.listMedia(prefix)) keys.add(key);
     return [...keys].sort();
+  }
+
+  private remove(media: StoredMedia): void {
+    if (media.kind === "multipart_upload") {
+      this.uploads.delete(media.id);
+      return;
+    }
+    // An "object" is only listed where no versions are kept.
+    const left = (this.versions.get(media.key) ?? []).filter(({ id }) => media.kind !== "object" && id !== media.id);
+    if (left.length > 0) this.versions.set(media.key, left);
+    else this.versions.delete(media.key);
   }
 
   private read(key: string): string | null {

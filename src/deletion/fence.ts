@@ -4,6 +4,7 @@ import { effectiveHorizonMs, resolveHorizonLimits, type DeletionHorizonLimits } 
 import {
   finalPrefixFor,
   isExactEtag,
+  isFencedOrderId,
   isFinalFilename,
   isStagingKeyOf,
   MEDIA_ROOTS,
@@ -249,21 +250,21 @@ export class RaceFreeDeletionFence {
   }
 
   private async scanOrder(orderId: string): Promise<keyof FenceOrphanScan | null> {
-    const order = orderId === "" ? null : await this.store.getOrder(orderId);
+    const order = isFencedOrderId(orderId) ? await this.store.getOrder(orderId) : null;
     if (!order) return "unknownOrders";
     if (order.deletionState !== "DELETED") return null;
     // Listed again, because the order may have become DELETED since the first listing. Then this was no orphan.
     const ticket = await this.beginSweep(orderId, "second");
-    const found = await this.listOrder(orderId);
-    if (found.length === 0) return "unclear"; // An empty listing that disagrees with another one. Not recorded.
-    return (await this.recordOrphans(orderId, ticket, found.length)) ? "cleaned" : "failed";
+    const found = countOf(await this.listOrder(orderId));
+    if (found === 0) return "unclear"; // An empty listing that disagrees with another one. Not recorded.
+    return (await this.recordOrphans(orderId, ticket, found)) ? "cleaned" : "failed";
   }
 
   /** For an order that was already proven empty: it looks before it removes, so that a finding is never lost. */
   private async checkAgain(orderId: string): Promise<DeletionReceiptRecord> {
     const ticket = await this.beginSweep(orderId, "second");
-    const { length } = await this.listOrder(orderId);
-    if (length > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, length));
+    const found = countOf(await this.listOrder(orderId));
+    if (found > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, found));
     return this.recordClean(orderId, ticket);
   }
 
@@ -294,21 +295,23 @@ export class RaceFreeDeletionFence {
     return result.receipt;
   }
 
-  /** One file that cannot be removed does not keep the others. What counts in the end is the listing, not the answers. */
+  /** A bucket that fails does not keep the others. What counts in the end is the listing, not the answers. */
   private async empty(orderId: string): Promise<{ leftovers: number; cause?: unknown }> {
     let cause: unknown;
     for (const { bucket, media } of await this.listOrder(orderId)) {
-      await bucket.removeMedia(media).catch((error: unknown) => (cause ??= error));
+      if (media.length > 0) await bucket.removeMedia(media).catch((error: unknown) => (cause ??= error));
     }
-    return { leftovers: (await this.listOrder(orderId)).length, cause };
+    return { leftovers: countOf(await this.listOrder(orderId)), cause };
   }
 
-  private async listOrder(orderId: string): Promise<Array<{ bucket: SweepableBucket; media: StoredMedia }>> {
-    const found: Array<{ bucket: SweepableBucket; media: StoredMedia }> = [];
+  private async listOrder(orderId: string): Promise<FoundMedia[]> {
+    const found: FoundMedia[] = [];
     for (const bucket of this.allBuckets) {
+      const media: StoredMedia[] = [];
       for (const prefix of mediaPrefixesFor(orderId)) {
-        for await (const media of listUnder(bucket, prefix)) found.push({ bucket, media });
+        for await (const item of listUnder(bucket, prefix)) media.push(item);
       }
+      found.push({ bucket, media });
     }
     return found;
   }
@@ -324,6 +327,15 @@ export class RaceFreeDeletionFence {
       }
     }
   }
+}
+
+interface FoundMedia {
+  bucket: SweepableBucket;
+  media: StoredMedia[];
+}
+
+function countOf(found: readonly FoundMedia[]): number {
+  return found.reduce((sum, { media }) => sum + media.length, 0);
 }
 
 /** A key from somewhere else would be another order's file, and the next step may be to remove it. */

@@ -274,12 +274,14 @@ describe("the start of a deletion", () => {
     expect(await everything()).toEqual([]);
   });
 
-  it("removes what it can when one file cannot be removed, says why, and finishes on a repeat", async () => {
+  it("goes on with the other buckets when one fails, says why, and finishes on a repeat", async () => {
     await promote(await stagedPhoto());
-    const sticky = fenceWith(
-      {},
-      { media: { removeMedia: (item) => (item.key.startsWith("orders/") ? fail() : media.removeMedia(item)) } },
-    );
+    await backup.putObject("orders/ord-1/photo.jpg", "x");
+    const removeMedia = async (items: readonly StoredMedia[]) => {
+      await media.removeMedia(items.filter(({ key }) => !key.startsWith("orders/")));
+      return fail();
+    };
+    const sticky = fenceWith({}, { media: { removeMedia } });
     const error = await sticky.initiateDeletion(ORDER).catch((e: unknown) => e);
     expect(error).toMatchObject({ code: "media_remains", cause: new Error("connection lost") });
     expect(await everything()).toEqual(["orders/ord-1/photo.jpg"]);
@@ -290,7 +292,7 @@ describe("the start of a deletion", () => {
 
   it("believes the listing, not a lost answer to a delete", async () => {
     await stagedPhoto();
-    const lost = fenceWith({}, { media: { removeMedia: async (item) => (await media.removeMedia(item), fail()) } });
+    const lost = fenceWith({}, { media: { removeMedia: async (items) => (await media.removeMedia(items), fail()) } });
     expect((await lost.initiateDeletion(ORDER)).firstSweepDoneAtMs).toBe(START_MS);
   });
 
@@ -521,7 +523,8 @@ describe("the orphan scan", () => {
       await deletedOrder(orderId);
       await media.putObject(`staging/${orderId}/1/1`, "x");
     }
-    const removeMedia = (item: StoredMedia) => (item.key.includes(ORDER) ? fail() : media.removeMedia(item));
+    const removeMedia = (items: readonly StoredMedia[]) =>
+      items.some(({ key }) => key.includes(ORDER)) ? fail() : media.removeMedia(items);
     expect(await fenceWith({}, { media: { removeMedia } }).scanForOrphans()).toMatchObject({
       cleaned: ["ord-2"],
       failed: [ORDER],
@@ -531,6 +534,19 @@ describe("the orphan scan", () => {
     expect(await fenceWith({}, { store: { recordSweep } }).scanForOrphans()).toMatchObject({ failed: [ORDER] });
     // Not on record, so not removed either.
     expect(await everything()).toEqual(["staging/ord-1/1/1"]);
+  });
+
+  it("reports a folder that cannot belong to an order, without asking the store about it", async () => {
+    await media.putObject("tmp/not an id/x", "x");
+    await media.putObject("staging//x", "x");
+    const getOrder = fail;
+    expect(await fenceWith({}, { store: { getOrder } }).scanForOrphans()).toEqual({
+      cleaned: [],
+      failed: [],
+      unclear: [],
+      unknownOrders: ["", "not an id"],
+    });
+    expect(await everything()).toEqual(["staging//x", "tmp/not an id/x"]);
   });
 
   it("does not take an empty second listing for an answer", async () => {
@@ -553,6 +569,24 @@ describe("the orphan scan", () => {
       throw new Error("access denied");
     };
     await expect(fenceWith({}, { backup: { listMedia } }).scanForOrphans()).rejects.toThrow("access denied");
+  });
+});
+
+describe("the in-memory bucket", () => {
+  async function listed(bucket: MediaBucket, prefix: string): Promise<StoredMedia[]> {
+    const all: StoredMedia[] = [];
+    for await (const item of bucket.listMedia(prefix)) all.push(item);
+    return all;
+  }
+
+  it("removes exactly the versions it is given", async () => {
+    await backup.putObject("tmp/ord-1/a", "old");
+    const [old] = await listed(backup, "tmp/");
+    await backup.putObject("tmp/ord-1/a", "new");
+    await backup.deleteObject("tmp/ord-1/a");
+    await backup.removeMedia([old!]);
+    const left = await listed(backup, "tmp/");
+    expect(left.map(({ kind }) => kind)).toEqual(["version", "delete_marker"]);
   });
 });
 

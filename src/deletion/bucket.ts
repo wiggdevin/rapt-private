@@ -16,8 +16,11 @@ export interface SweepableBucket {
    * cannot list, is an error and never an empty list.
    */
   listMedia(prefix: string): AsyncIterable<StoredMedia>;
-  /** For good, not behind a delete marker. Removing what is already gone is no error. */
-  removeMedia(media: StoredMedia): Promise<void>;
+  /**
+   * For good, not behind a delete marker. Removing what is already gone is no error. One item that cannot be removed does
+   * not keep the others: all of them are tried, and then it throws.
+   */
+  removeMedia(media: readonly StoredMedia[]): Promise<void>;
 }
 
 export type CopyObjectResult = { copied: true } | { copied: false; reason: "source_changed" | "source_missing" };

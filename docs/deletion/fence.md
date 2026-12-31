@@ -90,7 +90,8 @@ under `orders/<order>/`, `staging/<order>/` and `tmp/<order>/`, so temporary fil
 
 A bucket has to list everything that still holds bytes: objects, unfinished multipart uploads and, where the bucket keeps
 them, old versions and delete markers. The listing ends without an error only if every page of every kind was read. A
-kind that the provider cannot list is an error, not an empty answer. Two listings that disagree prove nothing, and an
+kind that the provider cannot list is an error, not an empty answer. `removeMedia` gets all of an order's media at once,
+tries every item, and throws at the end if one could not be removed. Two listings that disagree prove nothing, and an
 empty one does not win.
 
 ## Media that turns up later
