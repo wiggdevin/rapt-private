@@ -46,3 +46,10 @@ export async function seedPasskey(client: Client, userId: string): Promise<{ id:
   await insert(client, "auth_passkeys", row);
   return { id: row.id as string, credentialId };
 }
+
+/** A print-on-demand SKU of an edition of its own, unless `overrides` say otherwise. */
+export async function seedSku(client: Client, overrides: Row = {}): Promise<{ sku: string; editionId: string }> {
+  const [sku, editionId] = [uid("sku"), uid("edition")];
+  await insert(client, "print_inventory", { sku, edition_id: editionId, vendor: "prodigi", unit_cost_cents: 150, retail_price_cents: 900, ...overrides });
+  return { sku, editionId };
+}

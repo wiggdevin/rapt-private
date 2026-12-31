@@ -14,8 +14,13 @@ const tableNames = Object.values<unknown>(schema)
   .map((table) => getTableConfig(table).name)
   .sort();
 
-/** What rapt_app may do with a table that is not of the class `deletable`. */
-const rights: Record<string, string> = { audit_log: "INSERT,SELECT" };
+/** What rapt_app may do with a whole table that is not of the class `deletable`. */
+const rights: Record<string, string> = {
+  audit_log: "INSERT,SELECT",
+  inventory_movements: "INSERT,SELECT",
+  inventory_reservations: "INSERT,SELECT,UPDATE",
+  print_inventory: "DELETE,INSERT,SELECT", // and UPDATE of the columns that no trigger maintains
+};
 
 it("makes ids that are safe in a path and do not repeat", () => {
   const ids = Array.from({ length: 1_000 }, () => newId("ord"));
@@ -62,6 +67,12 @@ describeWithDatabase("shared rules", (t) => {
     const { rows } = await q(`select table_name as name, string_agg(privilege_type, ',' order by privilege_type) as may
       from information_schema.role_table_grants where grantee = 'rapt_app' and table_schema = 'public' group by 1`);
     expect(rows).toEqual(tableNames.map((name) => ({ name, may: rights[name] ?? "DELETE,INSERT,SELECT,UPDATE" })));
+  });
+
+  it("runs a function with its owner's rights only through a trigger, and with a fixed search path", async () => {
+    const { rows } = await q(`select proname as name, has_function_privilege('rapt_app', oid, 'execute') as may, proconfig::text like '%search_path=pg_catalog%' as fixed
+      from pg_proc where pronamespace = 'public'::regnamespace and prosecdef order by 1`);
+    expect(rows).toEqual(["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation"].map((name) => ({ name, may: false, fixed: true })));
   });
 
   it("gives each class its own rights, and nothing to a table no migration names", async () => {
@@ -159,9 +170,9 @@ describeWithDatabase("migrating on a server that has its own roles", (t) => {
   };
   const role = (name: string) => `do $$ begin if not exists (select 1 from pg_roles where rolname = '${name}') then create role ${name}; end if; end $$;`;
 
-  it("closes the tables to REST roles that are granted every new table", async () => {
+  it("closes the tables and the owner's functions to REST roles that are granted everything new", async () => {
     const rest = ["anon", "authenticated", "service_role"];
-    await migrated(`${rest.map(role).join("")} alter default privileges in schema public grant all on tables to ${rest.join(", ")};`, async () => {
+    await migrated(`${rest.map(role).join("")} alter default privileges in schema public grant all on tables to ${rest.join(", ")}; alter default privileges in schema public grant all on functions to ${rest.join(", ")};`, async () => {
       const { rows } = await t.sql.query(
         `select r.name, bool_or(has_table_privilege(r.name, c.oid, p.name)) as may
          from unnest($1::text[]) as r (name), pg_class c, unnest(array['select', 'insert', 'update', 'delete', 'truncate']) as p (name)
@@ -169,6 +180,13 @@ describeWithDatabase("migrating on a server that has its own roles", (t) => {
         [rest],
       );
       expect(rows).toEqual(rest.map((name) => ({ name, may: false })));
+      const functions = await t.sql.query(
+        `select r.name, p.proname, has_function_privilege(r.name, p.oid, 'execute') as may from unnest($1::text[]) as r (name), pg_proc p
+         where p.pronamespace = 'public'::regnamespace and p.prosecdef`,
+        [rest],
+      );
+      expect(functions.rows.length).toBeGreaterThan(0);
+      expect(functions.rows.filter((row) => row.may)).toEqual([]);
     });
   });
 

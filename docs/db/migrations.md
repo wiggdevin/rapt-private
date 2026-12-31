@@ -24,7 +24,9 @@ with `DATABASE_DIRECT_URL`.
    | `deletable` | read, insert, update and delete |
    | `derived` | read. Only triggers write it |
 
-3. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from
+3. For each `security definer` function, call `rapt_close_function('public.<name>(<types>)')`. It takes the
+   right to execute it from everybody. Grant it to `rapt_app` afterwards if the application calls it.
+4. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from
    the TypeScript schema, and compares their tables, columns, constraints and indexes. Triggers, functions,
    policies and grants are not in the schema, so they need tests of their own.
 
