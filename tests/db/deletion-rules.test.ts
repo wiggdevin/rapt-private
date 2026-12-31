@@ -125,11 +125,11 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     const soon = "2027-01-01";
     for (const name of LIMIT_NAMES) {
       const without = JSON.stringify({ ...DEFAULT_DELETION_HORIZON_LIMITS, [name]: undefined });
-      for (const bad of ["null", '"60"', "1.5", "1.0", "-1", "100000", "1e400", "true", "[1]", "{}"]) {
+      for (const bad of ["null", '"60"', "1.5", "1.0", "-1", "31536001", "100000000", "1e400", "true", "[1]", "{}"]) {
         await refuse("staging_grants_limits_check", write, [soon, changed(name, bad)]);
       }
       await refuse("staging_grants_limits_check", write, [soon, without]);
-      for (const good of ["1", "1e2", "99999"]) await q(write, [soon, changed(name, good)]);
+      for (const good of ["1", "1e2", "31000000"]) await q(write, [soon, changed(name, good)]);
       // Zero is accepted for the same limits as in src/deletion/horizon.ts.
       const zero = q(write, [soon, changed(name, "0")]);
       let mayBeZero = true;
@@ -143,7 +143,11 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     for (const bad of ["{}", "[]", "null", '"x"', LIMITS.replace("}", ',"other":1}'), LIMITS.replace("maxJobRuntimeSeconds", "other")]) {
       await refuse("staging_grants_limits_check", write, [soon, bad]);
     }
-    const largest = JSON.stringify(Object.fromEntries(LIMIT_NAMES.map((name) => [name, 99_999])));
+    const summing = (seconds: number) =>
+      JSON.stringify(Object.fromEntries(LIMIT_NAMES.map((name, i) => [name, i === 0 ? seconds - (LIMIT_NAMES.length - 1) * 1000 : 1000])));
+    const year = 365 * 24 * 60 * 60;
+    const largest = summing(year);
+    await refuse("staging_grants_limits_check", write, [soon, summing(year + 1)]);
     for (const never of ["infinity", "-infinity", "1969-12-31 23:59:59.999Z", "9999-01-01Z", "20000-01-01Z"]) {
       await refuse("staging_grants_expires_check", write, [never, largest]);
     }
