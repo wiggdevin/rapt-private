@@ -40,7 +40,8 @@ Links are never in the edge manifest, which is public.
 ## Print jobs
 
 **Life.** The coordinator refuses artwork with less than 24 hours left, when it takes a job and again right before it sends
-the order. So a job may wait one second less than 24 hours after its link was signed. Pass `expiresAtMs` on as the expiry
+the order. So with the default life of 48 hours a job may wait one second less than 24 hours after its link was signed,
+and with the shortest life of 38 hours one second less than 14. Pass `expiresAtMs` on as the expiry
 of the artwork. Every retry must use the same link, and signing again gives another one.
 
 A life below 38 hours is refused: 24 for the coordinator and 14 for its queue. With the queue's present settings, 20 retries
@@ -82,6 +83,10 @@ entry for the coordinator is then `mediaLinkScope(location)` too, and ends in `d
 | The link expires | Refused | 403 |
 
 - **A link cannot be taken back.** Until the sweep removes the file, everyone who holds the link can still read it.
+- **The deletion must be told to outwait print links.** Its default horizon is 1,660 seconds. That covers playback links
+  (300 seconds), but not print links. Where print links are signed, configure a horizon of at least 172,830,000 ms: 48 hours
+  plus 30 seconds for the clocks. Keep a longer one if there is one. The store does not know about these links, so nothing
+  checks this. The horizon does not delay the first sweep, which removes the file at once.
 - A download that is already running may still finish. We have not measured this.
 - What was downloaded stays where it is. For print, that is the vendor's copy, which the deletion tracks on its own.
 - If a file is written again under the same key before the link expires, the link reads it. The fence must prevent that,
