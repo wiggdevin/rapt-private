@@ -19,6 +19,7 @@ const tableNames = Object.values<unknown>(schema)
 const rights: Record<string, string> = {
   audit_log: "INSERT,SELECT",
   auth_users: "INSERT,SELECT", // and UPDATE of everything but the id and when it was made
+  customers: "INSERT,SELECT", // and UPDATE of the email, the name and the Stripe id
   delete_orders: "INSERT,SELECT",
   deletion_incidents: "INSERT,SELECT",
   deletion_receipt_revisions: "INSERT,SELECT",
@@ -28,6 +29,9 @@ const rights: Record<string, string> = {
   inventory_reservations: "INSERT,SELECT,UPDATE",
   media_promotions: "INSERT,SELECT", // and UPDATE of the release
   order_fences: "INSERT,SELECT", // and UPDATE of everything but the id
+  order_items: "DELETE,INSERT,SELECT", // and UPDATE of the quantity, the price and whether it is personalized
+  order_recipients: "DELETE,INSERT,SELECT", // and UPDATE of everything but the order and the times
+  orders: "INSERT,SELECT", // and UPDATE of what no trigger works out and nothing refers to
   print_inventory: "DELETE,INSERT,SELECT", // and UPDATE of the columns that no trigger maintains
   staging_grants: "INSERT,SELECT",
 };
@@ -149,9 +153,9 @@ describeWithDatabase("shared rules", (t) => {
     await denied("select nextval('audit_log_id_seq')");
   });
 
-  it("a function that runs as the owner or guards the sign-in or inventory tables uses nothing that somebody else put into the public schema", async () => {
-    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory)_') and pronamespace = 'public'::regnamespace order by 1");
-    const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp", "rapt_outdate_sweeps"];
+  it("a function that runs as the owner or guards the sign-in, inventory or order tables uses nothing that somebody else put into the public schema", async () => {
+    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders)_') and pronamespace = 'public'::regnamespace order by 1");
+    const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp", "rapt_orders_audit", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_need_active", "rapt_orders_recipient_guard", "rapt_outdate_sweeps"];
     expect(rows).toEqual(names.map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
     // It fits the call in rapt_generated_id better than the real one, which takes a regclass.
     await q("create function public.nextval(text) returns bigint language sql as 'select 900000::bigint'");

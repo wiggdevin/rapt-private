@@ -53,3 +53,28 @@ export async function seedSku(client: Client, overrides: Row = {}): Promise<{ sk
   await insert(client, "print_inventory", { sku, edition_id: editionId, vendor: "prodigi", unit_cost_cents: 150, retail_price_cents: 900, ...overrides });
   return { sku, editionId };
 }
+
+export async function seedCustomer(client: Client, overrides: Row = {}): Promise<string> {
+  const id = uid("cus");
+  await insert(client, "customers", { id, email: `${id}@example.test`, ...overrides });
+  return id;
+}
+
+/** An ACTIVE order that waits for payment, with a customer of its own, and with `lines` lines of 900 each. */
+export async function seedOrder(client: Client, { lines = 0, ...overrides }: Row & { lines?: number } = {}): Promise<string> {
+  const id = uid("ord");
+  await insert(client, "order_fences", { order_id: id });
+  await insert(client, "orders", { id, customer_id: await seedCustomer(client), ...overrides });
+  for (let n = 1; n <= lines; n++) await insert(client, "order_items", await lineRow(client, id, { line_number: n }));
+  return id;
+}
+
+/** A line with a new SKU, unless `overrides` name one. */
+export async function lineRow(client: Client, orderId: string, overrides: Row = {}): Promise<Row> {
+  const { sku, editionId } = overrides["sku"] ? { sku: "", editionId: "" } : await seedSku(client);
+  return { id: uid("item"), order_id: orderId, line_number: 1, sku, edition_id: editionId, quantity: 1, unit_price_cents: 900, ...overrides };
+}
+
+export const recipientRow = (orderId: string, overrides: Row = {}): Row => ({
+  order_id: orderId, recipient_name: "Jamie Example", address_line1: "1 Test St", city: "Testville", postal_code: "00000", country_code: "US", ...overrides,
+});

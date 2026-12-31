@@ -37,7 +37,8 @@
 `rapt_app` may update `edition_id`, `vendor`, `stock_mode`, `reorder_threshold`, `unit_cost_cents`,
 `retail_price_cents`, `currency` and `active` of a SKU. A column added later needs a grant of its own.
 
-`edition_id` and `reference` have no foreign key yet. The edition and order tables come in later slices.
+An order line refers to a SKU together with its edition, so the `edition_id` of a SKU with order lines cannot change.
+`edition_id` and `reference` have no foreign key themselves. The edition tables come in a later slice.
 
 ## What leaves a trace
 
@@ -51,8 +52,10 @@ because the database does not know the person. The application has to record who
 A change of only `unit_cost_cents` or `reorder_threshold` writes no row, because the audit log has no key for
 them. Nor does a new `expires_at` of a hold.
 
-A SKU can be removed only while it has no movements and no reservations, also when the same statement adds
-it again. Set `active` to false otherwise.
+A SKU can be removed only while it has no movements, no reservations and no order lines, also when the same
+statement adds it again. Set `active` to false otherwise. Under `READ COMMITTED`, a receipt that waits while an empty
+SKU is deleted and added again can fail with `23503`: look at the SKU again before you repeat it, and do not
+repeat other foreign-key failures automatically.
 
 ## Ids
 
