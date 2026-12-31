@@ -6,6 +6,7 @@ Deletes an order's media so that nothing can arrive afterwards, and gives the cu
 - The database side: [`ports.ts`](../../src/deletion/ports.ts) and [store-contract.md](store-contract.md).
 - The storage side: [`bucket.ts`](../../src/deletion/bucket.ts), and [`s3-bucket.ts`](../../src/deletion/s3-bucket.ts)
   for R2 and other storage with the S3 API.
+- A run against a real bucket: [drill.md](drill.md).
 
 It deletes files in our own storage. It tracks the copies outside our storage and does not delete those. Physical cards
 are out of scope.

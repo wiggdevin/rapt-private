@@ -3,7 +3,6 @@ import { createHash, createHmac } from "node:crypto";
 /** Made up at run time, so there is nothing for a secret scanner or an attacker to find. */
 export const credentials = { accessKeyId: sha("test id").slice(0, 20), secretAccessKey: sha("test secret") };
 export const NOW_MS = Date.UTC(2027, 0, 10, 12, 0, 0);
-const DATE = "20270110T120000Z";
 
 export interface FakeS3Options {
   host: string;
@@ -11,13 +10,16 @@ export interface FakeS3Options {
   bucket: string;
   keepsVersions: boolean;
   pageSize?: number;
+  /** The clock of the server. It refuses a request that was signed at another second. */
+  now?: () => number;
 }
 
 interface Entry {
   key: string;
   id: string;
   /** Null for a delete marker. */
-  bytes: string | null;
+  bytes: string | Uint8Array | null;
+  contentType?: string;
 }
 
 /**
@@ -37,10 +39,10 @@ export class FakeS3 {
 
   constructor(private readonly options: FakeS3Options) {}
 
-  put(key: string, bytes: string | null = "x"): string {
+  put(key: string, bytes: Entry["bytes"] = "x", contentType?: string): string {
     const id = this.nextId();
     if (!this.options.keepsVersions) this.entries = this.entries.filter((entry) => entry.key !== key);
-    this.entries.push({ key, id, bytes });
+    this.entries.push({ key, id, bytes, ...(contentType ? { contentType } : {}) });
     return `"${createHash("md5").update(bytes ?? "").digest("hex")}"`;
   }
 
@@ -58,21 +60,42 @@ export class FakeS3 {
     this.requests.push(`${init.method} ${url.search}`);
     const reply = this.replies.get(number);
     if (reply) return reply();
-    const body = typeof init.body === "string" ? init.body : "";
+    const body = typeof init.body === "string" || init.body instanceof Uint8Array ? init.body : "";
     const headers = { ...(init.headers as Record<string, string>) };
-    if (headers["authorization"] !== this.authorization(url, init.method ?? "", headers, body)) {
+    const isLink = url.searchParams.has("X-Amz-Signature");
+    if (isLink ? !this.isGoodLink(url, init.method ?? "GET") : !this.isSigned(url, init.method ?? "", headers, body)) {
       return error(403, "SignatureDoesNotMatch");
     }
     const [, bucket, ...path] = url.pathname.split("/");
     if (url.host !== this.options.host || bucket !== this.options.bucket) return error(404, "NoSuchBucket");
     const key = decodeURIComponent(path.join("/"));
     const query = new Map([...queryOf(url)]);
+    if (isLink) return this.read(key);
     if (init.method === "GET" && key === "") return this.list(query);
-    if (init.method === "POST" && query.has("delete")) return this.deleteObjects(headers, body);
+    if (init.method === "POST" && query.has("delete")) return this.deleteObjects(headers, String(body));
     if (init.method === "DELETE" && query.has("uploadId")) return this.abort(key, query.get("uploadId")!);
     if (init.method === "PUT" && headers["x-amz-copy-source"]) return this.copy(key, headers);
+    if (init.method === "PUT" && key !== "" && query.size === 0) return this.create(key, headers, body);
     return error(400, "InvalidRequest");
   };
+
+  private current(key: string): Entry | undefined {
+    const entry = this.entries.filter((candidate) => candidate.key === key).at(-1);
+    return entry?.bytes === null ? undefined : entry;
+  }
+
+  private create(key: string, headers: Record<string, string>, body: string | Uint8Array): Response {
+    if (headers["if-none-match"] === "*" && this.current(key)) return error(412, "PreconditionFailed");
+    const etag = this.put(key, typeof body === "string" ? body : body.slice(), headers["content-type"]);
+    return new Response(null, { headers: { etag } });
+  }
+
+  private read(key: string): Response {
+    const entry = this.current(key);
+    if (!entry) return error(404, "NoSuchKey");
+    const headers = { "content-type": entry.contentType ?? "application/octet-stream" };
+    return new Response(entry.bytes as Uint8Array<ArrayBuffer> | string, { headers });
+  }
 
   private list(query: Map<string, string>): Response {
     const prefix = query.get("prefix") ?? "";
@@ -145,32 +168,65 @@ export class FakeS3 {
   private copy(target: string, headers: Record<string, string>): Response {
     const [, bucket, ...path] = headers["x-amz-copy-source"]!.split("/");
     if (bucket !== this.options.bucket) return error(404, "NoSuchBucket");
-    const source = this.entries.filter(({ key }) => key === decodeURIComponent(path.join("/"))).at(-1);
-    if (!source || source.bytes === null) return error(404, "NoSuchKey");
-    const etag = `"${createHash("md5").update(source.bytes).digest("hex")}"`;
+    const source = this.current(decodeURIComponent(path.join("/")));
+    if (!source) return error(404, "NoSuchKey");
+    const etag = `"${createHash("md5").update(source.bytes!).digest("hex")}"`;
     if (headers["x-amz-copy-source-if-match"] !== etag) return error(412, "PreconditionFailed");
     this.put(target, source.bytes);
     return xml("CopyObjectResult", tag("ETag", etag));
   }
 
-  /** The signature that S3 expects for the request as it was sent. */
-  private authorization(url: URL, method: string, sent: Record<string, string>, body: string): string {
-    const { authorization: _, ...others } = sent;
+  private isSigned(url: URL, method: string, sent: Record<string, string>, body: string | Uint8Array): boolean {
+    const { authorization, ...others } = sent;
     const headers: Record<string, string> = { ...others, host: url.host };
-    if (headers["x-amz-date"] !== DATE || headers["x-amz-content-sha256"] !== sha(body)) return "";
+    const date = dateOf(this.now());
+    if (headers["x-amz-date"] !== date || headers["x-amz-content-sha256"] !== sha(body)) return false;
+    const { signature, scope, names } = this.sign(url, method, headers, queryOf(url), sha(body), date);
+    const credential = `${credentials.accessKeyId}/${scope}`;
+    return authorization === `AWS4-HMAC-SHA256 Credential=${credential},SignedHeaders=${names},Signature=${signature}`;
+  }
+
+  /** A link has its signature in the query. It ends after `X-Amz-Expires` seconds. */
+  private isGoodLink(url: URL, method: string): boolean {
+    const query = queryOf(url).filter(([name]) => name !== "X-Amz-Signature");
+    const values = new Map(query);
+    const date = values.get("X-Amz-Date") ?? "";
+    const { signature, scope, names } = this.sign(url, method, { host: url.host }, query, "UNSIGNED-PAYLOAD", date);
+    const startsAtMs = Date.parse(date.replace(/^(....)(..)(..T..)(..)(..Z)$/, "$1-$2-$3:$4:$5"));
+    const ageMs = this.now() - startsAtMs;
+    return (
+      url.searchParams.get("X-Amz-Signature") === signature &&
+      values.get("X-Amz-Algorithm") === "AWS4-HMAC-SHA256" &&
+      values.get("X-Amz-Credential") === `${credentials.accessKeyId}/${scope}` &&
+      values.get("X-Amz-SignedHeaders") === names &&
+      ageMs >= 0 &&
+      ageMs < Number(values.get("X-Amz-Expires")) * 1000
+    );
+  }
+
+  /** The signature that S3 expects for the request as it was sent. */
+  private sign(
+    url: URL,
+    method: string,
+    headers: Record<string, string>,
+    pairs: Array<[string, string]>,
+    payload: string,
+    date: string,
+  ): { signature: string; scope: string; names: string } {
     const names = Object.keys(headers).sort();
     const lines = names.map((name) => `${name}:${headers[name]}\n`).join("");
-    const query = queryOf(url).map((pair) => pair.map(encode).join("=")).sort().join("&");
+    const query = pairs.map((pair) => pair.map(encode).join("=")).sort().join("&");
     const path = decodeURIComponent(url.pathname).split("/").map(encode).join("/");
-    const canonical = [method, path, query, lines, names.join(";"), sha(body)].join("\n");
-    const scope = `${DATE.slice(0, 8)}/${this.options.region}/s3/aws4_request`;
-    const toSign = `AWS4-HMAC-SHA256\n${DATE}\n${scope}\n${sha(canonical)}`;
+    const canonical = [method, path, query, lines, names.join(";"), payload].join("\n");
+    const scope = `${date.slice(0, 8)}/${this.options.region}/s3/aws4_request`;
+    const toSign = `AWS4-HMAC-SHA256\n${date}\n${scope}\n${sha(canonical)}`;
     let key: string | Buffer = `AWS4${credentials.secretAccessKey}`;
     for (const part of [...scope.split("/"), toSign]) key = createHmac("sha256", key).update(part).digest();
-    return (
-      `AWS4-HMAC-SHA256 Credential=${credentials.accessKeyId}/${scope},` +
-      `SignedHeaders=${names.join(";")},Signature=${(key as Buffer).toString("hex")}`
-    );
+    return { signature: (key as Buffer).toString("hex"), scope, names: names.join(";") };
+  }
+
+  private now(): number {
+    return (this.options.now ?? (() => NOW_MS))();
   }
 
   /** With every character that an encoding can get wrong. */
@@ -210,6 +266,11 @@ function encode(text: string): string {
   return encodeURIComponent(text).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-function sha(data: string): string {
+/** As in `x-amz-date`. */
+function dateOf(ms: number): string {
+  return new Date(ms).toISOString().replace(/[-:]|\.\d+/g, "");
+}
+
+function sha(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
