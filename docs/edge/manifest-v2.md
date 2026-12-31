@@ -414,7 +414,8 @@ and forged data, not against a modified player.
 ## Player team: what to do
 
 1. Copy `src/edge/verifier.ts` unchanged. It has no imports. Run `tests/edge/vectors/edge-manifest-v2.json` against it,
-   with `now` from the vector and `elapsedMs: () => 0`: one case is a millisecond before expiry.
+   with `now` from the vector and `elapsedMs: () => 0`: one case is a millisecond before expiry. A `seen` in a vector is
+   one mark: call `rollback.save([seen])` first.
 2. Pin the public keys in the build.
 3. Create the rollback store **once** per page, then check each scan:
 
