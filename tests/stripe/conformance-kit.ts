@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  DrainIncompleteError,
   planEvent,
   restrictionOf,
   storeEvent,
@@ -68,19 +69,27 @@ export interface StripeStore {
   close(): Promise<void>;
 }
 
+export interface ConformanceOptions {
+  /**
+   * How long nothing at all may happen, neither a step nor the end of a call, before the case fails. By
+   * default as long as the processor waits for one call. Raise it if one statement can take longer.
+   */
+  deadlineMs?: number;
+}
+
 export interface ConformanceCase {
   name: string;
   /** Throws if the ports break the rule in `name`. */
-  run(open: () => Promise<StripeStore>): Promise<void>;
+  run(open: () => Promise<StripeStore>, options?: ConformanceOptions): Promise<void>;
 }
 
 const MINUTE = 60_000;
 const LEASE_MS = 10 * MINUTE;
 const YEAR = 365 * 24 * 60 * MINUTE;
-/** Far more than a withdrawal takes, and less than a lock timeout. */
-const PROMPTLY_MS = 3_000;
-/** Enough for a unit of work that waits for nobody, a new connection included. */
-const BESIDE_MS = 50;
+/** The processor's `callTimeoutMs`. */
+const DEADLINE_MS = 10_000;
+/** A worker that makes no step for this long, and for four times its usual time, is waiting for another one. */
+const STANDSTILL_MS = 50;
 const STEPS_MISSING = "atStep has to be called before and after everything the worker sends";
 /** No port needs this many steps. A worker that never gets through would go on forever. */
 const MOST_STEPS = 5_000;
@@ -259,6 +268,34 @@ async function buy(store: StripeStore, ports: StripePorts, bought: Purchase): Pr
   assert.equal(await ports.orders.mayPlayOrPrint(bought.orderId), true, "a paid card with no restriction must play");
 }
 
+/** Whether Stripe gets its 2xx from a worker that may fail at this moment. If not, it delivers the event again. */
+async function isAcknowledged(ports: StripePorts, event: HandledEvent, moment: Moment): Promise<boolean> {
+  try {
+    await receive(ports, event);
+    return true;
+  } catch (error) {
+    moment.excuse(error);
+    return false;
+  }
+}
+
+/** Deliveries of one event id at the same moment. */
+function deliveries() {
+  let failed = 0;
+  return {
+    deliver: (event: HandledEvent) => (ports: StripePorts) =>
+      receive(ports, event).catch((error: unknown) => {
+        failed += 1;
+        throw error;
+      }),
+    /** Only one of them is new. A delivery that failed may have stored it, and then nobody hears so. */
+    oneIsNew(answers: unknown[]): void {
+      const isNew = answers.filter((answer) => answer === "inserted").length;
+      assert(isNew === 1 || (isNew === 0 && failed > 0), `${isNew} deliveries were new, and ${failed} failed`);
+    },
+  };
+}
+
 const drain = ({ inbox, orders }: StripePorts) =>
   new StripeInboxProcessor({
     inbox,
@@ -266,14 +303,20 @@ const drain = ({ inbox, orders }: StripePorts) =>
     stripe: { getChargeId: async (paymentIntentId) => paymentIntentId.replace(/^pi_/, "ch_") },
   }).drain();
 
+/** The inbox itself said "not yet". The next drain goes on. */
+const unfinished = (error: unknown): null => {
+  if (error instanceof DrainIncompleteError) return null;
+  throw error;
+};
+
 /**
  * Drains until nothing has to be tried again. An adapter may answer "not yet" by throwing, for
- * example when two commands for one payment meet.
+ * example when two commands for one payment meet, or two claims.
  */
 async function workOff(store: StripeStore, ports: StripePorts): Promise<void> {
   for (let round = 0; round < 10; round++) {
-    const { retried } = await drain(ports);
-    if (retried === 0) return;
+    const report = await drain(ports).catch(unfinished);
+    if (report?.retried === 0) return;
     await store.elapse(60 * MINUTE);
   }
 }
@@ -300,26 +343,91 @@ async function isHandedOver(store: StripeStore, { payment }: Purchase): Promise<
   assert.deepEqual(await store.holds(payment, "pending"), [], "nobody will ever drop this restriction");
 }
 
-async function promptly<T>(work: Promise<T>, failure: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new assert.AssertionError({ message: failure })), PROMPTLY_MS);
-  });
-  try {
-    return await Promise.race([work, timeout]);
-  } finally {
-    clearTimeout(timer);
+/**
+ * Keeps an eye on one scenario. Two workers can wait for each other for good, and then nothing happens
+ * any more. That has to fail the case, and not hang the run.
+ */
+class Watch {
+  /** Rejects when that happens, and at the end. So no worker stays held up, whatever it is held up for. */
+  readonly over: Promise<never>;
+  private end: (why: Error) => void = () => undefined;
+  private hasEnded = false;
+  private steps = 0;
+  private readonly underWay: string[] = [];
+  private readonly timer: NodeJS.Timeout;
+
+  constructor(deadlineMs: number) {
+    this.over = new Promise<never>((_, reject) => (this.end = reject));
+    this.over.catch(() => undefined);
+    this.timer = setTimeout(() => this.giveUp(`nothing happened for ${deadlineMs} ms`), deadlineMs);
+  }
+
+  stop(why = new Error("the case is over")): void {
+    this.hasEnded = true;
+    clearTimeout(this.timer);
+    this.end(why);
+  }
+
+  /** Passes every call through, and knows which ones have not ended. */
+  follow<T extends object>(port: T): T {
+    return new Proxy(port, {
+      get: (target, name) => {
+        const value: unknown = Reflect.get(target, name);
+        if (typeof value !== "function") return value;
+        return async (...args: unknown[]) => {
+          const call = name === "apply" ? (args[0] as OrderCommand).kind : String(name);
+          this.underWay.push(call);
+          this.isAlive();
+          try {
+            return (await value.apply(target, args)) as unknown;
+          } finally {
+            this.underWay.splice(this.underWay.indexOf(call), 1);
+            this.steps = 0;
+            this.isAlive();
+          }
+        };
+      },
+    });
+  }
+
+  store(store: StripeStore): StripeStore {
+    const worker = async (atStep: AtStep = async () => undefined): Promise<StripePorts> => {
+      const { inbox, orders } = await store.worker(async () => {
+        if (this.hasEnded) throw new Error("the case is over");
+        this.steps += 1;
+        if (this.steps > MOST_STEPS) this.giveUp(`no end after ${MOST_STEPS} steps`);
+        this.isAlive();
+        await Promise.race([atStep(), this.over]);
+        this.isAlive();
+      });
+      return { inbox: this.follow(inbox), orders: this.follow(orders) };
+    };
+    const followed = this.follow(store);
+    return new Proxy(followed, { get: (target, name) => (name === "worker" ? worker : Reflect.get(target, name)) });
+  }
+
+  private giveUp(why: string): void {
+    this.stop(new assert.AssertionError({ message: `${why}, in ${this.underWay.join(" and ") || "the kit itself"}` }));
+  }
+  private isAlive(): void {
+    if (!this.hasEnded) this.timer.refresh();
   }
 }
 
-/** Gives work of another worker the time to end, well or not, unless it waits for the one held up here. */
-async function beside(work: Promise<unknown>): Promise<void> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, BESIDE_MS);
-  });
-  await Promise.race([work.catch(() => undefined), timeout]);
-  clearTimeout(timer);
+/** Runs `work` until it ends or nothing happens any more. */
+async function onWatch(deadlineMs: number, work: (watch: Watch) => Promise<void>): Promise<void> {
+  const watch = new Watch(deadlineMs);
+  try {
+    await Promise.race([work(watch), watch.over]);
+  } finally {
+    watch.stop();
+  }
+}
+
+/** How long a worker takes from one step to the next while nobody is in its way. */
+interface Pace {
+  longestMs: number;
+  deadlineMs: number;
 }
 
 /** One step in a worker's life, counted from 1, and what happens there. */
@@ -327,7 +435,13 @@ class Moment {
   private step = 0;
   /** Kept, because an adapter may replace an error that passes through it. */
   failure: unknown = null;
-  constructor(readonly at: number) {}
+  /** Of the second worker, in its turn. */
+  private lastStepAt = 0;
+  private longestMs = 0;
+  constructor(
+    readonly at: number,
+    private readonly pace: Pace,
+  ) {}
 
   get reached(): boolean {
     return this.step >= this.at;
@@ -353,6 +467,37 @@ class Moment {
         throw error;
       }
     };
+  }
+  /** For the worker whose turn `beside` watches. */
+  readonly follow: AtStep = async () => {
+    const now = performance.now();
+    this.longestMs = Math.max(this.longestMs, now - this.lastStepAt);
+    this.lastStepAt = now;
+  };
+  /**
+   * Gives work of a second worker its turn while the first one is held up: until it has ended, well or
+   * not, or until it makes no more steps, because it waits for the first. At its very first step the
+   * first one is in nobody's way. So the second gets all the time it needs then, and shows its pace.
+   */
+  async beside(work: Promise<unknown>): Promise<void> {
+    const { pace } = this;
+    const alone = this.at === 1;
+    const patience = alone ? pace.deadlineMs / 2 : Math.min(Math.max(STANDSTILL_MS, 4 * pace.longestMs), pace.deadlineMs / 2);
+    const startedAt = performance.now();
+    this.lastStepAt = startedAt;
+    this.longestMs = 0;
+    let hasEnded = false;
+    const end = work.catch(() => undefined).then(() => this.follow()).then(() => (hasEnded = true));
+    while (!hasEnded) {
+      const now = performance.now();
+      const left = this.lastStepAt + patience - now;
+      // One that asks again and again makes steps for ever.
+      if (left <= 0 || (!alone && now - startedAt > 20 * patience)) return;
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([end, new Promise((resolve) => (timer = setTimeout(resolve, left)))]);
+      clearTimeout(timer);
+    }
+    if (alone) pace.longestMs = this.longestMs;
   }
   /** Lets the errors of a worker that died or failed pass, and nothing else. */
   readonly excuse = (error: unknown): undefined => {
@@ -387,20 +532,20 @@ async function watched(
  * Two workers at the same moment: the first is held up there while the second gets its turn. Gives
  * the answers they have in the end. A port may answer "not yet" by throwing, and is asked again.
  */
-async function meet<T>(
+async function meet<A, B>(
   store: StripeStore,
   moment: Moment,
-  first: (ports: StripePorts) => Promise<T>,
-  second: (ports: StripePorts) => Promise<T>,
-): Promise<[T, T]> {
-  const free = await store.worker();
-  let started: Promise<T> | undefined;
-  const heldUp = await store.worker(moment.pause(() => beside((started = second(free)))));
+  first: (ports: StripePorts) => Promise<A>,
+  second: (ports: StripePorts) => Promise<B>,
+): Promise<[A, B]> {
+  const other = await store.worker(moment.follow);
+  let started: Promise<B> | undefined;
+  const heldUp = await store.worker(moment.pause(() => moment.beside((started = second(other)))));
   const [one] = await Promise.allSettled([first(heldUp)]);
-  const [two] = await Promise.allSettled([started ?? second(free)]);
+  const [two] = await Promise.allSettled([started ?? second(other)]);
   return [
-    one.status === "fulfilled" ? one.value : await first(free),
-    two.status === "fulfilled" ? two.value : await second(free),
+    one.status === "fulfilled" ? one.value : await orAgain(() => first(other))(one.reason),
+    two.status === "fulfilled" ? two.value : await orAgain(() => second(other))(two.reason),
   ];
 }
 /** For a port that answers "not yet" by throwing. What the kit itself found wrong is not tried again. */
@@ -417,16 +562,24 @@ const applying =
 
 const conformanceCase = (name: string, scenario: (store: StripeStore) => Promise<void>): ConformanceCase => ({
   name,
-  run: (open) => onNewStore(open, scenario),
+  run: (open, options) => onNewStore(open, options, scenario),
 });
 
-async function onNewStore(open: () => Promise<StripeStore>, scenario: (store: StripeStore) => Promise<void>) {
+async function onNewStore(
+  open: () => Promise<StripeStore>,
+  { deadlineMs = DEADLINE_MS }: ConformanceOptions = {},
+  scenario: (store: StripeStore) => Promise<void>,
+): Promise<void> {
   const store = await open();
+  const close = () => onWatch(deadlineMs, (watch) => watch.follow(store).close());
   try {
-    await scenario(store);
-  } finally {
-    await store.close();
+    await onWatch(deadlineMs, (watch) => scenario(watch.store(store)));
+  } catch (error) {
+    // By now every worker that was held up has been let go. What went wrong first is what counts.
+    await close().catch(() => undefined);
+    throw error;
   }
+  await close();
 }
 
 /** Repeats a scenario with the moment at step 1, 2, 3 and so on, until the worker has no step left. */
@@ -435,10 +588,11 @@ const atEveryStep = (
   scenario: (store: StripeStore, moment: Moment) => Promise<void>,
 ): ConformanceCase => ({
   name,
-  async run(open) {
+  async run(open, options) {
+    const pace: Pace = { longestMs: 0, deadlineMs: options?.deadlineMs ?? DEADLINE_MS };
     for (let at = 1; at <= MOST_STEPS; at++) {
-      const moment = new Moment(at);
-      await onNewStore(open, async (store) => {
+      const moment = new Moment(at, pace);
+      await onNewStore(open, options, async (store) => {
         try {
           await scenario(store, moment);
         } catch (error) {
@@ -492,10 +646,11 @@ const STORING: ConformanceCase[] = [
   conformanceCase("an event delivered many times at once is stored once", async (store) => {
     const workers = await Promise.all(Array.from({ length: 8 }, () => store.worker()));
     const event = refunded("refund", "a");
-    const answers = await Promise.all(workers.map((ports) => receive(ports, event).catch(() => null)));
+    const { deliver, oneIsNew } = deliveries();
+    const answers = await Promise.all(workers.map((ports) => deliver(event)(ports).catch(() => null)));
     // Stripe delivers again what it got no 2xx for.
     for (const [index, ports] of workers.entries()) answers[index] ??= await receive(ports, event);
-    assert.equal(answers.filter((answer) => answer === "inserted").length, 1);
+    oneIsNew(answers);
     const [ports] = workers;
     assert(ports);
     await mustClaim(ports, "restricting", event);
@@ -581,8 +736,9 @@ const STORING: ConformanceCase[] = [
     await buy(store, ports, bought);
     // Named by its charge alone, so nobody can go by the payment intent.
     const event = disputed("dispute", "a", { payment_intent: null });
-    await receive(await store.worker(moment.fault), event).catch(moment.excuse);
+    const acknowledged = await isAcknowledged(await store.worker(moment.fault), event, moment);
     const stored = (await store.inboxRow(event.eventId)) !== null;
+    assert(stored || !acknowledged, "acknowledged, and not stored");
     assert.deepEqual(await store.holds(bought.payment, "pending"), stored ? ["dispute"] : [], "only one of the two is in");
     assert.equal(await receive(ports, event), stored ? "duplicate" : "inserted");
     assert.deepEqual(await store.holds(bought.payment, "pending"), ["dispute"]);
@@ -722,21 +878,25 @@ const STORING: ConformanceCase[] = [
     const [event, repeat] = [refunded("refund", "a"), refunded("refund", "b")];
     await receive(ports, event);
     await store.losePending(event.eventId);
-    await receive(await store.worker(moment.fault), repeat).catch(moment.excuse);
+    const acknowledged = await isAcknowledged(await store.worker(moment.fault), repeat, moment);
     assert.deepEqual(await store.holds(other.payment, "pending"), [], "the stored event does not name this one");
-    await receive(ports, repeat);
-    assert.deepEqual(await store.holds(bought.payment, "pending"), ["refund"]);
+    // Stripe does not send again what it got a 2xx for. So then the restriction has to be there by now.
+    if (!acknowledged) await receive(ports, repeat);
+    assert.deepEqual(await store.holds(bought.payment, "pending"), ["refund"], "acknowledged, and not repaired");
     assert.deepEqual(await store.holds(other.payment, "pending"), []);
     await isOff(ports, bought, "after its restriction was repaired");
   }),
 
   atEveryStep("two deliveries with one id and different payments, at the same moment: the stored one counts", async (store, moment) => {
-    const deliver = (name: string) => (worker: StripePorts) => receive(worker, refunded("refund", name));
-    const answers = await meet(store, moment, deliver("a"), deliver("b"));
-    assert.deepEqual([...answers].sort(), ["duplicate", "inserted"]);
-    const [stored, repeated] = answers[0] === "inserted" ? ["a", "b"] : ["b", "a"];
+    const { deliver, oneIsNew } = deliveries();
+    const events = [refunded("refund", "a"), refunded("refund", "b")] as const;
+    const answers = await meet(store, moment, deliver(events[0]), deliver(events[1]));
+    oneIsNew(answers);
     const ports = await store.worker();
-    assert.deepEqual((await mustClaim(ports, "restricting", refunded("refund", stored))).event, refunded("refund", stored));
+    const { event } = (await claimOne(ports, "restricting")) ?? {};
+    const [stored, repeated] = event?.facts.kind === "refund" && event.facts.chargeId === "ch_a" ? ["a", "b"] : ["b", "a"];
+    assert.deepEqual(event, events[stored === "a" ? 0 : 1]);
+    assert.notEqual(answers[stored === "a" ? 1 : 0], "inserted", "the one that was called new is not the one that is stored");
     assert.deepEqual(await store.holds(purchase(stored).payment, "pending"), ["refund"]);
     assert.deepEqual(await store.holds(purchase(repeated).payment, "pending"), []);
   }),
@@ -745,8 +905,8 @@ const STORING: ConformanceCase[] = [
     const event = refunded("refund", "a");
     const { payment } = purchase("a");
     const ports = await store.worker();
-    const deliver = (worker: StripePorts) => receive(worker, event);
-    assert.deepEqual((await meet(store, moment, deliver, deliver)).sort(), ["duplicate", "inserted"]);
+    const { deliver, oneIsNew } = deliveries();
+    oneIsNew(await meet(store, moment, deliver(event), deliver(event)));
     assert.deepEqual(await store.holds(payment, "pending"), ["refund"]);
     await mustClaim(ports, "restricting", event);
     await nothingDue(ports, "a second copy");
@@ -811,7 +971,13 @@ const CLAIMING: ConformanceCase[] = [
     const ports = await store.worker();
     for (let index = 0; index < 5; index++) await receive(ports, refunded(`refund_${index}`, `payment_${index}`));
     const claim = async () => (await ports.inbox.claim({ lane: "restricting", limit: 2, leaseMs: LEASE_MS })).length;
-    assert.deepEqual([await claim(), await claim(), await claim(), await claim()], [2, 2, 1, 0]);
+    let taken = 0;
+    // It may take fewer. But none means that nothing is due, and the processor stops there.
+    for (let count = await claim(); count > 0; count = await claim()) {
+      assert(count <= 2, `${count} events for a limit of 2`);
+      taken += count;
+    }
+    assert.equal(taken, 5);
   }),
 
   conformanceCase("workers that claim at the same moment never get the same event", async (store) => {
@@ -820,9 +986,10 @@ const CLAIMING: ConformanceCase[] = [
     assert(ports);
     const takeAll = async (lane: InboxLane, events: HandledEvent[]): Promise<ClaimedEvent[]> => {
       const taken: ClaimedEvent[] = [];
-      // A claim may pass over an event that another one is looking at, so ask until all are out.
-      for (let round = 0; round < 20 && taken.length < events.length; round++) {
-        const claims = await Promise.all(workers.map(({ inbox }) => inbox.claim({ lane, limit: 3, leaseMs: LEASE_MS })));
+      const request = { lane, limit: 3, leaseMs: LEASE_MS };
+      // A claim may pass over an event that another one is looking at, or say "not yet". So ask until all are out.
+      for (let round = 0; round < 2 * events.length && taken.length < events.length; round++) {
+        const claims = await Promise.all(workers.map(({ inbox }) => inbox.claim(request).catch(() => [])));
         taken.push(...claims.flat());
       }
       const ids = (all: { eventId: string }[]) => all.map(({ eventId }) => eventId).sort();
@@ -863,6 +1030,8 @@ const CLAIMING: ConformanceCase[] = [
     };
 
     const first = await mustClaim(ports, "restricting", event);
+    // With that in, only the lease can keep the late worker from the handover.
+    await ports.orders.apply(withdrawal(event));
     await store.elapse(LEASE_MS + MINUTE);
     await nothingWorks(first, "after its lease ran out");
     const second = await mustClaim(ports, "restricting", event);
@@ -871,7 +1040,6 @@ const CLAIMING: ConformanceCase[] = [
     await nothingWorks(second, "after it had put it back");
 
     const third = await mustClaim(ports, "restricting", event);
-    await ports.orders.apply(withdrawal(event));
     assert.equal(await ports.inbox.moveToAccounting(third), true);
     await nothingWorks(third, "after it had moved it on");
     const fourth = await mustClaim(ports, "accounting", event);
@@ -1232,13 +1400,9 @@ const RESTRICTING: ConformanceCase[] = [
   }),
 
   atEveryStep("a repeat in the middle of the handover leaves no restriction behind", async (store, moment) => {
-    const [ports, repeating] = [await store.worker(), await store.worker()];
     const event = refunded("refund", "a");
-    await receive(ports, event);
-    let repeat: Promise<unknown> | undefined;
-    const start = () => (repeat = receive(repeating, event));
-    await withdraw(await store.worker(moment.pause(() => beside(start()))), event);
-    await repeat?.catch(orAgain(start));
+    await receive(await store.worker(), event);
+    await meet(store, moment, (ports) => withdraw(ports, event), (ports) => receive(ports, event));
     await isHandedOver(store, purchase("a"));
   }),
 
@@ -1251,10 +1415,8 @@ const RESTRICTING: ConformanceCase[] = [
       if (what === "repair") await store.losePending(event.eventId);
       // Claimed before, because the repeat may lock the row, and a claim skips a locked one.
       const claimed = await mustClaim(ports, "restricting", event);
-      let handover: Promise<void> | undefined;
-      const start = () => (handover = handOver(ports, claimed));
-      assert.equal(await receive(await store.worker(moment.pause(() => beside(start()))), event), "duplicate");
-      await (handover ?? start()).catch(orAgain(start));
+      const [answer] = await meet(store, moment, (worker) => receive(worker, event), (worker) => handOver(worker, claimed));
+      assert.equal(answer, "duplicate");
       await isHandedOver(store, purchase("a"));
     }),
   ),
@@ -1279,10 +1441,18 @@ const RESTRICTING: ConformanceCase[] = [
     await buy(store, ports, bought);
     const event = refunded("refund", "a");
     await receive(ports, event);
+    const claimed = await mustClaim(ports, "restricting", event);
+    const other = await store.worker(moment.follow);
+    let moved: Promise<boolean> | undefined;
     const reader = await store.worker(
-      moment.pause(() => promptly(withdraw(ports, event), "a may-play read held up a withdrawal")),
+      moment.pause(async () => {
+        // The withdrawal may not wait for a read. The move may.
+        await ports.orders.apply(withdrawal(event));
+        await moment.beside((moved = other.inbox.moveToAccounting(claimed)));
+      }),
     );
     await isOff(reader, bought, "because the read missed both restrictions: look at both kinds in one statement");
+    if (moved) assert.equal(await moved, true);
   }),
 
   atEveryStep("a may-play read that fails is never a yes", async (store, moment) => {
@@ -1335,16 +1505,16 @@ const ARRIVING: ConformanceCase[] = [
 
   {
     name: "every order of delivery ends the same, and never plays once a refund or dispute is stored",
-    async run(open) {
+    async run(open, options) {
       const bought = purchase("a");
       const events = [
         bought.paid,
-        refunded("refund", "a"),
+        refunded("refund", "a", { status: "succeeded" }),
         handled("total", "charge.refunded", chargeOf("a")),
         handled("closed", "charge.dispute.closed", disputeOf("a", { status: "lost" })),
       ];
       for (const sequence of permutations(events)) {
-        await onNewStore(open, async (store) => {
+        await onNewStore(open, options, async (store) => {
           const ports = await store.worker();
           await openOrder(store, ports, bought);
           const order = sequence.map(({ eventId }) => eventId).join(", ");
@@ -1369,14 +1539,18 @@ const ARRIVING: ConformanceCase[] = [
     await receive(ports, paying.paid);
     await mustClaim(ports, "standard", paying.paid);
     const event = refunded("refund", "a");
+    const reader = await store.worker(moment.follow);
+    let look: Promise<void> | undefined;
+    // All of this has to get through while the payment is held up, except the read. That one may wait.
     const refund = async (): Promise<void> => {
       await receive(ports, event);
       await withdraw(ports, event);
-      await isOff(ports, paying, "while its payment was being applied");
+      await moment.beside((look = isOff(reader, paying, "while its payment was being applied")));
     };
-    const payer = await store.worker(moment.pause(() => promptly(refund(), "a withdrawal waited for a payment")));
+    const payer = await store.worker(moment.pause(refund));
     const again = orAgain(() => ports.orders.apply(payment(paying)));
     isDone(await payer.orders.apply(payment(paying)).catch(again), "applied", undefined, "the money did arrive");
+    await look;
     // The pending restriction is gone by now, so this is the permanent one alone.
     if (moment.reached) await isOff(ports, paying, "after its payment got through");
   }),
@@ -1386,11 +1560,9 @@ const ARRIVING: ConformanceCase[] = [
     await openOrder(store, ports, paying);
     const event = refunded("refund", "a");
     await receive(ports, event);
-    let paid: Promise<CommandResult> | undefined;
-    const pay = () => (paid = ports.orders.apply(payment(paying)));
-    await withdraw(await store.worker(moment.pause(() => beside(pay()))), event);
-    // A payment may be told "not yet". A withdrawal may not.
-    isDone(await (paid ?? pay()).catch(pay), "applied", undefined, "the money did arrive");
+    // A payment may be told "not yet". A withdrawal may not: its event is claimed, and cannot be claimed again.
+    const [, paid] = await meet(store, moment, (worker) => withdraw(worker, event), applying(payment(paying)));
+    isDone(paid, "applied", undefined, "the money did arrive");
     await isOff(ports, paying, "because its payment got through in the middle of the withdrawal");
   }),
 ];
@@ -1407,27 +1579,19 @@ async function howManyPlay({ orders }: StripePorts, bought: Purchase[]): Promise
 }
 
 const [a, b] = [purchase("a"), purchase("b")];
-/** Two payments that cannot both be good, and why the second is turned away. */
-const RIVALS: [name: string, first: MarkPaidCommand, second: MarkPaidCommand, reason: RejectionReason][] = [
-  [
-    "two orders with one payment intent",
-    payment(a),
-    { ...payment(b), paymentIntentId: a.payment.paymentIntentId },
-    "payment_bound_to_another_order",
-  ],
-  [
-    "two orders with one charge",
-    payment(a),
-    { ...payment(b), chargeId: a.payment.chargeId },
-    "payment_bound_to_another_order",
-  ],
-  [
-    "two payments for one order",
-    payment(a),
-    { ...payment(b), orderId: a.orderId, checkoutSessionId: a.sessionId },
-    "paid_by_another_payment",
-  ],
-  ["one payment with two charges", payment(a), { ...payment(a), chargeId: "ch_other" }, "payment_has_another_charge"],
+/** The payment of an order, with a session and a charge that can be about another payment. */
+const claiming = (name: string, chargeId: string, session: object = {}) =>
+  payment({
+    ...purchase(name),
+    paid: handled("rival", "checkout.session.completed", sessionOf(name, session)),
+    payment: { ...purchase(name).payment, chargeId },
+  });
+/** Payments that cannot be good beside the one of order a, and why the second of the two is turned away. */
+const RIVALS: [name: string, rival: MarkPaidCommand, reason: RejectionReason][] = [
+  ["two orders with one payment intent", claiming("b", "ch_b", { payment_intent: "pi_a" }), "payment_bound_to_another_order"],
+  ["two orders with one charge", claiming("b", "ch_a"), "payment_bound_to_another_order"],
+  ["two payments for one order", claiming("a", "ch_b", { payment_intent: "pi_b" }), "paid_by_another_payment"],
+  ["one payment with two charges", claiming("a", "ch_other"), "payment_has_another_charge"],
 ];
 
 function failure({ orderId, sessionId }: Purchase): OrderCommand {
@@ -1533,11 +1697,11 @@ const PAYING: ConformanceCase[] = [
     assert.equal(await howManyPlay(ports, [a]), 1);
   }),
 
-  ...RIVALS.map(([name, first, second, reason]) =>
+  ...RIVALS.map(([name, rival, reason]) =>
     atEveryStep(`${name}, at the same moment: one of them counts`, async (store, moment) => {
       const ports = await store.worker();
       for (const bought of [a, b]) await openOrder(store, ports, bought);
-      onlyOne(await meet(store, moment, applying(first), applying(second)), reason);
+      onlyOne(await meet(store, moment, applying(payment(a)), applying(rival)), reason);
       assert.equal(await howManyPlay(ports, [a, b]), 1);
     }),
   ),
@@ -1609,37 +1773,33 @@ const PAYING: ConformanceCase[] = [
   }),
 
   // An adapter may turn away a payment that comes after a failure, so that a person looks at it.
-  atEveryStep("a payment and a failure at the same moment: a payment that was taken counts", async (store, moment) => {
-    const ports = await store.worker();
-    for (const bought of [a, b]) await openOrder(store, ports, bought);
-    const [first] = await meet(store, moment, applying(payment(a)), applying(failure(a)));
-    const [, second] = await meet(store, new Moment(moment.at), applying(failure(b)), applying(payment(b)));
-    for (const [bought, { outcome }] of [[a, first], [b, second]] as const) {
-      const plays = await ports.orders.mayPlayOrPrint(bought.orderId);
+  ...(["a failure in the middle of a payment", "a payment in the middle of a failure"] as const).map((name, failureFirst) =>
+    atEveryStep(`${name}: a payment that was taken counts`, async (store, moment) => {
+      const ports = await store.worker();
+      await openOrder(store, ports, a);
+      const [pay, fail] = [applying(payment(a)), applying(failure(a))];
+      const { outcome } = failureFirst ? (await meet(store, moment, fail, pay))[1] : (await meet(store, moment, pay, fail))[0];
+      const plays = await ports.orders.mayPlayOrPrint(a.orderId);
       assert.equal(plays, outcome === "applied", `the payment was ${outcome}, and the card ${plays ? "plays" : "is off"}`);
-    }
-  }),
+    }),
+  ),
 
-  atEveryStep("an order that is closed in the middle of a failed payment stays closed", async (store, moment) => {
-    const ports = await store.worker();
-    for (const bought of [a, b]) await openOrder(store, ports, bought);
-    await meet<CommandResult | null>(store, moment, applying(failure(a)), closing(store, a.orderId, "canceled"));
-    await meet<CommandResult | null>(store, new Moment(moment.at), applying(failure(b)), closing(store, b.orderId, "deleting"));
-    for (const bought of [a, b]) {
-      isRejected(await ports.orders.apply(payment(bought)), "order_closed", "the failure opened the order again");
-      await isOff(ports, bought, "though its order was closed");
-    }
-  }),
+  ...(["canceled", "deleting"] as const).flatMap((why) => [
+    atEveryStep(`an order that goes to ${why} in the middle of a failed payment stays closed`, async (store, moment) => {
+      const ports = await store.worker();
+      await openOrder(store, ports, a);
+      await meet(store, moment, applying(failure(a)), closing(store, a.orderId, why));
+      isRejected(await ports.orders.apply(payment(a)), "order_closed", "the failure opened the order again");
+      await isOff(ports, a, `though its order was ${why}`);
+    }),
 
-  atEveryStep("an order that is closed in the middle of its payment does not play", async (store, moment) => {
-    const ports = await store.worker();
-    await openOrder(store, ports, a);
-    await openOrder(store, ports, b);
-    await meet<CommandResult | null>(store, moment, applying(payment(a)), closing(store, a.orderId, "canceled"));
-    await isOff(ports, a, "though its order was canceled");
-    await meet<CommandResult | null>(store, new Moment(moment.at), applying(payment(b)), closing(store, b.orderId, "deleting"));
-    await isOff(ports, b, "though its order was being deleted");
-  }),
+    atEveryStep(`an order that goes to ${why} in the middle of its payment does not play`, async (store, moment) => {
+      const ports = await store.worker();
+      await openOrder(store, ports, a);
+      await meet(store, moment, applying(payment(a)), closing(store, a.orderId, why));
+      await isOff(ports, a, `though its order was ${why}`);
+    }),
+  ]),
 ];
 
 const BOOKING: ConformanceCase[] = [
@@ -1767,17 +1927,18 @@ const BOOKING: ConformanceCase[] = [
     ];
   }),
 
-  atEveryStep("two reports about one refund at the same moment: the later status counts", async (store, moment) => {
-    const ports = await store.worker();
-    for (const bought of [a, b]) {
-      await openOrder(store, ports, bought);
-      isDone(await ports.orders.apply(payment(bought)), "applied");
-    }
-    const report = (name: string, status: string, later: number) => applying(reported(name, "all", WHOLE, status, later));
-    await meet(store, moment, report("a", "pending", 0), report("a", "succeeded", 1));
-    await meet(store, new Moment(moment.at), report("b", "succeeded", 1), report("b", "pending", 0));
-    for (const name of ["a", "b"]) await isBooked(ports, name, "the older report won");
-  }),
+  ...(["a later report in the middle of an older one", "an older report in the middle of a later one"] as const).map(
+    (name, laterFirst) =>
+      atEveryStep(`${name}: the later status of the refund counts`, async (store, moment) => {
+        const ports = await store.worker();
+        await openOrder(store, ports, a);
+        isDone(await ports.orders.apply(payment(a)), "applied");
+        const older = applying(reported("a", "all", WHOLE, "pending", 0));
+        const later = applying(reported("a", "all", WHOLE, "succeeded", 1));
+        await (laterFirst ? meet(store, moment, later, older) : meet(store, moment, older, later));
+        await isBooked(ports, "a", "the older report won");
+      }),
+  ),
 
   atEveryStep("two refunds at the same moment are added up", async (store, moment) => {
     const ports = await store.worker();
@@ -1793,7 +1954,7 @@ const BOOKING: ConformanceCase[] = [
   }),
 ];
 
-/** Everything has been worked off, and doing any of it again would change nothing. */
+/** Everything about payment a has been worked off, and doing any of it again would change nothing. */
 async function isSettled(
   store: StripeStore,
   ports: StripePorts,
@@ -1810,6 +1971,8 @@ async function isSettled(
   }
   assert.deepEqual(await store.holds(bought.payment, "pending"), [], when);
   assert.deepEqual(await store.holds(bought.payment, "permanent"), ["dispute", "refund"], when);
+  // `duplicate` only says that a command is known. The refund came to the whole payment, if it was booked.
+  await isBooked(ports, "a", `the refund is not in the books (${when})`);
 }
 
 function permutations<T>(items: T[]): T[][] {
@@ -1822,22 +1985,17 @@ function permutations<T>(items: T[]): T[][] {
 /** Runs a payment, a refund and a dispute on a worker that fails somewhere, and finishes on another. */
 async function failsSomewhere(store: StripeStore, moment: Moment, failure: AtStep): Promise<void> {
   const bought = purchase("a");
-  const events = [bought.paid, refunded("refund", "a"), disputed("dispute", "a")];
+  const events = [bought.paid, refunded("refund", "a", { status: "succeeded" }), disputed("dispute", "a")];
   const [first, next] = [await store.worker(failure), await store.worker()];
   await openOrder(store, next, bought);
   const unacknowledged: HandledEvent[] = [];
   let held = false;
   for (const event of events) {
-    try {
-      await receive(first, event);
-      held ||= event.lane === "restricting";
-    } catch (error) {
-      moment.excuse(error);
-      unacknowledged.push(event);
-    }
+    if (await isAcknowledged(first, event, moment)) held ||= event.lane === "restricting";
+    else unacknowledged.push(event);
     if (held) await isOff(next, bought, "after its refund was acknowledged");
   }
-  await drain(first).catch(moment.excuse);
+  await drain(first).catch(unfinished).catch(moment.excuse);
   if (held) await isOff(next, bought, "after its refund was acknowledged and the worker failed");
 
   // Stripe sends again only what it saw no 2xx for.

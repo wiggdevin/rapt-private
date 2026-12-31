@@ -31,15 +31,19 @@ import {
 } from "../../src/stripe/index.js";
 import { START } from "./support.js";
 
-/** The in-memory ports do each thing in one go, so a worker can only die just before or just after. */
-function stepped<T extends object>(port: T, atStep: AtStep): T {
+/**
+ * The ports of one worker: the methods in `broken`, and otherwise those of the port that all workers
+ * share. They run on the port itself, so whatever they change is there for every worker. Each does its
+ * thing in one go, so a worker can only die just before or just after.
+ */
+function stepped<T extends object>(port: T, broken: object, atStep: AtStep): T {
   return new Proxy(port, {
-    get(target, name) {
-      const value: unknown = Reflect.get(target, name);
+    get(_, name) {
+      const value: unknown = Reflect.get(name in broken ? broken : port, name);
       if (typeof value !== "function") return value;
       return async (...args: unknown[]) => {
         await atStep();
-        const result: unknown = await value.apply(target, args);
+        const result: unknown = await value.apply(port, args);
         await atStep();
         return result;
       };
@@ -92,7 +96,7 @@ const moveOn = (parts: Parts, { event, attempt }: ClaimedEvent): boolean => {
 };
 /** The same port with some of its checks replaced, as if they had been made at another time. */
 const checking = ({ orders }: Parts, checks: Partial<Insides>) =>
-  Object.assign(Object.create(orders) as InMemoryOrderCommands, checks);
+  new Proxy(orders, { get: (_, name): unknown => Reflect.get(name in checks ? checks : orders, name) });
 
 type CommandOf<K extends OrderCommand["kind"]> = Extract<OrderCommand, { kind: K }>;
 /** Breaks some kinds of command and leaves the others alone. */
@@ -108,6 +112,9 @@ const breaking = <K extends OrderCommand["kind"]>(
 });
 const BOOKED = ["record_refund_total", "record_refund", "record_dispute"] as const;
 
+/** The price of every order in the kit. */
+const FULL: Money = { amountMinor: 1899, currency: "USD" };
+
 /** Replaces methods of the working ports. It runs once for every worker. */
 type Breakage = (parts: Parts, atStep: AtStep) => { inbox?: object; orders?: object };
 
@@ -119,8 +126,8 @@ function inMemoryStore(breakage?: Breakage): () => Promise<StripeStore> {
       async worker(atStep = async () => undefined): Promise<StripePorts> {
         const broken = breakage?.(parts, atStep) ?? {};
         return {
-          inbox: stepped(Object.assign(Object.create(inbox) as typeof inbox, broken.inbox), atStep),
-          orders: stepped(Object.assign(Object.create(orders) as typeof orders, broken.orders), atStep),
+          inbox: stepped(inbox, broken.inbox ?? {}, atStep),
+          orders: stepped(orders, broken.orders ?? {}, atStep),
         };
       },
       addOrder: async ({ orderId, total }) => {
@@ -143,6 +150,28 @@ function inMemoryStore(breakage?: Breakage): () => Promise<StripeStore> {
 
 describe("the in-memory ports", () => {
   it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(inMemoryStore()), 30_000);
+
+  it.each([
+    ["by the working port", undefined],
+    ["by one with a check of its own", checking],
+  ])("are one store for all workers, also for what is changed %s", async (_, version) => {
+    let unmatched = (): unknown[] => [];
+    const store = await inMemoryStore((parts) => {
+      unmatched = () => parts.orders.unmatched();
+      return version ? { orders: { apply: (command: OrderCommand) => version(parts, {}).apply(command) } } : {};
+    })();
+    const [one, other] = [await store.worker(), await store.worker()];
+    await store.addOrder({ orderId: "ord_a", total: FULL });
+    const page = { id: "cs_a", url: "https://checkout.stripe.com/c/pay/cs_a", total: FULL, expiresAt: 1, livemode: false };
+    await one.orders.saveCheckoutSession("ord_a", page);
+    const payment = { occurredAt: 1, paymentIntentId: "pi_a", chargeId: "ch_a", amount: FULL };
+    const refund = { ...payment, kind: "record_refund", commandId: "record_refund/evt_1", eventId: "evt_1" } as const;
+    await one.orders.apply({ ...refund, refundId: "re_a", status: "succeeded" });
+    expect(unmatched()).toHaveLength(1);
+    const paid = { ...payment, kind: "mark_paid", commandId: "mark_paid/ord_a/pi_a", eventId: "evt_2" } as const;
+    await other.orders.apply({ ...paid, orderId: "ord_a", checkoutSessionId: "cs_a" });
+    expect(unmatched()).toEqual([]);
+  });
 });
 
 /** Not mistakes: the contract allows all of these, so every case has to pass them. */
@@ -289,6 +318,96 @@ const VARIANTS: [variant: string, Breakage][] = [
       }),
   ],
   [
+    "stores an event, and then answers not yet because another delivery of it came in between",
+    (parts) => {
+      const counts = parts as Parts & { deliveries?: Map<string, number> };
+      const deliveries = (counts.deliveries ??= new Map());
+      let stored: string | null = null;
+      return {
+        inbox: {
+          async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+            const { eventId } = event;
+            deliveries.set(eventId, (deliveries.get(eventId) ?? 0) + 1);
+            const answer = await parts.inbox.insertIfNew(event, pending);
+            stored = answer === "inserted" ? eventId : null;
+            return answer;
+          },
+          async ensurePending(eventId: string, delivered: Restriction | null) {
+            const isLate = stored === eventId && deliveries.get(eventId) !== 1;
+            stored = null;
+            if (isLate) throw new Error("not yet");
+            await parts.inbox.ensurePending(eventId, delivered);
+          },
+        },
+      };
+    },
+  ],
+  [
+    "hands out one event for each claim, and sometimes answers not yet while another claim is under way",
+    (parts, atStep) => {
+      const locks = parts as Parts & { claiming?: boolean };
+      const told = new Set<InboxLane>();
+      return {
+        inbox: {
+          async claim(request: Parameters<typeof parts.inbox.claim>[0]) {
+            // Never twice in a row, or a drain would get nowhere.
+            if (!told.delete(request.lane) && locks.claiming) {
+              told.add(request.lane);
+              throw new Error("not yet");
+            }
+            locks.claiming = true;
+            try {
+              await atStep();
+              return await parts.inbox.claim({ ...request, limit: 1 });
+            } finally {
+              locks.claiming = false;
+            }
+          },
+        },
+      };
+    },
+  ],
+  [
+    "lets a may-play read wait for a payment that is under way, and a handover for a read",
+    (parts, atStep) => {
+      const locks = parts as Parts & { payment?: Promise<unknown>; read?: Promise<unknown> };
+      const holding = <T>(lock: "payment" | "read", work: () => Promise<T>): Promise<T> => {
+        const working = atStep().then(work);
+        locks[lock] = working.catch(() => undefined);
+        return working;
+      };
+      const { inbox, orders } = parts;
+      return {
+        inbox: {
+          async moveToAccounting(claimed: ClaimedEvent) {
+            await locks.read;
+            return inbox.moveToAccounting(claimed);
+          },
+        },
+        orders: {
+          apply: (command: OrderCommand) =>
+            command.kind === "mark_paid" ? holding("payment", () => orders.apply(command)) : orders.apply(command),
+          async mayPlayOrPrint(orderId: string) {
+            await locks.payment;
+            return holding("read", () => orders.mayPlayOrPrint(orderId));
+          },
+        },
+      };
+    },
+  ],
+  [
+    "refuses a command whose id does not fit what it says",
+    ({ orders }) => ({
+      orders: {
+        async apply(command: OrderCommand) {
+          const about = command.kind === "mark_paid" ? `${command.orderId}/${command.paymentIntentId}` : command.eventId;
+          if (command.commandId !== `${command.kind}/${about}`) throw new Error("no such command");
+          return orders.apply(command);
+        },
+      },
+    }),
+  ],
+  [
     "takes no payment for an order whose payment failed",
     (parts) =>
       breaking(parts, ["mark_paid"], async (command) =>
@@ -302,9 +421,6 @@ const VARIANTS: [variant: string, Breakage][] = [
 describe.each(VARIANTS)("an adapter that %s passes", (_, variant) => {
   it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(inMemoryStore(variant)), 30_000);
 });
-
-/** The price of every order in the kit. */
-const FULL: Money = { amountMinor: 1899, currency: "USD" };
 
 /** Plausible mistakes in an adapter, and the case that has to catch each one. */
 const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
@@ -618,6 +734,19 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
           if (row.status !== "leased" || row.attempt !== claimed.attempt) return false;
           row.status = "processed";
           return true;
+        },
+      },
+    }),
+  ],
+  [
+    "hands an event over after the lease ran out",
+    "a worker that lost its lease changes nothing",
+    (parts) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          const row = parts.row(claimed.event.eventId);
+          if (row.status === "leased" && row.attempt === claimed.attempt) row.dueAtMs = Number.POSITIVE_INFINITY;
+          return parts.inbox.moveToAccounting(claimed);
         },
       },
     }),
@@ -1192,18 +1321,32 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
         return parts.orders.apply(command);
       }),
   ],
-  [
-    "looks if the order is open and marks it paid in two steps",
-    "an order that is closed in the middle of its payment",
-    (parts, atStep) =>
-      breaking(parts, ["mark_paid"], async (command) => {
-        const state = insidesOf(parts).orders.get(command.orderId);
-        const status = state?.status;
-        await atStep();
-        if (state && status) state.status = status;
-        return parts.orders.apply(command);
-      }),
-  ],
+  ...(["canceled", "deleting"] as const).flatMap((why): typeof MISTAKES => [
+    [
+      `looks if the order went to ${why} and marks it paid in two steps`,
+      `an order that goes to ${why} in the middle of its payment`,
+      (parts, atStep) =>
+        breaking(parts, ["mark_paid"], async (command) => {
+          const state = insidesOf(parts).orders.get(command.orderId);
+          const status = state?.status;
+          await atStep();
+          if (state && status) state.status = status;
+          return parts.orders.apply(command);
+        }),
+    ],
+    [
+      `looks if the order went to ${why} and fails its payment in two steps`,
+      `an order that goes to ${why} in the middle of a failed payment`,
+      (parts, atStep) =>
+        breaking(parts, ["mark_payment_failed"], async (command) => {
+          const order = insidesOf(parts).orders.get(command.orderId);
+          const before = order?.status;
+          await atStep();
+          if (order && before && order.status === "closed") order.status = before;
+          return parts.orders.apply(command);
+        }),
+    ],
+  ]),
   [
     "forgets on a repeat what a person has to look at",
     "a refund that cannot belong to its payment",
@@ -1263,6 +1406,20 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     "two refunds at the same moment",
     (parts, atStep) =>
       breaking(parts, ["record_refund"], async (command) => {
+        const payment = insidesOf(parts).paymentOf(command);
+        const known = Object.values(payment?.refunds ?? {});
+        await atStep();
+        await parts.orders.apply(command);
+        const tooMuch = payment !== null && refundsExceed([...known, command], payment.paid);
+        return tooMuch ? { outcome: "applied", review: "refunds_exceed_payment" } : { outcome: "applied" };
+      }),
+  ],
+  [
+    "adds up the refunds before it stores its own, and takes its time to read them",
+    "two refunds at the same moment",
+    (parts, atStep) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        await new Promise((resolve) => setTimeout(resolve, 70));
         const payment = insidesOf(parts).paymentOf(command);
         const known = Object.values(payment?.refunds ?? {});
         await atStep();
@@ -1519,6 +1676,22 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     },
   ],
   [
+    "acknowledges a delivery although it could not repair the restriction",
+    "a repair that fails at any one statement",
+    ({ inbox }, atStep) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          try {
+            await atStep();
+          } catch {
+            return;
+          }
+          await inbox.ensurePending(eventId, delivered);
+        },
+      },
+    }),
+  ],
+  [
     "sets the restriction of the delivery first and corrects it after",
     "a repair that fails at any one statement",
     (parts, atStep) => ({
@@ -1739,11 +1912,13 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
       }),
     ],
   ]),
-  [
-    "looks if the order is paid and fails its payment in two steps",
-    "a payment and a failure at the same moment",
+  // The second one looks at the order only after four statements that have nothing to do with it.
+  ...[0, 4].map((steps): (typeof MISTAKES)[number] => [
+    `looks if the order is paid and fails its payment in two steps, after ${steps} others`,
+    "a payment in the middle of a failure",
     (parts, atStep) =>
       breaking(parts, ["mark_payment_failed"], async (command) => {
+        for (let step = 0; step < steps; step++) await atStep();
         const order = insidesOf(parts).orders.get(command.orderId);
         const before = order?.status;
         await atStep();
@@ -1751,17 +1926,19 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
         order.status = "payment_failed";
         return { outcome: "applied" };
       }),
-  ],
+  ]),
   [
-    "looks if the order is closed and fails its payment in two steps",
-    "an order that is closed in the middle of a failed payment",
+    "takes a payment and leaves the status that a failure gave the order in the middle of it",
+    "a failure in the middle of a payment",
     (parts, atStep) =>
-      breaking(parts, ["mark_payment_failed"], async (command) => {
+      breaking(parts, ["mark_paid"], async (command) => {
         const order = insidesOf(parts).orders.get(command.orderId);
         const before = order?.status;
         await atStep();
-        if (order && before && order.status === "closed") order.status = before;
-        return parts.orders.apply(command);
+        const after = order?.status;
+        const result = await parts.orders.apply(command);
+        if (order && after && after !== before) order.status = after;
+        return result;
       }),
   ],
   [
@@ -1873,7 +2050,7 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
   ],
   [
     "compares the status of a refund and writes it in two steps",
-    "two reports about one refund at the same moment",
+    "a later report in the middle of an older one",
     (parts, atStep) =>
       breaking(parts, ["record_refund"], async (command) => {
         const payment = insidesOf(parts).paymentOf(command);
@@ -1885,7 +2062,7 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
   ],
   [
     "looks for a refund and adds it in two steps, unless it is there by then",
-    "two reports about one refund at the same moment",
+    "an older report in the middle of a later one",
     (parts, atStep) =>
       breaking(parts, ["record_refund"], async (command) => {
         const known = () => insidesOf(parts).paymentOf(command)?.refunds[command.refundId] !== undefined;
@@ -1925,6 +2102,19 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     }),
   ],
   [
+    "remembers a refund as booked before it is in the books",
+    "nothing is lost and nothing happens twice, wherever the process dies",
+    (parts, atStep) =>
+      breaking(parts, BOOKED, async (command) => {
+        const { finished } = insidesOf(parts);
+        if (finished.has(command.commandId)) return parts.orders.apply(command);
+        finished.set(command.commandId, { command });
+        await atStep();
+        finished.delete(command.commandId);
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
     "finishes an event before its bookkeeping is applied",
     "nothing is lost and nothing happens twice, wherever the process dies",
     ({ inbox, orders }, atStep) => ({
@@ -1954,7 +2144,8 @@ describe("an adapter that", () => {
   it.each(MISTAKES)("%s fails the kit", async (_, caughtBy, breakage) => {
     // An assertion of the kit, and not an accident in the broken version itself.
     const failure = { name: "AssertionError" };
-    await expect(caseNamed(caughtBy).run(inMemoryStore(breakage))).rejects.toMatchObject(failure);
+    const inTime = { deadlineMs: 1_000 };
+    await expect(caseNamed(caughtBy).run(inMemoryStore(breakage), inTime)).rejects.toMatchObject(failure);
   });
 
   it("covers every case of the kit with at least one mistake", () => {
@@ -1970,5 +2161,106 @@ describe("an adapter that", () => {
     };
     const names = ["nobody ever sees", "a worker that dies while it stores", "nothing is lost and nothing happens twice, wherever"];
     for (const name of names) await expect(caseNamed(name).run(silent)).rejects.toThrow(/atStep/);
+  });
+});
+
+describe("a case does not wait for ever", () => {
+  const never = () => new Promise<never>(() => undefined);
+  /** The working ports with other functions of the store itself. `open` counts the calls that have not ended. */
+  function hanging(breakage: Breakage, overrides: Partial<StripeStore> = {}) {
+    const calls = { open: 0, closed: 0 };
+    const open = inMemoryStore((parts, atStep) => {
+      const broken = breakage(parts, atStep);
+      const counted = (port: object = {}) =>
+        Object.fromEntries(
+          Object.entries(port as Record<string, (...args: unknown[]) => Promise<unknown>>).map(([name, method]) => [
+            name,
+            async (...args: unknown[]) => {
+              calls.open += 1;
+              return method(...args).finally(() => (calls.open -= 1));
+            },
+          ]),
+        );
+      return { inbox: counted(broken.inbox), orders: counted(broken.orders) };
+    });
+    const store = async (): Promise<StripeStore> => {
+      const close = async () => void (calls.closed += 1);
+      return { ...(await open()), close, ...overrides };
+    };
+    return { calls, store };
+  }
+  const storing: Breakage = ({ inbox }, atStep) => ({
+    inbox: {
+      async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+        await atStep();
+        return inbox.insertIfNew(event, pending);
+      },
+    },
+  });
+
+  it("for a look at the store, and lets go of the worker that is held up for it", async () => {
+    let looks = 0;
+    // The second look comes in the middle of the write.
+    const { calls, store } = hanging(storing, { holds: () => (++looks === 2 ? never() : Promise.resolve([])) });
+    const run = caseNamed("nobody ever sees an event").run(store, { deadlineMs: 100 });
+    await expect(run).rejects.toThrow("nothing happened for 100 ms, in insertIfNew and holds");
+    await expect.poll(() => calls).toEqual({ open: 0, closed: 1 });
+  });
+
+  it("for a worker that waits for another one after both had their turn", async () => {
+    const { calls, store } = hanging((parts) => {
+      const locks = parts as Parts & { locked?: boolean };
+      return breaking(parts, ["mark_paid"], async (command) => {
+        // The first one never lets go of its lock.
+        if (locks.locked) return never();
+        locks.locked = true;
+        return parts.orders.apply(command);
+      });
+    });
+    const run = caseNamed("two orders with one charge").run(store, { deadlineMs: 100 });
+    await expect(run).rejects.toThrow("nothing happened for 100 ms, in mark_paid");
+    expect(calls.closed).toBe(1);
+  });
+
+  it("for one that asks again and again", async () => {
+    const { store } = hanging((_, atStep) => ({
+      inbox: {
+        async claim() {
+          for (;;) await atStep();
+        },
+      },
+    }));
+    await expect(caseNamed("a claim takes no more").run(store)).rejects.toThrow("no end after 5000 steps, in claim");
+  });
+
+  it("for the store to close, and still says what went wrong before that", async () => {
+    const { store } = hanging(storing, { close: never });
+    const name = "a claim takes no more than its limit";
+    await expect(caseNamed(name).run(store, { deadlineMs: 100 })).rejects.toThrow("nothing happened for 100 ms, in close");
+    const { store: broken } = hanging(() => ({ inbox: { claim: async () => [] } }), { close: never });
+    await expect(caseNamed(name).run(broken, { deadlineMs: 100 })).rejects.toThrow(/0 !== 5/);
+  });
+
+  it("but gives every single call its time", async () => {
+    // Each call takes a third of the deadline. The refund that gets through beside a payment has five.
+    const slow = <T extends object>(port: T): T =>
+      new Proxy(port, {
+        get: (target, name) => async (...args: unknown[]) => {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          return (Reflect.get(target, name) as (...args: unknown[]) => unknown).apply(target, args);
+        },
+      });
+    const open = inMemoryStore();
+    const store = async (): Promise<StripeStore> => {
+      const opened = await open();
+      return {
+        ...opened,
+        async worker(atStep) {
+          const { inbox, orders } = await opened.worker(atStep);
+          return { inbox: slow(inbox), orders: slow(orders) };
+        },
+      };
+    };
+    await caseNamed("a withdrawal does not wait for a payment").run(store, { deadlineMs: 300 });
   });
 });
