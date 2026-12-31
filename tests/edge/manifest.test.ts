@@ -124,6 +124,25 @@ describe("evaluateGenericScan reads only the checked copy", () => {
     expect(reads).toBe(1);
   });
 
+  it("accepts times that leave out the seconds", () => {
+    const { signature_hex: _, ...unsigned } = signed();
+    const editions = { open: entry("open", { updated_at: "2026-12-31T10:00Z" }) };
+    const manifest = signEdgeManifest({ ...unsigned, generated_at: "2026-12-31T10:00Z", editions }, KEY);
+    expect(manifest.generated_at).toBe("2026-12-31T10:00Z");
+    expect(scan(manifest, "open").allowed).toBe(true);
+    expect(scan(manifest, "open", { now: new Date("2026-12-31T10:06:00Z") }).reason).toBe("stale_manifest");
+  });
+
+  it("takes a bundle address as it came, or not at all", () => {
+    const { signature_hex: _, ...unsigned } = signed();
+    const url = "https://cdn.example.test/open.json";
+    const sign = (bundle_url: string) => signEdgeManifest({ ...unsigned, editions: { open: entry("open", { bundle_url }) } }, KEY);
+    expect(scan(sign(` ${url}`), "open").bundleUrl).toBe(` ${url}`);
+    // A URL parser ignores a plain space in front, but not a no-break space.
+    expect(() => sign(`\u00a0${url}`)).toThrow();
+    expect(() => sign("open.json")).toThrow();
+  });
+
   it.each(["constructor", "toString", "hasOwnProperty", "__proto__"])("does not know an edition called %s", (id) => {
     expect(scan(signed(), id)).toEqual({ allowed: false, reason: "unknown_edition" });
   });
