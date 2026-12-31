@@ -245,6 +245,26 @@ describe("converting a fence record that says which revision it is", () => {
     );
   });
 
+  it("takes the extras' correction over a record field that is there but undefined", () => {
+    const empty = { ...record, correctsRevision: undefined, correctionOpenedAt: undefined };
+    const input = toDeletionReceiptInput(empty, {
+      correctsRevision: 3,
+      correctionOpenedAt: "2027-02-03T10:00:00.000Z",
+    });
+    expect(render(input).idempotencyKey).toBe(KEY);
+  });
+
+  it("accepts the same instant written another way", () => {
+    for (const correctionOpenedAt of ["2027-02-03T10:00:00Z", "2027-02-03T11:00:00+01:00"]) {
+      expect(render(toDeletionReceiptInput(record, { correctionOpenedAt })).idempotencyKey).toBe(KEY);
+    }
+  });
+
+  it("converts with no extras object, and refuses a null extra instead of dropping it", () => {
+    expect(render(toDeletionReceiptInput(record, null as never)).idempotencyKey).toBe(KEY);
+    expect(refusedPaths(() => toDeletionReceiptInput(record, { refund: null as never }))).toEqual(["refund"]);
+  });
+
   it("keeps a customer name and a refund the record already has when the extras are undefined", () => {
     const named = { ...provisionalReceiptFixture, horizonSatisfied: true as boolean };
     const input = toDeletionReceiptInput(named, { customerName: undefined, refund: undefined });
@@ -324,6 +344,14 @@ describe("the dates of a correction", () => {
   it("keeps the earlier verification on an open correction, but not an earlier issue time", () => {
     expect(() => render(reopened)).not.toThrow();
     expect(refusedPaths(() => render({ ...reopened, issuedAt: before }))).toEqual(["issuedAt"]);
+  });
+
+  it("sees a millisecond, within the same second", () => {
+    const correctionOpenedAt = "2027-02-03T10:00:00.500Z";
+    expect(refusedPaths(() => render({ ...reopened, issuedAt: "2027-02-03T10:00:00.499Z", correctionOpenedAt }))).toEqual(
+      ["issuedAt"],
+    );
+    expect(() => render({ ...reopened, issuedAt: correctionOpenedAt, correctionOpenedAt })).not.toThrow();
   });
 
   it("compares instants, not the way they are written", () => {

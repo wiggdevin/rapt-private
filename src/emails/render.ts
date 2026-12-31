@@ -331,6 +331,10 @@ export interface FenceReceiptRecord {
 /** What says which revision a receipt is. An extra may add these, never change them. */
 const REVISION_FIELDS = ["revision", "correctsRevision", "correctionOpenedAt"] as const;
 
+/** The same value, or the same instant written another way. */
+const agrees = (a: unknown, b: unknown): boolean =>
+  a === b || (typeof a === "string" && typeof b === "string" && Date.parse(a) === Date.parse(b));
+
 /**
  * Checked conversion of a fence record into the renderer's input type.
  * An extra that is undefined leaves what the record says.
@@ -344,8 +348,9 @@ export function toDeletionReceiptInput(
     "customerName" | "refund" | "revision" | "correctsRevision" | "correctionOpenedAt"
   > = {},
 ): DeletionReceiptInput {
+  const added = extras ?? {};
   const changed = REVISION_FIELDS.filter(
-    (field) => record[field] !== undefined && extras[field] !== undefined && extras[field] !== record[field],
+    (field) => record[field] !== undefined && added[field] !== undefined && !agrees(record[field], added[field]),
   );
   if (changed.length > 0) {
     const issues = changed.map((field) => ({
@@ -355,7 +360,7 @@ export function toDeletionReceiptInput(
     }));
     throw new EmailValidationError("deletion_receipt data", new z.ZodError(issues));
   }
-  const given = Object.fromEntries(Object.entries(extras).filter(([, value]) => value !== undefined));
+  const given = Object.fromEntries(Object.entries(added).filter(([, value]) => value !== undefined));
   return parse(deletionReceiptSchema, { ...record, ...given }, "deletion_receipt data");
 }
 
