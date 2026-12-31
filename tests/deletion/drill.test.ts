@@ -292,6 +292,84 @@ describe("deletion drill", () => {
     expect(db.ledger.size).toBe(0);
   });
 
+  it("distinguishes an object removed after listing from different artwork", async () => {
+    await begun();
+    const send = options.fetch!;
+    options.fetch = async (url, init) => {
+      if (new URL(String(url)).pathname.endsWith("/artwork.jpg")) s3.entries = [];
+      return send(url, init);
+    };
+    expect(await failure(run(DELETE))).toBe("The listed artwork is missing");
+    expect(db.ledger.size).toBe(0);
+  });
+
+  it("checks the artwork again after a sweep has started", async () => {
+    await begun();
+    s3.locked.add(ARTWORK);
+    expect(await failure(run(DELETE))).toBe("The deletion cannot go on: media_remains");
+    expect(await db.memory.listSweeps("ord-1")).toHaveLength(1);
+    s3.locked.clear();
+    s3.put(ARTWORK, "different");
+    expect(await failure(run(DELETE))).toBe("The artwork has changed");
+    expect(keys()).toEqual([ARTWORK]);
+    await run({ op: "cleanup" });
+    expect(keys()).toEqual([]);
+  });
+
+  it.each(["first", "second"])("requires an accepted clean %s sweep", async kind => {
+    await begun();
+    await run(DELETE);
+    for (const fault of ["unfinished", "dirty", "refused"]) {
+      db.faults.listSweeps = async id => (await db.memory.listSweeps(id)).map(sweep => {
+        if (sweep.kind !== kind) return sweep;
+        if (fault === "unfinished") delete sweep.result;
+        else if (fault === "dirty") sweep.result!.leftovers = 1;
+        else sweep.result!.refusal = "older_than_a_finding";
+        return sweep;
+      });
+      expect(await failure(run(DELETE))).toBe("A clean sweep is missing");
+    }
+  });
+
+  it("requires DELETED on readback after both sweeps", async () => {
+    await begun();
+    db.faults.getOrder = async id => {
+      const order = await db.memory.getOrder(id);
+      if (order?.deletionState === "DELETED") order.deletionState = "DELETING";
+      return order;
+    };
+    expect(await failure(run(DELETE))).toBe("The order is not DELETED");
+  });
+
+  it.each(["ai_vendor", "downloaded_print_composite", "verification", "horizon"] as const)(
+    "checks the final provisional revision for %s", async field => {
+      await begun();
+      db.faults.listReceiptRevisions = async id => {
+        const revisions = await db.memory.listReceiptRevisions(id);
+        const last = revisions.at(-1)!;
+        if (field === "verification") last.internalPrefixEmptyVerifiedAt = null;
+        else if (field === "horizon") last.horizonSatisfied = false;
+        else last.externalCopies[field] = "confirmed";
+        return revisions;
+      };
+      expect(await failure(run(DELETE))).toBe(field === "verification" || field === "horizon"
+        ? "The second sweep is not in the receipt" : "Another copy holds the receipt back");
+    });
+
+  it("waits for the store clock to catch up to the receipt after the horizon", async () => {
+    await begun();
+    nowMs += 5_000;
+    db.faults.closeExternalCopies = async request => {
+      const result = await db.memory.closeExternalCopies(request);
+      nowMs -= 100;
+      return result;
+    };
+    expect((await run(DELETE)).result).toMatchObject({ objects_and_versions_absent: true });
+    const sweeps = await db.memory.listSweeps("ord-1");
+    expect(sweeps.filter(s => s.kind === "second").map(s => s.result?.refusal))
+      .toEqual(["clock_behind_receipt", undefined]);
+  });
+
   it("rejects a different outstanding ticket of the same kind after the second sweep", async () => {
     await begun();
     db.faults.listExternalCopies = async id => {
@@ -548,6 +626,10 @@ describe("deletion drill as a child process", () => {
       import pg from "pg";
       import { FakeS3 } from "./fake-s3.js";
       const fixture = existsSync("fixture") ? JSON.parse(readFileSync("fixture", "utf8")) : {};
+      if (process.env.DRILL_FAULT === "deadline") {
+        const timer = globalThis.setTimeout;
+        globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms === 59_000 ? 10 : ms, ...args);
+      }
       // Route the job's connection into this test's own empty database.
       const connect = pg.Client.prototype.connect;
       pg.Client.prototype.connect = function (...args) {
@@ -556,9 +638,23 @@ describe("deletion drill as a child process", () => {
         return connect.apply(this, args);
       };
       let queries = 0;
+      let savingListing = false;
       const query = pg.Client.prototype.query;
       pg.Client.prototype.query = function (...args) {
         queries++;
+        const statement = args[0].text ?? args[0];
+        if (fixture.stopAfterListing && statement.includes("update drill_deletion_runs")) savingListing = true;
+        if (savingListing && statement === "commit") {
+          return query.apply(this, args).then(() => process.kill(process.pid, "SIGKILL"));
+        }
+        if (statement.includes("create table if not exists drill_deletion_runs")) {
+          // Observe the DDL session itself, without counting the test probe as a drill query.
+          return query.call(this, "select 1 from pg_locks where pid = pg_backend_pid() and locktype = 'advisory' and granted")
+            .then(({ rowCount }) => {
+              writeFileSync("ddl-lock", String(rowCount));
+              return query.apply(this, args);
+            });
+        }
         return query.apply(this, args);
       };
       const s3 = new FakeS3({ host: "${HOST}", region: "auto", bucket: "${BUCKET}", keepsVersions: false,
@@ -567,9 +663,14 @@ describe("deletion drill as a child process", () => {
       if (fixture.extra) {
         s3.put("${ARTWORK}.extra");
         s3.startUpload("${ARTWORK}.a");
-        s3.startUpload("${ARTWORK}.b");
       }
       globalThis.fetch = async (url, init) => {
+        if (process.env.DRILL_FAULT) {
+          if (process.env.DRILL_FAULT === "exception") queueMicrotask(() => { throw new Error("fixture detail"); });
+          if (process.env.DRILL_FAULT === "rejection") void Promise.reject(new Error("fixture detail"));
+          await new Promise(resolve => setTimeout(resolve, 100));
+          throw new Error("fixture detail");
+        }
         if (fixture.fail && url.includes("X-Amz-Signature")) throw new Error(url);
         const response = await s3.fetch(url, init);
         writeFileSync("objects", serialize({ entries: s3.entries, uploads: s3.uploads }));
@@ -601,14 +702,23 @@ describe("deletion drill as a child process", () => {
     expect(stdout).toBe('{"requests":{"logA":12,"postgres":0},"result":{}}');
   }, 30_000);
 
+  it.each(["exception", "rejection", "deadline"])("reports only fixed text for %s", fault => {
+    const message = fault === "deadline" ? "Out of time" : "Unexpected error";
+    expect(start({ op: "cleanup" }, { ...ENV, DRILL_FAULT: fault })).toMatchObject({
+      status: 1, stdout: "", stderr: `Deletion drill failed: ${message}\n`,
+    });
+  });
+
   it("writes nothing to stdout after an error and requires job-local PostgreSQL", () => {
     const failed = (message: string) => ({ status: 1, stdout: "", stderr: `Deletion drill failed: ${message}\n` });
     expect(start("{")).toMatchObject(failed("The request is not JSON"));
     for (const over of [{ op: "prepare" }, { op: "begin" }, DELETE]) {
       const refused = failed("Expected the job-local PostgreSQL database");
       expect(start(over)).toMatchObject(refused);
-      expect(start(over, { ...ENV, PGHOST: "remote.invalid", PGUSER: "postgres", PGPORT: "5432", PGDATABASE: "drills" }))
-        .toMatchObject(refused);
+      const local = { ...ENV, PGHOST: "127.0.0.1", PGUSER: "postgres", PGPORT: "5432", PGDATABASE: "drills" };
+      for (const change of [{ PGHOST: "remote.invalid" }, { PGUSER: "other" }, { PGDATABASE: "other" }]) {
+        expect(start(over, { ...local, ...change })).toMatchObject(refused);
+      }
     }
   }, 30_000);
   describeWithDatabase("on job-local PostgreSQL", (test) => {
@@ -627,13 +737,19 @@ describe("deletion drill as a child process", () => {
       }
       const prepare = { op: "prepare" }, begin = { op: "begin" }, cleanup = { op: "cleanup" };
       const first = success(prepare);
+      expect(readFileSync(join(dir, "ddl-lock"), "utf8")).toBe("1");
       const retry = success(prepare);
       expect(first.requests.postgres).toBeGreaterThan(retry.requests.postgres);
       expect(first.result.artworkSha256).toBe(retry.result.artworkSha256);
       expect(success(begin).result).toEqual({ generation: 2 });
       expect(success(begin).result).toEqual({ generation: 2 });
-      expect(child(DELETE, { crash: true, extra: true }).signal).toBe("SIGKILL");
       const refused = { status: 1, stdout: "" };
+      // The listing has committed, but the vendor copy has not yet been recorded.
+      expect(child(DELETE, { stopAfterListing: true, extra: true }).signal).toBe("SIGKILL");
+      expect(child({ ...DELETE, vendorOrderId: "changed" })).toMatchObject({
+        ...refused, stderr: "Deletion drill failed: The vendor ticket does not match this run\n",
+      });
+      expect(child(DELETE, { crash: true }).signal).toBe("SIGKILL");
       expect(child(DELETE, {}, { RAPT_STORE_PREFIX: "drills/other/" })).toMatchObject(refused);
       expect(child({ ...DELETE, vendorOrderId: "changed" })).toMatchObject(refused);
       expect(child({ ...DELETE, ledger: { ...LEDGER, headHash: sha("another") } })).toMatchObject(refused);
@@ -641,9 +757,12 @@ describe("deletion drill as a child process", () => {
       expect(proof.objects_and_versions_absent).toBe(true);
       expect(success(DELETE).result).toEqual(proof);
       expect((await test.sql.query("select listing from drill_deletion_runs")).rows).toEqual([
-        { listing: { objects: 2, uploads: 2, objectPages: 4, uploadPages: 4 } },
+        { listing: { objects: 2, uploads: 1, objectPages: 4, uploadPages: 3 } },
       ]);
       for (let i = 0; i < 2; i++) expect(success(cleanup).result).toEqual({});
+      const large = child({ ...prepare, orderId: "large" }, {}, { RAPT_STORE_PREFIX: PREFIX + "x".repeat(65_536) + "/" });
+      expect({ status: large.status, bytes: large.stdout.length, stderr: large.stderr })
+        .toEqual({ status: 1, bytes: 0, stderr: "Deletion drill failed: Answer too large\n" });
       const failed = child({ ...prepare, orderId: "unfinished" }, { fail: true });
       expect(failed).toMatchObject({ ...refused, stderr: "Deletion drill failed: The link to the artwork does not work\n" });
       const cleaned = start({ ...cleanup, orderId: "unfinished" });
