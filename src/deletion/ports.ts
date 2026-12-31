@@ -4,7 +4,7 @@ import type { DeletionHorizonLimits } from "./horizon.js";
 export type OrderDeletionState = "ACTIVE" | "DELETING" | "DELETED";
 
 /** Where a copy outside our storage can be. */
-export const EXTERNAL_COPY_KINDS = ["ai_vendor", "downloaded_print_composite", "print_vendor"] as const;
+export const EXTERNAL_COPY_KINDS = Object.freeze(["ai_vendor", "downloaded_print_composite", "print_vendor"] as const);
 export type ExternalCopyKind = (typeof EXTERNAL_COPY_KINDS)[number];
 
 export interface FencedOrderRecord {

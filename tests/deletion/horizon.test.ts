@@ -85,9 +85,54 @@ describe("deletion limits", () => {
     );
   });
 
-  it("refuses a limit it does not know, so a misspelled one is not silently ignored", () => {
-    const misspelled = { maxJobRuntimeSecond: 1_800 } as Partial<DeletionHorizonLimits>;
-    expect(() => resolveHorizonLimits(misspelled)).toThrow("Unknown deletion limit maxJobRuntimeSecond");
+  describe("every function that takes limits", () => {
+    const functions = {
+      resolveHorizonLimits: (limits: DeletionHorizonLimits) => minimumDeletionHorizonMs(resolveHorizonLimits(limits)),
+      minimumDeletionHorizonMs: (limits: DeletionHorizonLimits) => minimumDeletionHorizonMs(limits),
+      effectiveHorizonMs: (limits: DeletionHorizonLimits) => effectiveHorizonMs(limits),
+    };
+    class OneHourLinks {
+      maxJobRuntimeSeconds = 900;
+      maxUploadTransferSeconds = 600;
+      clockSkewSeconds = 30;
+      transactionDelaySeconds = 10;
+      get maxTokenLifeSeconds() {
+        return 3_600;
+      }
+    }
+    const hidden = { value: 3_600, enumerable: false };
+    const withName = (name: string, limits: object) => Object.defineProperty(limits, name, { value: 1, enumerable: false });
+
+    describe.each(Object.entries(functions))("%s", (_, minimumOf) => {
+      it.each([
+        ["a getter of a class", new OneHourLinks()],
+        ["a value that is not enumerable", Object.defineProperty({ ...DEFAULT_DELETION_HORIZON_LIMITS }, "maxTokenLifeSeconds", hidden)],
+        ["an inherited value", Object.create({ ...DEFAULT_DELETION_HORIZON_LIMITS, maxTokenLifeSeconds: 3_600 })],
+      ])("counts %s", (_kind, limits: DeletionHorizonLimits) => {
+        expect(minimumOf(limits)).toBe(5_140_000);
+      });
+
+      it("reads every limit once, so a value cannot change after the check", () => {
+        const reads: PropertyKey[] = [];
+        const limits = new Proxy({ ...DEFAULT_DELETION_HORIZON_LIMITS }, {
+          get: (target, name) => {
+            reads.push(name);
+            return Reflect.get(target, name);
+          },
+        });
+        expect(minimumOf(limits)).toBe(1_660_000);
+        expect(reads.sort()).toEqual([...NAMES].sort());
+      });
+
+      it.each([
+        ["misspelled", { ...DEFAULT_DELETION_HORIZON_LIMITS, maxJobRuntimeSecond: 1_800 }],
+        ["misspelled and not enumerable", withName("maxJobRuntimeSecond", { ...DEFAULT_DELETION_HORIZON_LIMITS })],
+        ["misspelled and inherited", Object.create(withName("maxJobRuntimeSecond", { ...DEFAULT_DELETION_HORIZON_LIMITS }))],
+        ["also a name of every object", withName("toString", { ...DEFAULT_DELETION_HORIZON_LIMITS })],
+      ])("refuses a name that is %s", (_kind, limits: DeletionHorizonLimits) => {
+        expect(() => minimumOf(limits)).toThrow("Unknown deletion limit");
+      });
+    });
   });
 });
 
@@ -101,6 +146,13 @@ describe("a configured horizon", () => {
     [1_660_001, 1_660_001],
   ])("of %i ms gives %i ms: it can only lengthen the minimum", (configuredMs, expected) => {
     expect(effectiveHorizonMs(limits, configuredMs)).toBe(expected);
+  });
+
+  it("is compared with the minimum of the limits it is given with, not with the default minimum", () => {
+    const longer = resolveHorizonLimits({ maxJobRuntimeSeconds: 1_800 });
+    const shorter = resolveHorizonLimits({ maxJobRuntimeSeconds: 0 });
+    expect(effectiveHorizonMs(longer, 1_660_001)).toBe(2_560_000);
+    expect(effectiveHorizonMs(shorter, 800_000)).toBe(800_000);
   });
 
   it.each([0, ...UNUSABLE.filter((value) => value !== undefined)])("of %s is refused", (configuredMs) => {

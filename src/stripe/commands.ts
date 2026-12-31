@@ -71,6 +71,8 @@ export const REVIEW_REASONS = [
   "payment_bound_to_another_order",
   "session_bound_to_another_order",
   "order_bound_to_another_session",
+  // No session was saved for the order, so nothing but the event says that this one is the order's.
+  "unknown_session",
   // The payment we already have for this order comes back with another charge.
   "payment_has_another_charge",
   // Stripe says a payment failed on an order that is already paid.
@@ -83,6 +85,9 @@ export const REVIEW_REASONS = [
   "missing_payment_intent",
   // The card is off, but the amounts or the status could not be read, so nothing was recorded.
   "unreadable_details",
+  // Every card it names is off, but the refund or dispute has the intent of one payment and the charge
+  // of another. Nobody knows whose it is, so it was not recorded. Can be on a payment event as well.
+  "payment_reference_conflict",
   // The card is off, but this refund cannot belong to the payment, so it was not recorded. On a
   // payment event it is about refunds that came first. Then check their sum as well.
   "refund_does_not_fit_payment",
@@ -165,10 +170,10 @@ function planRecord(
     case "dispute": {
       const { status } = facts;
       if (status === null) return "unreadable_details";
-      const closed = event.type === "charge.dispute.closed";
-      // A dispute can be lost the moment it is opened, but not won.
       const inOurFavour = DISPUTE_CLOSED_IN_OUR_FAVOUR.has(status);
-      if (closed ? !DISPUTE_CLOSED.has(status) : inOurFavour) return "unexpected_event_state";
+      // A dispute can be lost the moment it is opened, but not won. An update can come at any time.
+      if (event.type === "charge.dispute.created" && inOurFavour) return "unexpected_event_state";
+      if (event.type === "charge.dispute.closed" && !DISPUTE_CLOSED.has(status)) return "unexpected_event_state";
       const kind = "record_dispute";
       const settle: AccountingCommand = { ...baseFor(event, kind), kind, ...payment, ...facts.details, status };
       if (inOurFavour) return { settle, review: "dispute_closed_in_our_favour" };

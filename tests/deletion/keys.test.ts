@@ -12,7 +12,7 @@ import {
   temporaryPrefixFor,
 } from "../../src/deletion/keys.js";
 
-const BAD_ORDER_IDS = ["", "a/b", "../a", ".", "a b", "a\n", "é", "a".repeat(65)];
+const BAD_ORDER_IDS = ["", "a/b", "../a", ".", "a b", "a%b", "a%2Fb", "a\n", "é", "a".repeat(65)];
 
 describe("order ids", () => {
   it.each(["a", "ord_1-B", "a".repeat(64)])("accepts %j", (orderId) => {
@@ -48,7 +48,17 @@ describe("prefixes", () => {
   });
 });
 
+it("the media roots cannot be changed", () => {
+  expect(() => Object.assign(MEDIA_ROOTS, { 0: "orders/o" })).toThrow(TypeError);
+  expect(mediaPrefixesFor("1")).toEqual(["orders/1/", "staging/1/", "tmp/1/"]);
+});
+
 describe("staging keys", () => {
+  it.each([1, 9, 10, 12_345, 2_147_483_648, Number.MAX_SAFE_INTEGER])("work with %i", (value) => {
+    expect(isStagingKeyOf(stagingKeyFor("ord_1", 1, value), "ord_1", 1)).toBe(true);
+    expect(isStagingKeyOf(stagingKeyFor("ord_1", value, 1), "ord_1", value)).toBe(true);
+  });
+
   it("name the order, its generation and the attempt", () => {
     expect(stagingKeyFor("ord_1", 2, 3)).toBe("staging/ord_1/2/3");
     expect(isStagingKeyOf("staging/ord_1/2/3", "ord_1", 2)).toBe(true);
@@ -68,6 +78,8 @@ describe("staging keys", () => {
     "staging/ord_1/2/0",
     "staging/ord_1/2/03",
     "staging/ord_1/2/3/4",
+    "staging/ord_1/2/9007199254740992",
+    `staging/ord_1/2/${"9".repeat(10_000)}`,
     "staging/ord_1/2/../../ord_2/1/1",
     "orders/ord_1/2/3",
     "x/staging/ord_1/2/3",
@@ -80,16 +92,16 @@ describe("final filenames", () => {
   it.each(["composite.png", "a", "A-1_b.c", "a".repeat(128)])("accept %j", (name) => {
     expect(isFinalFilename(name)).toBe(true);
   });
-  it.each(["", ".", "..", ".hidden", "-a", "a/b", "a b", "a\n", "a".repeat(129)])("refuse %j", (name) => {
-    expect(isFinalFilename(name)).toBe(false);
+  it.each(["", ".", "..", ".hidden", "-a", "a/b", "a b", "a\n", "a".repeat(129), null, undefined, 1, ["a"]])("refuse %j", (name) => {
+    expect(isFinalFilename(name as string)).toBe(false);
   });
 });
 
 describe("etags", () => {
-  it.each(['"abc"', "abc", '"d41d8-2"'])("accept the one exact value %j", (etag) => {
+  it.each(['"abc"', "abc", '"d41d8-2"', "!#$%&'()+-./0:;<=>?@AZ[\\]^_`az{|}~"])("accept the one exact value %j", (etag) => {
     expect(isExactEtag(etag)).toBe(true);
   });
-  it.each(["", "*", '"*"', '"a", "b"', "a,b", '"a', 'a"', '""', "a b", 'W/"a"', null, undefined, 1])(
+  it.each(["", "*", '"*"', '"a", "b"', "a,b", '"a', 'a"', '""', "a b", 'W/"a"', '"a\0b"', "a\u0000b", "a\u001fb", "a\u007fb", "a\u0085b", "é", "\u{1f600}", "a\r\nb", null, undefined, 1])(
     "refuse %j",
     (etag) => {
       expect(isExactEtag(etag)).toBe(false);

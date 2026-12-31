@@ -126,18 +126,26 @@ export class StripeInboxProcessor {
   }
 
   /**
-   * Processes everything that is due. Payments run beside the rest, so a payment that is slow or
-   * failing never delays a refund or dispute. Bookkeeping starts once the withdrawals are through,
-   * in its own lane, so it cannot take their place either. An event that fails goes back with a
-   * later due time. Throws `DrainIncompleteError` if the inbox itself fails, after all lanes have
-   * stopped.
+   * Processes everything that is due. The lanes run side by side, so a payment or bookkeeping that
+   * is slow or failing never delays a refund or dispute, and withdrawals that keep coming never
+   * hold up the books. An event that fails goes back with a later due time. Throws
+   * `DrainIncompleteError` if the inbox itself fails, after all lanes have stopped.
    */
   async drain(): Promise<DrainReport> {
     const report: DrainReport = { processed: 0, needsReview: [], retried: 0, stuck: [], leaseLost: 0 };
-    const withdrawals = this.drainLane("restricting", report);
+    let books = Promise.resolve();
+    /** One more look at the books, after the ones before it. If one fails, so do all after it. */
+    const keepBooks = (): void => {
+      books = books.then(() => this.drainLane("accounting", report));
+      // Reported below. Until then it must not count as unhandled.
+      books.catch(() => undefined);
+    };
+    keepBooks();
+    // Every batch of withdrawals leaves bookkeeping behind.
+    const withdrawals = this.drainLane("restricting", report, keepBooks);
     const lanes = await Promise.allSettled([
       withdrawals,
-      withdrawals.catch(() => undefined).then(() => this.drainLane("accounting", report)),
+      withdrawals.catch(() => undefined).then(() => books),
       this.drainLane("standard", report),
     ]);
     for (const lane of lanes) {
@@ -146,12 +154,13 @@ export class StripeInboxProcessor {
     return report;
   }
 
-  private async drainLane(lane: InboxLane, report: DrainReport): Promise<void> {
+  private async drainLane(lane: InboxLane, report: DrainReport, afterBatch?: () => void): Promise<void> {
     const { batchSize, leaseMs } = this.options;
     for (;;) {
       const batch = await this.call(() => this.inbox.claim({ lane, limit: batchSize, leaseMs }));
       if (batch.length === 0) return;
       const settled = await Promise.allSettled(batch.map((claimed) => this.process(claimed, report)));
+      afterBatch?.();
       // Only the inbox itself can fail here.
       for (const result of settled) {
         if (result.status === "rejected") throw result.reason;

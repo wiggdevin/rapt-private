@@ -27,6 +27,7 @@ import type {
   WebhookInbox,
 } from "./ports.js";
 import {
+  contradicts,
   restrictionOf,
   samePayment,
   sameRestriction,
@@ -241,8 +242,6 @@ interface OrderState {
   status: "pending_payment" | "paid" | "payment_failed" | "closed";
   checkoutRequest: CreateCheckoutSessionParams | null;
   checkoutSession: StripeCheckoutSession | null;
-  /** The one session that may pay this order: the one we opened, or else the first to report. */
-  sessionId: string | null;
   payment: PaymentRecord | null;
 }
 
@@ -266,7 +265,6 @@ export class InMemoryOrderCommands implements OrderCommands {
       status: "pending_payment",
       checkoutRequest: null,
       checkoutSession: null,
-      sessionId: null,
       payment: null,
     });
   }
@@ -293,7 +291,6 @@ export class InMemoryOrderCommands implements OrderCommands {
   async saveCheckoutSession(orderId: string, session: StripeCheckoutSession): Promise<boolean> {
     const state = this.orders.get(orderId);
     if (!state || this.sessionConflict(state, session.id)) return false;
-    state.sessionId = session.id;
     state.checkoutSession = copy(session);
     return true;
   }
@@ -355,7 +352,7 @@ export class InMemoryOrderCommands implements OrderCommands {
     // The same payment has the same command id, so it never gets here.
     if (state.payment) return reject("paid_by_another_payment");
     if (state.status === "closed") return reject("order_closed");
-    const conflict = this.sessionConflict(state, checkoutSessionId);
+    const conflict = this.wrongSession(state, checkoutSessionId);
     if (conflict) return reject(conflict);
     if (this.paymentOf(command)) return reject("payment_bound_to_another_order");
     const { total } = state.order;
@@ -364,7 +361,6 @@ export class InMemoryOrderCommands implements OrderCommands {
     if (!isChargeable(amount)) return reject("amount_not_chargeable");
 
     state.status = "paid";
-    state.sessionId = checkoutSessionId;
     const payment: PaymentRecord = {
       orderId,
       paymentIntentId,
@@ -376,9 +372,11 @@ export class InMemoryOrderCommands implements OrderCommands {
       disputes: {},
     };
     state.payment = payment;
-    const waiting = this.aside.filter((entry) => samePayment(entry, command));
-    this.aside = this.aside.filter((entry) => !samePayment(entry, command));
+    const named = this.aside.filter((entry) => samePayment(entry, command));
+    const waiting = named.filter((entry) => !contradicts(entry, command));
+    this.aside = this.aside.filter((entry) => !waiting.includes(entry));
     const leftOut = waiting.filter((entry) => this.record(entry).outcome === "rejected");
+    if (waiting.length < named.length) return withReview("applied", "payment_reference_conflict");
     if (leftOut.length > 0) return withReview("applied", "refund_does_not_fit_payment");
     // Only now that all are in: on the way there, one that failed later can still count as paid out.
     return withReview("applied", this.overRefunded(payment));
@@ -388,11 +386,11 @@ export class InMemoryOrderCommands implements OrderCommands {
     const state = this.orders.get(orderId);
     if (!state) return reject("unknown_order");
     if (state.status === "paid") return reject("already_paid");
-    const conflict = this.sessionConflict(state, checkoutSessionId);
+    const conflict = this.wrongSession(state, checkoutSessionId);
+    // A closed order has nothing left to fail, even if it never had a session.
+    if (state.status === "closed" && (conflict === null || conflict === "unknown_session")) return { outcome: "duplicate" };
     if (conflict) return reject(conflict);
-    if (state.status === "closed") return { outcome: "duplicate" };
     state.status = "payment_failed";
-    state.sessionId = checkoutSessionId;
     return { outcome: "applied" };
   }
 
@@ -402,6 +400,7 @@ export class InMemoryOrderCommands implements OrderCommands {
       this.aside.push(copy(command));
       return { outcome: "applied" };
     }
+    if (contradicts(command, payment)) return reject("payment_reference_conflict");
     if (!refundFits(command, payment.paid)) return reject("refund_does_not_fit_payment");
     const { occurredAt } = command;
     switch (command.kind) {
@@ -440,11 +439,15 @@ export class InMemoryOrderCommands implements OrderCommands {
     return null;
   }
   private sessionConflict(state: OrderState, sessionId: string): RejectionReason | null {
-    if (state.sessionId !== null && state.sessionId !== sessionId) return "order_bound_to_another_session";
+    if (state.checkoutSession && state.checkoutSession.id !== sessionId) return "order_bound_to_another_session";
     for (const other of this.orders.values()) {
-      if (other !== state && other.sessionId === sessionId) return "session_bound_to_another_order";
+      if (other !== state && other.checkoutSession?.id === sessionId) return "session_bound_to_another_order";
     }
     return null;
+  }
+  /** Only the session that was saved for an order may report on it. */
+  private wrongSession(state: OrderState, sessionId: string): RejectionReason | null {
+    return this.sessionConflict(state, sessionId) ?? (state.checkoutSession ? null : "unknown_session");
   }
 }
 
