@@ -14,8 +14,9 @@ with `DATABASE_DIRECT_URL`.
 
 1. Edit `src/db/schema/*.ts`, and write the same change as the next SQL file. Add the file to the journal.
 2. For each new table, call `rapt_own_table('public.<table>', '<class>')` in the file that creates it. That
-   turns on row security and adds the policy, the grants and the triggers of its class. A table that no
-   migration names is not touched, and the application cannot use it.
+   turns on row security, takes every right on the table and its sequences away, also what the server's
+   default privileges gave, and adds the policy, the grants and the triggers of its class. A table that no
+   migration names is not touched, and the application cannot use it unless default privileges allow it.
 
    | Class | The application may |
    |---|---|
@@ -23,6 +24,10 @@ with `DATABASE_DIRECT_URL`.
    | `keep_rows` | read, insert and update |
    | `deletable` | read, insert, update and delete |
    | `derived` | read. Only triggers write it |
+
+   In a table with an identity column the database gives the value. An insert that chooses its own is refused as
+   `generated_id`, for every role. To load rows with their old ids, the owner disables that trigger first.
+   Call `rapt_close('function <name>(<types>)')` for a `security definer` function.
 
 3. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from
    the TypeScript schema, and compares their tables, columns, constraints and indexes. Triggers, functions,
