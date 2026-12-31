@@ -471,7 +471,7 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
   it("supports PostgresDeletionStore.registerPromotion on paid orders, replays, restrictions and release immutability", async () => {
     const harness = await openHarness(t, (db, append) => new PostgresDeletionStore(db, append));
     try {
-      const { store } = await harness.open();
+      const { store, overlap, lookups } = await harness.open();
       const s = await seed();
       const req = { orderId: s.order, generation: 1, promotionId: "promo-1", finalKey: `orders/${s.order}/final.png` };
       expect(await store.registerPromotion(req)).toEqual({ ok: true });
@@ -490,16 +490,38 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
         store.registerPromotion({ ...req, promotionId: "promo-2", finalKey: `orders/${s.order}/final-2.png` }),
         ineligible,
       );
-      // Store retries 40001 cleanly when a concurrent orders lock clears.
+      // Store retries 40001 cleanly when a concurrent orders lock is taken just before COMMIT.
       const s2 = await seed();
       await twoConnections(t, async (_worker, writer) => {
-        await writer.query("select 1 from orders where id = $1 for no key update", [s2.order]);
-        const release = new Promise<void>((resolve) => setTimeout(resolve, 100)).then(() => writer.query("rollback"));
-        const res = await store.registerPromotion({
-          orderId: s2.order, generation: 1, promotionId: "promo-retry", finalKey: `orders/${s2.order}/retry.png`,
-        });
-        await release;
-        expect(res).toEqual({ ok: true });
+        const before = lookups();
+        let res: unknown;
+        let release: Promise<void> | undefined;
+        try {
+          const overlapped = await overlap(
+            async () => {
+              res = await store.registerPromotion({
+                orderId: s2.order, generation: 1, promotionId: "promo-retry", finalKey: `orders/${s2.order}/retry.png`,
+              });
+            },
+            async () => {
+              await writer.query("select 1 from orders where id = $1 for no key update", [s2.order]);
+              release = (async () => {
+                const deadline = Date.now() + 2_000;
+                while (lookups() < before + 7 && Date.now() < deadline) {
+                  await new Promise((resolve) => setTimeout(resolve, 2));
+                }
+                await writer.query("rollback").catch(() => {});
+              })();
+            },
+            6,
+          );
+          expect(overlapped).toBe(true);
+          expect(lookups()).toBeGreaterThanOrEqual(before + 7);
+          expect(res).toEqual({ ok: true });
+        } finally {
+          await release;
+          await writer.query("rollback").catch(() => {});
+        }
       });
     } finally {
       await harness.close();
