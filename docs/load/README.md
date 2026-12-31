@@ -41,7 +41,8 @@ replace them when there are measurements.
 | Claim | Counted how | Broken on purpose by the test |
 | --- | --- | --- |
 | A generic scan makes no database call | Every database port call is counted under who made it. The counts are also the same with and without scans, and the module that decides a scan imports only `node:crypto` and `zod`. | a scan that reads the database at once, later, or when its manifest is stale; a scan that leaves the read to the publisher |
-| No webhook is dropped | Every event sent is acknowledged and applied, and every order ends where its events say it should. | an endpoint that acknowledges before storing; a worker that gives up on a failed provider call; a callback ignored because it was early |
+| No webhook is dropped | Every event sent is acknowledged and applied, and every order ends where its events say it should. | an endpoint that acknowledges before storing; a callback ignored because it was early |
+| No email or print job is dropped | Every queued email reaches the mail provider, and every queued print job reaches the print vendor unless the order was refunded. | a job finished before the provider call, or although it failed, for each of the two |
 | No webhook is applied twice | Applications per event id, jobs per order, prints and emails per order. | an inbox with no unique key; check-then-insert; a dedup record that expires; a changing idempotency key; no signature check; ignoring order state |
 | Every queue drains | Nothing is left in a queue or on the simulated clock. No item waits more than 15 simulated minutes for a worker, or takes more than 60 to finish, retries included. | too few workers; a job that always fails |
 

@@ -10,10 +10,10 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { MemoryDatabase, SimulatedFault } from "./memory.js";
-import type { InboxEvent } from "./ports.js";
+import type { InboxEvent, QueueName } from "./ports.js";
 import { ordersByHour, PEAK_DAY, scansByHour, SMALL_DAY } from "./scenario.js";
 import { decideEvent, referenceEdge, referenceEndpoint, toInboxEvent, type EdgeDeps } from "./system.js";
-import { databaseCallsCausedByScans, runWorkload, type Report } from "./workload.js";
+import { databaseCallsCausedByScans, runWorkload, type Overrides, type Report } from "./workload.js";
 
 const TIMEOUT = 120_000;
 const HOUR = 3_600_000;
@@ -287,21 +287,42 @@ describe("simulated load workload: the proofs catch what they are for", () => {
     expect(violations).toMatch(/events were applied more than once/);
   });
 
-  it("a worker that gives up when a provider call fails", async () => {
-    // No crashes, so the only errors left to swallow are the providers'.
+  // The two usual ways a worker loses a job when the provider cannot be reached.
+  type JobWork = NonNullable<Overrides["jobWork"]>;
+  const finishesAfterFailure =
+    (queue: QueueName): JobWork =>
+    (work, db) =>
+    async (claim) => {
+      try {
+        await work(claim);
+      } catch (error) {
+        if (claim.item.queue !== queue) throw error;
+        await db.completeJob(claim, () => ({}));
+      }
+    };
+  const finishesBeforeCall =
+    (queue: QueueName): JobWork =>
+    (work, db) =>
+    async (claim) => {
+      if (claim.item.queue === queue) await db.completeJob(claim, () => ({}));
+      await work(claim);
+    };
+  const unsentEmails = /queued emails never reached the mail provider/;
+  const unsentPrints = /queued print jobs never reached the print vendor/;
+
+  it.each([
+    ["a dropped email: the job is finished although the send failed", finishesAfterFailure("email"), unsentEmails],
+    ["a dropped email: the job is finished before the send", finishesBeforeCall("email"), unsentEmails],
+    ["a dropped print job: the job is finished although the call failed", finishesAfterFailure("print"), unsentPrints],
+    ["a dropped print job: the job is finished before the call", finishesBeforeCall("print"), unsentPrints],
+  ])("%s", async (_name, jobWork, expected) => {
+    // No crashes, so the only errors to mishandle are the providers'.
     const violations = await broke(
       { ...SMALL_DAY, faults: { ...SMALL_DAY.faults, completionCrash: 0 } },
-      {
-        jobWork: (work, db) => async (claim) => {
-          try {
-            await work(claim);
-          } catch {
-            await db.completeJob(claim, () => ({}));
-          }
-        },
-      },
+      { jobWork },
     );
-    expect(violations).toMatch(/orders ended in the wrong state/);
+    expect(violations).toMatch(expected);
+    expect(violations).not.toMatch(expected === unsentEmails ? unsentPrints : unsentEmails);
   });
 
   it("a shipped callback ignored until the submission is recorded", async () => {

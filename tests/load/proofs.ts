@@ -62,6 +62,17 @@ function webhookViolations(evidence: Evidence): string[] {
   must(over(prints), "orders were printed twice");
   must(over(mails), "emails went out twice");
 
+  // Every queued email and print job has to reach its provider. A refunded order is not printed.
+  let unsent = 0;
+  let unprinted = 0;
+  for (const key of database.jobsCreated.keys()) {
+    const [queue, orderId = "", kind] = key.split("/");
+    if (queue === "email" && !mails.has(`${kind}/${orderId}`)) unsent += 1;
+    if (queue === "print" && !prints.has(orderId) && !refundedOrders.has(orderId)) unprinted += 1;
+  }
+  must(unsent, "queued emails never reached the mail provider");
+  must(unprinted, "queued print jobs never reached the print vendor");
+
   // Where each order has to end up, given what was sent about it.
   let wrong = 0;
   for (const order of database.orders.values()) {
