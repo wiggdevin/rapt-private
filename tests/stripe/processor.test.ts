@@ -755,9 +755,9 @@ describe("crashes and retries", () => {
         crashes += 1;
       }
     }
-    // 3 inserts, 2 checks of the restriction, 6 claims, 1 lookup, 5 commands, 2 moves and 3
+    // 3 inserts, 2 checks of the restriction, 7 claims, 1 lookup, 5 commands, 2 moves and 3
     // completions, before and after each.
-    expect(crashes).toBe(44);
+    expect(crashes).toBe(46);
   });
 
   it("gives a dead worker's event to another once the lease runs out, and ignores the dead one", async () => {
@@ -848,6 +848,16 @@ describe("crashes and retries", () => {
     down = true;
     h.clock.advance(60_000);
     expect((await failedDrain(h)).report.processed).toBe(1);
+  });
+
+  it("withdraws every refund, and says so, when the bookkeeping cannot reach the inbox", async () => {
+    const h = harness({
+      processor: { batchSize: 1 },
+      wrapInbox: faultyInbox("claim", ({ lane }) => lane === "accounting", databaseDown),
+    });
+    for (let index = 0; index < 5; index++) await h.deliver(refunded({ id: `ch_${index}` }));
+    expect((await failedDrain(h)).failure).toBe("port_failed");
+    expect(h.kinds()).toEqual(Array(5).fill("withdraw_playback"));
   });
 
   it("finishes refunds when the payment lane cannot reach the inbox", async () => {
@@ -1114,7 +1124,9 @@ describe("fair scheduling", () => {
       if (kind === "withdraw_playback") expect(turns).toHaveLength(120);
       else {
         expect(turns.filter(({ lane }) => lane === "restricting")).toHaveLength(7);
-        expect(turnOf("accounting")).toBe(6);
+        // The books start beside the withdrawals. So up to six batches of old ones come round again
+        // before the target gets there, and they are behind it from then on.
+        expect(turnOf("accounting")).toBeLessThanOrEqual(12);
         // The failing ones came round again, and still did not get in the way.
         expect(turns.length).toBeGreaterThan(20);
         expect(h.inbox.get(target.id)?.status).toBe("processed");
@@ -1123,6 +1135,45 @@ describe("fair scheduling", () => {
       expect(await h.playable()).toBe(false);
     },
   );
+
+  it.each([
+    ["new ones keep coming", () => false],
+    ["they keep failing", (command: OrderCommand) => command.kind === "withdraw_playback" && command.chargeId !== CHARGE_ID],
+  ])("keeps the books in between while withdrawals never stop: %s", async (_, fails) => {
+    const h = harness({
+      processor: { batchSize: 1 },
+      wrapOrders: intercept((command) => {
+        if (fails(command)) throw new Error("not now");
+      }),
+    });
+    const target = refunded();
+    await h.deliver(target);
+    let batches = 0;
+    let doneAfter: number | null = null;
+    const claim = h.inbox.claim.bind(h.inbox);
+    h.inbox.claim = async (request) => {
+      if (h.inbox.get(target.id)?.status === "processed") doneAfter ??= batches;
+      if (request.lane === "restricting" && ++batches <= 120) await h.deliver(bad(batches));
+      return claim(request);
+    };
+    await h.processor.drain();
+    expect(batches).toBeGreaterThan(120);
+    expect(doneAfter).toBeLessThan(5);
+  });
+
+  it("does not let bookkeeping that hangs hold up the withdrawals behind it", async () => {
+    let release = (): void => undefined;
+    const hung = new Promise<void>((resolve) => (release = resolve));
+    const h = harness({
+      processor: { batchSize: 1 },
+      wrapOrders: intercept((command) => (command.kind === "record_refund_total" ? hung : undefined)),
+    });
+    for (let index = 0; index < 5; index++) await h.deliver(bad(index));
+    const drained = h.processor.drain();
+    await vi.waitFor(() => expect(h.kinds()).toEqual(Array(5).fill("withdraw_playback")));
+    release();
+    expect(await drained).toMatchObject({ processed: 5, retried: 0 });
+  });
 
   it("withdraws a later refund while the bookkeeping of an earlier one hangs", async () => {
     let release = (): void => undefined;
