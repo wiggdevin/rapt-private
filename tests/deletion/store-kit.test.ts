@@ -3,6 +3,7 @@ import { InMemoryDeletionStore } from "../../src/deletion/memory.js";
 import type { DurableDeletionStore, FencedOrderRecord } from "../../src/deletion/ports.js";
 import { COPY_CHECKS } from "./store-kit-copies.js";
 import { ORDER_CHECKS } from "./store-kit-orders.js";
+import { SWEEP_CHECKS } from "./store-kit-sweeps.js";
 import { describeDeletionStore, runCheck, type DeletionStoreFixture } from "./store-kit.js";
 
 /** Counts the pause points of one call and does something at one of them. */
@@ -77,7 +78,7 @@ function inMemory(open: OpenStore = (now) => new InMemoryDeletionStore(now)): ()
   };
 }
 
-const CHECKS = [...ORDER_CHECKS, ...COPY_CHECKS];
+const CHECKS = [...ORDER_CHECKS, ...COPY_CHECKS, ...SWEEP_CHECKS];
 
 describeDeletionStore("The in-memory store", inMemory(), CHECKS);
 
@@ -153,6 +154,16 @@ const FAULTY_STORES: Record<string, { store: typeof FaultyStore; failed: string 
       }
     },
     failed: "beginDeletion during the last authorizations: is seen by another connection as a whole or not at all",
+  },
+  "calls DELETE_ORDER durable although no log has it": {
+    store: class extends FaultyStore {
+      override async recordDurableDeleteOrder(): Promise<void> {}
+      override async markDurableDeleteRecorded(orderId: string): Promise<void> {
+        const row = this["rows"].get(orderId);
+        if (row) row.order = { ...row.order, durableDeleteRecorded: true };
+      }
+    },
+    failed: "DELETE_ORDER counts as durable only when every log has it, and each log has it once",
   },
 };
 
