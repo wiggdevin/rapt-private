@@ -2,7 +2,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
-import type { DurableDeletionStore, ExternalCopyKind, FencedOrderRecord, SweepKind } from "../../src/deletion/ports.js";
+import type {
+  DeletionReceiptRecord,
+  DurableDeletionStore,
+  ExternalCopyKind,
+  FencedOrderRecord,
+  SweepKind,
+} from "../../src/deletion/ports.js";
+import { deletionReceiptSchema, isoTimestamp } from "../../src/emails/schemas.js";
 
 /**
  * What a store has to bring to be checked. The kit only calls the methods of `DurableDeletionStore`, and never looks
@@ -35,6 +42,11 @@ export interface DeletionStoreFixture {
    * means that `call` has fewer points, and ended normally.
    */
   cut(call: () => Promise<void>, point: number): Promise<boolean>;
+  /**
+   * How often `store` has looked for something up to now, in its database or in the logs. On SQL, count the statements in
+   * the function that has the pause points, and the calls to the logs.
+   */
+  lookups(): number;
   /** For each durable log, the generations of the DELETE_ORDER entries it has for this order. Read from the logs. */
   deleteOrderLogs(orderId: string): Promise<number[][]>;
   dispose?(): Promise<void>;
@@ -137,8 +149,11 @@ function callsFor(
     promotions: () => use(store.listPromotions(orderId)),
     copies: () => use(store.listExternalCopies(orderId)),
     sweeps: () => use(store.listSweeps(orderId)),
-    receipt: () => use(store.getReceipt(orderId)),
-    revisions: () => use(store.listReceiptRevisions(orderId)),
+    receipt: async () => {
+      const receipt = await use(store.getReceipt(orderId));
+      return receipt && withValidId(receipt);
+    },
+    revisions: async () => (await use(store.listReceiptRevisions(orderId))).map(withValidId),
     incidents: () => use(store.listIncidents(orderId)),
   };
   return {
@@ -180,10 +195,12 @@ function callsFor(
       if (decision.ok) tickets.push(decision.ticket.seq);
       return decision;
     },
-    record: (ticket: number, leftovers = 0) => {
+    record: async (ticket: number, leftovers = 0) => {
       const seq = tickets[ticket - 1];
-      if (seq === undefined) return Promise.reject(new Error("No such ticket"));
-      return send((request) => store.recordSweep(request), { orderId, seq, leftovers });
+      if (seq === undefined) throw new Error("No such ticket");
+      const decision = await send((request) => store.recordSweep(request), { orderId, seq, leftovers });
+      if (decision.ok) withValidId(decision.receipt);
+      return decision;
     },
     advance: (ms: number) => fixture.clock.advance(ms),
     logs: () => fixture.deleteOrderLogs(orderId),
@@ -224,19 +241,33 @@ async function use<Result>(pending: Promise<Result>): Promise<Result> {
   const result = await pending;
   const copy = structuredClone(result);
   spoil(result);
-  return inOneNotation(copy);
+  return asTheEmailTakesIt(copy);
 }
 
-const TIME_WITH_OFFSET = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3}0*)?)?(Z|[+-]\d\d:\d\d)$/;
-
-/** A store may write the same instant as `Z` or as `+00:00`. A time without an offset stays as it is: it is none. */
-function inOneNotation<T>(value: T): T {
+/**
+ * The schema of the deletion email decides which times a store may give. Only a time that it takes is then written in one
+ * notation, so that the same instant is equal in all of them.
+ */
+function asTheEmailTakesIt<T>(value: T): T {
   if (typeof value !== "object" || value === null) return value;
   for (const [key, entry] of Object.entries(value)) {
-    const isTime = key.endsWith("At") && typeof entry === "string" && TIME_WITH_OFFSET.test(entry);
-    Reflect.set(value, key, isTime ? new Date(entry).toISOString() : inOneNotation(entry));
+    if (typeof entry !== "string") {
+      asTheEmailTakesIt(entry);
+    } else if (key.endsWith("At")) {
+      expect(isoTimestamp.safeParse(entry).success, `the email takes ${key} ${entry}`).toBe(true);
+      Reflect.set(value, key, new Date(entry).toISOString());
+    }
   }
   return value;
+}
+
+/** The same schema decides about `receiptId`, which every receipt has to have. */
+function withValidId(receipt: DeletionReceiptRecord): DeletionReceiptRecord {
+  const { receiptId } = receipt;
+  const issues = deletionReceiptSchema.safeParse({ receiptId }).error?.issues ?? [];
+  const refusals = issues.filter(({ path }) => path[0] === "receiptId");
+  expect(refusals, `the email refuses the receiptId ${JSON.stringify(receiptId)}`).toEqual([]);
+  return receipt;
 }
 
 function spoil(value: unknown): void {

@@ -17,7 +17,8 @@ The app connects through a transaction pooler (Supabase Supavisor or pgBouncer) 
 **The sum.** 1,500 orders an hour is 0.42 a second. If an order takes 30 units of work of 20 ms
 each, that is 0.42 x 30 x 0.02 = 0.25 connections busy on average. Five per instance leaves room for
 bursts of 20 times that. The 30 and the 20 ms are assumptions; measure them when the slices exist. A
-single statement is three round trips, which the 20 ms has to include.
+single statement is three round trips, which the 20 ms has to include. To measure, pass `onQuery` to `PlaneCDatabase`
+or `runMigrations`. It is called once per round trip, without the text or the values.
 Keep `instances x DATABASE_POOL_MAX` below the pooler's client limit.
 
 ## Rules behind a transaction pooler

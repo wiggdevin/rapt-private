@@ -401,12 +401,20 @@ function cleanResultRefusal(row: OrderRow, sweep: SweepRecord, nowMs: number): S
   // The clock went back since the sweep began, so it may have begun too early.
   if (sweep.kind === "second" && nowMs < sweep.horizonExpiresAtMs) return "horizon_not_passed";
   if (sweep.seq <= row.outdatedUpToSeq) return "older_than_a_finding";
-  // The receipt would have to say that our storage was verified at a time that is not the real one. Not every
-  // confirmation has a revision of its own, so their times count too.
-  const confirmedAtMs = [...row.externalCopies.values()].map(({ confirmation }) => confirmation?.recordedAtMs ?? 0);
-  const statedMs = Math.max(Date.parse(currentReceipt(row).issuedAt), ...confirmedAtMs);
-  if (sweep.kind === "second" && nowMs < statedMs) return "clock_behind_receipt";
+  if (sweep.kind === "second" && isBehindReceipt(row, nowMs)) return "clock_behind_receipt";
   return null;
+}
+
+/**
+ * The receipt would have to say that our storage was verified at a time that is not the real one. Not every confirmation
+ * has a revision of its own, so their times count too.
+ */
+function isBehindReceipt(row: OrderRow, nowMs: number): boolean {
+  if (nowMs < Date.parse(currentReceipt(row).issuedAt)) return true;
+  for (const { confirmation } of row.externalCopies.values()) {
+    if (confirmation && nowMs < confirmation.recordedAtMs) return true;
+  }
+  return false;
 }
 
 function currentReceipt(row: OrderRow): DeletionReceiptRecord {
