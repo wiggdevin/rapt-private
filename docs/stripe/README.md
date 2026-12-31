@@ -17,7 +17,8 @@ Import from `src/stripe/index.ts`. The package root still exports only `webhooks
 2. **Store.** The event goes into the inbox under its id. A refund or dispute also stores a **pending
    restriction**, in the same transaction. A second delivery of the same id adds nothing. But it does
    put the restriction back if that was ever lost, before it is acknowledged. The event as first stored
-   says if it needs one and for which payment, whatever the second delivery says.
+   says if it needs one and for which payment, whatever the second delivery says. Only if it named no
+   payment, or was of a type we ignored then, does a later delivery that names one set the restriction.
 3. **Acknowledge.** 200 goes back only after the store has committed. A refunded card is already off.
 4. **Process.** `StripeInboxProcessor.drain()` claims stored events and issues commands. Call it from
    `onStored` for speed and from a schedule (once a minute) so nothing waits on a lost call. Drains

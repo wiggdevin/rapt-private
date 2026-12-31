@@ -10,7 +10,9 @@ import {
   InMemoryRestrictions,
   InMemoryWebhookInbox,
   ManualClock,
+  contradicts,
   refundFits,
+  refundSupersedes,
   refundsExceed,
   restrictionOf,
   samePayment,
@@ -250,6 +252,60 @@ const VARIANTS: [variant: string, Breakage][] = [
         },
       },
     }),
+  ],
+  [
+    "locks an event for a repair or a handover, and answers not yet to the other",
+    (parts, atStep) => {
+      const locks = parts as Parts & { events?: Set<string> };
+      const locked = (locks.events ??= new Set());
+      const alone = async <T>(eventId: string, work: () => Promise<T>): Promise<T> => {
+        if (locked.has(eventId)) throw new Error("not yet");
+        locked.add(eventId);
+        try {
+          await atStep();
+          return await work();
+        } finally {
+          locked.delete(eventId);
+        }
+      };
+      const { inbox } = parts;
+      return {
+        inbox: {
+          ensurePending: (eventId: string, delivered: Restriction | null) =>
+            alone(eventId, () => inbox.ensurePending(eventId, delivered)),
+          moveToAccounting: (claimed: ClaimedEvent) => alone(claimed.event.eventId, () => inbox.moveToAccounting(claimed)),
+        },
+      };
+    },
+  ],
+  [
+    "answers not yet to a payment if a restriction came in the middle of it",
+    (parts, atStep) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const holds = () => JSON.stringify(parts.restrictions.holdsOn(command));
+        const before = holds();
+        await atStep();
+        if (holds() !== before) throw new Error("not yet");
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "looks for the saved session of the order before anything else",
+    (parts) =>
+      breaking(parts, ["mark_paid", "mark_payment_failed"], async (command) => {
+        const order = insidesOf(parts).orders.get(command.orderId);
+        if (order && !order.checkoutSession) return { outcome: "rejected", reason: "unknown_session" };
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "takes no payment for an order whose payment failed",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) =>
+        insidesOf(parts).orders.get(command.orderId)?.status === "payment_failed"
+          ? { outcome: "rejected", reason: "order_closed" }
+          : parts.orders.apply(command),
+      ),
   ],
 ];
 
@@ -1641,6 +1697,225 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     "a refund that cannot belong to its payment",
     (parts) =>
       breaking(parts, ["record_refund_total"], (command) => parts.orders.apply({ ...command, charged: { ...FULL } })),
+  ],
+  [
+    "repairs nothing if another event has restricted the payment for good",
+    "a restriction that was lost comes back",
+    ({ inbox, restrictions }) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          const held = delivered && restrictions.holdsOn(delivered, "permanent").length > 0;
+          if (!held) await inbox.ensurePending(eventId, delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "takes any permanent restriction of the event for a reason not to repair",
+    "an event does not move on if its permanent restriction is for another payment",
+    (parts) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          if (!heldBy(parts, eventId).permanent) await parts.inbox.ensurePending(eventId, delivered);
+        },
+      },
+    }),
+  ],
+  ...(["processed", "needs_review"] as const).flatMap((status): typeof MISTAKES => [
+    [
+      `repairs nothing once the event is ${status}`,
+      "an event stored without a payment holds the one",
+      ({ inbox }) => ({
+        inbox: {
+          async ensurePending(eventId: string, delivered: Restriction | null) {
+            if (inbox.get(eventId)?.status !== status) await inbox.ensurePending(eventId, delivered);
+          },
+        },
+      }),
+    ],
+    [
+      `drops the restriction that a later delivery had to set when the event is ${status}`,
+      "an event stored without a payment holds the one",
+      ({ inbox, restrictions }) => ({
+        inbox: {
+          async complete(claimed: ClaimedEvent, outcome: Parameters<typeof inbox.complete>[1]) {
+            const done = await inbox.complete(claimed, outcome);
+            if (done && outcome.status === status) restrictions.dropPending(claimed.event.eventId);
+            return done;
+          },
+        },
+      }),
+    ],
+  ]),
+  [
+    "looks if the order is paid and fails its payment in two steps",
+    "a payment and a failure at the same moment",
+    (parts, atStep) =>
+      breaking(parts, ["mark_payment_failed"], async (command) => {
+        const order = insidesOf(parts).orders.get(command.orderId);
+        const before = order?.status;
+        await atStep();
+        if (order?.status !== "paid" || before === "paid") return parts.orders.apply(command);
+        order.status = "payment_failed";
+        return { outcome: "applied" };
+      }),
+  ],
+  [
+    "looks if the order is closed and fails its payment in two steps",
+    "an order that is closed in the middle of a failed payment",
+    (parts, atStep) =>
+      breaking(parts, ["mark_payment_failed"], async (command) => {
+        const order = insidesOf(parts).orders.get(command.orderId);
+        const before = order?.status;
+        await atStep();
+        if (order && before && order.status === "closed") order.status = before;
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "does not book the refunds of an order that was closed",
+    "an order that was canceled or is being deleted",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const orderId = insidesOf(parts).paymentOf(command)?.orderId;
+        const closed = orderId !== undefined && parts.orders.orderStatus(orderId) === "closed";
+        return closed ? { outcome: "applied" } : parts.orders.apply(command);
+      }),
+  ],
+  [
+    "lets a payment that it turns away take the early refunds",
+    "refunds that came before their payment are added up",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        const insides = insidesOf(parts);
+        if (result.outcome === "rejected") insides.aside = insides.aside.filter((entry) => !samePayment(entry, command));
+        return result;
+      }),
+  ],
+  [
+    "books early refunds only up to what was paid",
+    "refunds that came before their payment are added up",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        const refunds = insidesOf(parts).paymentOf(command)?.refunds ?? {};
+        let sum = 0;
+        for (const [id, { status, amount }] of Object.entries(refunds)) {
+          if (status !== "succeeded" || result.outcome !== "applied") continue;
+          sum += amount?.amountMinor ?? 0;
+          if (sum > command.amount.amountMinor) delete refunds[id];
+        }
+        return result;
+      }),
+  ],
+  [
+    "remembers a refund that it turned away as done",
+    "a refund that cannot belong to its payment",
+    (parts) =>
+      breaking(parts, BOOKED, async (command) => {
+        const result = await parts.orders.apply(command);
+        if (result.outcome === "rejected") insidesOf(parts).finished.set(command.commandId, { command });
+        return result;
+      }),
+  ],
+  [
+    "sets the first report about an early refund aside, and no later one",
+    "the latest status of a refund counts",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const { aside } = insidesOf(parts);
+        const known = aside.some((entry) => entry.kind === "record_refund" && entry.refundId === command.refundId);
+        return known ? { outcome: "applied" } : parts.orders.apply(command);
+      }),
+  ],
+  [
+    "keeps the report about an early refund that came last",
+    "the latest status of a refund counts",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const insides = insidesOf(parts);
+        insides.aside = insides.aside.filter((entry) => entry.kind !== "record_refund" || entry.refundId !== command.refundId);
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "throws early refunds that failed away",
+    "the latest status of a refund counts",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const insides = insidesOf(parts);
+        insides.aside = insides.aside.filter((entry) => entry.kind !== "record_refund" || entry.status !== "failed");
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "books the status that arrived last",
+    "the latest status of a refund counts",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        delete insidesOf(parts).paymentOf(command)?.refunds[command.refundId];
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "compares the status of a refund and writes it in two steps",
+    "two reports about one refund at the same moment",
+    (parts, atStep) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const payment = insidesOf(parts).paymentOf(command);
+        const newer = refundSupersedes(command, payment?.refunds[command.refundId]);
+        await atStep();
+        if (newer) delete payment?.refunds[command.refundId];
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "looks for a refund and adds it in two steps, unless it is there by then",
+    "two reports about one refund at the same moment",
+    (parts, atStep) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const known = () => insidesOf(parts).paymentOf(command)?.refunds[command.refundId] !== undefined;
+        const before = known();
+        await atStep();
+        return !before && known() ? { outcome: "applied" } : parts.orders.apply(command);
+      }),
+  ],
+  [
+    "leaves the good early refunds aside if one of them names two payments",
+    "a refund or dispute that names two payments",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const insides = insidesOf(parts);
+        const named = insides.aside.filter((entry) => samePayment(entry, command));
+        const good = named.filter((entry) => !contradicts(entry, command));
+        if (good.length === named.length) return parts.orders.apply(command);
+        insides.aside = insides.aside.filter((entry) => !good.includes(entry));
+        const result = await parts.orders.apply(command);
+        insides.aside = [...insides.aside, ...good];
+        return result;
+      }),
+  ],
+  [
+    "does not say again that a refund names two payments",
+    "a refund or dispute that names two payments",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        const again = result.outcome === "duplicate" && result.review === "payment_reference_conflict";
+        return again ? { outcome: "duplicate" } : result;
+      }),
+  ],
+  [
+    "works out the review of a repeat from the books as they are now",
+    "a refund counts once, only when it succeeded",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const result = await parts.orders.apply(command);
+        const payment = insidesOf(parts).paymentOf(command);
+        if (result.outcome !== "duplicate" || !payment) return result;
+        return refundsExceed(Object.values(payment.refunds), payment.paid) ? result : { outcome: "duplicate" };
+      }),
   ],
   [
     "acknowledges an event it could not store",

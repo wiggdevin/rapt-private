@@ -432,6 +432,14 @@ describe("when something fails", () => {
     expect(failures).toEqual(["port_failed"]);
   });
 
+  it("asks Stripe for no further page once the inbox is down", async () => {
+    const { stripe, sweep } = setup({ wrapInbox: failingInbox(() => true) });
+    stripe.add(...manyRefunds(250));
+    const { report } = await incomplete(sweep.run());
+    expect(report.checked).toBe(5);
+    expect(stripe.requests).toHaveLength(1);
+  });
+
   it("does not take scattered failures for an inbox that is down", async () => {
     let calls = 0;
     const { stripe, sweep } = setup({ wrapInbox: failingInbox(() => ++calls % 5 !== 0) });

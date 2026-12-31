@@ -57,11 +57,12 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
 - **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
   dies and whichever statement fails. A repeat changes nothing, in any state, also when it arrives in the
   middle of the first one. Every field comes back as it went in.
-- **Repairing.** If the restriction was lost, the next delivery sets it again, and if that fails at any one
-  statement, the one after it does. The event as stored says for which payment. A repeat with the same id
-  that names another payment, none, or another type moves nothing, before the handover or after it, and
-  holds no other card. Only if the stored event names no payment does a later delivery decide, and then
-  its restriction stays. An event that is not stored cannot be repaired.
+- **Repairing.** If the restriction was lost, the next delivery sets it again, and if that fails at any
+  one statement, the one after it does, also if there is a permanent one of another event or for another
+  payment. The event as stored says for which payment. A repeat with the same id that names another
+  payment, none, or another type moves nothing, before the handover or after it, and holds no other card.
+  Only if the stored event names no payment does a later delivery decide, and then its restriction stays,
+  also once the event is finished. An event that is not stored cannot be repaired.
 - **Claiming.** Lanes, due times, order, limits, leases and retry delays. Two workers never get one
   event. A worker that lost its lease can change nothing, not even after the event has moved on. An event
   is never given up, however often it fails.
@@ -77,16 +78,19 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
   same. A card refunded before it was paid never plays. If a payment and a withdrawal meet, the
   withdrawal does not wait and wins, whichever of them is held up.
 - **Paying.** Only the session that was saved for an order can pay or fail it, and only with the order's
-  own price, if Stripe can charge it. A late failure does not undo a payment. A payment intent, a charge
-  and a session each count for one order, and an order for one of each, also when two claims meet. A repeat
-  with other facts is no repeat. An order that was canceled or is being deleted is not paid and does not
-  play, not even if that happens in the middle of its payment.
+  own price, if Stripe can charge it. A late failure does not undo a payment, not even one that it meets.
+  A payment intent, a charge and a session each count for one order, and an order for one of each, also
+  when two claims meet. A repeat with other facts is no repeat. An order that was canceled or is being
+  deleted is not paid and does not play, not even if that happens in the middle of its payment. A failed
+  payment does not open it again.
 - **Booking.** A refund that cannot belong to its payment, a total from a charge that was not for this
   payment, and a refund that names two payments are left out, and a person is asked, again for a repeat.
-  Refunds are added up by refund id, while they are successful. If they come to more than the payment, they
-  all stay on record and a person is asked, also when they came first. A payment and its refund never miss
-  each other, and neither do two refunds, even if each names the payment by another id. So the locks on the
-  payment intent, on the charge and on the order all have to be there.
+  The refunds that do fit are booked all the same. Refunds are added up by refund id, by their latest
+  status, while they are successful. If they come to more than the payment, they all stay on record and a
+  person is asked, also when they came first, and also for an order that was closed. A payment that is
+  turned away leaves them aside for the right one. A payment and its refund never miss each other, and
+  neither do two refunds, even if each names the payment by another id. So the locks on the payment
+  intent, on the charge and on the order all have to be there.
 - **Crashing.** A payment, a refund and a dispute are stored as the intake does it, and the real
   processor works them off. At every step in turn the process dies, or that one statement fails. What
   Stripe saw no 2xx for is delivered again, and nothing is lost or done twice.
@@ -99,6 +103,8 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
 - **Two later deliveries that name different payments, for an event that was stored without one.** The
   first one counts, and the kit checks that it stays. It does not say if the card of the second goes off
   too. With one restriction for each event it does not. Stripe does not send one id for two payments.
+- **A payment for an order whose payment failed before.** The adapter may take it or turn it away with a
+  reason. If it says that it took it, the card has to play.
 - **The exact millisecond a lease ends.** A database clock does not stand still for a test.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
