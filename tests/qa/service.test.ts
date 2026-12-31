@@ -1009,6 +1009,15 @@ describe("a stored composite as a calibration record", () => {
     expectRefused(builtIn, twoProducts(SMALL));
   });
 
+  it("belongs to one print area of its product", async () => {
+    const front = twoProducts(SMALL).products[SKU]!.front!;
+    const wider = { ...front, trimWidthIn: 14 };
+    const faces = (areas: Record<string, QaPrintArea>): QaConfig => ({ ...SMALL, products: { [SKU]: areas } });
+    const record = await recordOf(good, faces({ front, back: front }), { printArea: "back" });
+    expect(evaluateQaCalibration([record], faces({ front: wider, back: front })).records).toBe(1);
+    expectRefused(record, faces({ front, back: wider }));
+  });
+
   it("still counts when only a threshold changed", async () => {
     const config = twoProducts(SMALL);
     const record = await recordOf(good, config);
