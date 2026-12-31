@@ -24,6 +24,12 @@ export function loadEdgeBucket(env: Env): R2Location {
   return r2Location(e, e.R2_BUCKET_EDGE);
 }
 
+/** Private: finished files, uploads and temporary files of orders. Never give it a public hostname. */
+export function loadMediaBucket(env: Env): R2Location {
+  const e = requireEnv(env, [...R2_NAMES, "R2_BUCKET_MEDIA"]);
+  return r2Location(e, e.R2_BUCKET_MEDIA);
+}
+
 /** Where players read the manifest. The publisher never does: a cached head must not decide what is published. */
 export function loadEdgePublicBaseUrl(env: Env): string {
   const { EDGE_PUBLIC_BASE_URL } = requireEnv(env, ["EDGE_PUBLIC_BASE_URL"]);
