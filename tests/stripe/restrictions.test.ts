@@ -34,6 +34,7 @@ const refunded = (overrides: Record<string, unknown> = {}) => stripeEvent("charg
 const unrelated = (index: number) => refunded({ id: `ch_other_${index}`, payment_intent: `pi_other_${index}` });
 const THIS_PAYMENT = { paymentIntentId: PAYMENT_ID, chargeId: CHARGE_ID };
 const OTHER = { paymentIntentId: "pi_200", chargeId: "ch_200" };
+const NEITHER = { paymentIntentId: null, chargeId: null };
 
 /** The same event id about another payment. Stripe does not send that, so no card may depend on it. */
 function contradicting(event: StripeEventJson, { paymentIntentId, chargeId }: PaymentReference = OTHER) {
@@ -263,9 +264,9 @@ describe("a card is off from the moment the refund is acknowledged", () => {
     const h = harness({
       wrapInbox: (inbox) =>
         Object.assign(Object.create(halfStored(1)(inbox)) as WebhookInbox, {
-          ensurePending: async (pending: Parameters<WebhookInbox["ensurePending"]>[0]) => {
+          ensurePending: async (...args: Parameters<WebhookInbox["ensurePending"]>) => {
             if (down) throw new Error("restriction not written");
-            await inbox.ensurePending(pending);
+            await inbox.ensurePending(...args);
           },
         }),
     });
@@ -345,7 +346,7 @@ describe("a card is off from the moment the refund is acknowledged", () => {
       await h.processor.drain();
       const event = stripeEvent(type, object);
       expect((await h.deliver(event)).code).toBe("stored");
-      for (const references of [OTHER, { ...OTHER, paymentIntentId: null }, { ...OTHER, chargeId: null }]) {
+      for (const references of [OTHER, { ...OTHER, paymentIntentId: null }, { ...OTHER, chargeId: null }, NEITHER]) {
         expect(await h.deliver(contradicting(event, references))).toEqual({ status: 200, code: "duplicate" });
         expect(await h.playable()).toBe(false);
         expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([hold]);
@@ -363,18 +364,27 @@ describe("a card is off from the moment the refund is acknowledged", () => {
   it.each(establishing)(
     "and a lost hold comes back for the payment in the stored event, whatever the delivery says: %s (%#)",
     async (type, object, hold) => {
-      const h = harness({ wrapInbox: halfStored(2) });
-      const payment = paid();
-      await h.deliver(payment);
-      await h.deliver(payment);
-      await h.processor.drain();
       const event = stripeEvent(type, object);
-      expect((await h.deliver(event)).status).toBe(500);
-      expect(await h.playable()).toBe(true);
-      expect(await h.deliver(contradicting(event))).toEqual({ status: 200, code: "duplicate" });
-      expect(await h.playable()).toBe(false);
-      expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([hold]);
-      expect(h.restrictions.holdsOn(OTHER)).toEqual([]);
+      for (const again of [
+        contradicting(event),
+        contradicting(event, { ...OTHER, paymentIntentId: null }),
+        contradicting(event, NEITHER),
+        // A type we ignore, and a payment. Neither calls for a hold, but the stored event does.
+        { ...event, type: "customer.created" },
+        { ...paid(), id: event.id },
+      ]) {
+        const h = harness({ wrapInbox: halfStored(2) });
+        const payment = paid();
+        await h.deliver(payment);
+        await h.deliver(payment);
+        await h.processor.drain();
+        expect((await h.deliver(event)).status).toBe(500);
+        expect(await h.playable()).toBe(true);
+        expect(await h.deliver(again)).toEqual({ status: 200, code: "duplicate" });
+        expect(await h.playable()).toBe(false);
+        expect(h.restrictions.holdsOn(THIS_PAYMENT, "pending")).toEqual([hold]);
+        expect(h.restrictions.holdsOn(OTHER)).toEqual([]);
+      }
     },
   );
 
@@ -407,8 +417,36 @@ describe("a card is off from the moment the refund is acknowledged", () => {
   it("but no hold is set for an event that is not stored", async () => {
     const h = harness();
     const restriction = { eventId: "evt_1", ...THIS_PAYMENT, hold: "refund" as const };
-    await expect(h.inbox.ensurePending(restriction)).rejects.toThrow();
+    await expect(h.inbox.ensurePending("evt_1", restriction)).rejects.toThrow();
     expect(h.restrictions.holdsOn(THIS_PAYMENT)).toEqual([]);
+  });
+
+  it.each([
+    ["a payment", paid()],
+    ["a refund", refunded()],
+  ])("and %s that the store did not keep is not acknowledged, whatever the store says", async (_, event) => {
+    let lying = true;
+    const h = harness({
+      wrapInbox: (inbox) =>
+        Object.assign(Object.create(inbox) as WebhookInbox, {
+          insertIfNew: async (...args: Parameters<WebhookInbox["insertIfNew"]>) =>
+            lying ? "inserted" : inbox.insertIfNew(...args),
+        }),
+    });
+    expect(await h.deliver(event)).toEqual({ status: 500, code: "not_stored" });
+    lying = false;
+    expect(await h.deliver(event)).toEqual({ status: 200, code: "stored" });
+  });
+
+  it("and a permanent hold never moves to another payment", () => {
+    const restrictions = new InMemoryRestrictions();
+    const restriction = { eventId: "evt_1", ...THIS_PAYMENT, hold: "refund" as const };
+    restrictions.addPermanent(restriction);
+    // From a worker that is late, and was given something else than what is stored.
+    restrictions.addPermanent({ ...restriction, ...OTHER });
+    expect(restrictions.holdsOn(THIS_PAYMENT, "permanent")).toEqual(["refund"]);
+    expect(restrictions.isPermanent(restriction)).toBe(true);
+    expect(restrictions.holdsOn(OTHER)).toEqual([]);
   });
 
   it.each([

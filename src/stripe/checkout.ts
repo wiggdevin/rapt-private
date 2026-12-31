@@ -86,8 +86,9 @@ const CheckoutLineSchema = z.object({
 
 /**
  * What the ports answer. Parsing reads every field once, inside the boundary, and gives plain values.
- * So an answer that throws when it is read, or is of another type, fails there and nowhere else. Only
- * the types are checked here. What the values may be is up to the code below, which says what is wrong.
+ * So an answer that throws when it is read, or is of another type, fails there and nowhere else. NaN
+ * counts as another type. What the values may be is up to the code below, which says what is wrong.
+ * The ports are given copies, so an adapter cannot change what is read here afterwards.
  */
 const AnsweredMoney = z.object({ amountMinor: z.number(), currency: z.string() });
 const AnsweredSession = z.object({
@@ -219,13 +220,13 @@ export class CheckoutService {
   }
 
   private saveSession(orderId: string, session: StripeCheckoutSession): Promise<boolean> {
-    return acrossPort(async () => z.boolean().parse(await this.orders.saveCheckoutSession(orderId, session)));
+    return acrossPort(async () => z.boolean().parse(await this.orders.saveCheckoutSession(orderId, { ...session })));
   }
 
   private async send(request: CreateCheckoutSessionParams): Promise<StripeCheckoutSession> {
     try {
       return AnsweredSession.parse(
-        await this.stripe.createCheckoutSession(request, checkoutIdempotencyKey(request.orderId)),
+        await this.stripe.createCheckoutSession({ ...request }, checkoutIdempotencyKey(request.orderId)),
       );
     } catch (error) {
       // From `parseCheckoutSessionResponse`: Stripe answered, but not with a session we can use. A new

@@ -70,8 +70,9 @@ export class InMemoryRestrictions {
   dropPending(eventId: string): void {
     this.pending.delete(eventId);
   }
+  /** The first one stays here too, even if it names the wrong payment. Then that card is off as well. */
   addPermanent(restriction: Restriction): void {
-    this.permanent.set(restriction.eventId, copy(restriction));
+    if (!this.permanent.has(restriction.eventId)) this.permanent.set(restriction.eventId, copy(restriction));
   }
   /** If this one is in, for the same payment. One of the same event for another payment does not count. */
   isPermanent(restriction: Restriction): boolean {
@@ -138,11 +139,11 @@ export class InMemoryWebhookInbox implements WebhookInbox {
     return "inserted";
   }
 
-  async ensurePending(delivered: Restriction): Promise<void> {
-    const row = this.rows.get(delivered.eventId);
+  async ensurePending(eventId: string, delivered: Restriction | null): Promise<void> {
+    const row = this.rows.get(eventId);
     if (!row) throw new Error("event is not stored");
     const needed = neededBy(row) ?? delivered;
-    if (!this.restrictions.isPermanent(needed)) this.restrictions.addPending(needed);
+    if (needed && !this.restrictions.isPermanent(needed)) this.restrictions.addPending(needed);
   }
 
   async claim(request: { lane: InboxLane; limit: number; leaseMs: number }): Promise<ClaimedEvent[]> {
@@ -172,6 +173,7 @@ export class InMemoryWebhookInbox implements WebhookInbox {
       if (!this.restrictions.isPermanent(needed)) return false;
       this.restrictions.dropPending(needed.eventId);
     }
+    // If the row calls for none, a pending one came from a later delivery. Nothing replaces it, so it stays.
     row.lane = "accounting";
     row.status = "waiting";
     row.dueAtMs = dueAtMs;

@@ -13,8 +13,10 @@ import {
   type CheckoutErrorCode,
   type CommandResult,
   type FailureCode,
+  type InboxEvent,
   type IntakeFailure,
   type OrderCommands,
+  type Restriction,
   type StripeApiErrorKind,
   type StripeSignatureErrorCode,
   type WebhookInbox,
@@ -25,6 +27,7 @@ import {
   harness,
   order,
   ORDER_ID,
+  PAYMENT_ID,
   session,
   signatureHeader,
   stripeEvent,
@@ -370,6 +373,111 @@ describe("what a failing adapter says stays with the adapter", () => {
       // Stripe may have opened a page all the same.
       expect(error).toMatchObject({ name: "StripeApiError", kind: "unavailable" });
       expect(dump(error)).not.toContain(MARKER);
+    }
+  });
+
+  /** Delivers a refund to such a store, by webhook and by `receive()`. Neither may accept it or say why. */
+  async function expectRefusal(wrapInbox: (inbox: WebhookInbox) => WebhookInbox): Promise<void> {
+    const failures: IntakeFailure[] = [];
+    const h = harness({ wrapInbox, handler: { onFailure: (reported) => failures.push(reported) } });
+    expect(await h.deliver(refunded())).toEqual({ status: 500, code: "not_stored" });
+    expect(failures).toEqual([{ code: "not_stored" }]);
+    const body = JSON.stringify(refunded());
+    const intake = new StripeWebhookIntake({ config: WEBHOOK_CONFIG, inbox: wrapInbox(h.inbox), clock: h.clock });
+    const received = intake.receive(Buffer.from(body), signatureHeader(body));
+    const error: unknown = await received.catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(PortError);
+    expect(dump(error)).not.toContain(MARKER);
+  }
+  const replacing = (methods: object) => (inbox: WebhookInbox) =>
+    Object.assign(Object.create(inbox) as WebhookInbox, methods);
+
+  it.each(forged)("turns %s, thrown when the store's answer is awaited again, into our own error", async (_, make) => {
+    /** Awaiting something reads its `then`. This one looks like a plain value at first, and throws later. */
+    const late = (reads: number): object =>
+      Object.defineProperty({}, "then", {
+        get: () => {
+          if (reads-- <= 0) throw make();
+          return undefined;
+        },
+      });
+    for (const reads of [0, 1, 2, 3]) {
+      await expectRefusal(replacing({ insertIfNew: async () => late(reads) }));
+      const h = harness({ wrapInbox: replacing({ ensurePending: async () => late(reads) }) });
+      const reply = await h.deliver(refunded());
+      // It has nothing to say, so once it has resolved nobody looks at what it gave.
+      expect(reply).toEqual(reads === 0 ? { status: 500, code: "not_stored" } : { status: 200, code: "stored" });
+    }
+  });
+
+  it("does not acknowledge an event if the store gives an answer of the wrong type", async () => {
+    for (const answer of [undefined, null, false, 7, MARKER, "stored", {}, { row: MARKER }]) {
+      const answers = async () => answer;
+      await expectRefusal(replacing({ insertIfNew: answers }));
+      await expectRefusal(replacing({ insertIfNew: answers, ensurePending: answers }));
+    }
+  });
+
+  it("but the card is off by then, if the store did keep the event", async () => {
+    let wrong = false;
+    const h = harness({
+      wrapInbox: (inbox) =>
+        replacing({
+          insertIfNew: async (event: Parameters<WebhookInbox["insertIfNew"]>[0]) => {
+            const stored = await inbox.insertIfNew(event, null);
+            return wrong ? undefined : stored;
+          },
+        })(inbox),
+    });
+    await h.deliver(paid());
+    await h.processor.drain();
+    expect(await h.playable()).toBe(true);
+    wrong = true;
+    expect(await h.deliver(refunded())).toEqual({ status: 500, code: "not_stored" });
+    expect(await h.playable()).toBe(false);
+  });
+
+  it("lets no adapter change what is read after it was called", async () => {
+    /** Calls the real method, and then makes every field of what it was given throw. */
+    const spoiling = <Args extends unknown[], Result>(target: object, method: (...args: Args) => Promise<Result>) =>
+      async (...args: Args): Promise<Result> => {
+        const result = await method.apply(target, args);
+        for (const given of args) {
+          if (typeof given !== "object" || given === null) continue;
+          for (const key of Object.keys(given)) {
+            Object.defineProperty(given, key, {
+              get: () => {
+                throw withMarker(new PortError("call_timeout"));
+              },
+            });
+          }
+        }
+        return result;
+      };
+    const h = harness();
+    const { saveCheckoutRequest, saveCheckoutSession } = h.orders;
+    const orders = {
+      saveCheckoutRequest: spoiling(h.orders, saveCheckoutRequest),
+      saveCheckoutSession: spoiling(h.orders, saveCheckoutSession),
+    };
+    const stripe = { createCheckoutSession: spoiling(h.stripe, h.stripe.createCheckoutSession) };
+    expect(await startWith(h, orders, stripe)).toBeNull();
+
+    const webhook = harness({
+      wrapInbox: (inbox) =>
+        replacing({
+          insertIfNew: spoiling(inbox, (event: InboxEvent, hold: Restriction | null) => inbox.insertIfNew(event, hold)),
+        })(inbox),
+    });
+    expect(await webhook.deliver(refunded())).toEqual({ status: 200, code: "stored" });
+    // An earlier release ignored this one, so the hold has to come from the delivery.
+    const event = stripeEvent("charge.refunded", charge({ id: "ch_200", payment_intent: "pi_200" }));
+    const { id: eventId, type, created: createdAt } = event;
+    const base = { eventId, type, createdAt, livemode: false, apiVersion: "pinned" as const };
+    await webhook.inbox.insertIfNew({ ...base, handled: false }, null);
+    expect(await webhook.deliver(event)).toEqual({ status: 200, code: "duplicate" });
+    for (const paymentIntentId of [PAYMENT_ID, "pi_200"]) {
+      expect(webhook.restrictions.holdsOn({ paymentIntentId, chargeId: null })).toEqual(["refund"]);
     }
   });
 
