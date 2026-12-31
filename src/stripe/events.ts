@@ -9,8 +9,8 @@ export const MoneySchema = z.object({
 });
 export type Money = z.infer<typeof MoneySchema>;
 
-/** Same alphabet the database allows, so an id is safe in a path, a key and a log line. */
-export const OrderIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+/** The ids that the `orders` table takes. They are safe in a path, a key and a log line. */
+export const OrderIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
 
 export const StripeIdSchema = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
 const stripeId = StripeIdSchema;
@@ -105,10 +105,13 @@ export class UnexpectedEventShapeError extends Error {
 
 const StripeObject = z.record(z.string(), z.unknown());
 
+/** The last second of the year 9999. The tables take no later time. */
+const LAST_SECOND = 253_402_300_799;
+
 const EnvelopeSchema = z.object({
   id: z.string().regex(/^evt_[A-Za-z0-9_]{1,250}$/),
   type: z.string().regex(/^[a-z0-9_.]{1,120}$/),
-  created: z.number().int().positive().safe(),
+  created: z.number().int().positive().max(LAST_SECOND),
   livemode: z.boolean(),
   // Optional by name: Zod 4 refuses a missing key that is only `unknown`.
   api_version: z.unknown().optional(),
