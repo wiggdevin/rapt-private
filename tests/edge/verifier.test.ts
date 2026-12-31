@@ -53,6 +53,7 @@ describe("edge verifier", () => {
       editionId: c["edition_id"] ?? vectors.default_edition_id,
       keys: vectors.pinned_keys,
       now: () => Date.parse(c["now"] ?? vectors.default_now),
+      elapsedMs: () => 0,
       rollback,
       identity: identityOf(c["identity"]),
       fetch: (async (url: string) => {
@@ -123,6 +124,7 @@ describe("edge verifier", () => {
       rollback: memoryRollbackStore(),
       keys: w.keys,
       now: w.clock.now,
+      elapsedMs: () => 0,
       fetch: (async (url: string, init: RequestInit) => {
         urls.push(url);
         return w.cdn(url, init);

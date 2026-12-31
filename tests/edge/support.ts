@@ -265,6 +265,7 @@ export async function scan(
     keys: w.keys,
     rollback: memoryRollbackStore(),
     now: w.clock.now,
+    elapsedMs: () => 0,
     fetch: w.cdn,
     ...over,
   });
