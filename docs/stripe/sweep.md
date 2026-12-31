@@ -10,7 +10,8 @@ have done.
 - **A missed payment marks its order paid** at the next drain.
 - **Refunds and disputes go first, and payments wait for all of them.** While one refund or dispute of the
   period is not stored, no missed payment is either. Its order could be the one that was refunded, and its
-  card would come on.
+  card would come on. A refund or dispute that is made during a run, and whose webhook is lost too, is
+  found by the next run. Until then its card can be on.
 - **Doing it again changes nothing.** The inbox knows its events by id. Runs may overlap each other, the
   webhook and any drain. If the webhook comes in later, it is a duplicate.
 
@@ -50,7 +51,7 @@ events no longer than that. Older refunds and disputes have to be looked up in t
 | `WrongStripeModeError` | A test key in production, or the other way round. Nothing was stored | Change the key |
 | `SweepIncompleteError` with `event_unreadable` | We cannot read an event in `report.unreadable`. **Its card may still be on.** If it is a refund or dispute, missed payments wait until it can be read or is out of the period | Look it up in Stripe by its id, and fix the reader |
 | `SweepIncompleteError` with `limit_reached` | The oldest events were not looked at | Raise the limits |
-| `SweepIncompleteError` with anything else | Stripe or the inbox failed. `report.notStored` lists the events that are not stored yet | The next run tries again. Alert if it happens twice in a row |
+| `SweepIncompleteError` with anything else | Stripe or the inbox failed. `report.notStored` lists the events that the inbox refused. There can be more, because a run stops after five in a row | The next run tries again. Alert if it happens twice in a row |
 
 `failures` can name several of these. The report and the errors hold ids, types, times, field names and
 fixed codes. The listed events hold the buyer's name, email and address: never log one.

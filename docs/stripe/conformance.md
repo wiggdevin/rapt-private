@@ -49,6 +49,9 @@ async function query(client: PoolClient, text: string, values?: unknown[]) {
 
 An adapter that never calls it fails, so the cases cannot pass by accident.
 
+**"Not yet" is a fair answer.** An adapter may throw where it would have to wait for another worker, and the
+kit then tries again, as Stripe and the processor do. Only a withdrawal may not be put off by a payment.
+
 ## What it checks
 
 - **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
@@ -68,11 +71,12 @@ An adapter that never calls it fails, so the cases cannot pass by accident.
   same. A card refunded before it was paid never plays. If a payment and a withdrawal meet, the
   withdrawal does not wait and wins, whichever of them is held up.
 - **Paying.** Only the session that was saved for an order can pay or fail it, and only with the order's
-  own price. A payment intent, a charge and a session each count for one order, and an order for one of
+  own price, if Stripe can charge it. A late failure does not undo a payment. A payment intent, a charge and a session each count for one order, and an order for one of
   each, also when two claims meet. A repeat with other facts is no repeat. An order that was canceled or is
   being deleted is not paid and does not play, not even if that happens in the middle of its payment.
 - **Booking.** A refund that cannot belong to its payment, or that names two payments, is left out and a
-  person is asked, again for a repeat. A payment and its refund never miss each other, and neither do two
+  person is asked, again for a repeat. So it is if the refunds come to more than the payment, also when they
+  came first. A payment and its refund never miss each other, and neither do two
   refunds, even if each names the payment by another id.
 - **Crashing.** A payment, a refund and a dispute are stored as the intake does it, and the real
   processor works them off. At every step in turn the process dies, or that one statement fails. What
@@ -83,8 +87,7 @@ An adapter that never calls it fails, so the cases cannot pass by accident.
 - **What is in the books.** The ports have no way to read them, so the kit only sees that a refund counts
   towards the sum. Statuses, disputes, totals and `getCheckoutOrder` are tested in `tests/stripe` on the
   in-memory ports only. The Postgres adapter needs its own tests for them.
-- **An event that comes back changed.** Two deliveries with one event id and different payments, or a claim
-  that returns other facts than were stored.
+- **Two deliveries with one event id and different payments.** Stripe does not send them.
 - **The exact millisecond a lease ends.** A database clock does not stand still for a test.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).

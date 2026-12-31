@@ -94,7 +94,10 @@ export type CommandResult =
   | { outcome: "applied"; review?: RejectionReason }
   /** The effect was already in place. Repeats the `review` of the first time. */
   | { outcome: "duplicate"; review?: RejectionReason }
-  /** Nothing was changed, and it will never succeed. `withdraw_playback` may not be rejected. */
+  /**
+   * Nothing was changed, and as things are it never succeeds. Do not remember it: once a person has put
+   * right what was wrong, the same command has to go through. `withdraw_playback` may not be rejected.
+   */
   | { outcome: "rejected"; reason: RejectionReason };
 
 export interface CheckoutOrder {

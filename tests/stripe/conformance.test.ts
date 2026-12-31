@@ -129,8 +129,58 @@ describe("the in-memory ports", () => {
   it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(inMemoryStore()), 30_000);
 });
 
-/** Not mistakes: the contract allows both, so every case has to pass them. */
+/** Not mistakes: the contract allows all of these, so every case has to pass them. */
 const VARIANTS: [variant: string, Breakage][] = [
+  [
+    "answers not yet to a payment while a withdrawal is under way",
+    (parts, atStep) => {
+      const locks = parts as Parts & { withdrawing?: boolean };
+      return {
+        orders: {
+          async apply(command: OrderCommand) {
+            if (command.kind === "mark_paid" && locks.withdrawing) throw new Error("not yet");
+            if (command.kind !== "withdraw_playback") return parts.orders.apply(command);
+            locks.withdrawing = true;
+            try {
+              await atStep();
+              return await parts.orders.apply(command);
+            } finally {
+              locks.withdrawing = false;
+            }
+          },
+        },
+      };
+    },
+  ],
+  [
+    "answers not yet to a delivery while the same event is being stored",
+    (parts, atStep) => {
+      const locks = parts as Parts & { storing?: Set<string> };
+      const storing = (locks.storing ??= new Set());
+      return {
+        inbox: {
+          async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+            if (storing.has(event.eventId)) throw new Error("not yet");
+            storing.add(event.eventId);
+            try {
+              await atStep();
+              return await parts.inbox.insertIfNew(event, pending);
+            } finally {
+              storing.delete(event.eventId);
+            }
+          },
+        },
+      };
+    },
+  ],
+  [
+    "adds a field of its own to every answer",
+    ({ orders }) => ({
+      orders: {
+        apply: async (command: OrderCommand) => ({ ...(await orders.apply(command)), commandId: command.commandId }),
+      },
+    }),
+  ],
   [
     "answers not yet when two commands for one payment meet",
     (parts, atStep) => {
@@ -752,7 +802,8 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
         orders: {
           async apply(command: OrderCommand) {
             const { permanent } = restrictions as unknown as { permanent: Map<string, Restriction> };
-            if ("status" in command && command.status === ending) permanent.clear();
+            // Only its own, so another refund or dispute of the payment would hide it.
+            if ("status" in command && command.status === ending) permanent.delete(command.eventId);
             return orders.apply(command);
           },
         },
@@ -1139,6 +1190,133 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
         return tooMuch ? { outcome: "applied", review: "refunds_exceed_payment" } : { outcome: "applied" };
       }),
   ],
+  [
+    "lets a failed payment open a canceled order again",
+    "an order that was canceled or is being deleted",
+    (parts) =>
+      breaking(parts, ["mark_payment_failed"], async (command) => {
+        const state = insidesOf(parts).orders.get(command.orderId);
+        if (state?.status === "closed") state.status = "payment_failed";
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "turns a withdrawal away once the order is closed",
+    "an order that was canceled or is being deleted",
+    (parts) =>
+      breaking(parts, ["withdraw_playback"], async (command) => {
+        const order = insidesOf(parts).paymentOf(command)?.orderId;
+        const closed = order !== undefined && parts.orders.orderStatus(order) === "closed";
+        return closed ? { outcome: "rejected", reason: "order_closed" } : parts.orders.apply(command);
+      }),
+  ],
+  [
+    "lets a late failure undo a payment",
+    "a failed payment pays nothing",
+    (parts) =>
+      breaking(parts, ["mark_payment_failed"], async (command) => {
+        const state = insidesOf(parts).orders.get(command.orderId);
+        if (state) state.status = "payment_failed";
+        return { outcome: "applied" };
+      }),
+  ],
+  [
+    "takes an amount that Stripe cannot charge",
+    "an order takes its own price",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) =>
+        command.amount.amountMinor === 49 ? { outcome: "applied" } : parts.orders.apply(command),
+      ),
+  ],
+  [
+    "does not say that a page is open already",
+    "only the session that was saved for an order",
+    ({ orders }) => ({
+      orders: {
+        async saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          return { ...(await orders.saveCheckoutRequest(request)), session: null };
+        },
+      },
+    }),
+  ],
+  [
+    "books a refund in another currency as if it were ours",
+    "a refund that cannot belong to its payment",
+    (parts) =>
+      breaking(parts, ["record_refund"], (command) =>
+        parts.orders.apply({ ...command, amount: { ...command.amount, currency: "USD" } }),
+      ),
+  ],
+  [
+    "does not say that early refunds come to more than the payment",
+    "refunds that came before their payment",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        const known = result.outcome !== "rejected" && result.review === "refunds_exceed_payment";
+        return known ? { outcome: result.outcome } : result;
+      }),
+  ],
+  [
+    "looks for the permanent restriction only if the event names a payment intent",
+    "an event does not move on without a permanent restriction",
+    (parts) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          const { eventId, facts } = claimed.event;
+          if ("chargeId" in facts && facts.paymentIntentId === null) {
+            parts.restrictions.dropPending(eventId);
+            Object.assign(parts.row(eventId), { lane: "accounting", status: "waiting" });
+            return true;
+          }
+          return parts.inbox.moveToAccounting(claimed);
+        },
+      },
+    }),
+  ],
+  [
+    "puts an event that moves on before the ones that wait",
+    "an event that moves on goes behind",
+    (parts) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          const moved = await parts.inbox.moveToAccounting(claimed);
+          if (moved) parts.row(claimed.event.eventId).dueAtMs = 0;
+          return moved;
+        },
+      },
+    }),
+  ],
+  [
+    "forgets the delay of a payment",
+    "an event that failed waits out its delay",
+    ({ inbox }) => ({
+      inbox: {
+        release: (claimed: ClaimedEvent, retry: Parameters<typeof inbox.release>[1]) =>
+          inbox.release(claimed, claimed.lane === "standard" ? { ...retry, delayMs: 0 } : retry),
+      },
+    }),
+  ],
+  ...(["standard", "accounting"] as const).map(
+    (lane): (typeof MISTAKES)[number] => [
+      `looks for due events and leases them in two steps in the ${lane} lane`,
+      "workers that claim at the same moment",
+      (parts) => ({
+        inbox: {
+          async claim(request: Parameters<typeof parts.inbox.claim>[0]) {
+            if (request.lane !== lane) return parts.inbox.claim(request);
+            const free = parts.inbox.all().filter((row) => row.lane === lane && row.status === "waiting");
+            await Promise.resolve();
+            return free.slice(0, request.limit).map(({ event }): ClaimedEvent => {
+              const row = parts.row(event.eventId);
+              Object.assign(row, { status: "leased", attempt: row.attempt + 1 });
+              return { event: row.event as ClaimedEvent["event"], lane, attempt: row.attempt };
+            });
+          },
+        },
+      }),
+    ],
+  ),
   [
     "acknowledges an event it could not store",
     "nothing is lost and nothing happens twice, whichever single statement fails",

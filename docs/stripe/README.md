@@ -268,10 +268,21 @@ aside. An `or` over two indexed columns uses both indexes.
 ### Fitting it to the database pull request
 
 The inbox table is built with this adapter. The database pull request leaves it out on purpose. Its order
-status has no `payment_failed`: keep the failure on a payment attempt, and make sure that `payable` is then
-false. Its `refunds_within_payment` trigger refuses a refund that takes the sum above the payment. Then
-`apply` would fail and be retried for ever, and nobody would be asked. Relax the trigger for refunds that
-Stripe reported, or keep such a refund in the table for the ones set aside, and return the review.
+status `payment_failed` is the end of an order here too, so make sure that `payable` is then false.
+
+These parts of it do not fit yet. Seen at its commit `e4ea318`:
+
+| There | Needed |
+|---|---|
+| `payment_restrictions.stripe_payment_intent_id` cannot be null, and there is no charge id | Both ids, as above. `rapt_order_block_reason` has to look by charge as well |
+| `payment_restrictions` has no event id. It is unique on intent, `kind` and `provider_ref` | The event id, unique. One refund has several events, and the handover looks for the restriction of its own |
+| `kind` is `refund` or `dispute` | `inquiry` too, or the review queue cannot put inquiries first |
+| `refunds_within_payment` refuses a refund that takes the sum above the payment | Relax it for refunds that Stripe reported, or keep such a refund in the table for the ones set aside. Return the review |
+| `refunds_transition` lets a succeeded refund change no more | Allow `failed`, `canceled` and `requires_action` after `succeeded`. A bank can send a refund back [for up to 30 days](https://docs.stripe.com/refunds) |
+| `disputes_transition` lets a decided dispute change no more | Take the newer status, or in the same second the one that `disputeSupersedes` picks |
+
+A trigger that refuses what Stripe has reported makes `apply` fail. The event is then retried for ever, and
+nobody is asked.
 
 **Turning a card back on.** An owner does it with a reinstatement record, which the database pull request
 adds. `mayPlayOrPrint` then has to weigh that record against the restrictions it names. Do not delete the
@@ -329,6 +340,7 @@ in a test database, delete them.
 | `record_refund_total` has `charged` | Checked by `refundFits` |
 | `ReviewReason` comes from the list `REVIEW_REASONS`, which has fourteen more values: the nine new rejection reasons, `unexpected_event_state`, `no_payment_reference`, `unreadable_details`, `inquiry_opened` and `unrecognized_refusal`. The comments there say what each one means | Show them in the review queue |
 | `refundSupersedes` and `disputeSupersedes` give two statuses from the same second a fixed order, unknown ones too | Nothing |
+| New: `StripeEventSweep` with the port `StripeEventsApi` | Run it every hour, with an API key of its own. See [the sweep](sweep.md) |
 | New: `Restriction`, `restrictionOf`, `samePayment`, `contradicts`, `AccountingCommand`, `isConsistent`, `isChargeable`, `paymentConflict`, `refundFits`, `refundsExceed` | Use them in the adapter, so that both sides apply the same rule |
 
 ### Processor, intake and checkout
