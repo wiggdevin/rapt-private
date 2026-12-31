@@ -812,6 +812,16 @@ describe("the in-memory bucket", () => {
     return all;
   }
 
+  it("lists open uploads before objects or versions", async () => {
+    for (const bucket of [media, backup]) {
+      await bucket.putObject("tmp/ord-1/a", "data");
+      bucket.startMultipartUpload("tmp/ord-1/b");
+      expect((await listed(bucket, "tmp/")).map(item => item.kind)).toEqual([
+        "multipart_upload", bucket === media ? "object" : "version",
+      ]);
+    }
+  });
+
   it("removes exactly the versions it is given", async () => {
     await backup.putObject("tmp/ord-1/a", "old");
     const [old] = await listed(backup, "tmp/");

@@ -121,7 +121,8 @@ export class S3MediaBucket implements MediaBucket {
   }
 
   async *listMedia(prefix: string): AsyncIterable<StoredMedia> {
-    // A completed multipart upload is visible in the subsequent object or version listing.
+    // An upload completed during this pass is visible in the subsequent object or version listing.
+    // The deletion horizon rules out new uploads starting during the final sweep.
     yield* this.list(UPLOADS, prefix);
     yield* this.list(this.#keepsVersions ? VERSIONS : OBJECTS, prefix);
   }

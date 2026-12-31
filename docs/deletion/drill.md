@@ -72,9 +72,11 @@ A successful `cleanup` can return the following single line.
 `BEGIN` and `COMMIT`. Multiple SQL statements sent together count as one call. Retries and failed calls count too.
 Both counts are always present. `begin` sends nothing to the bucket and `cleanup` sends nothing to the database.
 
-On failure the exit code is 1 and stdout is empty. Diagnostics omit input values, storage keys, links and provider
-replies. The script reports `Out of time` at its 59-second deadline and `Unexpected error`
-for an uncaught exception or unhandled rejection. Failed operations return no counts on stdout.
+Accept stdout only with exit code 0. A failure can occur after the script writes its answer.
+On exit 1 or termination by signal, discard the entire answer, including the counts.
+Diagnostics omit input values, storage keys, links and provider replies. The script reports
+`Out of time` at its 59-second deadline, which includes reading stdin, and `Unexpected error`
+for an uncaught exception or unhandled rejection.
 
 ## Reading the listing counts
 
@@ -84,6 +86,7 @@ Before the job database is discarded, read only this column for the order using 
 SELECT listing FROM drill_deletion_runs WHERE order_id = $1 AND listing IS NOT NULL
 ```
 
+For each prefix, the script lists open multipart uploads before objects.
 The first verified pre-sweep listing survives retries. `objects` and `uploads` count entries. `objectPages` and
 `uploadPages` count successful pages across the three order prefixes, including empty pages. One artwork with no
 uploads normally gives 1, 0, 3 and 3 respectively. A count above 3 for either page total means that a continuation
