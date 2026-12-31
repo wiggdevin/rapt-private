@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { STRIPE_API_VERSION } from "./config.js";
+import type { PaymentReference } from "./restrictions.js";
 
 /** An amount in the currency's smallest unit (cents for USD). Always a whole number. */
 export const MoneySchema = z.object({
@@ -11,12 +13,23 @@ export type Money = z.infer<typeof MoneySchema>;
 export const OrderIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 
 const stripeId = z.string().regex(/^[A-Za-z0-9_]{1,255}$/);
-const paymentIntentId = stripeId.nullable();
 const statusCode = z.string().regex(/^[a-z_]{1,64}$/);
+
+const RefundTotalDetails = z.object({
+  /** Total refunded so far on the charge, not the size of the latest refund. */
+  refundedTotal: MoneySchema,
+  fullyRefunded: z.boolean(),
+});
+const RefundDetails = z.object({ refundId: stripeId, amount: MoneySchema, status: statusCode.nullable() });
+const DisputeDetails = z.object({ disputeId: stripeId, amount: MoneySchema, status: statusCode, reason: statusCode });
+const reference = { paymentIntentId: stripeId.nullable(), chargeId: stripeId.nullable() };
 
 /**
  * The only parts of an event we keep: ids, amounts and states. The full payload holds the buyer's
  * name, email and address, so it is never stored. All values survive JSON unchanged.
+ *
+ * Refunds and disputes keep `details: null` when only the payment could be read. That is enough to
+ * take the card off.
  */
 export const StripeFactsSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -25,40 +38,24 @@ export const StripeFactsSchema = z.discriminatedUnion("kind", [
     mode: statusCode,
     paymentStatus: statusCode,
     orderId: OrderIdSchema.nullable(),
-    paymentIntentId,
+    paymentIntentId: stripeId.nullable(),
     amount: MoneySchema.nullable(),
   }),
-  z.object({
-    kind: z.literal("charge_refunded"),
-    chargeId: stripeId,
-    paymentIntentId,
-    /** Total refunded so far on the charge, not the size of the latest refund. */
-    refundedTotal: MoneySchema,
-    fullyRefunded: z.boolean(),
-  }),
-  z.object({
-    kind: z.literal("refund"),
-    refundId: stripeId,
-    paymentIntentId,
-    amount: MoneySchema,
-    status: statusCode,
-  }),
-  z.object({
-    kind: z.literal("dispute"),
-    disputeId: stripeId,
-    paymentIntentId,
-    amount: MoneySchema,
-    status: statusCode,
-    reason: statusCode,
-  }),
+  z.object({ kind: z.literal("charge_refunded"), ...reference, details: RefundTotalDetails.nullable() }),
+  z.object({ kind: z.literal("refund"), ...reference, details: RefundDetails.nullable() }),
+  z.object({ kind: z.literal("dispute"), ...reference, details: DisputeDetails.nullable() }),
 ]);
 export type StripeFacts = z.infer<typeof StripeFactsSchema>;
 
 /**
- * `restricting` events can only take playback away. They are claimed before everything else and
- * never wait for a `standard` one.
+ * Where an event waits. `restricting` does one thing, take a card off, so nothing else can fill it
+ * up. A refund or dispute starts there and moves to `accounting` for its bookkeeping. Payments go
+ * to `standard`.
  */
-export type InboxLane = "restricting" | "standard";
+export type InboxLane = "restricting" | "accounting" | "standard";
+
+/** How the event's API version compares with ours. The version text itself is never kept. */
+export type ApiVersionIndicator = "pinned" | "other" | "missing";
 
 interface InboxEventBase {
   eventId: string;
@@ -66,11 +63,12 @@ interface InboxEventBase {
   /** When Stripe created the event, in Unix seconds. */
   createdAt: number;
   livemode: boolean;
-  apiVersion: string | null;
+  apiVersion: ApiVersionIndicator;
 }
 export interface HandledEvent extends InboxEventBase {
   handled: true;
-  lane: InboxLane;
+  /** The lane it starts in. */
+  lane: Exclude<InboxLane, "accounting">;
   facts: StripeFacts;
 }
 /** A type we do not act on. Kept as an id only, so a redelivery is recognised. */
@@ -92,13 +90,16 @@ export class UnexpectedEventShapeError extends Error {
   }
 }
 
+const StripeObject = z.record(z.string(), z.unknown());
+
 const EnvelopeSchema = z.object({
   id: z.string().regex(/^evt_[A-Za-z0-9_]{1,250}$/),
   type: z.string().regex(/^[a-z0-9_.]{1,120}$/),
   created: z.number().int().positive().safe(),
   livemode: z.boolean(),
-  api_version: z.string().max(64).nullish(),
-  data: z.object({ object: z.record(z.unknown()) }),
+  // Optional by name: Zod 4 refuses a missing key that is only `unknown`.
+  api_version: z.unknown().optional(),
+  data: z.object({ object: StripeObject }),
 });
 
 const amount = MoneySchema.shape.amountMinor;
@@ -114,12 +115,13 @@ const orderIdFromMetadata = z
   .transform((metadata) => metadata?.order_id ?? null)
   .catch(null);
 
+/** All or nothing. A payment event we cannot read in full must not grant anything. */
 const CheckoutSessionFacts = z
   .object({
     id: stripeId,
     mode: statusCode,
     payment_status: statusCode,
-    payment_intent: paymentIntentId,
+    payment_intent: stripeId.nullable(),
     amount_total: amount.nullable(),
     currency: currency.nullable(),
     metadata: orderIdFromMetadata,
@@ -139,65 +141,74 @@ const CheckoutSessionFacts = z
     }),
   );
 
-const ChargeRefundedFacts = z
-  .object({
-    id: stripeId,
-    payment_intent: paymentIntentId,
-    amount_refunded: amount,
-    currency,
-    refunded: z.boolean(),
-  })
-  .transform(
-    (charge): StripeFacts => ({
-      kind: "charge_refunded",
-      chargeId: charge.id,
-      paymentIntentId: charge.payment_intent,
-      refundedTotal: { amountMinor: charge.amount_refunded, currency: charge.currency },
-      fullyRefunded: charge.refunded,
-    }),
-  );
+/**
+ * Reads what a refund or dispute is about. One readable id is enough, whatever else is wrong with
+ * the event. Two nulls are an answer: Stripe says there is no id. Anything less is unreadable.
+ */
+function readReference(
+  object: Record<string, unknown>,
+  chargeField: "id" | "charge",
+  ctx: z.RefinementCtx,
+): PaymentReference {
+  const paymentIntent = stripeId.nullable().safeParse(object["payment_intent"]);
+  const charge = stripeId.nullable().safeParse(object[chargeField]);
+  const found = { paymentIntentId: paymentIntent.data ?? null, chargeId: charge.data ?? null };
+  if (found.paymentIntentId === null && found.chargeId === null) {
+    if (!paymentIntent.success) ctx.addIssue({ code: "custom", path: ["payment_intent"], message: "unreadable" });
+    if (!charge.success) ctx.addIssue({ code: "custom", path: [chargeField], message: "unreadable" });
+  }
+  return found;
+}
 
-const RefundFacts = z
-  .object({
-    id: stripeId,
-    payment_intent: paymentIntentId,
-    amount,
-    currency,
-    status: statusCode.nullable(),
-  })
-  .transform(
-    (refund): StripeFacts => ({
-      kind: "refund",
-      refundId: refund.id,
-      paymentIntentId: refund.payment_intent,
-      amount: { amountMinor: refund.amount, currency: refund.currency },
-      status: refund.status ?? "pending",
-    }),
-  );
+const ChargeRefundedDetails = z
+  .object({ amount_refunded: amount, currency, refunded: z.boolean() })
+  .transform((charge) => ({
+    refundedTotal: { amountMinor: charge.amount_refunded, currency: charge.currency },
+    fullyRefunded: charge.refunded,
+  }));
+const ChargeRefundedFacts = StripeObject.transform(
+  (charge, ctx): StripeFacts => ({
+    kind: "charge_refunded",
+    ...readReference(charge, "id", ctx),
+    details: ChargeRefundedDetails.safeParse(charge).data ?? null,
+  }),
+);
 
-const DisputeFacts = z
-  .object({
-    id: stripeId,
-    payment_intent: paymentIntentId,
-    amount,
-    currency,
-    status: statusCode,
-    reason: statusCode,
-  })
-  .transform(
-    (dispute): StripeFacts => ({
-      kind: "dispute",
-      disputeId: dispute.id,
-      paymentIntentId: dispute.payment_intent,
-      amount: { amountMinor: dispute.amount, currency: dispute.currency },
-      status: dispute.status,
-      reason: dispute.reason,
-    }),
-  );
+const RefundEventDetails = z
+  .object({ id: stripeId, amount, currency, status: statusCode.nullable() })
+  .transform((refund) => ({
+    refundId: refund.id,
+    amount: { amountMinor: refund.amount, currency: refund.currency },
+    status: refund.status,
+  }));
+const RefundFacts = StripeObject.transform(
+  (refund, ctx): StripeFacts => ({
+    kind: "refund",
+    ...readReference(refund, "charge", ctx),
+    details: RefundEventDetails.safeParse(refund).data ?? null,
+  }),
+);
+
+const DisputeEventDetails = z
+  .object({ id: stripeId, amount, currency, status: statusCode, reason: statusCode })
+  .transform((dispute) => ({
+    disputeId: dispute.id,
+    amount: { amountMinor: dispute.amount, currency: dispute.currency },
+    status: dispute.status,
+    reason: dispute.reason,
+  }));
+const DisputeFacts = StripeObject.transform(
+  (dispute, ctx): StripeFacts => ({
+    kind: "dispute",
+    ...readReference(dispute, "charge", ctx),
+    details: DisputeEventDetails.safeParse(dispute).data ?? null,
+  }),
+);
 
 interface Handling {
-  lane: InboxLane;
-  facts: z.ZodType<StripeFacts, z.ZodTypeDef, unknown>;
+  lane: HandledEvent["lane"];
+  // The four schemas by name: Zod 3 and Zod 4 disagree on the type arguments of a general one.
+  facts: typeof CheckoutSessionFacts | typeof ChargeRefundedFacts | typeof RefundFacts | typeof DisputeFacts;
 }
 
 const HANDLED = {
@@ -205,6 +216,8 @@ const HANDLED = {
   "checkout.session.async_payment_succeeded": { lane: "standard", facts: CheckoutSessionFacts },
   "checkout.session.async_payment_failed": { lane: "standard", facts: CheckoutSessionFacts },
   "charge.refunded": { lane: "restricting", facts: ChargeRefundedFacts },
+  // The first word of a refund. It can be days before it changes or settles.
+  "refund.created": { lane: "restricting", facts: RefundFacts },
   "refund.updated": { lane: "restricting", facts: RefundFacts },
   // How Stripe announces a refund that did not go through.
   "refund.failed": { lane: "restricting", facts: RefundFacts },
@@ -222,12 +235,17 @@ function fieldsOf(error: z.ZodError, prefix = ""): string[] {
   return [...new Set(error.issues.map((issue) => prefix + (issue.path.join(".") || "(root)")))];
 }
 
+function indicatorOf(apiVersion: unknown): ApiVersionIndicator {
+  if (apiVersion === undefined || apiVersion === null) return "missing";
+  return apiVersion === STRIPE_API_VERSION ? "pinned" : "other";
+}
+
 /** Reduces a verified event to what the inbox stores. */
 export function toInboxEvent(verified: unknown): InboxEvent {
   const envelope = EnvelopeSchema.safeParse(verified);
   if (!envelope.success) throw new UnexpectedEventShapeError(null, null, fieldsOf(envelope.error));
   const { id, type, created, livemode, api_version, data } = envelope.data;
-  const base = { eventId: id, type, createdAt: created, livemode, apiVersion: api_version ?? null };
+  const base = { eventId: id, type, createdAt: created, livemode, apiVersion: indicatorOf(api_version) };
 
   const handling = handlingFor.get(type);
   if (!handling) return { ...base, handled: false };

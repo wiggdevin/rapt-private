@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Money } from "./events.js";
 
 /** The one place the Stripe API version is set. Create the webhook endpoint with the same version. */
 export const STRIPE_API_VERSION = "2025-03-31.basil";
@@ -6,6 +7,16 @@ export const STRIPE_API_VERSION = "2025-03-31.basil";
 /** Currencies we charge in. USD only at launch. */
 export const CHECKOUT_CURRENCIES = ["USD"] as const;
 export type CheckoutCurrency = (typeof CHECKOUT_CURRENCIES)[number];
+
+/** The smallest and largest payment Stripe takes, in cents: $0.50, and eight digits. */
+const CHARGE_LIMITS: Record<CheckoutCurrency, { min: number; max: number }> = { USD: { min: 50, max: 99_999_999 } };
+
+/** Whether an order can cost this. Checkout and `mark_paid` both use it, so they cannot disagree. */
+export function isChargeable({ amountMinor, currency }: Money): boolean {
+  const sold = CHECKOUT_CURRENCIES.find((code) => code === currency);
+  if (!sold || !Number.isSafeInteger(amountMinor)) return false;
+  return amountMinor >= CHARGE_LIMITS[sold].min && amountMinor <= CHARGE_LIMITS[sold].max;
+}
 
 /** Stripe's documented default, in seconds. Applies to clocks that run ahead as well as behind. */
 export const SIGNATURE_TOLERANCE_SECONDS = 300;

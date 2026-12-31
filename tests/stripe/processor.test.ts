@@ -2,20 +2,26 @@ import { describe, expect, it, vi } from "vitest";
 import {
   disputeSupersedes,
   DrainIncompleteError,
-  planCommands,
+  planEvent,
   refundSupersedes,
+  restrictionOf,
+  StripeApiError,
   StripeInboxProcessor,
   toInboxEvent,
   type ClaimedEvent,
   type HandledEvent,
+  type InboxLane,
   type OrderCommand,
   type OrderCommands,
+  type StripeApi,
   type WebhookInbox,
 } from "../../src/stripe/index.js";
 import {
   charge,
+  CHARGE_ID,
   dispute,
   harness,
+  order,
   ORDER_ID,
   PAYMENT_ID,
   refund,
@@ -23,6 +29,7 @@ import {
   START_SECONDS,
   stripeEvent,
   TOTAL,
+  type Harness,
   type StripeEventJson,
 } from "./support.js";
 
@@ -31,15 +38,17 @@ const completed = (overrides: Record<string, unknown> = {}) =>
 const asyncSucceeded = () => stripeEvent("checkout.session.async_payment_succeeded", session());
 const asyncFailed = () =>
   stripeEvent("checkout.session.async_payment_failed", session({ payment_status: "unpaid" }));
+const opened = (overrides: Record<string, unknown> = {}) =>
+  stripeEvent("charge.dispute.created", dispute(overrides));
+const closed = (overrides: Record<string, unknown> = {}) =>
+  stripeEvent("charge.dispute.closed", dispute(overrides));
 const refunded = (overrides: Record<string, unknown> = {}) => stripeEvent("charge.refunded", charge(overrides));
 
-type Harness = ReturnType<typeof harness>;
 const paidCount = (h: Harness) => h.kinds().filter((kind) => kind === "mark_paid").length;
 
 /** Wraps a port so that `before` can delay or fail a call. */
 function intercept(before: (command: OrderCommand) => Promise<void> | void) {
-  return (orders: OrderCommands): OrderCommands => ({
-    getCheckoutOrder: (orderId) => orders.getCheckoutOrder(orderId),
+  return (orders: OrderCommands): Pick<OrderCommands, "apply"> => ({
     async apply(command) {
       await before(command);
       return orders.apply(command);
@@ -57,11 +66,12 @@ describe("payments", () => {
         kind: "mark_paid",
         orderId: ORDER_ID,
         paymentIntentId: PAYMENT_ID,
+        chargeId: CHARGE_ID,
         checkoutSessionId: "cs_test_100",
         amount: TOTAL,
       }),
     ]);
-    expect(h.orders.isPlayable(ORDER_ID)).toBe(true);
+    expect(await h.playable()).toBe(true);
   });
 
   it("marks an order paid once across repeats, both paid events and separate event objects", async () => {
@@ -77,7 +87,7 @@ describe("payments", () => {
 
   it("gives both paid events the same command id", () => {
     const ids = [completed(), asyncSucceeded()].map(
-      (event) => planCommands(toInboxEvent(event) as HandledEvent).commands[0]?.commandId,
+      (event) => planEvent(toInboxEvent(event) as HandledEvent).settle?.commandId,
     );
     expect(ids).toEqual([`mark_paid/${ORDER_ID}/${PAYMENT_ID}`, `mark_paid/${ORDER_ID}/${PAYMENT_ID}`]);
   });
@@ -114,11 +124,13 @@ describe("payments", () => {
     ["paid_without_order_id", { metadata: {} }],
     ["paid_without_payment_intent", { payment_intent: null }],
     ["no_payment_required", { payment_status: "no_payment_required", amount_total: 0, payment_intent: null }],
+    ["unexpected_event_state", { payment_status: "partially_paid" }],
+    ["unexpected_event_state", { mode: "new_mode" }],
   ])("sends %s to a person instead of marking the order paid", async (reason, overrides) => {
     const h = harness();
     const event = completed(overrides);
     await h.deliver(event);
-    expect((await h.processor.drain()).needsReview).toEqual([{ eventId: event.id, reason }]);
+    expect((await h.processor.drain()).needsReview).toEqual([{ eventId: event.id, reason, hold: null }]);
     expect(h.inbox.get(event.id)).toMatchObject({ status: "needs_review", note: reason });
     expect(h.orders.applied).toEqual([]);
     // Settled: it is not picked up again.
@@ -132,6 +144,36 @@ describe("payments", () => {
     await h.deliver(completed({ id: "cs_test_200", payment_intent: "pi_200" }));
     expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "paid_by_another_payment" }]);
     expect(paidCount(h)).toBe(1);
+  });
+
+  it("sends an async event to a person when its status says the opposite", async () => {
+    for (const [type, status] of [
+      ["checkout.session.async_payment_succeeded", "unpaid"],
+      ["checkout.session.async_payment_failed", "paid"],
+    ] as const) {
+      const h = harness();
+      await h.deliver(stripeEvent(type, session({ payment_status: status })));
+      expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "unexpected_event_state" }]);
+      expect(h.orders.applied).toEqual([]);
+    }
+  });
+
+  it("does not mark an order paid until Stripe has named the charge", async () => {
+    let down = true;
+    const h = harness({
+      wrapStripe: (stripe) => ({
+        getChargeId: async (id) => (down ? Promise.reject(new StripeApiError("unavailable")) : stripe.getChargeId(id)),
+      }),
+    });
+    const event = completed();
+    await h.deliver(event);
+    expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1 });
+    expect(h.inbox.get(event.id)).toMatchObject({ status: "waiting", note: "stripe_unavailable" });
+    expect(await h.playable()).toBe(false);
+    down = false;
+    h.clock.advance(5_000);
+    expect(await h.processor.drain()).toMatchObject({ processed: 1 });
+    expect(await h.playable()).toBe(true);
   });
 
   it("does not reopen an order that was closed while its payment page was open", async () => {
@@ -160,40 +202,123 @@ describe("payments", () => {
   });
 });
 
+describe("one payment, one order", () => {
+  /** Two orders at the same price, so the amount check cannot tell them apart. */
+  function twoOrders() {
+    const h = harness();
+    h.orders.addOrder(order({ orderId: "ord_200" }));
+    return h;
+  }
+  const forOrder = (orderId: string, overrides: Record<string, unknown> = {}) =>
+    completed({ metadata: { order_id: orderId }, ...overrides });
+
+  it.each([
+    ["the same session and payment", {}, "session_bound_to_another_order"],
+    ["the same payment in another session", { id: "cs_test_200" }, "payment_bound_to_another_order"],
+    ["the same session with another payment", { payment_intent: "pi_200" }, "session_bound_to_another_order"],
+  ])("pays one order when a second names %s", async (_, overrides, reason) => {
+    for (const together of [true, false]) {
+      const h = twoOrders();
+      await h.deliver(forOrder(ORDER_ID));
+      if (!together) await h.processor.drain();
+      const second = forOrder("ord_200", overrides);
+      await h.deliver(second);
+      expect((await h.processor.drain()).needsReview).toEqual([{ eventId: second.id, reason, hold: null }]);
+      expect(paidCount(h)).toBe(1);
+      expect(await h.playable(ORDER_ID)).toBe(true);
+      expect(await h.playable("ord_200")).toBe(false);
+      expect(h.orders.orderStatus("ord_200")).toBe("pending_payment");
+    }
+  });
+
+  it("does not let one charge pay two orders", async () => {
+    const h = twoOrders();
+    h.stripe.setCharge("pi_200", CHARGE_ID);
+    await h.deliver(forOrder(ORDER_ID));
+    await h.deliver(forOrder("ord_200", { id: "cs_test_200", payment_intent: "pi_200" }));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "payment_bound_to_another_order" }]);
+    expect(await h.playable("ord_200")).toBe(false);
+  });
+
+  const openSession = (h: Harness, orderId: string, sessionId: string) =>
+    h.orders.saveCheckoutSession(orderId, {
+      id: sessionId,
+      url: `https://checkout.stripe.com/c/pay/${sessionId}`,
+      total: TOTAL,
+      expiresAt: START_SECONDS + 3600,
+      livemode: false,
+    });
+
+  it("keeps to the session that checkout opened, in both directions", async () => {
+    const h = twoOrders();
+    expect(await openSession(h, ORDER_ID, "cs_test_100")).toBe(true);
+    await h.deliver(forOrder("ord_200"));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "session_bound_to_another_order" }]);
+    await h.deliver(forOrder(ORDER_ID, { id: "cs_test_300" }));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "order_bound_to_another_session" }]);
+    expect(h.orders.applied).toEqual([]);
+    await h.deliver(forOrder(ORDER_ID));
+    await h.processor.drain();
+    expect(await h.playable(ORDER_ID)).toBe(true);
+  });
+
+  it("does not tie a session to a second order, or an order to a second session", async () => {
+    const h = twoOrders();
+    expect(await openSession(h, ORDER_ID, "cs_a")).toBe(true);
+    expect(await openSession(h, ORDER_ID, "cs_a")).toBe(true);
+    expect(await openSession(h, "ord_200", "cs_a")).toBe(false);
+    expect(await openSession(h, ORDER_ID, "cs_b")).toBe(false);
+    expect(await openSession(h, "ord_200", "cs_b")).toBe(true);
+  });
+
+  it("does not fail an order over another order's session", async () => {
+    const h = twoOrders();
+    await openSession(h, ORDER_ID, "cs_test_100");
+    await h.deliver(
+      stripeEvent(
+        "checkout.session.async_payment_failed",
+        session({ payment_status: "unpaid", metadata: { order_id: "ord_200" } }),
+      ),
+    );
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "session_bound_to_another_order" }]);
+    expect(h.orders.orderStatus("ord_200")).toBe("pending_payment");
+  });
+});
+
 describe("refunds and disputes", () => {
   it.each([
     ["full refund", "refund", refunded(), "record_refund_total"],
     ["partial refund", "refund", refunded({ amount_refunded: 100, refunded: false }), "record_refund_total"],
     ["pending refund", "refund", stripeEvent("refund.updated", refund({ status: "pending" })), "record_refund"],
     ["finished refund", "refund", stripeEvent("refund.updated", refund()), "record_refund"],
+    ["refund just created", "refund", stripeEvent("refund.created", refund({ status: "pending" })), "record_refund"],
+    ["refund without a status", "refund", stripeEvent("refund.created", refund({ status: null })), "record_refund"],
     ["refund in an unknown state", "refund", stripeEvent("refund.updated", refund({ status: "new" })), "record_refund"],
     ["dispute", "dispute", stripeEvent("charge.dispute.created", dispute()), "record_dispute"],
-    [
-      "bank inquiry",
-      "dispute",
-      stripeEvent("charge.dispute.created", dispute({ status: "warning_needs_response" })),
-      "record_dispute",
-    ],
+    ["dispute lost at once", "dispute", opened({ status: "lost" }), "record_dispute"],
+    ["prevented dispute", "dispute", closed({ status: "prevented" }), "record_dispute"],
     ["lost dispute", "dispute", stripeEvent("charge.dispute.closed", dispute({ status: "lost" })), "record_dispute"],
-  ])("withdraws playback before it records a %s", async (_, reason, event, record) => {
+  ])("withdraws playback before it records a %s", async (_, hold, event, record) => {
     const h = harness();
     await h.deliver(completed());
     await h.processor.drain();
     await h.deliver(event);
     expect(await h.processor.drain()).toMatchObject({ processed: 1, needsReview: [] });
     expect(h.kinds()).toEqual(["mark_paid", "withdraw_playback", record]);
-    expect(h.orders.applied[1]).toMatchObject({ reason, paymentIntentId: PAYMENT_ID });
-    expect(h.orders.isPlayable(ORDER_ID)).toBe(false);
+    expect(h.orders.applied[1]).toMatchObject({ hold, paymentIntentId: PAYMENT_ID, chargeId: CHARGE_ID });
+    expect(await h.playable()).toBe(false);
   });
 
   it("tells a partial refund from a full one", async () => {
     const h = harness();
+    await h.deliver(completed());
     await h.deliver(refunded({ amount_refunded: 100, refunded: false }));
     await h.processor.drain();
-    expect(h.orders.payment(PAYMENT_ID)).toMatchObject({ refundedMinor: 100, fullyRefunded: false });
+    const usd = (amountMinor: number) => ({ amountMinor, currency: "USD" });
+    expect(h.orders.payment(ORDER_ID)).toMatchObject({ refundedTotal: usd(100), fullyRefunded: false });
     await h.deliver(refunded());
     await h.processor.drain();
-    expect(h.orders.payment(PAYMENT_ID)).toMatchObject({ refundedMinor: 1899, fullyRefunded: true });
+    expect(h.orders.payment(ORDER_ID)).toMatchObject({ refundedTotal: usd(1899), fullyRefunded: true });
   });
 
   it("records nothing until the withdrawal has succeeded", async () => {
@@ -220,7 +345,7 @@ describe("refunds and disputes", () => {
     await h.deliver(completed());
     await h.processor.drain();
     expect(h.orders.orderStatus(ORDER_ID)).toBe("paid");
-    expect(h.orders.isPlayable(ORDER_ID)).toBe(false);
+    expect(await h.playable()).toBe(false);
   });
 
   it("runs refunds at once while a payment command hangs", async () => {
@@ -239,7 +364,7 @@ describe("refunds and disputes", () => {
     release();
     await hungDrain;
     expect(paidCount(h)).toBe(1);
-    expect(h.orders.isPlayable(ORDER_ID)).toBe(false);
+    expect(await h.playable()).toBe(false);
   });
 
   it("runs a refund in the same drain as a full batch of hanging payments", async () => {
@@ -254,46 +379,59 @@ describe("refunds and disputes", () => {
   });
 
   it.each([
-    ["dispute_closed_in_our_favour", "charge.dispute.closed", dispute({ status: "won" })],
-    ["dispute_closed_in_our_favour", "charge.dispute.closed", dispute({ status: "warning_closed" })],
-    ["refund_did_not_complete", "refund.failed", refund({ status: "failed" })],
-    ["refund_did_not_complete", "refund.updated", refund({ status: "failed" })],
-    ["refund_did_not_complete", "refund.updated", refund({ status: "canceled" })],
-  ])("asks a person, and does not restore playback itself: %s", async (reason, type, object) => {
+    ["dispute_closed_in_our_favour", "dispute", "charge.dispute.closed", dispute({ status: "won" })],
+    ["dispute_closed_in_our_favour", "inquiry", "charge.dispute.closed", dispute({ status: "warning_closed" })],
+    ["inquiry_opened", "inquiry", "charge.dispute.created", dispute({ status: "warning_needs_response" })],
+    ["refund_did_not_complete", "refund", "refund.failed", refund({ status: "failed" })],
+    ["refund_did_not_complete", "refund", "refund.failed", refund({ status: null })],
+    ["refund_did_not_complete", "refund", "refund.updated", refund({ status: "failed" })],
+    ["refund_did_not_complete", "refund", "refund.updated", refund({ status: "canceled" })],
+  ])("holds the card and asks a person, even with no opening event: %s (%s)", async (reason, hold, type, object) => {
     const h = harness();
     await h.deliver(completed());
-    await h.deliver(type.startsWith("refund.") ? refunded() : stripeEvent("charge.dispute.created", dispute()));
     await h.processor.drain();
-    await h.deliver(stripeEvent(type, object, { created: START_SECONDS + 60 }));
-    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason }]);
-    expect(h.orders.isPlayable(ORDER_ID)).toBe(false);
+    const event = stripeEvent(type, object);
+    await h.deliver(event);
+    expect(await h.playable()).toBe(false);
+    expect((await h.processor.drain()).needsReview).toEqual([{ eventId: event.id, reason, hold }]);
+    expect(h.inbox.get(event.id)).toMatchObject({ status: "needs_review", note: reason, hold });
+    expect(await h.playable()).toBe(false);
+    expect(h.kinds()).toHaveLength(3);
   });
 
-  it("withdraws nothing when a dispute was won or a refund never went through", async () => {
+  it("records a failed refund as failed when Stripe leaves the status out", async () => {
     const h = harness();
     await h.deliver(completed());
-    await h.deliver(stripeEvent("charge.dispute.closed", dispute({ status: "won" })));
-    await h.deliver(stripeEvent("refund.updated", refund({ status: "canceled" })));
+    await h.deliver(stripeEvent("refund.failed", refund({ status: null })));
     await h.processor.drain();
-    expect(h.kinds().sort()).toEqual(["mark_paid", "record_dispute", "record_refund"]);
-    expect(h.orders.isPlayable(ORDER_ID)).toBe(true);
+    expect(h.orders.payment(ORDER_ID)?.refunds["re_100"]?.status).toBe("failed");
   });
 
-  it("asks a person about a refund that names no payment", async () => {
+  it.each([
+    ["refund.failed", refund({ status: "succeeded" })],
+    ["refund.failed", refund({ status: "canceled" })],
+    ["charge.dispute.closed", dispute({ status: "needs_response" })],
+    ["charge.dispute.closed", dispute({ status: "warning_under_review" })],
+    ["charge.dispute.created", dispute({ status: "won" })],
+    ["charge.dispute.created", dispute({ status: "warning_closed" })],
+  ])("holds the card and records nothing when a %s contradicts itself", async (type, object) => {
     const h = harness();
-    await h.deliver(refunded({ payment_intent: null }));
-    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "missing_payment_intent" }]);
+    await h.deliver(completed());
+    await h.deliver(stripeEvent(type, object));
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "unexpected_event_state" }]);
+    expect(h.kinds().sort()).toEqual(["mark_paid", "withdraw_playback"]);
+    expect(await h.playable()).toBe(false);
   });
 
   it("keeps retrying if a withdrawal is ever turned away", async () => {
     const h = harness({
-      wrapOrders: (orders) => ({
-        getCheckoutOrder: (orderId) => orders.getCheckoutOrder(orderId),
-        apply: async () => ({ outcome: "rejected", reason: "unknown_order" }),
-      }),
+      wrapOrders: () => ({ apply: async () => ({ outcome: "rejected", reason: "unknown_order" }) }),
     });
-    await h.deliver(refunded());
+    const event = refunded();
+    await h.deliver(event);
     expect(await h.processor.drain()).toMatchObject({ retried: 1, needsReview: [] });
+    expect(h.inbox.get(event.id)).toMatchObject({ lane: "restricting", note: "withdrawal_refused" });
+    expect(h.restrictions.holdsOn({ paymentIntentId: PAYMENT_ID, chargeId: null }, "pending")).toEqual(["refund"]);
   });
 });
 
@@ -306,33 +444,42 @@ describe("delivery order", () => {
   }
 
   it("reaches the same state in all 720 orders of six events, each delivered twice", async () => {
-    const events: StripeEventJson[] = [
+    const events = [
       completed(),
       refunded({ amount_refunded: 500, refunded: false }),
       stripeEvent("charge.refunded", charge(), { created: START_SECONDS + 10 }),
       stripeEvent("refund.updated", refund({ status: "pending" }), { created: START_SECONDS + 10 }),
       stripeEvent("refund.updated", refund({ status: "succeeded" }), { created: START_SECONDS + 10 }),
       stripeEvent("charge.dispute.closed", dispute({ status: "won" }), { created: START_SECONDS + 30 }),
-    ];
+    ].map((event) => toInboxEvent(event) as HandledEvent);
+    const thisPayment = { paymentIntentId: PAYMENT_ID, chargeId: null };
     const states = new Set<string>();
     for (const sequence of permutations(events)) {
       const h = harness();
+      // Straight into the inbox. The HTTP part does not depend on the order, and is most of the time.
+      const store = (event: HandledEvent) => h.inbox.insertIfNew(event, restrictionOf(event));
       for (const event of sequence) {
-        await h.deliver(event);
+        await store(event);
         await h.processor.drain();
-        await h.deliver(event);
+        await store(event);
       }
       await h.processor.drain();
       expect(paidCount(h)).toBe(1);
-      expect(h.orders.isPlayable(ORDER_ID)).toBe(false);
-      states.add(JSON.stringify([h.orders.orderStatus(ORDER_ID), h.orders.payment(PAYMENT_ID)]));
+      expect(await h.playable()).toBe(false);
+      const payment = h.orders.payment(ORDER_ID);
+      states.add(JSON.stringify([h.orders.orderStatus(ORDER_ID), h.restrictions.holdsOn(thisPayment), payment]));
+      expect(h.orders.unmatched()).toEqual([]);
     }
     expect([...states].map((state) => JSON.parse(state) as unknown)).toEqual([
       [
         "paid",
+        ["dispute", "refund"],
         {
-          withdrawn: true,
-          refundedMinor: 1899,
+          orderId: ORDER_ID,
+          paymentIntentId: PAYMENT_ID,
+          chargeId: CHARGE_ID,
+          paid: TOTAL,
+          refundedTotal: TOTAL,
           fullyRefunded: true,
           refunds: { re_100: { status: "succeeded", occurredAt: START_SECONDS + 10, amount: TOTAL } },
           disputes: {
@@ -345,34 +492,43 @@ describe("delivery order", () => {
 
   it("follows a refund that moves back because the bank returned the money", async () => {
     const h = harness();
+    await h.deliver(completed());
     await h.deliver(stripeEvent("refund.updated", refund({ status: "succeeded" })));
-    await h.deliver(stripeEvent("refund.updated", refund({ status: "requires_action" }), { created: START_SECONDS + 9 }));
+    const later = stripeEvent("refund.updated", refund({ status: "requires_action" }), { created: START_SECONDS + 9 });
+    await h.deliver(later);
     await h.processor.drain();
-    expect(h.orders.payment(PAYMENT_ID)?.refunds["re_100"]?.status).toBe("requires_action");
+    expect(h.orders.payment(ORDER_ID)?.refunds["re_100"]?.status).toBe("requires_action");
+    // An older event that comes last changes nothing, though its status is a later stage.
+    await h.deliver(stripeEvent("refund.updated", refund({ status: "failed" }), { created: START_SECONDS + 8 }));
+    await h.processor.drain();
+    expect(h.orders.payment(ORDER_ID)?.refunds["re_100"]?.status).toBe("requires_action");
   });
 
-  it("gives a tie in the same second to the later stage", () => {
+  it("gives a tie in the same second to the same status, whichever comes first", () => {
     const at = (status: string) => ({ status, occurredAt: START_SECONDS });
-    const stages = ["requires_action", "pending", "succeeded", "failed"];
-    for (const [index, later] of stages.entries()) {
-      for (const earlier of stages.slice(0, index)) {
-        expect(refundSupersedes(at(later), at(earlier))).toBe(true);
-        expect(refundSupersedes(at(earlier), at(later))).toBe(false);
+    const refunds = ["new_status", "requires_action", "pending", "succeeded", "canceled", "failed"];
+    const disputes = ["needs_response", "under_review", "won", "warning_closed", "prevented", "lost"];
+    for (const [stages, supersedes] of [
+      [refunds, refundSupersedes],
+      [disputes, disputeSupersedes],
+    ] as const) {
+      for (const [index, later] of stages.entries()) {
+        for (const earlier of stages.slice(0, index)) {
+          expect(supersedes(at(later), at(earlier))).toBe(true);
+          expect(supersedes(at(earlier), at(later))).toBe(false);
+        }
+        expect(supersedes(at(later), at(later))).toBe(false);
       }
-    }
-    expect(refundSupersedes(at("canceled"), at("succeeded"))).toBe(true);
-    for (const closed of ["won", "lost", "warning_closed"]) {
-      expect(disputeSupersedes(at(closed), at("needs_response"))).toBe(true);
-      expect(disputeSupersedes(at("needs_response"), at(closed))).toBe(false);
     }
   });
 
   it("does not let a late dispute.created reopen a closed dispute", async () => {
     const h = harness();
+    await h.deliver(completed());
     await h.deliver(stripeEvent("charge.dispute.closed", dispute({ status: "lost" })));
     await h.deliver(stripeEvent("charge.dispute.created", dispute()));
     await h.processor.drain();
-    expect(h.orders.payment(PAYMENT_ID)?.disputes["du_100"]?.status).toBe("lost");
+    expect(h.orders.payment(ORDER_ID)?.disputes["du_100"]?.status).toBe("lost");
   });
 });
 
@@ -401,14 +557,17 @@ describe("crashes and retries", () => {
         crashAt = 0;
       },
       wrapInbox: (inbox: WebhookInbox): WebhookInbox => ({
-        insertIfNew: (event) => step(() => inbox.insertIfNew(event)),
+        insertIfNew: (event, pending) => step(() => inbox.insertIfNew(event, pending)),
         claim: (request) => step(() => inbox.claim(request)),
+        moveToAccounting: (claimed) => step(() => inbox.moveToAccounting(claimed)),
         complete: (claimed, outcome) => step(() => inbox.complete(claimed, outcome)),
         release: (claimed, retry) => step(() => inbox.release(claimed, retry)),
       }),
-      wrapOrders: (orders: OrderCommands): OrderCommands => ({
-        getCheckoutOrder: (orderId) => orders.getCheckoutOrder(orderId),
+      wrapOrders: (orders: OrderCommands): Pick<OrderCommands, "apply"> => ({
         apply: (command) => step(() => orders.apply(command)),
+      }),
+      wrapStripe: (stripe: StripeApi): Pick<StripeApi, "getChargeId"> => ({
+        getChargeId: (paymentIntentId) => step(() => stripe.getChargeId(paymentIntentId)),
       }),
     };
   }
@@ -418,7 +577,7 @@ describe("crashes and retries", () => {
     const event = completed();
     await h.deliver(event);
     // Nothing ran. A new process starts with only the inbox.
-    const restarted = new StripeInboxProcessor({ inbox: h.inbox, orders: h.orders });
+    const restarted = new StripeInboxProcessor({ inbox: h.inbox, orders: h.orders, stripe: h.stripe });
     expect(await restarted.drain()).toMatchObject({ processed: 1 });
     expect(paidCount(h)).toBe(1);
   });
@@ -428,7 +587,7 @@ describe("crashes and retries", () => {
     for (const when of ["before", "after"] as const) {
       for (let crashAt = 1; ; crashAt++) {
         const ports = crashingPorts(crashAt, when);
-        const h = harness({ wrapInbox: ports.wrapInbox, wrapOrders: ports.wrapOrders });
+        const h = harness(ports);
         const events = [completed(), refunded(), stripeEvent("charge.dispute.created", dispute())];
         const unacknowledged: StripeEventJson[] = [];
         for (const event of events) {
@@ -436,6 +595,8 @@ describe("crashes and retries", () => {
         }
         await h.processor.drain().catch(() => undefined);
         const crashed = ports.crashed();
+        // Whatever was cut short, an acknowledged refund or dispute holds the card.
+        if (unacknowledged.length < 2) expect(await h.playable()).toBe(false);
 
         ports.restart();
         h.clock.advance(3_600_000);
@@ -444,14 +605,20 @@ describe("crashes and retries", () => {
         await h.processor.drain();
 
         expect(h.inbox.all().map((row) => row.status)).toEqual(["processed", "processed", "processed"]);
-        expect(h.kinds().sort()).toEqual(["mark_paid", "record_dispute", "record_refund_total", "withdraw_playback"]);
-        expect(h.orders.isPlayable(ORDER_ID)).toBe(false);
+        expect(h.kinds().sort()).toEqual([
+          "mark_paid",
+          "record_dispute",
+          "record_refund_total",
+          "withdraw_playback",
+          "withdraw_playback",
+        ]);
+        expect(await h.playable()).toBe(false);
         if (!crashed) break;
         crashes += 1;
       }
     }
-    // 3 inserts, 4 claims, 5 commands and 3 completions, before and after each.
-    expect(crashes).toBe(30);
+    // 3 inserts, 6 claims, 1 lookup, 5 commands, 2 moves and 3 completions, before and after each.
+    expect(crashes).toBe(40);
   });
 
   it("gives a dead worker's event to another once the lease runs out, and ignores the dead one", async () => {
@@ -464,7 +631,7 @@ describe("crashes and retries", () => {
     const [current] = await h.inbox.claim({ lane: "standard", limit: 1, leaseMs: 60_000 });
     expect(current?.attempt).toBe(2);
     expect(await h.inbox.complete(stale as ClaimedEvent, { status: "processed" })).toBe(false);
-    expect(await h.inbox.release(stale as ClaimedEvent, { delayMs: 0, errorName: "x" })).toBe(false);
+    expect(await h.inbox.release(stale as ClaimedEvent, { delayMs: 0, failure: "port_failed" })).toBe(false);
     expect(h.inbox.get(event.id)?.status).toBe("leased");
     expect(await h.inbox.complete(current as ClaimedEvent, { status: "processed" })).toBe(true);
   });
@@ -474,12 +641,34 @@ describe("crashes and retries", () => {
     for (let i = 0; i < 25; i++) await h.deliver(refunded());
     const reports = await Promise.all([h.processor.drain(), h.processor.drain(), h.processor.drain()]);
     expect(reports.reduce((sum, report) => sum + report.processed, 0)).toBe(25);
-    expect(h.inbox.all().every((row) => row.attempt === 1)).toBe(true);
+    // Once to withdraw and once to record.
+    expect(h.inbox.all().every((row) => row.attempt === 2)).toBe(true);
+  });
+
+  it("does not let a worker settle, move or postpone an event after its lease ran out", async () => {
+    const h = harness();
+    const [payment, refund] = [completed(), refunded()];
+    await h.deliver(payment);
+    await h.deliver(refund);
+    for (const [lane, event] of [["standard", payment], ["restricting", refund]] as const) {
+      const [late] = await h.inbox.claim({ lane, limit: 1, leaseMs: 60_000 });
+      h.clock.advance(60_000);
+      const before = h.inbox.get(event.id);
+      expect(await h.inbox.complete(late as ClaimedEvent, { status: "processed" })).toBe(false);
+      expect(await h.inbox.moveToAccounting(late as ClaimedEvent)).toBe(false);
+      expect(await h.inbox.release(late as ClaimedEvent, { delayMs: 1_800_000, failure: "port_failed" })).toBe(false);
+      expect(h.inbox.get(event.id)).toEqual(before);
+      // It is due at once, for whoever asks next.
+      const [next] = await h.inbox.claim({ lane, limit: 1, leaseMs: 60_000 });
+      expect(next).toMatchObject({ lane, attempt: 2 });
+      h.clock.advance(59_999);
+      expect(await h.inbox.complete(next as ClaimedEvent, { status: "processed" })).toBe(true);
+    }
   });
 
   /** Makes one inbox method fail, or hang, when `when` says so. */
   function faultyInbox(
-    method: "claim" | "complete" | "release",
+    method: "claim" | "moveToAccounting" | "complete" | "release",
     when: (argument: { lane?: string; event?: { eventId: string } }) => boolean,
     fault: () => Promise<never>,
   ) {
@@ -503,8 +692,23 @@ describe("crashes and retries", () => {
     const wrongAmount = completed({ amount_total: 1 });
     await h.deliver(wrongAmount);
     const error = await failedDrain(h);
-    expect(error.report.needsReview).toEqual([{ eventId: wrongAmount.id, reason: "amount_mismatch" }]);
-    expect(error.cause).toBeInstanceOf(RangeError);
+    expect(error.report.needsReview).toEqual([{ eventId: wrongAmount.id, reason: "amount_mismatch", hold: null }]);
+    expect(error.failure).toBe("port_failed");
+  });
+
+  it("keeps the books of earlier refunds when the refund lane cannot reach the inbox", async () => {
+    let down = false;
+    const h = harness({
+      wrapInbox: faultyInbox("claim", ({ lane }) => down && lane === "restricting", databaseDown),
+      wrapOrders: intercept((command) => {
+        if (!down && command.kind === "record_refund_total") throw new Error();
+      }),
+    });
+    await h.deliver(refunded());
+    expect(await h.processor.drain()).toMatchObject({ retried: 1 });
+    down = true;
+    h.clock.advance(60_000);
+    expect((await failedDrain(h)).report.processed).toBe(1);
   });
 
   it("finishes refunds when the payment lane cannot reach the inbox", async () => {
@@ -515,20 +719,22 @@ describe("crashes and retries", () => {
   });
 
   it("ends the drain when an inbox call hangs", async () => {
-    for (const method of ["claim", "complete"] as const) {
+    for (const method of ["claim", "moveToAccounting", "complete"] as const) {
       const h = harness({
         processor: { callTimeoutMs: 20, leaseMs: 1_000 },
         wrapInbox: faultyInbox(method, () => true, () => new Promise(() => undefined)),
       });
       await h.deliver(refunded());
-      expect((await failedDrain(h)).cause).toMatchObject({ name: "CallTimeoutError" });
+      expect((await failedDrain(h)).failure).toBe("call_timeout");
     }
   });
 
   it("reports an event it finished after losing the lease", async () => {
-    const h = harness({ wrapInbox: (inbox) => Object.assign(Object.create(inbox), { complete: async () => false }) });
-    await h.deliver(refunded());
-    expect(await h.processor.drain()).toMatchObject({ processed: 0, leaseLost: 1 });
+    for (const method of ["complete", "moveToAccounting"]) {
+      const h = harness({ wrapInbox: (inbox) => Object.assign(Object.create(inbox), { [method]: async () => false }) });
+      await h.deliver(refunded());
+      expect(await h.processor.drain()).toMatchObject({ processed: 0, leaseLost: 1 });
+    }
   });
 
   it("retries a stored event it cannot read without holding up the others", async () => {
@@ -549,7 +755,7 @@ describe("crashes and retries", () => {
     await h.deliver(first);
     await h.deliver(second);
     expect(await h.processor.drain()).toMatchObject({ processed: 1, retried: 1 });
-    expect(h.inbox.get(first.id)).toMatchObject({ status: "waiting", note: "ZodError" });
+    expect(h.inbox.get(first.id)).toMatchObject({ status: "waiting", note: "stored_event_unreadable" });
     unreadable = "";
     h.clock.advance(5_000);
     expect(await h.processor.drain()).toMatchObject({ processed: 1, retried: 0 });
@@ -575,8 +781,8 @@ describe("crashes and retries", () => {
       expect(last.stuck.some(({ eventId }) => eventId === refundEvent.id)).toBe(i + 2 >= 8);
     }
     expect(waits.slice(0, 6)).toEqual([5, 10, 20, 40, 45, 45]);
-    expect(last.stuck).toContainEqual({ eventId: refundEvent.id, attempt: 13, errorName: "TypeError" });
-    expect(h.inbox.get(refundEvent.id)).toMatchObject({ status: "waiting", note: "TypeError" });
+    expect(last.stuck).toContainEqual({ eventId: refundEvent.id, attempt: 13, failure: "port_failed" });
+    expect(h.inbox.get(refundEvent.id)).toMatchObject({ status: "waiting", note: "port_failed" });
     expect(h.inbox.get(paidEvent.id)?.status).toBe("waiting");
   });
 
@@ -591,9 +797,131 @@ describe("crashes and retries", () => {
     expect(await h.processor.drain()).toMatchObject({ processed: 1, retried: 1 });
   });
 
-  it("needs a lease that outlasts its commands", () => {
-    const { inbox, orders } = harness();
-    const options = { leaseMs: 30_000, callTimeoutMs: 10_000 };
-    expect(() => new StripeInboxProcessor({ inbox, orders, options })).toThrow(/leaseMs/);
+  it.each([
+    ["a payment", completed(), [640, 1_280, 1_800, 1_800]],
+    // One claim ahead, because the withdrawal took one.
+    ["bookkeeping", refunded(), [1_280, 1_800, 1_800, 1_800]],
+  ])("waits at most half an hour between tries of %s", async (_, event, seconds) => {
+    const h = harness({
+      wrapOrders: intercept((command) => {
+        if (command.kind !== "withdraw_playback") throw new Error();
+      }),
+    });
+    await h.deliver(event);
+    const waits: number[] = [];
+    for (let i = 0; i < 11; i++) {
+      await h.processor.drain();
+      const waitMs = (h.inbox.get(event.id)?.dueAtMs ?? 0) - h.clock.now().getTime();
+      waits.push(waitMs / 1_000);
+      h.clock.advance(waitMs);
+    }
+    expect(waits.slice(7)).toEqual(seconds);
+  });
+
+  it.each([
+    ["batchSize", { batchSize: 0 }],
+    ["batchSize", { batchSize: 1.5 }],
+    ["batchSize", { batchSize: Number.POSITIVE_INFINITY }],
+    ["callTimeoutMs", { callTimeoutMs: 0 }],
+    ["callTimeoutMs", { callTimeoutMs: Number.NaN }],
+    // A timer longer than 24.8 days fires at once.
+    ["callTimeoutMs", { callTimeoutMs: 2 ** 31, leaseMs: 2 ** 33 }],
+    ["leaseMs", { leaseMs: -1 }],
+    ["leaseMs", { leaseMs: 30_000, callTimeoutMs: 10_000 }],
+    ["stuckAfterAttempts", { stuckAfterAttempts: 0 }],
+  ])("refuses a %s that would stop it from working", (name, options) => {
+    const { inbox, orders, stripe } = harness();
+    expect(() => new StripeInboxProcessor({ inbox, orders, stripe, options })).toThrow(new RegExp(name));
+  });
+
+  it("treats an option left undefined as not given", async () => {
+    const h = harness({ processor: { batchSize: undefined } });
+    await h.deliver(completed());
+    expect(await h.processor.drain()).toMatchObject({ processed: 1 });
+  });
+});
+
+describe("fair scheduling", () => {
+  const bad = (index: number) => refunded({ id: `ch_bad_${index}`, payment_intent: `pi_bad_${index}` });
+  const failing = (kind: OrderCommand["kind"]) =>
+    intercept((command) => {
+      if (command.kind === kind && "paymentIntentId" in command && command.paymentIntentId?.startsWith("pi_bad")) {
+        throw new Error("down");
+      }
+    });
+
+  it("claims by due time, then in the order stored", async () => {
+    const h = harness();
+    const events = Array.from({ length: 5 }, () => refunded());
+    for (const event of events) await h.deliver(event);
+    const claim = async (limit: number) => h.inbox.claim({ lane: "restricting", limit, leaseMs: 60_000 });
+    const [first, second] = await claim(2);
+    expect([first, second].map((claimed) => claimed?.event.eventId)).toEqual([events[0]?.id, events[1]?.id]);
+    // The first is due again after the second, and both after the three that have not had a turn.
+    await h.inbox.release(first as ClaimedEvent, { delayMs: 2_000, failure: "port_failed" });
+    await h.inbox.release(second as ClaimedEvent, { delayMs: 1_000, failure: "port_failed" });
+    h.clock.advance(5_000);
+    const expected = [2, 3, 4, 1, 0].map((index) => events[index]?.id);
+    expect((await claim(5)).map(({ event }) => event.eventId)).toEqual(expected);
+  });
+
+  it.each(["withdraw_playback", "record_refund_total"] as const)(
+    "reaches a new refund behind 60 older ones whose %s keeps failing",
+    async (kind) => {
+      const h = harness({ wrapOrders: failing(kind) });
+      for (let index = 0; index < 60; index++) await h.deliver(bad(index));
+      // Six batches at nine seconds each take longer than the retry delay, so the old ones are always due.
+      const turns: { lane: InboxLane; claimed: string[] }[] = [];
+      const claim = h.inbox.claim.bind(h.inbox);
+      h.inbox.claim = async (request) => {
+        if (turns.length >= 120) return [];
+        const batch = await claim(request);
+        if (batch.length > 0) {
+          turns.push({ lane: request.lane, claimed: batch.map(({ event }) => event.eventId) });
+          h.clock.advance(9_000);
+        }
+        return batch;
+      };
+      const target = refunded();
+      await h.deliver(target);
+      await h.deliver(completed());
+      await h.processor.drain();
+      const turnOf = (wanted: InboxLane) =>
+        turns.filter(({ lane }) => lane === wanted).findIndex(({ claimed }) => claimed.includes(target.id));
+      // 61 events in batches of ten: the target is in the seventh.
+      expect(turnOf("restricting")).toBe(6);
+      if (kind === "withdraw_playback") expect(turns).toHaveLength(120);
+      else {
+        expect(turns.filter(({ lane }) => lane === "restricting")).toHaveLength(7);
+        expect(turnOf("accounting")).toBe(6);
+        // The failing ones came round again, and still did not get in the way.
+        expect(turns.length).toBeGreaterThan(20);
+        expect(h.inbox.get(target.id)?.status).toBe("processed");
+      }
+      expect(h.kinds()).toContain("withdraw_playback");
+      expect(await h.playable()).toBe(false);
+    },
+  );
+
+  it("withdraws a later refund while the bookkeeping of an earlier one hangs", async () => {
+    let release = (): void => undefined;
+    const hung = new Promise<void>((resolve) => (release = resolve));
+    const h = harness({
+      processor: { batchSize: 1 },
+      wrapOrders: intercept((command) => {
+        return command.kind === "record_refund_total" && command.paymentIntentId === "pi_bad_1" ? hung : undefined;
+      }),
+    });
+    await h.deliver(bad(1));
+    const first = h.processor.drain();
+    await vi.waitFor(() => expect(h.inbox.all()[0]).toMatchObject({ lane: "accounting", status: "leased" }));
+    const target = refunded();
+    await h.deliver(target);
+    await h.deliver(completed());
+    const second = h.processor.drain();
+    await vi.waitFor(() => expect(h.inbox.get(target.id)?.status).toBe("processed"));
+    release();
+    await Promise.all([first, second]);
+    expect(await h.playable()).toBe(false);
   });
 });

@@ -1,21 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCheckoutSessionRequest,
+  buildPaymentIntentRequest,
   CHECKOUT_CURRENCIES,
   CHECKOUT_WINDOW_SECONDS,
   CheckoutError,
   CheckoutService,
   FakeStripeApi,
   InMemoryOrderCommands,
+  InMemoryRestrictions,
   ManualClock,
   parseCheckoutSessionResponse,
+  parsePaymentIntentCharge,
   STRIPE_API_VERSION,
   StripeApiError,
   type CheckoutConfig,
   type CreateCheckoutSessionParams,
   type InMemoryOrder,
+  type StripeCheckoutSession,
 } from "../../src/stripe/index.js";
-import { order, ORDER_ID, PAYMENT_ID, START, START_SECONDS, TOTAL } from "./support.js";
+import { CHARGE_ID, order, ORDER_ID, PAYMENT_ID, START, START_SECONDS, TOTAL } from "./support.js";
 
 const CONFIG: CheckoutConfig = {
   successUrl: "https://raptcards.com/thanks?session_id={CHECKOUT_SESSION_ID}",
@@ -24,11 +28,11 @@ const CONFIG: CheckoutConfig = {
 };
 const usd = (amountMinor: number) => ({ amountMinor, currency: "USD" });
 
-function setup(overrides: Partial<InMemoryOrder> = {}, options: { config?: CheckoutConfig; stripeLive?: boolean } = {}) {
+function setup(overrides: Partial<InMemoryOrder> = {}, options: { config?: CheckoutConfig } = {}) {
   const clock = new ManualClock(START);
-  const orders = new InMemoryOrderCommands();
+  const orders = new InMemoryOrderCommands(new InMemoryRestrictions());
   orders.addOrder(order(overrides));
-  const stripe = new FakeStripeApi(clock, options.stripeLive);
+  const stripe = new FakeStripeApi(clock);
   const calls: { params: CreateCheckoutSessionParams; key: string }[] = [];
   const recording = {
     createCheckoutSession: (params: CreateCheckoutSessionParams, key: string) => {
@@ -39,6 +43,15 @@ function setup(overrides: Partial<InMemoryOrder> = {}, options: { config?: Check
   const checkout = new CheckoutService({ config: options.config ?? CONFIG, orders, stripe: recording, clock });
   return { clock, orders, stripe, calls, checkout };
 }
+
+const paramsFor = (orderId: string): CreateCheckoutSessionParams => ({
+  orderId,
+  currency: "USD",
+  lines: [{ description: "Card", unitAmountMinor: TOTAL.amountMinor, quantity: 1 }],
+  successUrl: CONFIG.successUrl,
+  cancelUrl: CONFIG.cancelUrl,
+  expiresAt: START_SECONDS + CHECKOUT_WINDOW_SECONDS,
+});
 
 async function codeOf(work: Promise<unknown>): Promise<string> {
   const error: unknown = await work.then(
@@ -83,12 +96,113 @@ describe("starting checkout", () => {
     expect(stripe.sessions).toHaveLength(1);
   });
 
-  it("recovers the same page when Stripe's reply was lost", async () => {
-    const { checkout, stripe } = setup();
+  it("gives every order its own page and its own key", async () => {
+    const { checkout, orders, stripe, calls } = setup();
+    orders.addOrder(order({ orderId: "ord_200" }));
+    const pages = [await checkout.start(ORDER_ID), await checkout.start("ord_200")];
+    expect(new Set(pages.map(({ sessionId }) => sessionId)).size).toBe(2);
+    expect(calls.map(({ key }) => key)).toEqual(["checkout-session/ord_100", "checkout-session/ord_200"]);
+    expect(stripe.sessions).toHaveLength(2);
+  });
+
+  it("asks Stripe once and then answers from the saved session", async () => {
+    const { checkout, calls, orders } = setup();
+    const page = await checkout.start(ORDER_ID);
+    expect((await orders.getCheckoutOrder(ORDER_ID))?.checkout?.session?.id).toBe(page.sessionId);
+    await checkout.start(ORDER_ID);
+    expect(calls).toHaveLength(1);
+  });
+
+  const SECOND = 1_000;
+  /** The last moment a page can be opened: 22 hours and 29 minutes after the order was made. */
+  const CUTOFF_MS = (CHECKOUT_WINDOW_SECONDS - 31 * 60) * SECOND;
+  const CLOSES_MS = CHECKOUT_WINDOW_SECONDS * SECOND;
+
+  it.each([
+    ["at once", 0, 0],
+    ["a day's work later", 0, 20 * 3_600 * SECOND],
+    ["one millisecond after a page opened at the cutoff", CUTOFF_MS, 1],
+    ["ten minutes after the cutoff", CUTOFF_MS - SECOND, 10 * 60 * SECOND],
+    ["in the page's last second", 0, CLOSES_MS - SECOND],
+  ])("finds the same page after a lost reply: %s", async (_, openedAfter, wait) => {
+    const { checkout, stripe, clock } = setup();
+    clock.advance(openedAfter);
     stripe.loseNextReply = true;
     expect(await codeOf(checkout.start(ORDER_ID))).toBe("unavailable");
-    await checkout.start(ORDER_ID);
+    clock.advance(wait);
+    const page = await checkout.start(ORDER_ID);
     expect(stripe.sessions).toHaveLength(1);
+    expect(page.sessionId).toBe(stripe.sessions[0]?.id);
+    // And again, without Stripe.
+    expect(await checkout.start(ORDER_ID)).toEqual(page);
+  });
+
+  it("finds an open page until it closes, and not after", async () => {
+    const { checkout, clock } = setup();
+    const page = await checkout.start(ORDER_ID);
+    clock.advance(CLOSES_MS - 1);
+    expect(await checkout.start(ORDER_ID)).toEqual(page);
+    clock.advance(1);
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("checkout_window_closed");
+  });
+
+  it("sends the same request again after a return URL was changed", async () => {
+    const { checkout, stripe, orders, clock, calls } = setup();
+    stripe.loseNextReply = true;
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("unavailable");
+    const config = { ...CONFIG, successUrl: "https://raptcards.com/new-thanks" };
+    const redeployed = new CheckoutService({ config, orders, stripe, clock });
+    expect((await redeployed.start(ORDER_ID)).sessionId).toBe(stripe.sessions[0]?.id);
+    expect((await orders.getCheckoutOrder(ORDER_ID))?.checkout?.request).toEqual(calls[0]?.params);
+  });
+
+  it("keeps the first request when two are saved at once", async () => {
+    const { orders } = setup();
+    const first = paramsFor(ORDER_ID);
+    const second = { ...first, cancelUrl: "https://raptcards.com/other" };
+    const saved = await Promise.all([orders.saveCheckoutRequest(first), orders.saveCheckoutRequest(second)]);
+    expect(saved).toEqual([
+      { request: first, session: null },
+      { request: first, session: null },
+    ]);
+  });
+
+  it("reports an answer it cannot read as a mismatch, not as no answer", async () => {
+    const { orders, clock } = setup();
+    const stripe = { createCheckoutSession: async () => parseCheckoutSessionResponse({ id: "cs_1" }) };
+    const checkout = new CheckoutService({ config: CONFIG, orders, stripe, clock });
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("session_mismatch");
+  });
+
+  it("says the window is closed only once it knows that no page is open", async () => {
+    const { orders, clock } = setup();
+    let answer = new StripeApiError("unavailable");
+    const stripe = { createCheckoutSession: () => Promise.reject(answer) };
+    const checkout = new CheckoutService({ config: CONFIG, orders, stripe, clock });
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("unavailable");
+    clock.advance(CUTOFF_MS + SECOND);
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("unavailable");
+    // Stripe refuses so short a page, and has no earlier answer to repeat.
+    answer = new StripeApiError("rejected");
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("checkout_window_closed");
+  });
+
+  it("passes on a refusal while a page could still be opened", async () => {
+    const { orders, clock } = setup();
+    const stripe = { createCheckoutSession: () => Promise.reject(new StripeApiError("rejected")) };
+    const checkout = new CheckoutService({ config: CONFIG, orders, stripe, clock });
+    clock.advance(CUTOFF_MS);
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("rejected");
+  });
+
+  it("does not send the buyer to a page that belongs to another order", async () => {
+    const { orders, clock, stripe } = setup();
+    orders.addOrder(order({ orderId: "ord_200" }));
+    const session = { ...(await stripe.createCheckoutSession(paramsFor(ORDER_ID), "k")) };
+    const same = { createCheckoutSession: async () => session };
+    const checkout = new CheckoutService({ config: CONFIG, orders, stripe: same, clock });
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("ok");
+    expect(await codeOf(checkout.start("ord_200"))).toBe("session_mismatch");
   });
 
   it("never opens a second page, even after Stripe has forgotten the key", async () => {
@@ -105,19 +219,21 @@ describe("starting checkout", () => {
     }
   });
 
-  it("stops 31 minutes before the page closes", async () => {
-    const { checkout, clock } = setup();
-    clock.advance((CHECKOUT_WINDOW_SECONDS - 31 * 60) * 1000);
-    expect(await codeOf(checkout.start(ORDER_ID))).toBe("ok");
-    clock.advance(1000);
-    expect(await codeOf(checkout.start(ORDER_ID))).toBe("checkout_window_closed");
+  it("opens no new page in the last 31 minutes, and does not ask Stripe for one", async () => {
+    const inTime = setup();
+    inTime.clock.advance(CUTOFF_MS);
+    expect(await codeOf(inTime.checkout.start(ORDER_ID))).toBe("ok");
+    const late = setup();
+    late.clock.advance(CUTOFF_MS + 1);
+    expect(await codeOf(late.checkout.start(ORDER_ID))).toBe("checkout_window_closed");
+    expect(late.calls).toEqual([]);
   });
 
   it("refuses to change the price of a page that is already open", async () => {
     const { checkout, orders } = setup();
     await checkout.start(ORDER_ID);
     orders.addOrder(order({ lines: [{ description: "Card", unitAmount: usd(100), quantity: 1 }], total: usd(100) }));
-    expect(await codeOf(checkout.start(ORDER_ID))).toBe("idempotency_mismatch");
+    expect(await codeOf(checkout.start(ORDER_ID))).toBe("session_mismatch");
   });
 
   it("refuses an order that is missing or already paid", async () => {
@@ -133,6 +249,7 @@ describe("starting checkout", () => {
       orderId: ORDER_ID,
       checkoutSessionId: "cs_1",
       paymentIntentId: PAYMENT_ID,
+      chargeId: CHARGE_ID,
       amount: TOTAL,
     });
     expect(await codeOf(checkout.start(ORDER_ID))).toBe("order_not_payable");
@@ -167,6 +284,10 @@ describe("pricing rules", () => {
     ["no lines", { lines: [], total: usd(1000) }],
     ["too many lines", { lines: Array.from({ length: 101 }, () => line()), total: usd(101_000) }],
     ["half a card", { lines: [line({ quantity: 0.5 })], total: usd(500) }],
+    ["none of a card", { lines: [line(), line({ quantity: 0 })], total: usd(1000) }],
+    ["101 of a card", { lines: [line({ quantity: 101 })], total: usd(101_000) }],
+    ["a total of 49 cents", { lines: [line({ unitAmount: usd(49) })], total: usd(49) }],
+    ["a total of nine digits", { lines: [line({ unitAmount: usd(100_000_000) })], total: usd(100_000_000) }],
     ["a blank description", { lines: [line({ description: " " })], total: usd(1000) }],
   ])("refuses an order with %s", async (_, overrides) => {
     const { checkout, calls } = setup(overrides);
@@ -174,21 +295,37 @@ describe("pricing rules", () => {
     expect(calls).toEqual([]);
   });
 
-  it("does not send the buyer to a page that disagrees with the order", async () => {
-    expect(await codeOf(setup({}, { stripeLive: true }).checkout.start(ORDER_ID))).toBe("session_mismatch");
-    const { orders, clock } = setup();
-    for (const total of [usd(1), { ...TOTAL, currency: "EUR" }]) {
-      const stripe = {
-        createCheckoutSession: async () => ({
-          id: "cs_1",
-          url: "https://checkout.stripe.com/c/pay/cs_1",
-          total,
-          expiresAt: START_SECONDS + 3600,
-          livemode: false,
-        }),
-      };
-      const checkout = new CheckoutService({ config: CONFIG, orders, stripe, clock });
-      expect(await codeOf(checkout.start(ORDER_ID))).toBe("session_mismatch");
+  it.each<[string, Partial<InMemoryOrder>]>([
+    ["100 of a card", { lines: [line({ quantity: 100 })], total: usd(100_000) }],
+    ["a total of 50 cents", { lines: [line({ unitAmount: usd(50) })], total: usd(50) }],
+    ["a total of eight digits", { lines: [line({ unitAmount: usd(99_999_999) })], total: usd(99_999_999) }],
+  ])("accepts %s", async (_, overrides) => {
+    expect(await codeOf(setup(overrides).checkout.start(ORDER_ID))).toBe("ok");
+  });
+
+  it("does not send the buyer to a page that disagrees with the order, or save it", async () => {
+    const good: StripeCheckoutSession = {
+      id: "cs_1",
+      url: "https://checkout.stripe.com/c/pay/cs_1",
+      total: TOTAL,
+      expiresAt: START_SECONDS + CHECKOUT_WINDOW_SECONDS,
+      livemode: false,
+    };
+    const start = async (session: StripeCheckoutSession) => {
+      const { orders, clock } = setup();
+      const stripe = { createCheckoutSession: async () => session };
+      const code = await codeOf(new CheckoutService({ config: CONFIG, orders, stripe, clock }).start(ORDER_ID));
+      return [code, (await orders.getCheckoutOrder(ORDER_ID))?.checkout?.session ?? null];
+    };
+    expect(await start(good)).toEqual(["ok", good]);
+    for (const wrong of [
+      { total: usd(1) },
+      { total: { ...TOTAL, currency: "EUR" } },
+      { livemode: true },
+      { expiresAt: good.expiresAt + 2 * 86_400 },
+      { expiresAt: good.expiresAt - 1 },
+    ]) {
+      expect(await start({ ...good, ...wrong })).toEqual(["session_mismatch", null]);
     }
   });
 });
@@ -214,8 +351,8 @@ describe("return URLs", () => {
 });
 
 describe("the request to Stripe", () => {
-  async function request() {
-    const { checkout, calls } = setup();
+  async function request(overrides: Partial<InMemoryOrder> = {}) {
+    const { checkout, calls } = setup(overrides);
     await checkout.start(ORDER_ID);
     const [call] = calls;
     if (!call) throw new Error("no call");
@@ -237,7 +374,7 @@ describe("the request to Stripe", () => {
   });
 
   it("sends exactly these fields, and only the order id as metadata", async () => {
-    expect(Object.fromEntries(new URLSearchParams((await request()).body))).toEqual({
+    expect(Object.fromEntries(new URLSearchParams((await request()).body ?? ""))).toEqual({
       mode: "payment",
       success_url: CONFIG.successUrl,
       cancel_url: CONFIG.cancelUrl,
@@ -254,6 +391,27 @@ describe("the request to Stripe", () => {
       "line_items[1][price_data][unit_amount]": "600",
       "line_items[1][price_data][product_data][name]": "Shipping",
     });
+  });
+
+  it("sends the quantity of each line", async () => {
+    const lines = [{ description: "Card", unitAmount: usd(500), quantity: 2 }];
+    const sent = new URLSearchParams((await request({ lines, total: usd(1000) })).body ?? "");
+    expect(sent.get("line_items[0][quantity]")).toBe("2");
+    expect(sent.get("line_items[0][price_data][unit_amount]")).toBe("500");
+  });
+
+  it("looks up the charge of a payment", () => {
+    expect(buildPaymentIntentRequest(PAYMENT_ID)).toEqual({
+      method: "GET",
+      url: "https://api.stripe.com/v1/payment_intents/pi_100",
+      headers: { "Stripe-Version": "2025-03-31.basil" },
+      body: null,
+    });
+    expect(buildPaymentIntentRequest("../charges").url).toBe("https://api.stripe.com/v1/payment_intents/..%2Fcharges");
+    expect(parsePaymentIntentCharge({ id: PAYMENT_ID, latest_charge: CHARGE_ID })).toBe(CHARGE_ID);
+    for (const body of [null, {}, { latest_charge: null }, { latest_charge: "" }]) {
+      expect(() => parsePaymentIntentCharge(body)).toThrow(StripeApiError);
+    }
   });
 
   it("reads Stripe's reply and refuses one it cannot use", () => {
@@ -273,8 +431,9 @@ describe("the request to Stripe", () => {
       expiresAt: START_SECONDS + 3600,
       livemode: false,
     });
-    for (const bad of [null, {}, { ...reply, url: null }, { ...reply, url: "http://x.example" }, { ...reply, amount_total: 1.5 }]) {
-      expect(() => parseCheckoutSessionResponse(bad)).toThrow(CheckoutError);
+    for (const wrong of [{ url: null }, { url: "http://x.example" }, { amount_total: 1.5 }, { expires_at: null }]) {
+      expect(() => parseCheckoutSessionResponse({ ...reply, ...wrong })).toThrow(CheckoutError);
     }
+    expect(() => parseCheckoutSessionResponse(null)).toThrow(CheckoutError);
   });
 });

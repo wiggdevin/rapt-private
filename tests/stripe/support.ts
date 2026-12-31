@@ -1,7 +1,9 @@
 import { createHmac } from "node:crypto";
 import {
   createStripeWebhookHandler,
+  FakeStripeApi,
   InMemoryOrderCommands,
+  InMemoryRestrictions,
   InMemoryWebhookInbox,
   ManualClock,
   STRIPE_API_VERSION,
@@ -10,6 +12,7 @@ import {
   type InMemoryOrder,
   type OrderCommands,
   type ProcessorOptions,
+  type StripeApi,
   type StripeWebhookConfig,
   type WebhookHandlerOptions,
   type WebhookInbox,
@@ -33,6 +36,8 @@ export const signatureHeader = (body: string | Uint8Array, secret = SECRET, seco
 
 export const ORDER_ID = "ord_100";
 export const PAYMENT_ID = "pi_100";
+/** What the fake Stripe answers for `PAYMENT_ID`. */
+export const CHARGE_ID = "ch_100";
 export const TOTAL = { amountMinor: 1899, currency: "USD" };
 
 export function order(overrides: Partial<InMemoryOrder> = {}): InMemoryOrder {
@@ -90,7 +95,7 @@ export const session = (overrides: Record<string, unknown> = {}): Record<string,
   ...overrides,
 });
 export const charge = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
-  id: "ch_100",
+  id: CHARGE_ID,
   object: "charge",
   amount: TOTAL.amountMinor,
   amount_refunded: TOTAL.amountMinor,
@@ -104,7 +109,7 @@ export const refund = (overrides: Record<string, unknown> = {}): Record<string, 
   id: "re_100",
   object: "refund",
   amount: TOTAL.amountMinor,
-  charge: "ch_100",
+  charge: CHARGE_ID,
   payment_intent: PAYMENT_ID,
   currency: "usd",
   status: "succeeded",
@@ -114,7 +119,7 @@ export const dispute = (overrides: Record<string, unknown> = {}): Record<string,
   id: "du_100",
   object: "dispute",
   amount: TOTAL.amountMinor,
-  charge: "ch_100",
+  charge: CHARGE_ID,
   payment_intent: PAYMENT_ID,
   currency: "usd",
   status: "needs_response",
@@ -133,15 +138,18 @@ export interface HarnessOptions {
   config?: StripeWebhookConfig;
   processor?: ProcessorOptions;
   wrapInbox?: (inbox: WebhookInbox) => WebhookInbox;
-  wrapOrders?: (orders: OrderCommands) => OrderCommands;
+  wrapOrders?: (orders: OrderCommands) => Pick<OrderCommands, "apply">;
+  wrapStripe?: (stripe: StripeApi) => Pick<StripeApi, "getChargeId">;
   handler?: Pick<WebhookHandlerOptions, "onStored" | "onFailure">;
 }
 
 /** The whole path from HTTP request to order commands, on in-memory ports. */
 export function harness(options: HarnessOptions = {}) {
   const clock = new ManualClock(START);
-  const inbox = new InMemoryWebhookInbox(clock);
-  const orders = new InMemoryOrderCommands();
+  const restrictions = new InMemoryRestrictions();
+  const inbox = new InMemoryWebhookInbox(clock, restrictions);
+  const orders = new InMemoryOrderCommands(restrictions);
+  const stripe = new FakeStripeApi(clock);
   orders.addOrder(order());
   const inboxPort = options.wrapInbox?.(inbox) ?? inbox;
   const intake = new StripeWebhookIntake({ config: options.config ?? WEBHOOK_CONFIG, inbox: inboxPort, clock });
@@ -149,12 +157,15 @@ export function harness(options: HarnessOptions = {}) {
   const processor = new StripeInboxProcessor({
     inbox: inboxPort,
     orders: options.wrapOrders?.(orders) ?? orders,
+    stripe: options.wrapStripe?.(stripe) ?? stripe,
     options: options.processor,
   });
   return {
     clock,
+    restrictions,
     inbox,
     orders,
+    stripe,
     handle,
     processor,
     /** Signs at the current time, as Stripe does for every delivery attempt. */
@@ -166,5 +177,26 @@ export function harness(options: HarnessOptions = {}) {
       return { status: response.status, code: ((await response.json()) as { code: string }).code };
     },
     kinds: () => orders.applied.map((command) => command.kind),
+    /** The "may play" and "may print" read. */
+    playable: (orderId = ORDER_ID) => orders.mayPlayOrPrint(orderId),
   };
+}
+
+export type Harness = ReturnType<typeof harness>;
+
+/** Passes every call through and runs `after` once it has taken effect, or once it has failed. */
+export function observe<T extends object>(port: T, after: (method: string) => Promise<void>): T {
+  return new Proxy(port, {
+    get(target, name) {
+      const value: unknown = Reflect.get(target, name);
+      if (typeof value !== "function") return value;
+      return async (...args: unknown[]) => {
+        try {
+          return (await value.apply(target, args)) as unknown;
+        } finally {
+          await after(String(name));
+        }
+      };
+    },
+  });
 }

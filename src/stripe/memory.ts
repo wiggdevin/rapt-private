@@ -1,17 +1,30 @@
-import type { CreateCheckoutSessionParams, StripeCheckoutSession } from "./checkout.js";
-import { disputeSupersedes, refundSupersedes, type MarkPaidCommand, type OrderCommand } from "./commands.js";
-import type { HandledEvent, InboxEvent, InboxLane, Money } from "./events.js";
+import { createHash } from "node:crypto";
+import type { CheckoutAttempt, CreateCheckoutSessionParams, StripeCheckoutSession } from "./checkout.js";
 import {
-  StripeApiError,
-  type CheckoutOrder,
-  type ClaimedEvent,
-  type Clock,
-  type CommandResult,
-  type InboxOutcome,
-  type OrderCommands,
-  type StripeApi,
-  type WebhookInbox,
+  disputeSupersedes,
+  refundFits,
+  refundSupersedes,
+  type AccountingCommand,
+  type MarkPaidCommand,
+  type MarkPaymentFailedCommand,
+  type OrderCommand,
+  type ReviewReason,
+} from "./commands.js";
+import { isChargeable } from "./config.js";
+import type { HandledEvent, InboxEvent, InboxLane, Money } from "./events.js";
+import { StripeApiError, type FailureCode } from "./failures.js";
+import type {
+  CheckoutOrder,
+  ClaimedEvent,
+  Clock,
+  CommandResult,
+  InboxOutcome,
+  OrderCommands,
+  RejectionReason,
+  StripeApi,
+  WebhookInbox,
 } from "./ports.js";
+import { samePayment, type HoldKind, type PaymentReference, type Restriction } from "./restrictions.js";
 
 /** In-memory ports for tests and local development. Nothing here is durable. */
 
@@ -30,47 +43,96 @@ export class ManualClock implements Clock {
   }
 }
 
+/**
+ * Both kinds of restriction. The inbox writes the pending ones, the commands port the permanent
+ * ones, and the "may play" read needs both, so the two ports must be given the same instance.
+ */
+export class InMemoryRestrictions {
+  private readonly pending = new Map<string, Restriction>();
+  private readonly permanent = new Map<string, Restriction>();
+
+  addPending(restriction: Restriction): void {
+    this.pending.set(restriction.eventId, copy(restriction));
+  }
+  dropPending(eventId: string): void {
+    this.pending.delete(eventId);
+  }
+  addPermanent(restriction: Restriction): void {
+    this.permanent.set(restriction.eventId, copy(restriction));
+  }
+  /** Why a payment's card is off. Empty if nothing holds it. */
+  holdsOn(payment: PaymentReference, stage: "pending" | "permanent" | "either" = "either"): HoldKind[] {
+    const found = [
+      ...(stage === "permanent" ? [] : this.pending.values()),
+      ...(stage === "pending" ? [] : this.permanent.values()),
+    ].filter((restriction) => samePayment(restriction, payment));
+    return [...new Set(found.map(({ hold }) => hold))].sort();
+  }
+}
+
 export interface InboxRow {
   event: InboxEvent;
+  /** The lane it is in now. Null for a type we do not act on. */
+  lane: InboxLane | null;
   status: "waiting" | "leased" | "ignored" | InboxOutcome["status"];
   attempt: number;
   /** When a waiting event may be claimed, or a lease runs out. */
   dueAtMs: number;
-  /** Review reason, or the name of the last error. */
-  note: string | null;
+  /** Why it needs review, or what went wrong last. */
+  note: ReviewReason | FailureCode | null;
+  /** Set with `needs_review`, so a queue can show inquiries first. */
+  hold: HoldKind | null;
 }
 
 export class InMemoryWebhookInbox implements WebhookInbox {
   private readonly rows = new Map<string, InboxRow>();
 
-  constructor(private readonly clock: Clock) {}
+  constructor(
+    private readonly clock: Clock,
+    private readonly restrictions: InMemoryRestrictions,
+  ) {}
 
-  async insertIfNew(event: InboxEvent): Promise<"inserted" | "duplicate"> {
+  async insertIfNew(event: InboxEvent, pending: Restriction | null): Promise<"inserted" | "duplicate"> {
     if (this.rows.has(event.eventId)) return "duplicate";
     this.rows.set(event.eventId, {
       event: copy(event),
+      lane: event.handled ? event.lane : null,
       status: event.handled ? "waiting" : "ignored",
       attempt: 0,
-      dueAtMs: this.clock.now().getTime(),
+      dueAtMs: this.nowMs(),
       note: null,
+      hold: null,
     });
+    if (pending) this.restrictions.addPending(pending);
     return "inserted";
   }
 
   async claim(request: { lane: InboxLane; limit: number; leaseMs: number }): Promise<ClaimedEvent[]> {
-    const nowMs = this.clock.now().getTime();
-    const claimed: ClaimedEvent[] = [];
-    // A Map keeps insertion order, so this is oldest first.
-    for (const row of this.rows.values()) {
-      if (claimed.length >= request.limit) break;
-      if (!row.event.handled || row.event.lane !== request.lane) continue;
-      if ((row.status !== "waiting" && row.status !== "leased") || row.dueAtMs > nowMs) continue;
+    const nowMs = this.nowMs();
+    const due = [...this.rows.values()]
+      .filter(({ lane, status, dueAtMs }) => {
+        return lane === request.lane && (status === "waiting" || status === "leased") && dueAtMs <= nowMs;
+      })
+      // The sort is stable and a Map keeps insertion order, so a tie goes to the event stored first.
+      .sort((a, b) => a.dueAtMs - b.dueAtMs)
+      .slice(0, request.limit);
+    return due.map((row) => {
       row.status = "leased";
       row.attempt += 1;
       row.dueAtMs = nowMs + request.leaseMs;
-      claimed.push({ event: copy<HandledEvent>(row.event), attempt: row.attempt });
-    }
-    return claimed;
+      return { event: copy(row.event as HandledEvent), lane: request.lane, attempt: row.attempt };
+    });
+  }
+
+  async moveToAccounting(claimed: ClaimedEvent): Promise<boolean> {
+    const row = this.leasedRow(claimed);
+    if (!row) return false;
+    row.lane = "accounting";
+    row.status = "waiting";
+    row.dueAtMs = this.nowMs();
+    row.note = null;
+    this.restrictions.dropPending(row.event.eventId);
+    return true;
   }
 
   async complete(claimed: ClaimedEvent, outcome: InboxOutcome): Promise<boolean> {
@@ -78,15 +140,16 @@ export class InMemoryWebhookInbox implements WebhookInbox {
     if (!row) return false;
     row.status = outcome.status;
     row.note = outcome.status === "needs_review" ? outcome.reason : null;
+    row.hold = outcome.status === "needs_review" ? outcome.hold : null;
     return true;
   }
 
-  async release(claimed: ClaimedEvent, retry: { delayMs: number; errorName: string }): Promise<boolean> {
+  async release(claimed: ClaimedEvent, retry: { delayMs: number; failure: FailureCode }): Promise<boolean> {
     const row = this.leasedRow(claimed);
     if (!row) return false;
     row.status = "waiting";
-    row.dueAtMs = this.clock.now().getTime() + retry.delayMs;
-    row.note = retry.errorName;
+    row.dueAtMs = this.nowMs() + retry.delayMs;
+    row.note = retry.failure;
     return true;
   }
 
@@ -99,9 +162,12 @@ export class InMemoryWebhookInbox implements WebhookInbox {
     return [...this.rows.values()].map(copy);
   }
 
+  private nowMs(): number {
+    return this.clock.now().getTime();
+  }
   private leasedRow({ event, attempt }: ClaimedEvent): InboxRow | null {
     const row = this.rows.get(event.eventId);
-    return row?.status === "leased" && row.attempt === attempt ? row : null;
+    return row?.status === "leased" && row.attempt === attempt && row.dueAtMs > this.nowMs() ? row : null;
   }
 }
 
@@ -112,10 +178,13 @@ export interface InMemoryOrder {
   total: Money;
 }
 
+/** The books for one payment of one order. */
 export interface PaymentRecord {
-  /** Set by the first refund or dispute, and never cleared. */
-  withdrawn: boolean;
-  refundedMinor: number;
+  orderId: string;
+  paymentIntentId: string;
+  chargeId: string;
+  paid: Money;
+  refundedTotal: Money | null;
   fullyRefunded: boolean;
   refunds: Record<string, { status: string; occurredAt: number; amount: Money }>;
   disputes: Record<string, { status: string; occurredAt: number; amount: Money; reason: string }>;
@@ -124,19 +193,36 @@ export interface PaymentRecord {
 interface OrderState {
   order: InMemoryOrder;
   status: "pending_payment" | "paid" | "payment_failed" | "closed";
-  paymentIntentId: string | null;
+  checkoutRequest: CreateCheckoutSessionParams | null;
+  checkoutSession: StripeCheckoutSession | null;
+  /** The one session that may pay this order: the one we opened, or else the first to report. */
+  sessionId: string | null;
+  payment: PaymentRecord | null;
 }
 
 export class InMemoryOrderCommands implements OrderCommands {
   private readonly orders = new Map<string, OrderState>();
-  /** Keyed by payment, so a refund that arrives before its payment has somewhere to go. */
-  private readonly payments = new Map<string, PaymentRecord>();
-  private readonly appliedIds = new Set<string>();
+  /** Refunds and disputes whose payment is not known yet. */
+  private aside: AccountingCommand[] = [];
+  /** The review each finished command asked for, so a repeat after a crash asks again. */
+  private readonly finished = new Map<string, RejectionReason | undefined>();
   /** Every command that had an effect, in order. */
   readonly applied: OrderCommand[] = [];
 
+  constructor(private readonly restrictions: InMemoryRestrictions) {}
+
+  /** Adds an order, or changes the stored one, as a price correction would. */
   addOrder(order: InMemoryOrder): void {
-    this.orders.set(order.orderId, { order, status: "pending_payment", paymentIntentId: null });
+    const existing = this.orders.get(order.orderId);
+    if (existing) existing.order = order;
+    else this.orders.set(order.orderId, {
+      order,
+      status: "pending_payment",
+      checkoutRequest: null,
+      checkoutSession: null,
+      sessionId: null,
+      payment: null,
+    });
   }
 
   /** Stands for an order that was canceled or whose deletion has started. */
@@ -147,14 +233,36 @@ export class InMemoryOrderCommands implements OrderCommands {
 
   async getCheckoutOrder(orderId: string): Promise<CheckoutOrder | null> {
     const state = this.orders.get(orderId);
-    return state ? { ...state.order, payable: state.status === "pending_payment" } : null;
+    if (!state) return null;
+    return { ...state.order, payable: state.status === "pending_payment", checkout: this.attemptOf(state) };
+  }
+
+  async saveCheckoutRequest(request: CreateCheckoutSessionParams): Promise<CheckoutAttempt> {
+    const state = this.orders.get(request.orderId);
+    if (!state) throw new Error("unknown order");
+    state.checkoutRequest ??= copy(request);
+    return { request: copy(state.checkoutRequest), session: copy(state.checkoutSession) };
+  }
+
+  async saveCheckoutSession(orderId: string, session: StripeCheckoutSession): Promise<boolean> {
+    const state = this.orders.get(orderId);
+    if (!state || this.sessionConflict(state, session.id)) return false;
+    state.sessionId = session.id;
+    state.checkoutSession = copy(session);
+    return true;
+  }
+
+  async mayPlayOrPrint(orderId: string): Promise<boolean> {
+    const state = this.orders.get(orderId);
+    if (state?.status !== "paid" || !state.payment) return false;
+    return this.restrictions.holdsOn(state.payment).length === 0;
   }
 
   async apply(command: OrderCommand): Promise<CommandResult> {
-    if (this.appliedIds.has(command.commandId)) return { outcome: "duplicate" };
+    if (this.finished.has(command.commandId)) return withReview("duplicate", this.finished.get(command.commandId));
     const result = this.run(command);
     if (result.outcome !== "rejected") {
-      this.appliedIds.add(command.commandId);
+      this.finished.set(command.commandId, result.review);
       if (result.outcome === "applied") this.applied.push(copy(command));
     }
     return result;
@@ -163,85 +271,140 @@ export class InMemoryOrderCommands implements OrderCommands {
   orderStatus(orderId: string): OrderState["status"] | null {
     return this.orders.get(orderId)?.status ?? null;
   }
-  payment(paymentIntentId: string): PaymentRecord | null {
-    const payment = this.payments.get(paymentIntentId);
-    return payment ? copy(payment) : null;
+  /** The books for an order's payment, or null while it has none. */
+  payment(orderId: string): PaymentRecord | null {
+    return copy(this.orders.get(orderId)?.payment ?? null);
   }
-  /** Paid, and neither refunded nor disputed. Fulfilment has to pass the same check. */
-  isPlayable(orderId: string): boolean {
-    const state = this.orders.get(orderId);
-    if (state?.status !== "paid" || state.paymentIntentId === null) return false;
-    return !this.payments.get(state.paymentIntentId)?.withdrawn;
+  /** Refunds and disputes that wait for their payment. */
+  unmatched(): AccountingCommand[] {
+    return copy(this.aside);
   }
 
   private run(command: OrderCommand): CommandResult {
     switch (command.kind) {
       case "mark_paid":
         return this.markPaid(command);
-      case "mark_payment_failed": {
-        const state = this.orders.get(command.orderId);
-        if (!state) return { outcome: "rejected", reason: "unknown_order" };
-        if (state.status === "paid") return { outcome: "rejected", reason: "already_paid" };
-        if (state.status === "closed") return { outcome: "duplicate" };
-        state.status = "payment_failed";
-        return { outcome: "applied" };
-      }
+      case "mark_payment_failed":
+        return this.markPaymentFailed(command);
       case "withdraw_playback": {
-        const payment = this.paymentFor(command.paymentIntentId);
-        if (payment.withdrawn) return { outcome: "duplicate" };
-        payment.withdrawn = true;
+        const { eventId, paymentIntentId, chargeId, hold } = command;
+        this.restrictions.addPermanent({ eventId, paymentIntentId, chargeId, hold });
         return { outcome: "applied" };
       }
-      case "record_refund_total": {
-        const payment = this.paymentFor(command.paymentIntentId);
-        payment.refundedMinor = Math.max(payment.refundedMinor, command.refundedTotal.amountMinor);
-        payment.fullyRefunded ||= command.fullyRefunded;
-        return { outcome: "applied" };
-      }
-      case "record_refund": {
-        const { refunds } = this.paymentFor(command.paymentIntentId);
-        if (!refundSupersedes(command, refunds[command.refundId])) return { outcome: "duplicate" };
-        const { status, occurredAt, amount } = command;
-        refunds[command.refundId] = { status, occurredAt, amount };
-        return { outcome: "applied" };
-      }
-      case "record_dispute": {
-        const { disputes } = this.paymentFor(command.paymentIntentId);
-        if (!disputeSupersedes(command, disputes[command.disputeId])) return { outcome: "duplicate" };
-        const { status, occurredAt, amount, reason } = command;
-        disputes[command.disputeId] = { status, occurredAt, amount, reason };
-        return { outcome: "applied" };
-      }
+      default:
+        return this.record(command);
     }
   }
 
   private markPaid(command: MarkPaidCommand): CommandResult {
-    const state = this.orders.get(command.orderId);
-    if (!state) return { outcome: "rejected", reason: "unknown_order" };
+    const { orderId, checkoutSessionId, paymentIntentId, chargeId, amount } = command;
+    const state = this.orders.get(orderId);
+    if (!state) return reject("unknown_order");
     // A repeat of the same payment has the same command id, so it never gets here.
-    if (state.paymentIntentId !== null) return { outcome: "rejected", reason: "paid_by_another_payment" };
-    if (state.status === "closed") return { outcome: "rejected", reason: "order_closed" };
+    if (state.payment) return reject("paid_by_another_payment");
+    if (state.status === "closed") return reject("order_closed");
+    const conflict = this.sessionConflict(state, checkoutSessionId);
+    if (conflict) return reject(conflict);
+    if (this.paymentOf(command)) return reject("payment_bound_to_another_order");
     const { total } = state.order;
-    if (command.amount.currency !== total.currency) return { outcome: "rejected", reason: "currency_mismatch" };
-    if (command.amount.amountMinor !== total.amountMinor) return { outcome: "rejected", reason: "amount_mismatch" };
+    if (amount.currency !== total.currency) return reject("currency_mismatch");
+    if (amount.amountMinor !== total.amountMinor) return reject("amount_mismatch");
+    if (!isChargeable(amount)) return reject("amount_not_chargeable");
+
     state.status = "paid";
-    state.paymentIntentId = command.paymentIntentId;
+    state.sessionId = checkoutSessionId;
+    state.payment = {
+      orderId,
+      paymentIntentId,
+      chargeId,
+      paid: amount,
+      refundedTotal: null,
+      fullyRefunded: false,
+      refunds: {},
+      disputes: {},
+    };
+    const waiting = this.aside.filter((entry) => samePayment(entry, command));
+    this.aside = this.aside.filter((entry) => !samePayment(entry, command));
+    const leftOut = waiting.filter((entry) => this.record(entry).outcome === "rejected");
+    return withReview("applied", leftOut.length > 0 ? "refund_does_not_fit_payment" : undefined);
+  }
+
+  private markPaymentFailed({ orderId, checkoutSessionId }: MarkPaymentFailedCommand): CommandResult {
+    const state = this.orders.get(orderId);
+    if (!state) return reject("unknown_order");
+    if (state.status === "paid") return reject("already_paid");
+    const conflict = this.sessionConflict(state, checkoutSessionId);
+    if (conflict) return reject(conflict);
+    if (state.status === "closed") return { outcome: "duplicate" };
+    state.status = "payment_failed";
+    state.sessionId = checkoutSessionId;
     return { outcome: "applied" };
   }
 
-  private paymentFor(paymentIntentId: string): PaymentRecord {
-    let payment = this.payments.get(paymentIntentId);
+  private record(command: AccountingCommand): CommandResult {
+    const payment = this.paymentOf(command);
     if (!payment) {
-      payment = { withdrawn: false, refundedMinor: 0, fullyRefunded: false, refunds: {}, disputes: {} };
-      this.payments.set(paymentIntentId, payment);
+      this.aside.push(copy(command));
+      return { outcome: "applied" };
     }
-    return payment;
+    if (!refundFits(command, payment.paid)) return reject("refund_does_not_fit_payment");
+    const { occurredAt } = command;
+    switch (command.kind) {
+      case "record_refund_total": {
+        const { refundedTotal, fullyRefunded } = command;
+        if (refundedTotal.amountMinor <= (payment.refundedTotal?.amountMinor ?? 0)) return { outcome: "duplicate" };
+        payment.refundedTotal = refundedTotal;
+        payment.fullyRefunded = fullyRefunded;
+        return { outcome: "applied" };
+      }
+      case "record_refund": {
+        const { refundId, status, amount } = command;
+        if (!refundSupersedes(command, payment.refunds[refundId])) return { outcome: "duplicate" };
+        payment.refunds[refundId] = { status, occurredAt, amount };
+        return { outcome: "applied" };
+      }
+      case "record_dispute": {
+        const { disputeId, status, amount, reason } = command;
+        if (!disputeSupersedes(command, payment.disputes[disputeId])) return { outcome: "duplicate" };
+        payment.disputes[disputeId] = { status, occurredAt, amount, reason };
+        return { outcome: "applied" };
+      }
+    }
+  }
+
+  private attemptOf({ checkoutRequest, checkoutSession }: OrderState): CheckoutAttempt | null {
+    return checkoutRequest && copy({ request: checkoutRequest, session: checkoutSession });
+  }
+  private paymentOf(reference: PaymentReference): PaymentRecord | null {
+    for (const { payment } of this.orders.values()) {
+      if (payment && samePayment(payment, reference)) return payment;
+    }
+    return null;
+  }
+  private sessionConflict(state: OrderState, sessionId: string): RejectionReason | null {
+    if (state.sessionId !== null && state.sessionId !== sessionId) return "order_bound_to_another_session";
+    for (const other of this.orders.values()) {
+      if (other !== state && other.sessionId === sessionId) return "session_bound_to_another_order";
+    }
+    return null;
   }
 }
 
+const reject = (reason: RejectionReason): CommandResult => ({ outcome: "rejected", reason });
+const withReview = (outcome: "applied" | "duplicate", review: RejectionReason | undefined): CommandResult =>
+  review === undefined ? { outcome } : { outcome, review };
+
+const fingerprint = (params: CreateCheckoutSessionParams): string =>
+  createHash("sha256").update(JSON.stringify(params)).digest("hex");
+
 /** Behaves as Stripe documents idempotency keys, including forgetting them after 24 hours. */
 export class FakeStripeApi implements StripeApi {
-  private readonly saved = new Map<string, { params: string; session: StripeCheckoutSession; savedAtMs: number }>();
+  /** Requests are kept as a fingerprint, which is all it takes to tell two apart. */
+  private readonly saved = new Map<
+    string,
+    { fingerprint: string; session: StripeCheckoutSession; savedAtMs: number }
+  >();
+  private readonly charges = new Map<string, string>();
   /** Every session created. A replayed request adds none. */
   readonly sessions: StripeCheckoutSession[] = [];
   /** Creates the session, then loses the reply. */
@@ -252,30 +415,38 @@ export class FakeStripeApi implements StripeApi {
     private readonly livemode = false,
   ) {}
 
+  /** Without this, the charge of `pi_100` is `ch_100`. */
+  setCharge(paymentIntentId: string, chargeId: string): void {
+    this.charges.set(paymentIntentId, chargeId);
+  }
+
+  async getChargeId(paymentIntentId: string): Promise<string> {
+    return this.charges.get(paymentIntentId) ?? paymentIntentId.replace(/^pi_/, "ch_");
+  }
+
   async createCheckoutSession(params: CreateCheckoutSessionParams, key: string): Promise<StripeCheckoutSession> {
     const nowMs = this.clock.now().getTime();
-    const serialised = JSON.stringify(params);
     const previous = this.saved.get(key);
     if (previous && nowMs - previous.savedAtMs < 24 * 60 * 60 * 1000) {
-      if (previous.params !== serialised) throw new StripeApiError("idempotency_mismatch");
+      if (previous.fingerprint !== fingerprint(params)) throw new StripeApiError("idempotency_mismatch");
       return copy(previous.session);
     }
 
     const secondsOpen = params.expiresAt - nowMs / 1000;
     if (secondsOpen < 30 * 60 || secondsOpen > 24 * 60 * 60) throw new StripeApiError("rejected");
+    const amountMinor = params.lines.reduce((sum, line) => sum + line.unitAmountMinor * line.quantity, 0);
+    const total = { amountMinor, currency: params.currency };
+    if (!isChargeable(total)) throw new StripeApiError("rejected");
     const id = `cs_fake_${this.sessions.length + 1}`;
     const session: StripeCheckoutSession = {
       id,
       url: `https://checkout.stripe.com/c/pay/${id}`,
-      total: {
-        amountMinor: params.lines.reduce((sum, line) => sum + line.unitAmountMinor * line.quantity, 0),
-        currency: params.currency,
-      },
+      total,
       expiresAt: params.expiresAt,
       livemode: this.livemode,
     };
     this.sessions.push(session);
-    this.saved.set(key, { params: serialised, session, savedAtMs: nowMs });
+    this.saved.set(key, { fingerprint: fingerprint(params), session, savedAtMs: nowMs });
     if (this.loseNextReply) {
       this.loseNextReply = false;
       throw new StripeApiError("unavailable");

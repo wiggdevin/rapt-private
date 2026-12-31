@@ -1,6 +1,7 @@
-import { STRIPE_API_VERSION, StripeWebhookConfigSchema, type StripeWebhookConfig } from "./config.js";
+import { StripeWebhookConfigSchema, type StripeWebhookConfig } from "./config.js";
 import { toInboxEvent, UnexpectedEventShapeError } from "./events.js";
 import { systemClock, type Clock, type WebhookInbox } from "./ports.js";
+import { restrictionOf } from "./restrictions.js";
 import { StripeSignatureError, verifyStripeWebhookSignature } from "./webhooks.js";
 
 /** Far above any Stripe event. Stops an unsigned caller from making us hash a huge body. */
@@ -23,8 +24,9 @@ export interface IntakeReceipt {
 }
 
 /**
- * First half of the webhook: verify, then store. Nothing is acted on here, so once this resolves
- * the delivery can be acknowledged, and until it does Stripe keeps retrying.
+ * First half of the webhook: verify, then store. A refund or dispute takes its card off in the
+ * same step. No command is issued here, so once this resolves the delivery can be acknowledged,
+ * and until it does Stripe keeps retrying.
  */
 export class StripeWebhookIntake {
   private readonly config: StripeWebhookConfig;
@@ -49,13 +51,13 @@ export class StripeWebhookIntake {
     // A test payment must never mark a real order paid.
     if (event.livemode !== livemode) throw new WrongStripeModeError();
 
-    const stored = await this.inbox.insertIfNew(event);
+    const stored = await this.inbox.insertIfNew(event, event.handled ? restrictionOf(event) : null);
     return {
       eventId: event.eventId,
       eventType: event.type,
       outcome: stored === "duplicate" ? "duplicate" : event.handled ? "stored" : "ignored",
       // Reported, not refused: the shape was checked, and a refund must not be lost over a label.
-      apiVersionMatches: event.apiVersion === STRIPE_API_VERSION,
+      apiVersionMatches: event.apiVersion === "pinned",
     };
   }
 }
@@ -64,10 +66,11 @@ export type IntakeFailure =
   | { code: StripeSignatureError["code"] | "wrong_mode" }
   | { code: "method_not_allowed" | "body_too_large" | "body_unreadable" }
   | { code: "unexpected_event_shape"; eventId: string | null; eventType: string | null; fields: string[] }
-  /** The event could not be written to the inbox. */
-  | { code: "not_stored"; errorName: string }
-  /** `onStored` failed. The delivery was still acknowledged. */
-  | { code: "processing_not_started"; errorName: string };
+  /**
+   * The event could not be written to the inbox, or `onStored` failed after it was. The error itself
+   * is not passed on, because it can quote the data it failed on. Log it in the adapter.
+   */
+  | { code: "not_stored" | "processing_not_started" };
 
 export interface WebhookHandlerOptions {
   intake: StripeWebhookIntake;
@@ -79,8 +82,6 @@ export interface WebhookHandlerOptions {
   /** For logs and alerts. Holds ids and codes only. */
   onFailure?: (failure: IntakeFailure) => unknown;
 }
-
-const errorNameOf = (error: unknown): string => (error instanceof Error ? error.name : "unknown");
 
 function reply(status: number, code: string, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify({ code }), {
@@ -140,13 +141,11 @@ export function createStripeWebhookHandler(options: WebhookHandlerOptions): (req
         const { eventId, eventType, fields } = error;
         return fail(500, { code: "unexpected_event_shape", eventId, eventType, fields });
       }
-      return fail(500, { code: "not_stored", errorName: errorNameOf(error) });
+      return fail(500, { code: "not_stored" });
     }
 
     // The event is safe now, so nothing after this point may fail the delivery or delay the reply.
-    void (async () => options.onStored?.(receipt))().catch((error: unknown) => {
-      report({ code: "processing_not_started", errorName: errorNameOf(error) });
-    });
+    void (async () => options.onStored?.(receipt))().catch(() => report({ code: "processing_not_started" }));
     return reply(200, receipt.outcome);
   };
 }

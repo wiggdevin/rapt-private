@@ -39,7 +39,17 @@ describe("Stripe-Signature verification", () => {
   });
 
   it("ignores every scheme except v1", () => {
-    expect(verify(`t=${NOW},v0=${sign(BODY, SECRET, NOW)}`)).toBe("malformed_header");
+    const good = sign(BODY, SECRET, NOW);
+    expect(verify(`t=${NOW},v0=${good}`)).toBe("malformed_header");
+    expect(verify(`t=${NOW},v0=${"0".repeat(64)},v1=${good}`)).toBe("accepted");
+    expect(verify(`t=${NOW},v1=${good},v2=later`)).toBe("accepted");
+  });
+
+  it("reads the header whatever its order and spacing", () => {
+    const good = sign(BODY, SECRET, NOW);
+    expect(verify(`v1=${good},t=${NOW}`)).toBe("accepted");
+    expect(verify(`t=${NOW}, v1=${good}`)).toBe("accepted");
+    expect(verify(` t = ${NOW} , v1 = ${good} `)).toBe("accepted");
   });
 
   it.each([

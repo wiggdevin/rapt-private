@@ -1,4 +1,5 @@
 import type { HandledEvent, Money, StripeFacts } from "./events.js";
+import { restrictionOf, type HoldKind, type PaymentReference } from "./restrictions.js";
 
 interface CommandBase {
   /** Stable for the same effect, however often the event is delivered or processed. */
@@ -13,6 +14,8 @@ export interface MarkPaidCommand extends CommandBase {
   orderId: string;
   checkoutSessionId: string;
   paymentIntentId: string;
+  /** Looked up at Stripe, because the session event does not have it. A dispute may name nothing else. */
+  chargeId: string;
   amount: Money;
 }
 export interface MarkPaymentFailedCommand extends CommandBase {
@@ -21,201 +24,206 @@ export interface MarkPaymentFailedCommand extends CommandBase {
   checkoutSessionId: string;
 }
 /** Names the payment, not the order, so it can be applied before the order is known to be paid. */
-export interface WithdrawPlaybackCommand extends CommandBase {
+export interface WithdrawPlaybackCommand extends CommandBase, PaymentReference {
   kind: "withdraw_playback";
-  paymentIntentId: string;
-  reason: "refund" | "dispute";
+  hold: HoldKind;
 }
-export interface RecordRefundTotalCommand extends CommandBase {
+export interface RecordRefundTotalCommand extends CommandBase, PaymentReference {
   kind: "record_refund_total";
-  paymentIntentId: string;
   refundedTotal: Money;
   fullyRefunded: boolean;
 }
-export interface RecordRefundCommand extends CommandBase {
+export interface RecordRefundCommand extends CommandBase, PaymentReference {
   kind: "record_refund";
-  paymentIntentId: string;
   refundId: string;
   amount: Money;
   status: string;
 }
-export interface RecordDisputeCommand extends CommandBase {
+export interface RecordDisputeCommand extends CommandBase, PaymentReference {
   kind: "record_dispute";
-  paymentIntentId: string;
   disputeId: string;
+  /** What the bank claims. It can be part of the payment, or in another currency. */
   amount: Money;
   status: string;
   reason: string;
 }
 
-export type OrderCommand =
-  | MarkPaidCommand
-  | MarkPaymentFailedCommand
-  | WithdrawPlaybackCommand
-  | RecordRefundTotalCommand
-  | RecordRefundCommand
-  | RecordDisputeCommand;
+export type AccountingCommand = RecordRefundTotalCommand | RecordRefundCommand | RecordDisputeCommand;
+export type OrderCommand = MarkPaidCommand | MarkPaymentFailedCommand | WithdrawPlaybackCommand | AccountingCommand;
+/** A `mark_paid` whose charge the processor still has to look up. */
+export type PaymentToConfirm = Omit<MarkPaidCommand, "chargeId">;
 
 /** Why a person has to look at an event. Nothing here is retried. */
-export type ReviewReason =
+export const REVIEW_REASONS = [
   // Money arrived and no order was marked paid.
-  | "paid_without_order_id"
-  | "paid_without_payment_intent"
-  | "no_payment_required"
-  | "unknown_order"
-  | "amount_mismatch"
-  | "currency_mismatch"
-  | "paid_by_another_payment"
-  | "order_closed"
+  "paid_without_order_id",
+  "paid_without_payment_intent",
+  "no_payment_required",
+  "amount_not_chargeable",
+  "unknown_order",
+  "amount_mismatch",
+  "currency_mismatch",
+  "paid_by_another_payment",
+  "order_closed",
+  // The event ties a payment or session to a second order, or an order to a second session.
+  "payment_bound_to_another_order",
+  "session_bound_to_another_order",
+  "order_bound_to_another_session",
   // Stripe says a payment failed on an order that is already paid.
-  | "already_paid"
-  // A refund or dispute we cannot tie to a payment.
-  | "missing_payment_intent"
+  "already_paid",
+  // The type and the status do not go together, or the status is one we do not know.
+  "unexpected_event_state",
+  // A refund or dispute that names no payment. No card was taken off.
+  "no_payment_reference",
+  // It names only a charge. The card is off if that charge paid for an order.
+  "missing_payment_intent",
+  // The card is off, but the amounts or the status could not be read, so nothing was recorded.
+  "unreadable_details",
+  // The card is off, but this refund cannot belong to the payment, so it was not recorded.
+  "refund_does_not_fit_payment",
+  // The card is off because the bank asked a question. It is not a chargeback yet.
+  "inquiry_opened",
   // The buyer kept paying for the card, and playback is off. Only a person may turn it back on.
-  | "refund_did_not_complete"
-  | "dispute_closed_in_our_favour";
+  "refund_did_not_complete",
+  "dispute_closed_in_our_favour",
+  // The commands port gave a reason that is not on this list.
+  "unrecognized_refusal",
+] as const;
+export type ReviewReason = (typeof REVIEW_REASONS)[number];
 
-export interface CommandPlan {
-  /** Issued in this order. Each one must succeed before the next is tried. */
-  commands: OrderCommand[];
+export interface EventPlan {
+  /** Committed first, on its own, before anything else is tried. */
+  withdraw: WithdrawPlaybackCommand | null;
+  /** The bookkeeping, or the payment. */
+  settle: PaymentToConfirm | MarkPaymentFailedCommand | AccountingCommand | null;
+  /** One reason, the most pressing. The event in Stripe has the rest. */
   review: ReviewReason | null;
 }
-
-const REFUND_DID_NOT_COMPLETE = new Set(["failed", "canceled"]);
-const DISPUTE_CLOSED_IN_OUR_FAVOUR = new Set(["won", "warning_closed"]);
 
 /**
  * Decides what an event means, from the event alone. It never looks at what arrived before, so
  * the commands are the same in any delivery order.
  */
-export function planCommands(event: HandledEvent): CommandPlan {
+export function planEvent(event: HandledEvent): EventPlan {
   const { facts } = event;
-  switch (facts.kind) {
-    case "checkout_session":
-      return planCheckoutSession(event, facts);
-    case "charge_refunded":
-      return planRestriction(event, facts, "refund", (paymentIntentId, base) => ({
-        ...base("record_refund_total"),
-        kind: "record_refund_total",
-        paymentIntentId,
-        refundedTotal: facts.refundedTotal,
-        fullyRefunded: facts.fullyRefunded,
-      }));
-    case "refund":
-      return planRestriction(
-        event,
-        facts,
-        "refund",
-        (paymentIntentId, base) => ({
-          ...base("record_refund"),
-          kind: "record_refund",
-          paymentIntentId,
-          refundId: facts.refundId,
-          amount: facts.amount,
-          status: facts.status,
-        }),
-        REFUND_DID_NOT_COMPLETE.has(facts.status) ? "refund_did_not_complete" : null,
-      );
-    case "dispute":
-      return planRestriction(
-        event,
-        facts,
-        "dispute",
-        (paymentIntentId, base) => ({
-          ...base("record_dispute"),
-          kind: "record_dispute",
-          paymentIntentId,
-          disputeId: facts.disputeId,
-          amount: facts.amount,
-          status: facts.status,
-          reason: facts.reason,
-        }),
-        DISPUTE_CLOSED_IN_OUR_FAVOUR.has(facts.status) ? "dispute_closed_in_our_favour" : null,
-      );
-  }
+  return facts.kind === "checkout_session" ? planCheckoutSession(event, facts) : planRestriction(event, facts);
 }
 
-type BaseFor = (kind: OrderCommand["kind"]) => CommandBase;
-
-function eventBase(event: HandledEvent): BaseFor {
-  return (kind) => ({ commandId: `${kind}/${event.eventId}`, eventId: event.eventId, occurredAt: event.createdAt });
+function baseFor(event: HandledEvent, kind: OrderCommand["kind"]): CommandBase {
+  return { commandId: `${kind}/${event.eventId}`, eventId: event.eventId, occurredAt: event.createdAt };
 }
 
-/**
- * Withdraws playback first, then keeps the books. `released` is set when the refund or dispute
- * ended with the buyer still paying: then nothing new is withdrawn and a person decides whether
- * to restore what was. A webhook never restores playback. Any status we do not recognise withdraws.
- */
-function planRestriction(
+type RestrictingFacts = Exclude<StripeFacts, { kind: "checkout_session" }>;
+
+/** Every refund and dispute event takes the card off, whatever its status. A webhook never puts it back. */
+function planRestriction(event: HandledEvent, facts: RestrictingFacts): EventPlan {
+  const restriction = restrictionOf(event);
+  if (!restriction) return { withdraw: null, settle: null, review: "no_payment_reference" };
+  const { paymentIntentId, chargeId, hold } = restriction;
+  const kind = "withdraw_playback";
+  const withdraw: WithdrawPlaybackCommand = { ...baseFor(event, kind), kind, paymentIntentId, chargeId, hold };
+
+  const recorded = planRecord(event, facts, { paymentIntentId, chargeId });
+  if (typeof recorded === "string") return { withdraw, settle: null, review: recorded };
+  return { withdraw, ...recorded, review: paymentIntentId === null ? "missing_payment_intent" : recorded.review };
+}
+
+/** `prevented` is only in API versions later than ours. */
+const DISPUTE_CLOSED = new Set(["won", "lost", "warning_closed", "prevented"]);
+const DISPUTE_CLOSED_IN_OUR_FAVOUR = new Set(["won", "warning_closed"]);
+const REFUND_DID_NOT_COMPLETE = new Set(["failed", "canceled"]);
+
+/** What to write in the books, or the reason nothing can be. */
+function planRecord(
   event: HandledEvent,
-  facts: { paymentIntentId: string | null },
-  reason: WithdrawPlaybackCommand["reason"],
-  record: (paymentIntentId: string, base: BaseFor) => OrderCommand,
-  released: ReviewReason | null = null,
-): CommandPlan {
-  const { paymentIntentId } = facts;
-  if (paymentIntentId === null) return { commands: [], review: "missing_payment_intent" };
-  const base = eventBase(event);
-  const withdraw: WithdrawPlaybackCommand = {
-    ...base("withdraw_playback"),
-    kind: "withdraw_playback",
-    paymentIntentId,
-    reason,
-  };
-  const recorded = record(paymentIntentId, base);
-  return { commands: released ? [recorded] : [withdraw, recorded], review: released };
+  facts: RestrictingFacts,
+  payment: PaymentReference,
+): { settle: AccountingCommand; review: ReviewReason | null } | ReviewReason {
+  if (facts.details === null) return "unreadable_details";
+  switch (facts.kind) {
+    case "charge_refunded": {
+      const kind = "record_refund_total";
+      return { settle: { ...baseFor(event, kind), kind, ...payment, ...facts.details }, review: null };
+    }
+    case "refund": {
+      const failedEvent = event.type === "refund.failed";
+      const status = facts.details.status ?? (failedEvent ? "failed" : "pending");
+      if (failedEvent && status !== "failed") return "unexpected_event_state";
+      const kind = "record_refund";
+      return {
+        settle: { ...baseFor(event, kind), kind, ...payment, ...facts.details, status },
+        review: REFUND_DID_NOT_COMPLETE.has(status) ? "refund_did_not_complete" : null,
+      };
+    }
+    case "dispute": {
+      const { status } = facts.details;
+      const closed = event.type === "charge.dispute.closed";
+      // A dispute can be lost the moment it is opened, but not won.
+      const inOurFavour = DISPUTE_CLOSED_IN_OUR_FAVOUR.has(status);
+      if (closed ? !DISPUTE_CLOSED.has(status) : inOurFavour) return "unexpected_event_state";
+      const kind = "record_dispute";
+      const settle: AccountingCommand = { ...baseFor(event, kind), kind, ...payment, ...facts.details };
+      if (inOurFavour) return { settle, review: "dispute_closed_in_our_favour" };
+      return { settle, review: status.startsWith("warning_") ? "inquiry_opened" : null };
+    }
+  }
 }
 
 function planCheckoutSession(
   event: HandledEvent,
   session: Extract<StripeFacts, { kind: "checkout_session" }>,
-): CommandPlan {
-  const { orderId, sessionId, paymentIntentId, amount } = session;
-  const nothing: CommandPlan = { commands: [], review: null };
+): EventPlan {
+  const { orderId, sessionId, paymentIntentId, paymentStatus, amount } = session;
+  const nothing: EventPlan = { withdraw: null, settle: null, review: null };
+  const ask = (review: ReviewReason): EventPlan => ({ ...nothing, review });
   // Subscriptions and card set-ups are not card orders.
-  if (session.mode !== "payment") return nothing;
+  if (session.mode === "subscription" || session.mode === "setup") return nothing;
+  if (session.mode !== "payment") return ask("unexpected_event_state");
 
   if (event.type === "checkout.session.async_payment_failed") {
+    if (paymentStatus !== "unpaid") return ask("unexpected_event_state");
     if (orderId === null) return nothing;
-    return {
-      commands: [
-        {
-          ...eventBase(event)("mark_payment_failed"),
-          kind: "mark_payment_failed",
-          orderId,
-          checkoutSessionId: sessionId,
-        },
-      ],
-      review: null,
-    };
+    const kind = "mark_payment_failed";
+    return { ...nothing, settle: { ...baseFor(event, kind), kind, orderId, checkoutSessionId: sessionId } };
   }
 
   // A delayed payment method completes the session first. The async event decides the outcome.
-  if (session.paymentStatus === "unpaid") return nothing;
+  if (paymentStatus === "unpaid" && event.type === "checkout.session.completed") return nothing;
   // Every order has a price, so a free session was not priced by us.
-  if (session.paymentStatus !== "paid") return { commands: [], review: "no_payment_required" };
-  if (orderId === null) return { commands: [], review: "paid_without_order_id" };
-  if (paymentIntentId === null || amount === null) return { commands: [], review: "paid_without_payment_intent" };
+  if (paymentStatus === "no_payment_required") return ask("no_payment_required");
+  if (paymentStatus !== "paid") return ask("unexpected_event_state");
+  if (orderId === null) return ask("paid_without_order_id");
+  if (paymentIntentId === null || amount === null) return ask("paid_without_payment_intent");
   return {
-    commands: [
-      {
-        // Not the event id: `completed` and `async_payment_succeeded` are the same payment.
-        commandId: `mark_paid/${orderId}/${paymentIntentId}`,
-        eventId: event.eventId,
-        occurredAt: event.createdAt,
-        kind: "mark_paid",
-        orderId,
-        checkoutSessionId: sessionId,
-        paymentIntentId,
-        amount,
-      },
-    ],
-    review: null,
+    ...nothing,
+    settle: {
+      // Not the event id: `completed` and `async_payment_succeeded` are the same payment.
+      commandId: `mark_paid/${orderId}/${paymentIntentId}`,
+      eventId: event.eventId,
+      occurredAt: event.createdAt,
+      kind: "mark_paid",
+      orderId,
+      checkoutSessionId: sessionId,
+      paymentIntentId,
+      amount,
+    },
   };
 }
 
-const REFUND_RANK: Record<string, number> = { requires_action: 0, pending: 1, succeeded: 2, failed: 3, canceled: 3 };
-const DISPUTE_RANK: Record<string, number> = { won: 1, lost: 1, warning_closed: 1 };
+/**
+ * Whether a refund can belong to a payment: the same currency, more than nothing, and no more than
+ * was paid. Not for disputes, which may be in the bank's currency.
+ */
+export function refundFits(refund: AccountingCommand, paid: Money): boolean {
+  if (refund.kind === "record_dispute") return true;
+  const returned = refund.kind === "record_refund_total" ? refund.refundedTotal : refund.amount;
+  if (returned.currency !== paid.currency) return false;
+  if (returned.amountMinor <= 0 || returned.amountMinor > paid.amountMinor) return false;
+  return refund.kind === "record_refund" || refund.fullyRefunded === (returned.amountMinor === paid.amountMinor);
+}
+
+const REFUND_RANK: Record<string, number> = { requires_action: 1, pending: 2, succeeded: 3, canceled: 4, failed: 5 };
+const DISPUTE_RANK: Record<string, number> = { won: 1, warning_closed: 2, prevented: 3, lost: 4 };
 
 interface StatusAt {
   status: string;
@@ -225,13 +233,17 @@ interface StatusAt {
 function supersedes(ranks: Record<string, number>, incoming: StatusAt, current: StatusAt | undefined): boolean {
   if (!current) return true;
   if (incoming.occurredAt !== current.occurredAt) return incoming.occurredAt > current.occurredAt;
-  return (ranks[incoming.status] ?? 0) > (ranks[current.status] ?? 0);
+  const lead = (ranks[incoming.status] ?? 0) - (ranks[current.status] ?? 0);
+  // Any fixed rule will do for two statuses we do not know, as long as both orders end the same.
+  return lead === 0 ? incoming.status > current.status : lead > 0;
 }
 
 /**
  * Whether a refund or dispute status should replace the one on record. Stripe does not deliver in
- * order and its event times have one-second precision, so a tie goes to the later stage. Only the
- * books depend on this. Playback does not.
+ * order and its event times have one-second precision, so a tie goes to the later stage, and
+ * between two final ones to the one that is worse for us. Those cannot both be right, but one of
+ * them says the money came back, and that event goes to a person, who reads the status in Stripe.
+ * Only the books depend on this. Playback does not.
  */
 export const refundSupersedes = (incoming: StatusAt, current: StatusAt | undefined): boolean =>
   supersedes(REFUND_RANK, incoming, current);

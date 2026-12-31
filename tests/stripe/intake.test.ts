@@ -42,7 +42,7 @@ describe("webhook intake", () => {
         Object.assign(Object.create(inbox), { insertIfNew: () => Promise.reject(new TypeError("db password")) }),
     });
     expect(await h.deliver(paid())).toEqual({ status: 500, code: "not_stored" });
-    expect(failures).toEqual([{ code: "not_stored", errorName: "TypeError" }]);
+    expect(failures).toEqual([{ code: "not_stored" }]);
   });
 
   it("answers a duplicate delivery with success and keeps one copy", async () => {
@@ -60,6 +60,18 @@ describe("webhook intake", () => {
     const replies = await Promise.all(Array.from({ length: 20 }, () => h.deliver(event)));
     expect(replies.filter((reply) => reply.code === "stored")).toHaveLength(1);
     expect(replies.filter((reply) => reply.code === "duplicate")).toHaveLength(19);
+  });
+
+  it("reports a duplicate to onStored as a duplicate", async () => {
+    const receipts: IntakeReceipt[] = [];
+    const h = harness({ handler: { onStored: (receipt) => receipts.push(receipt) } });
+    const event = paid();
+    await h.deliver(event);
+    await h.deliver(event);
+    expect(receipts.map(({ eventId, outcome }) => [eventId, outcome])).toEqual([
+      [event.id, "stored"],
+      [event.id, "duplicate"],
+    ]);
   });
 
   it("treats a captured request as a duplicate at first and as stale later", async () => {
@@ -115,14 +127,14 @@ describe("webhook intake", () => {
   it("makes Stripe retry a type it handles but cannot read, and names only the fields", async () => {
     const failures: IntakeFailure[] = [];
     const h = harness({ handler: { onFailure: (failure) => failures.push(failure) } });
-    const event = stripeEvent("charge.refunded", charge({ amount_refunded: BUYER_EMAIL }));
+    const event = stripeEvent("checkout.session.completed", session({ amount_total: BUYER_EMAIL }));
     expect(await h.deliver(event)).toEqual({ status: 500, code: "unexpected_event_shape" });
     expect(failures).toEqual([
       {
         code: "unexpected_event_shape",
         eventId: event.id,
-        eventType: "charge.refunded",
-        fields: ["data.object.amount_refunded"],
+        eventType: "checkout.session.completed",
+        fields: ["data.object.amount_total"],
       },
     ]);
     // Once the code can read it, the retry is accepted.
@@ -154,7 +166,7 @@ describe("webhook intake", () => {
     });
     expect((await throws.deliver(paid())).status).toBe(200);
     await vi.waitFor(() => expect(failures).toHaveLength(2));
-    expect(failures[0]).toEqual({ code: "processing_not_started", errorName: "RangeError" });
+    expect(failures[0]).toEqual({ code: "processing_not_started" });
   });
 
   it("answers normally when the failure logger throws or rejects", async () => {
@@ -240,6 +252,7 @@ describe("what the inbox keeps", () => {
 
   it("reads each handled type", () => {
     const money = { amountMinor: 1899, currency: "USD" };
+    const payment = { paymentIntentId: "pi_100", chargeId: "ch_100" };
     expect(toInboxEvent(paid())).toMatchObject({
       lane: "standard",
       createdAt: START_SECONDS,
@@ -247,21 +260,23 @@ describe("what the inbox keeps", () => {
     });
     expect(toInboxEvent(stripeEvent("charge.refunded", charge()))).toMatchObject({
       lane: "restricting",
-      facts: { kind: "charge_refunded", refundedTotal: money, fullyRefunded: true },
+      facts: { kind: "charge_refunded", ...payment, details: { refundedTotal: money, fullyRefunded: true } },
     });
-    expect(toInboxEvent(stripeEvent("refund.updated", refund({ status: null })))).toMatchObject({
-      lane: "restricting",
-      facts: { kind: "refund", amount: money, status: "pending" },
-    });
+    for (const type of ["refund.created", "refund.updated", "refund.failed"]) {
+      expect(toInboxEvent(stripeEvent(type, refund({ status: null })))).toMatchObject({
+        lane: "restricting",
+        facts: { kind: "refund", ...payment, details: { refundId: "re_100", amount: money, status: null } },
+      });
+    }
     expect(toInboxEvent(stripeEvent("charge.dispute.created", dispute()))).toMatchObject({
       lane: "restricting",
-      facts: { kind: "dispute", amount: money, reason: "fraudulent" },
+      facts: {
+        kind: "dispute",
+        ...payment,
+        details: { disputeId: "du_100", amount: money, status: "needs_response", reason: "fraudulent" },
+      },
     });
     expect(toInboxEvent(stripeEvent("charge.dispute.closed", dispute()))).toMatchObject({ lane: "restricting" });
-    expect(toInboxEvent(stripeEvent("refund.failed", refund({ status: "failed" })))).toMatchObject({
-      lane: "restricting",
-      facts: { kind: "refund", status: "failed" },
-    });
     expect(toInboxEvent(stripeEvent("checkout.session.async_payment_succeeded", session()))).toMatchObject({
       lane: "standard",
     });
@@ -272,13 +287,18 @@ describe("what the inbox keeps", () => {
       "checkout.session.async_payment_failed",
       "checkout.session.async_payment_succeeded",
       "checkout.session.completed",
+      "refund.created",
       "refund.failed",
       "refund.updated",
     ]);
   });
 
   it.each([18.99, -1, "1899", Number.MAX_SAFE_INTEGER + 1, null])("refuses %s as an amount", (amount) => {
-    expect(() => toInboxEvent(stripeEvent("refund.updated", refund({ amount })))).toThrow(UnexpectedEventShapeError);
+    const refundEvent = toInboxEvent(stripeEvent("refund.updated", refund({ amount })));
+    expect(refundEvent).toMatchObject({ facts: { chargeId: "ch_100", details: null } });
+    if (amount === null) return;
+    const payment = stripeEvent("checkout.session.completed", session({ amount_total: amount }));
+    expect(() => toInboxEvent(payment)).toThrow(UnexpectedEventShapeError);
   });
 
   it("treats an order id we could not have written as no order id", () => {

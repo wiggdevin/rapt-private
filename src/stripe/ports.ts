@@ -1,6 +1,8 @@
-import type { CreateCheckoutSessionParams, StripeCheckoutSession } from "./checkout.js";
-import type { OrderCommand } from "./commands.js";
-import type { InboxEvent, HandledEvent, InboxLane, Money } from "./events.js";
+import type { CheckoutAttempt, CreateCheckoutSessionParams, StripeCheckoutSession } from "./checkout.js";
+import type { OrderCommand, ReviewReason } from "./commands.js";
+import type { HandledEvent, InboxEvent, InboxLane, Money } from "./events.js";
+import type { FailureCode } from "./failures.js";
+import type { HoldKind, Restriction } from "./restrictions.js";
 
 export interface Clock {
   now(): Date;
@@ -10,58 +12,88 @@ export const systemClock: Clock = { now: () => new Date() };
 /** A claimed event. `attempt` is the fencing token: it goes up by one with every claim. */
 export interface ClaimedEvent {
   event: HandledEvent;
+  /** The lane it was claimed from. */
+  lane: InboxLane;
   attempt: number;
 }
 
 export type InboxOutcome =
   | { status: "processed" }
-  /** The commands ran as far as they should. A person has to look at the rest. */
-  | { status: "needs_review"; reason: string };
+  /** The commands ran as far as they should. A person has to look at the rest, inquiries first. */
+  | { status: "needs_review"; reason: ReviewReason; hold: HoldKind | null };
 
 /**
  * Durable store of verified events. An event is acknowledged to Stripe only after `insertIfNew`
  * has committed, so from then on this store is what guarantees it is handled.
+ *
+ * `moveToAccounting`, `complete` and `release` return false, and change nothing, unless the lease
+ * is still held: same `attempt`, and not run out. A worker that finishes late has lost the event
+ * even if nobody has claimed it since.
  */
 export interface WebhookInbox {
-  /** Atomic on `eventId`. An event with `handled: false` is stored as finished. */
-  insertIfNew(event: InboxEvent): Promise<"inserted" | "duplicate">;
   /**
-   * Leases up to `limit` waiting events of one lane, oldest first, and raises their `attempt`.
-   * Includes events whose lease ran out, which is how a crashed worker's events come back.
+   * Atomic on `eventId`, and atomic as a whole: a new event and its pending restriction are stored
+   * together or not at all. From the moment this resolves, `mayPlayOrPrint` says no for that
+   * payment. A duplicate changes nothing. An event with `handled: false` is stored as finished.
+   */
+  insertIfNew(event: InboxEvent, pending: Restriction | null): Promise<"inserted" | "duplicate">;
+  /**
+   * Leases up to `limit` events of one lane that are due, and raises their `attempt`. Earliest due
+   * time first, then the order they were stored in. An event is due when it is new, when its retry
+   * delay is over, or when its lease ran out, which is how a crashed worker's events come back.
    * Two callers never hold the same event at once.
    */
   claim(request: { lane: InboxLane; limit: number; leaseMs: number }): Promise<ClaimedEvent[]>;
-  /** Finishes an event. Returns false, and changes nothing, unless `attempt` still holds the lease. */
+  /**
+   * Hands over from the `restricting` lane: drops the event's pending restriction and makes it due
+   * now in the `accounting` lane, in one step. Called only after `withdraw_playback` has committed
+   * the permanent restriction, so there is no moment without one.
+   */
+  moveToAccounting(claimed: ClaimedEvent): Promise<boolean>;
+  /** Finishes an event. */
   complete(claimed: ClaimedEvent, outcome: InboxOutcome): Promise<boolean>;
-  /** Makes an event claimable again after `delayMs`. Same `attempt` rule as `complete`. */
-  release(claimed: ClaimedEvent, retry: { delayMs: number; errorName: string }): Promise<boolean>;
+  /** Makes an event due again after `delayMs`, in the same lane. */
+  release(claimed: ClaimedEvent, retry: { delayMs: number; failure: FailureCode }): Promise<boolean>;
 }
 
-export type RejectionReason =
+export type RejectionReason = Extract<
+  ReviewReason,
   | "unknown_order"
+  | "amount_not_chargeable"
   | "amount_mismatch"
   | "currency_mismatch"
   | "paid_by_another_payment"
+  | "payment_bound_to_another_order"
+  | "session_bound_to_another_order"
+  | "order_bound_to_another_session"
   /** The order was canceled, or its deletion has started, before the buyer paid. */
   | "order_closed"
-  | "already_paid";
+  | "already_paid"
+  | "refund_does_not_fit_payment"
+>;
 
 export type CommandResult =
-  | { outcome: "applied" }
-  /** The effect was already in place. */
-  | { outcome: "duplicate" }
-  /** Will never succeed. Only `mark_paid` and `mark_payment_failed` may be rejected. */
+  /** `review` is set when the effect is in place and a person still has to look at something. */
+  | { outcome: "applied"; review?: RejectionReason }
+  /** The effect was already in place. Repeats the `review` of the first time. */
+  | { outcome: "duplicate"; review?: RejectionReason }
+  /** Nothing was changed, and it will never succeed. `withdraw_playback` may not be rejected. */
   | { outcome: "rejected"; reason: RejectionReason };
 
 export interface CheckoutOrder {
   orderId: string;
-  /** Must never change: the session's expiry is derived from it. */
+  /** Fixes when the checkout page closes, so it must never change. */
   createdAt: Date;
   /** False once the order is paid, failed, canceled or being deleted. */
   payable: boolean;
-  /** What the buyer sees and pays, shipping and tax included. Discounts are already taken off. */
+  /**
+   * What the buyer sees and pays, shipping and tax included. Discounts are already taken off.
+   * `description` is catalog text. It goes to Stripe, so never put a name or a message in it.
+   */
   lines: { description: string; unitAmount: Money; quantity: number }[];
   total: Money;
+  /** What `saveCheckoutRequest` and `saveCheckoutSession` stored. Null before the first try. */
+  checkout: CheckoutAttempt | null;
 }
 
 export interface OrderCommands {
@@ -69,14 +101,19 @@ export interface OrderCommands {
    * Applies one command atomically. Must hold:
    *
    * - The same command twice has one effect. An order is marked paid at most once.
-   * - `mark_paid` is applied only if the amount and currency equal the order's own. It never
-   *   reopens a canceled or deleting order: that is `order_closed`.
-   * - `withdraw_playback` is kept against the payment, so an order paid later by that payment
-   *   never becomes playable and is never fulfilled. No command here undoes it.
-   * - Refund and dispute commands are accepted for a payment that has no order, and may never
-   *   have one.
+   * - A payment intent, a charge and a checkout session each belong to one order for good, and an
+   *   order to one of each. A command that says otherwise is rejected and changes neither order.
+   *   Two of them at the same moment must not both pass.
+   * - `mark_paid` is applied only if the amount equals the order's own and is one we can charge
+   *   (`isChargeable`), so a free order is never paid. It never reopens a canceled or deleting
+   *   order: that is `order_closed`.
+   * - `withdraw_playback` is kept against the payment, by payment intent and by charge, so an order
+   *   paid later by that payment never becomes playable. No command here undoes it.
    * - `mark_paid` and `withdraw_playback` for one payment can run at the same moment. The
    *   withdrawal must win, and must not wait for a lock that a payment or a grant can hold.
+   * - A refund goes in the books only if it fits the payment (`refundFits`). If the payment is not
+   *   known yet, keep the refund or dispute aside. `mark_paid` then checks and records it, and
+   *   reports `refund_does_not_fit_payment` in `review` if it had to leave one out.
    * - A status older than the one on record is dropped (`refundSupersedes`, `disputeSupersedes`),
    *   and a refund total only grows.
    *
@@ -84,25 +121,27 @@ export interface OrderCommands {
    * before the processor's `callTimeoutMs`: the processor stops waiting, but cannot stop it.
    */
   apply(command: OrderCommand): Promise<CommandResult>;
+  /**
+   * "May play" and "may print": the order is paid, and no restriction, pending or permanent, names
+   * its payment intent or its charge. Look at both kinds in one snapshot, or a restriction that is
+   * being handed over can be missed. Ask each time, right before the card is played, a grant is
+   * published or a print is handed over. Never store the answer.
+   */
+  mayPlayOrPrint(orderId: string): Promise<boolean>;
   /** The order as priced on the server, or null if there is none. */
   getCheckoutOrder(orderId: string): Promise<CheckoutOrder | null>;
-}
-
-export type StripeApiErrorKind =
-  /** The key was used before with different parameters. */
-  | "idempotency_mismatch"
-  /** Stripe refused the request. Sending it again will not help. */
-  | "rejected"
-  /** No answer, a rate limit, a 409 or a server error. Safe to repeat with the same key. */
-  | "unavailable";
-
-export class StripeApiError extends Error {
-  override readonly name = "StripeApiError";
-  constructor(readonly kind: StripeApiErrorKind) {
-    super(`Stripe request failed: ${kind}`);
-  }
+  /** Saves the request before it is first sent. If the order already has one, that one is kept and returned. */
+  saveCheckoutRequest(request: CreateCheckoutSessionParams): Promise<CheckoutAttempt>;
+  /**
+   * Saves the session Stripe opened and ties it to the order. Returns false, and changes nothing,
+   * if the session belongs to another order or the order has another session.
+   */
+  saveCheckoutSession(orderId: string, session: StripeCheckoutSession): Promise<boolean>;
 }
 
 export interface StripeApi {
+  /** Fails with `StripeApiError`. */
   createCheckoutSession(params: CreateCheckoutSessionParams, idempotencyKey: string): Promise<StripeCheckoutSession>;
+  /** The charge that paid a payment intent. Fails with `StripeApiError` if there is none yet. */
+  getChargeId(paymentIntentId: string): Promise<string>;
 }

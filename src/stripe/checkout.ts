@@ -2,11 +2,13 @@ import { z } from "zod";
 import {
   CHECKOUT_CURRENCIES,
   CheckoutConfigSchema,
+  isChargeable,
   STRIPE_API_VERSION,
   type CheckoutConfig,
   type CheckoutCurrency,
 } from "./config.js";
 import { OrderIdSchema, type Money } from "./events.js";
+import { StripeApiError, stripeErrorKindOf } from "./failures.js";
 import { systemClock, type CheckoutOrder, type Clock, type OrderCommands, type StripeApi } from "./ports.js";
 
 /**
@@ -39,10 +41,18 @@ export interface StripeCheckoutSession {
   livemode: boolean;
 }
 
+/** Everything needed to reach an order's page again. */
+export interface CheckoutAttempt {
+  /** The request as first sent. Sent again unchanged, so a new return URL does not break a retry. */
+  request: CreateCheckoutSessionParams;
+  /** Null until Stripe's answer has been saved. Then a page may or may not be open. */
+  session: StripeCheckoutSession | null;
+}
+
 export type CheckoutErrorCode =
   | "order_not_found"
   | "order_not_payable"
-  /** Too old to open a checkout page for. The buyer needs a new order once the old page has closed. */
+  /** No page is open for this order and none can be opened. Only now is it safe to make a new order. */
   | "checkout_window_closed"
   /** The stored order breaks a pricing rule. A bug on our side. */
   | "invalid_order"
@@ -69,8 +79,11 @@ function invalid(detail: string): never {
   throw new CheckoutError("invalid_order", detail);
 }
 
+type PricedOrder = Pick<CreateCheckoutSessionParams, "currency" | "lines">;
+type CheckoutOrders = Pick<OrderCommands, "getCheckoutOrder" | "saveCheckoutRequest" | "saveCheckoutSession">;
+
 /** Checks the stored order: one currency we sell in, whole amounts, and lines that add up to the total. */
-function priceOrder(order: CheckoutOrder): Pick<CreateCheckoutSessionParams, "currency" | "lines"> {
+function priceOrder(order: CheckoutOrder): PricedOrder {
   const currency = CHECKOUT_CURRENCIES.find((code) => code === order.total.currency);
   if (!currency) invalid("currency is not sold");
   if (order.lines.length === 0 || order.lines.length > MAX_LINES) invalid(`needs 1 to ${MAX_LINES} lines`);
@@ -83,7 +96,7 @@ function priceOrder(order: CheckoutOrder): Pick<CreateCheckoutSessionParams, "cu
     sum += line.data.unitAmountMinor * line.data.quantity;
     return line.data;
   });
-  if (!Number.isSafeInteger(sum) || sum <= 0) invalid("total must be positive");
+  if (!isChargeable({ amountMinor: sum, currency })) invalid("total is less or more than Stripe can charge");
   if (sum !== order.total.amountMinor) invalid("lines do not add up to the total");
   return { currency, lines };
 }
@@ -91,23 +104,24 @@ function priceOrder(order: CheckoutOrder): Pick<CreateCheckoutSessionParams, "cu
 export const checkoutIdempotencyKey = (orderId: string): string => `checkout-session/${orderId}`;
 
 /**
- * Opens the Stripe Checkout page for an order. The caller supplies an order id and nothing else:
- * every price comes from the stored order.
+ * Opens the Stripe Checkout page for an order, or finds the one already open. The caller supplies
+ * an order id and nothing else: every price comes from the stored order.
  *
- * Calling again for the same order returns the same page, until 31 minutes before it closes. That
- * holds after a timeout too, because the request is built only from the stored order and the
- * configuration, so it is identical.
+ * - **Opening** stops 31 minutes before the page would close, because Stripe refuses a shorter one.
+ * - **Finding** works until the page closes. The request is saved before it is sent and the session
+ *   as soon as it is known. If the answer was lost, the saved request goes out again under the same
+ *   key, and Stripe answers with the session it made the first time.
  */
 export class CheckoutService {
   private readonly config: CheckoutConfig;
-  private readonly orders: Pick<OrderCommands, "getCheckoutOrder">;
-  private readonly stripe: StripeApi;
+  private readonly orders: CheckoutOrders;
+  private readonly stripe: Pick<StripeApi, "createCheckoutSession">;
   private readonly clock: Clock;
 
   constructor(deps: {
     config: CheckoutConfig;
-    orders: Pick<OrderCommands, "getCheckoutOrder">;
-    stripe: StripeApi;
+    orders: CheckoutOrders;
+    stripe: Pick<StripeApi, "createCheckoutSession">;
     clock?: Clock;
   }) {
     this.config = CheckoutConfigSchema.parse(deps.config);
@@ -116,50 +130,71 @@ export class CheckoutService {
     this.clock = deps.clock ?? systemClock;
   }
 
+  /**
+   * A `StripeApiError` of kind `unavailable` means we do not know whether a page is open. Call again
+   * for the same order. Do not make a new one, or the buyer could pay twice.
+   */
   async start(orderId: string): Promise<{ sessionId: string; url: string; expiresAt: Date }> {
     const order = OrderIdSchema.safeParse(orderId).success ? await this.orders.getCheckoutOrder(orderId) : null;
     if (!order) throw new CheckoutError("order_not_found");
     if (!order.payable) throw new CheckoutError("order_not_payable");
     const priced = priceOrder(order);
 
-    const expiresAt = Math.floor(order.createdAt.getTime() / 1000) + CHECKOUT_WINDOW_SECONDS;
-    // Written so that an invalid date closes the window.
-    if (!(expiresAt - this.clock.now().getTime() / 1000 >= SHORTEST_SESSION_SECONDS)) {
-      throw new CheckoutError("checkout_window_closed");
-    }
+    const { request, session: saved } = order.checkout ?? (await this.saveRequest(order, priced));
+    if (this.secondsUntil(request.expiresAt) <= 0) throw new CheckoutError("checkout_window_closed");
 
-    const session = await this.stripe.createCheckoutSession(
-      {
-        orderId: order.orderId,
-        ...priced,
-        successUrl: this.config.successUrl,
-        cancelUrl: this.config.cancelUrl,
-        expiresAt,
-      },
-      checkoutIdempotencyKey(order.orderId),
-    );
+    const session = saved ?? (await this.send(request));
     if (
       session.total.amountMinor !== order.total.amountMinor ||
       session.total.currency !== order.total.currency ||
+      session.expiresAt !== request.expiresAt ||
       session.livemode !== this.config.livemode
     ) {
       throw new CheckoutError("session_mismatch");
     }
+    if (!saved && !(await this.orders.saveCheckoutSession(order.orderId, session))) {
+      throw new CheckoutError("session_mismatch", "tied to another order");
+    }
     return { sessionId: session.id, url: session.url, expiresAt: new Date(session.expiresAt * 1000) };
+  }
+
+  private secondsUntil(unixSeconds: number): number {
+    return unixSeconds - this.clock.now().getTime() / 1000;
+  }
+
+  private async saveRequest(order: CheckoutOrder, priced: PricedOrder): Promise<CheckoutAttempt> {
+    const expiresAt = Math.floor(order.createdAt.getTime() / 1000) + CHECKOUT_WINDOW_SECONDS;
+    // Written so that an invalid date closes the window.
+    if (!(this.secondsUntil(expiresAt) >= SHORTEST_SESSION_SECONDS)) throw new CheckoutError("checkout_window_closed");
+    const { successUrl, cancelUrl } = this.config;
+    return this.orders.saveCheckoutRequest({ orderId: order.orderId, ...priced, successUrl, cancelUrl, expiresAt });
+  }
+
+  private async send(request: CreateCheckoutSessionParams): Promise<StripeCheckoutSession> {
+    try {
+      return await this.stripe.createCheckoutSession(request, checkoutIdempotencyKey(request.orderId));
+    } catch (error) {
+      // From `parseCheckoutSessionResponse`: Stripe answered, but not with a session we can use.
+      if (error instanceof CheckoutError) throw error;
+      const kind = stripeErrorKindOf(error);
+      // Too late to open a page. Stripe would have repeated the first answer if there was one.
+      if (kind === "rejected" && this.secondsUntil(request.expiresAt) < SHORTEST_SESSION_SECONDS) {
+        throw new CheckoutError("checkout_window_closed");
+      }
+      throw new StripeApiError(kind);
+    }
   }
 }
 
+/** Without the `Authorization` header. The `StripeApi` adapter adds the key from its own secret store. */
 export interface StripeHttpRequest {
-  method: "POST";
+  method: "GET" | "POST";
   url: string;
   headers: Record<string, string>;
-  body: string;
+  body: string | null;
 }
 
-/**
- * The exact HTTP request for a session, without the `Authorization` header. It sends nothing: the
- * `StripeApi` adapter adds the key from its own secret store.
- */
+/** The exact HTTP request for a session. It sends nothing. */
 export function buildCheckoutSessionRequest(
   params: CreateCheckoutSessionParams,
   idempotencyKey: string,
@@ -220,4 +255,23 @@ export function parseCheckoutSessionResponse(body: unknown): StripeCheckoutSessi
   const session = SessionResponseSchema.safeParse(body);
   if (!session.success) throw new CheckoutError("session_mismatch", "unexpected session shape");
   return session.data;
+}
+
+/** The exact HTTP request behind `StripeApi.getChargeId`. */
+export function buildPaymentIntentRequest(paymentIntentId: string): StripeHttpRequest {
+  return {
+    method: "GET",
+    url: `https://api.stripe.com/v1/payment_intents/${encodeURIComponent(paymentIntentId)}`,
+    headers: { "Stripe-Version": STRIPE_API_VERSION },
+    body: null,
+  };
+}
+
+const PaymentIntentResponseSchema = z.object({ latest_charge: z.string().regex(/^[A-Za-z0-9_]{1,255}$/) });
+
+/** Reads Stripe's reply to `buildPaymentIntentRequest`. No charge yet is worth another try later. */
+export function parsePaymentIntentCharge(body: unknown): string {
+  const paymentIntent = PaymentIntentResponseSchema.safeParse(body);
+  if (!paymentIntent.success) throw new StripeApiError("unavailable");
+  return paymentIntent.data.latest_charge;
 }
