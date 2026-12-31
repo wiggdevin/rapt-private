@@ -252,9 +252,11 @@ describe("promotion", () => {
     it("three times gives an error with what it takes to release it, and says what became of the file", async () => {
       const staged = await stagedPhoto();
       const missing: MediaBucket["copyObject"] = async () => ({ copied: false, reason: "source_missing" });
+      const copyFailed = new Error("copy failed");
+      const lost = new Error("answer lost");
       const answerLost: DurableDeletionStore["registerPromotion"] = async (request) => {
         await store.registerPromotion(request);
-        throw new Error("answer lost");
+        throw lost;
       };
       const cases: {
         ports: Parameters<typeof fenceWith>[1];
@@ -266,10 +268,10 @@ describe("promotion", () => {
         { ports: {}, copied: true, text: "was copied" },
         { ports: { media: { copyObject: missing } }, copied: false, text: "was not copied" },
         {
-          ports: { media: { copyObject: () => Promise.reject(new Error("copy failed")) } },
+          ports: { media: { copyObject: () => Promise.reject(copyFailed) } },
           copied: null,
           text: "may have been copied",
-          operationError: new Error("copy failed"),
+          operationError: copyFailed,
         },
         {
           ports: {},
@@ -281,7 +283,7 @@ describe("promotion", () => {
           ports: { store: { registerPromotion: answerLost } },
           copied: false,
           text: "was not copied",
-          operationError: new Error("answer lost"),
+          operationError: lost,
         },
       ];
       for (const { ports, over, copied, text, operationError } of cases) {
@@ -291,7 +293,7 @@ describe("promotion", () => {
         if (!(error instanceof PromotionReleaseError)) throw error;
         expect(error).toMatchObject({ orderId: over?.orderId ?? ORDER, copied, cause: new Error("connection lost") });
         expect(error.message).toContain(text);
-        expect(error.operationError).toEqual(operationError);
+        expect(error.operationError).toBe(operationError);
         expect(releasePromotion).toHaveBeenCalledTimes(3);
         expect(releasePromotion).toHaveBeenLastCalledWith(error.orderId, error.promotionId);
         if (over) continue;

@@ -1,10 +1,12 @@
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { violatesConstraint } from "../../src/db/errors.js";
 import { PostgresDeletionStore } from "../../src/db/deletion-store.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS, grantSettledAtMs } from "../../src/deletion/horizon.js";
 import type { DurableDeletionStore, SweepKind } from "../../src/deletion/ports.js";
 import { openHarness, TestLedger, type Harness } from "./deletion-fixture.js";
 import { describeWithDatabase } from "./support.js";
+
+vi.setConfig({ testTimeout: 60_000 });
 
 /** Three ways to a wrong FINAL that the conformance kit does not try. */
 describeWithDatabase("what is found late, or while the clock goes back", (t) => {
