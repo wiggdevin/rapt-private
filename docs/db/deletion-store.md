@@ -40,8 +40,8 @@ COMMIT. Both mean UNKNOWN to the caller: repeat the call with the same input, or
 Two orders meet only at the id of an external copy. The unique key decides there, and the one that comes second
 is told that the id is used.
 
-One call can add at most 16,383 external copies, because a statement takes 65,535 values. A longer list fails as a
-whole and adds nothing.
+One call can add at most 16,383 distinct new external copies, because a statement takes 65,535 values. Repeats and
+copies the order already has do not count. With more new copies, the call fails as a whole and adds nothing.
 
 What the database refuses by itself, also for a connection that does not use the store, is in
 [deletion-tables.md](deletion-tables.md).
