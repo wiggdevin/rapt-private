@@ -15,6 +15,9 @@ export const hex64 = (column: string): SQL => sql.raw(`"${column}" ~ '^[0-9a-f]{
 /** Order ids become storage path segments and email references, so the alphabet is closed. */
 export const pathSafeId = (column: string): SQL => sql.raw(`"${column}" ~ '^[A-Za-z0-9_-]{1,64}$'`);
 export const currencyCode = (column: string): SQL => sql.raw(`"${column}" ~ '^[A-Z]{3}$'`);
+/** What the audit log takes as an id. It has no "@", dot or space, so no address or full name fits. */
+export const OPAQUE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+export const opaqueId = (column: string): SQL => sql.raw(`("${column}" is null or "${column}" ~ '${OPAQUE_ID.source}')`);
 /** Machine reason codes such as `dpi_below_300:250`. Keeps free text (and names) out of codes. */
 export const reasonCode = (column: string): SQL =>
   sql.raw(`("${column}" is null or "${column}" ~ '^[A-Za-z0-9_.:-]{1,120}$')`);
