@@ -150,9 +150,8 @@ exception when insufficient_privilege then
   raise warning 'rapt_app timeouts not set: the migrating role has no ADMIN option on rapt_app';
 end $$;
 --> statement-breakpoint
--- Closes one table to everybody and opens it to rapt_app as far as its class allows. Every table this
--- project owns is named below, and a later migration calls this for each table it adds. A table that
--- somebody else keeps in the schema is never touched.
+-- Closes one table to everybody and opens it to rapt_app as far as its class allows. A migration calls
+-- this for each table it adds. A table that somebody else keeps in the schema is never touched.
 --   append_only  read and insert
 --   derived      read; only triggers write it
 --   keep_rows    read, insert and update
@@ -201,6 +200,7 @@ begin
 end $$;
 --> statement-breakpoint
 revoke execute on function rapt_own_table(regclass, text) from public;
+--> statement-breakpoint
 select rapt_own_table('public.audit_log', 'append_only');
 --> statement-breakpoint
 grant usage on schema public to rapt_app;

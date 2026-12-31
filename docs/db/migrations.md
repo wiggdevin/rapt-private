@@ -7,8 +7,26 @@ migration, `0000_<name>.sql`, and `meta/_journal.json`, which gives their order:
 { "entries": [{ "idx": 0, "tag": "0000_<name>" }] }
 ```
 
-There is no such folder yet. The first migration brings it, as `drizzle/`, together with an npm command
-that builds the project and runs `dist/db/migrate.js`. That program connects with `DATABASE_DIRECT_URL`.
+The folder is `drizzle/`. `npm run db:migrate` builds the project and applies what is missing. It connects
+with `DATABASE_DIRECT_URL`.
+
+## Making a change
+
+1. Edit `src/db/schema/*.ts`, and write the same change as the next SQL file. Add the file to the journal.
+2. For each new table, call `rapt_own_table('public.<table>', '<class>')` in the file that creates it. That
+   turns on row security and adds the policy, the grants and the triggers of its class. A table that no
+   migration names is not touched, and the application cannot use it.
+
+   | Class | The application may |
+   |---|---|
+   | `append_only` | read and insert |
+   | `keep_rows` | read, insert and update |
+   | `deletable` | read, insert, update and delete |
+   | `derived` | read. Only triggers write it |
+
+3. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from
+   the TypeScript schema, and compares their tables, columns, constraints and indexes. Triggers, functions,
+   policies and grants are not in the schema, so they need tests of their own.
 
 Never edit a migration that has been applied anywhere. The runner stores each file's SHA-256 and
 refuses to run if one changed.

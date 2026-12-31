@@ -56,8 +56,9 @@ Remote hosts always use TLS with the certificate and host name checked. For a pr
 
 ## The login role
 
-Create it by hand, once for each environment, without `BYPASSRLS` or ownership of any table. Set the
-same limits on it, for anything that connects without this client:
+Create it by hand, once for each environment, as a member of `rapt_app` and without `BYPASSRLS` or
+ownership of any table. The migration gives `rapt_app` timeouts, or warns and goes on when somebody else
+created that role. Postgres does not pass role settings on to members, so always set them on the login role:
 
 ```sql
 alter role <login role> set statement_timeout = '10s';
@@ -65,7 +66,8 @@ alter role <login role> set lock_timeout = '5s';
 alter role <login role> set idle_in_transaction_session_timeout = '10s';
 ```
 
-Behind a pooler, reconnect the server connections after changing them.
+They cover anything that connects without this client. Behind a pooler, reconnect the server
+connections after changing them.
 
 ## Server logs
 
