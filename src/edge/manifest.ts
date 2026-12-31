@@ -55,8 +55,9 @@ export function signEdgeManifest(unsigned: UnsignedEdgeManifest, signingKey: str
 }
 
 /**
- * Parses a manifest and checks its signature. Returns the parsed copy, which is exactly what the signature
- * covers, or null when the signature does not match. Throws when the manifest does not fit the schema.
+ * Parses a manifest and checks its signature. Returns the parsed copy, in which the signature covers every
+ * field but `signature_hex` itself, or null when it does not match. Throws when the manifest does not fit
+ * the schema.
  */
 function readSignedManifest(manifest: SignedEdgeManifest, signingKey: string): SignedEdgeManifest | null {
   const parsed = SignedEdgeManifestSchema.parse(manifest);

@@ -51,7 +51,7 @@ function signed(): SignedEdgeManifest {
 const scan = (manifest: SignedEdgeManifest, id: string, options: { now?: Date; minRequiredLedgerSeq?: number } = {}) =>
   evaluateGenericScan(manifest, id, KEY, { now: NOW, ...options });
 
-/** What a JSON body with a `__proto__` key gives: an own key of that name, which an object literal cannot have. */
+/** What a JSON body with a `__proto__` key gives: an own key of that name. In an object literal, `__proto__: x` sets the prototype. */
 function withOwnProtoKey(manifest: SignedEdgeManifest, id: string): SignedEdgeManifest {
   const editions = JSON.stringify(manifest.editions).replace(/^\{/, `{"__proto__":${JSON.stringify(entry(id))},`);
   return { ...manifest, editions: JSON.parse(editions) as SignedEdgeManifest["editions"] };
@@ -108,15 +108,20 @@ describe("evaluateGenericScan reads only the checked copy", () => {
     for (const id of Object.keys(manifest.editions)) expect(scan(manifest, id).reason).toBe("invalid_signature");
   });
 
-  it("reads each field once, so a value cannot differ between the check and the answer", () => {
+  // Each case signs one value and gives another from the second read on, which would change the answer.
+  it.each<[keyof SignedEdgeManifest, unknown, string, { now?: Date; minRequiredLedgerSeq?: number }, string]>([
+    ["editions", { withdrawn: entry("withdrawn") }, "withdrawn", {}, "withdrawn_edition"],
+    ["generated_at", "2026-12-31T10:06:00Z", "open", { now: new Date("2026-12-31T10:06:00Z") }, "stale_manifest"],
+    ["ledger_seq", 8, "open", { minRequiredLedgerSeq: 8 }, "stale_manifest"],
+    ["tombstoned_editions", [], "recalled", {}, "withdrawn_edition"],
+    ["tombstoned_bundles", [], "old-bundle", {}, "withdrawn_edition"],
+  ])("reads %s once, so it cannot differ between the check and the answer", (field, later, id, options, reason) => {
     const manifest = signed();
+    const first = manifest[field];
     let reads = 0;
-    const editions = manifest.editions;
-    Object.defineProperty(manifest, "editions", {
-      enumerable: true,
-      get: () => (reads++ === 0 ? editions : { ...editions, withdrawn: entry("withdrawn") }),
-    });
-    expect(scan(manifest, "withdrawn")).toEqual({ allowed: false, reason: "withdrawn_edition" });
+    Object.defineProperty(manifest, field, { enumerable: true, get: () => (reads++ === 0 ? first : later) });
+    expect(scan(manifest, id, options)).toEqual({ allowed: false, reason });
+    expect(reads).toBe(1);
   });
 
   it.each(["constructor", "toString", "hasOwnProperty", "__proto__"])("does not know an edition called %s", (id) => {
