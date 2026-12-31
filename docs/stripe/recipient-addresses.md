@@ -37,7 +37,7 @@ export const isRecipientAddress = (value: string): boolean =>
 Checkout does this once, before it saves the address. In this order:
 
 1. Remove white space at both ends.
-2. Split at the last `@`.
+2. Split at the last `@`. Refuse it if there is none.
 3. Refuse it if the part before the `@` has anything but printable ASCII. Do this before step 5, because
    lower-casing turns a few foreign letters into plain ones, and the mail would go to somebody else.
 4. If the domain has non-ASCII characters, turn it into Punycode with `domainToASCII` from `node:url`.
@@ -61,6 +61,7 @@ The mail code does none of these steps. It checks the stored form and refuses an
 | `jörg@example.org` | Refused: not ASCII before the `@` |
 | `.buyer@example.org`, `buyer.@example.org`, `a..b@example.org` | Refused: dots |
 | `"a b"@example.org`, `a b@example.org` | Refused: quotes, space |
+| `buyer.example.com` | Refused: no `@` |
 | `buyer@localhost`, `buyer@example.org.`, `buyer@example.c` | Refused: domain |
 | `buyer@192.0.2.1`, `buyer@[192.0.2.1]` | Refused: IP address |
 | `buyer@-example.org`, `buyer@example-.org`, `buyer@exa_mple.org` | Refused: label |
@@ -82,7 +83,7 @@ The mail code does none of these steps. It checks the stored form and refuses an
 | Place | Today | Change |
 |---|---|---|
 | `mailbox` in `src/emails/render.ts` | `z.string().max(254).email()` refuses `/`, `&` and `=` before the `@`, and a Punycode last label. It takes 65 characters before the `@`, and `buyer@example-.org` | Use the rule above for the recipient |
-| `normalizeMailAddress` in `src/mailer/types.ts` | Takes non-ASCII before the `@`, stray dots, an IP address and a last label of one character | Use the rule above for the recipient |
+| `normalizeMailAddress` in `src/mailer/types.ts` | Takes non-ASCII before the `@`, stray dots, an IP address and a last label of one character. Removes white space and lower-cases first, which turns the Kelvin sign into a plain `k` | Use the rule above for the recipient, on the text as it is |
 
 Our own sender and reply addresses are configuration. They may keep their own rules.
 
@@ -92,4 +93,6 @@ We send Stripe no address, so its page asks the buyer for one. That is for Strip
 from the order's, and the webhook drops it. Never send order mail to it.
 
 Not checked: whether Resend takes every sign in the list. Send one test mail to an address with `/`, `&`
-and `=` before launch. If it refuses one, take that sign out of the rule here first.
+and `=` before launch, and one to an address such as `=?utf-8?q?a=40b?=@` with a domain of ours, which old
+mail software could read as another address. If one does not arrive as it was written, take the sign out of
+the rule here first.
