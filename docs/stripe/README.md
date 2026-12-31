@@ -245,7 +245,7 @@ How that maps to the ports:
   id and charge id they name, hashed and in sorted order: `rapt_payments_lock(intent, charge)`, as a statement
   of its own. A lock on the payment row is not enough: while the payment is still being written there is none,
   and the refund would be kept aside for good. **`withdraw_playback` takes neither lock.**
-- **`mayPlayOrPrint`** is `select rapt_orders_may_play_or_print($1)`: `paid_at` is set, the status is not
+- **`mayPlayOrPrint`** is `select rapt_orders_may_play_or_print($1)`: the order has its payment, the status is not
   `canceled` or `refunded` and `deletion_state` is `ACTIVE`. Do not ask for the status `paid`, because it moves on to
   printing and delivery. It reads both restriction tables in **one statement**. Two statements could look at
   the permanent table just before the handover and at the pending table just after it, and miss the

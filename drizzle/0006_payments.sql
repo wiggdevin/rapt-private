@@ -223,7 +223,8 @@ create trigger pending_restrictions_handover before delete on pending_restrictio
   for each row execute function rapt_payments_handover();
 --> statement-breakpoint
 -- Whether an order may play or print, now. One statement, so that it cannot miss a restriction on its way from one table
--- to the other. It locks nothing and waits for nobody. Volatile, so that it does not answer from the caller's snapshot.
+-- to the other. It locks nothing and waits for nobody. Volatile, so that under
+-- READ COMMITTED it does not answer from the snapshot of the caller's statement.
 create function rapt_orders_may_play_or_print(target text) returns boolean
 language sql volatile set search_path = pg_catalog, pg_temp as $$
   select exists (

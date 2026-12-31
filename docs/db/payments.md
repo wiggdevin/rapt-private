@@ -44,12 +44,14 @@ never deleted. An order that became `paid` before this migration has no payment 
 `select rapt_orders_may_play_or_print($1)` says yes when the order has its payment, is neither `canceled` nor `refunded`,
 is ACTIVE, and no restriction of either table names its payment intent or its charge. It is no for an unknown order. It
 reads everything in one statement, takes no lock and stores nothing. Ask again each time, and right before a step that
-cannot be undone. The answer can be out of date a moment later.
+cannot be undone. The answer can be out of date a moment later. Ask under `READ COMMITTED`: a `REPEATABLE READ`
+transaction gets the answer from when it began, and nothing refuses that.
 
 ## Refunds and disputes
 
 No rule compares them with a payment: a sum above what was paid, another currency, a status that goes back, an unknown
-status and a payment that is not there are all stored. Nothing here changes the order, and no refund or dispute
+status and a payment that is not there are all stored. A status and a reason are always there, because `planEvent` makes no
+command without them. Nothing here changes the order, and no refund or dispute
 writes or removes a restriction.
 
 - **A newer report** updates the row, `on conflict (stripe_refund_id) do update`. `occurred_at` is when Stripe created the
@@ -70,7 +72,8 @@ includes the first. These writes need `READ COMMITTED`.
 - **Read after the lock.** To decide before writing, call `rapt_payments_lock(intent, charge)` as a statement of its own
   at the start of the transaction. It takes any number of ids and skips nulls. Name all of them in one call.
 - **The order of locks** is ids, order, fence. A transaction that locks an order first and then writes here can deadlock.
-  `PlaneCDatabase.withTransaction` repeats it.
+  So can two reports of the same refund or dispute, one by a plain `update`, which locks the row before the ids, and one by
+  an insert. Calling `rapt_payments_lock` first avoids both. `PlaneCDatabase.withTransaction` repeats a deadlock.
 - A restriction and a payment can commit at the same moment without seeing each other. Both are then stored, and the next
   question gets a no.
 
