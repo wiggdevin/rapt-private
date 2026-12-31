@@ -4,6 +4,7 @@ import type {
   DeletionIncident,
   DeletionReceiptRecord,
   ExternalCopiesState,
+  ExternalCopyKind,
   SweepResultDecision,
 } from "../../src/deletion/ports.js";
 import {
@@ -27,6 +28,7 @@ const NO_COPIES: ExternalCopiesState = {
   print_vendor: "not_applicable",
 };
 const refused = (reason: string) => ({ ok: false, reason });
+const byText = (x: unknown, y: unknown) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1);
 const iso = (ms: number) => new Date(ms).toISOString();
 
 const create: Step = (order) => order.create();
@@ -137,15 +139,17 @@ async function newTicket(order: OrderCalls): Promise<number> {
   return (await order.sweeps()).length;
 }
 
-/** A clean result on this ticket is refused and recorded with the reason, and changes nothing else. */
+/** A clean result on this ticket, the only open one, is refused and recorded with the reason, and changes nothing else. */
 async function refusedAndRecorded({ clock }: DeletionStoreFixture, order: OrderCalls, ticket: number, reason: string) {
+  const bySeq = async () => (await order.sweeps()).sort((x, y) => x.seq - y.seq);
   const before = await order.look();
-  const open = (await order.sweeps()).filter((sweep) => !sweep.result).map(({ seq }) => seq);
+  const sweeps = await bySeq();
+  expect(sweeps.filter((sweep) => !sweep.result)).toHaveLength(1);
   expect(await order.record(ticket)).toEqual(refused(reason));
   const after = await order.look();
   expect(after).toEqual({ ...before, sweeps: after["sweeps"] });
-  const results = (await order.sweeps()).filter(({ seq, result }) => open.includes(seq) && result);
-  expect(results).toMatchObject([{ result: { leftovers: 0, recordedAtMs: clock.nowMs(), refusal: reason } }]);
+  const result = { leftovers: 0, recordedAtMs: clock.nowMs(), refusal: reason };
+  expect(await bySeq()).toEqual(sweeps.map((sweep) => (sweep.result ? sweep : { ...sweep, result })));
 }
 
 /** The result was accepted, and the receipt in the answer is the stored one. */
@@ -208,7 +212,8 @@ async function throwsInEveryMethod(fixture: DeletionStoreFixture, realId: string
     }
     expect([await order.look(), await order.logs()]).toEqual(before);
   }
-  const { order: unknown } = newOrder(fixture, newOrderId(), [1]);
+  // With a ticket that the store gave, because it may refuse a number that no ticket can have without looking for it.
+  const { order: unknown } = newOrder(fixture, newOrderId(), tickets);
   for (const [name, call] of Object.entries(everyMethodOf(unknown))) {
     const lookups = fixture.lookups();
     await call().catch(() => undefined);
@@ -216,6 +221,9 @@ async function throwsInEveryMethod(fixture: DeletionStoreFixture, realId: string
     if (!isCounted) throw new Error(`Harness: ${name} looked for an order, and that was not counted`);
   }
 }
+
+type Name = "c1" | "c2";
+const tick: Step = (order) => order.advance(1);
 
 const RULES: readonly StoreCheck[] = [
   {
@@ -265,7 +273,8 @@ const RULES: readonly StoreCheck[] = [
         await fixture.store.recordDurableDeleteOrder(order.orderId, 1);
         await expect(order.mark()).rejects.toThrow();
         const reached = await cutOff(fixture, () => order.log(), point);
-        const logs = async () => (await order.logs()).map((generations) => [...generations].sort());
+        // The fixture may read the logs in another order each time.
+        const logs = async () => (await order.logs()).map((generations) => [...generations].sort()).sort(byText);
         const before = await logs();
         const written = before.map((generations) => generations.includes(2));
         logCount = written.length;
@@ -460,21 +469,37 @@ const RULES: readonly StoreCheck[] = [
     async run(fixture) {
       const { clock } = fixture;
       const [print, ai, download] = ["print_vendor", "ai_vendor", "downloaded_print_composite"] as const;
-      const kinds = { c1: print, c2: print, c3: print, c4: ai, c5: download } as const;
-      // The first one of each pair is registered first, and c1 was allowed before the deletion.
-      const registered = [["c1", "c2"], ["c2", "c3"], ["c1", "c4"], ["c1", "c5"]] as const;
-      const runs = registered.flatMap((pair) => [
-        { pair, earlier: pair[0], last: pair[1] },
-        { pair, earlier: pair[1], last: pair[0] },
-      ]);
-      for (const { pair, earlier, last } of runs) {
-        const { order, other } = await preparedOrder(fixture, [create]);
-        if (pair[0] === "c1") await order.print("c1");
-        await order.begin();
-        for (const name of pair) {
-          await clock.advance(1);
-          if (name !== "c1") await order.declare([name], kinds[name]);
-        }
+      const kindPairs = [[print, print], [print, ai], [ai, print], [print, download], [download, print]] as const;
+      // How c1 and then c2 become known. Between two times the clock moves on, so that a store can tell them apart.
+      const ways: Record<string, (kinds: Record<Name, ExternalCopyKind>) => readonly Step[]> = {
+        "both declared at one time": ({ c1, c2 }) => [begin, (o) => o.declare(["c1"], c1), (o) => o.declare(["c2"], c2)],
+        "both declared": ({ c1, c2 }) => [begin, tick, (o) => o.declare(["c1"], c1), tick, (o) => o.declare(["c2"], c2)],
+        "one allowed before the deletion": ({ c1, c2 }) => [
+          (o) => o.print("c1", c1),
+          tick,
+          begin,
+          tick,
+          (o) => o.declare(["c2"], c2),
+        ],
+        "both allowed before the deletion": ({ c1, c2 }) => [
+          (o) => o.print("c1", c1),
+          tick,
+          (o) => o.print("c2", c2),
+          tick,
+          begin,
+        ],
+      };
+      const runs = Object.values(ways).flatMap((way) =>
+        kindPairs.flatMap(([c1, c2]) => {
+          const kinds = { c1, c2 };
+          return [
+            { way, kinds, earlier: "c1", last: "c2" } as const,
+            { way, kinds, earlier: "c2", last: "c1" } as const,
+          ];
+        }),
+      );
+      for (const { way, kinds, earlier, last } of runs) {
+        const { order, other } = await preparedOrder(fixture, [create, ...way(kinds)]);
         for (const step of ready.slice(2)) await step(order);
         const history = await historyOf(fixture, other);
         await accepted(order, sweep(order));
@@ -485,7 +510,7 @@ const RULES: readonly StoreCheck[] = [
         await clock.advance(1_000);
         await order.confirm(earlier);
         const isKindDone = kinds[earlier] !== kinds[last];
-        const confirmed = (name: typeof earlier | typeof last) => ({
+        const confirmed = (name: Name) => ({
           externalCopies: { ...history.current().externalCopies, [kinds[name]]: "confirmed" },
         });
         await history.grewBy(isKindDone ? confirmed(earlier) : null);
@@ -603,19 +628,29 @@ const RULES: readonly StoreCheck[] = [
     name: "no receipt is FINAL from a time before a confirmation, also when no revision tells of that confirmation",
     async run(fixture) {
       const { clock } = fixture;
-      const copies: Step = (order) => order.declare(["c1", "c2"]);
-      for (const [earlier, last] of [["c1", "c2"], ["c2", "c1"]] as const) {
+      // The copies in the order in which they are registered, and the one of them whose confirmation has the latest time.
+      // It is never the last to be confirmed, because that adds a revision with the same time.
+      const all = ["c1", "c2", "c3"];
+      const runs = [all.slice(0, 2), all].flatMap((names) =>
+        names.flatMap((latest) => {
+          const others = names.filter((name) => name !== latest);
+          return others.map((_, index) => ({ names, latest, before: others.slice(0, index), after: others.slice(index) }));
+        }),
+      );
+      for (const { names, latest, before, after } of runs) {
+        const copies: Step = (order) => order.declare(names);
         const { order, other } = await preparedOrder(fixture, [create, copies, ...ready.slice(1)]);
         const history = await historyOf(fixture, other);
+        for (const name of before) await order.confirm(name);
         await clock.advance(1_000);
-        await order.confirm(earlier);
+        await order.confirm(latest);
         await history.grewBy(null);
-        // The other copy is still outstanding, so this sweep could not lead to FINAL. It is refused all the same.
+        // Another copy is still outstanding, so this sweep could not lead to FINAL. It is refused all the same.
         await clock.advance(-1);
         const whileOutstanding = await newTicket(order);
         await refusedAndRecorded(fixture, order, whileOutstanding, "clock_behind_receipt");
         await clock.advance(-499);
-        await order.confirm(last);
+        for (const name of after) await order.confirm(name);
         await history.grewBy({ externalCopies: { ...NO_COPIES, print_vendor: "confirmed" } });
         await clock.advance(499);
         const afterTheLast = await newTicket(order);
