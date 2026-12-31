@@ -5,7 +5,7 @@ import {
   resolveHorizonLimits,
   type DeletionHorizonLimits,
 } from "./horizon.js";
-import { assertFencedOrderId } from "./keys.js";
+import { assertFencedOrderId, isFinalKeyOf } from "./keys.js";
 import {
   EXTERNAL_COPY_KINDS,
   type DeletionAuthorizationStore,
@@ -25,13 +25,16 @@ interface OrderRow {
   order: Omit<FencedOrderRecord, "inFlightPromotions">;
   grants: StagingGrantRecord[];
   promotions: Map<string, PromotionRecord>;
+  releasedPromotionIds: Set<string>;
   externalCopies: Map<string, ExternalCopyRecord>;
   externalCopiesClosedAtMs: number | null;
 }
 
 /**
  * Reference implementation of the store. Each method body runs without an `await`, which is what makes it one atomic
- * step here, and does everything that can throw before its first write.
+ * step here. It goes through the same steps in the same order: copy the input, read the clock, read the state, decide,
+ * write. The first two can run code of the caller, which may call this store again, so no state is read before them.
+ * Everything that can throw comes before the first write.
  */
 export class InMemoryDeletionStore implements DeletionAuthorizationStore {
   private readonly rows = new Map<string, OrderRow>();
@@ -53,6 +56,7 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
         order: { orderId, deletionState: "ACTIVE", orderGeneration: 1 },
         grants: [],
         promotions: new Map(),
+        releasedPromotionIds: new Set(),
         externalCopies: new Map(),
         externalCopiesClosedAtMs: null,
       };
@@ -65,12 +69,13 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
     orderId: string;
     limits: Readonly<DeletionHorizonLimits>;
   }): Promise<StagingGrantDecision> {
-    const limits = resolveHorizonLimits(request.limits);
-    const row = this.rows.get(request.orderId);
-    const reason = refusal(row);
+    const { orderId, limits: givenLimits } = request;
+    const limits = resolveHorizonLimits(givenLimits);
+    const expiresAtMs = deadlineAfter(this.nowMs(), limits.maxTokenLifeSeconds * 1000);
+    const row = this.rows.get(orderId);
+    const reason = stateRefusal(row);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
     const generation = row.order.orderGeneration;
-    const expiresAtMs = deadlineAfter(this.nowMs(), limits.maxTokenLifeSeconds * 1000);
     row.grants.push({ generation, expiresAtMs, limits });
     return { ok: true, generation, expiresAtMs };
   }
@@ -85,19 +90,24 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
     promotionId: string;
     finalKey: string;
   }): Promise<FenceDecision> {
-    const { promotionId, finalKey } = request;
+    const { orderId, generation, promotionId, finalKey } = request;
     assertReference(promotionId, "promotion id");
-    const row = this.rows.get(request.orderId);
-    const reason = refusal(row, request.generation);
+    const registeredAtMs = this.nowMs();
+    const row = this.rows.get(orderId);
+    const reason = refusal(row, generation);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
+    if (!isFinalKeyOf(finalKey, orderId)) throw new Error("The final key is not one of this order");
     const known = row.promotions.get(promotionId);
-    if (known) return known.finalKey === finalKey ? { ok: true } : { ok: false, reason: "id_already_used" };
-    row.promotions.set(promotionId, { promotionId, finalKey, registeredAtMs: this.nowMs() });
+    if (row.releasedPromotionIds.has(promotionId) || (known && known.finalKey !== finalKey)) {
+      return { ok: false, reason: "id_already_used" };
+    }
+    if (!known) row.promotions.set(promotionId, { promotionId, finalKey, registeredAtMs });
     return { ok: true };
   }
 
   async releasePromotion(orderId: string, promotionId: string): Promise<void> {
-    this.rows.get(orderId)?.promotions.delete(promotionId);
+    const row = this.rows.get(orderId);
+    if (row?.promotions.delete(promotionId)) row.releasedPromotionIds.add(promotionId);
   }
 
   async listPromotions(orderId: string): Promise<PromotionRecord[]> {
@@ -107,16 +117,17 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
   async authorizeExternalCopy(
     request: ExternalCopyId & { orderId: string; generation: number },
   ): Promise<FenceDecision> {
-    const { orderId, copyId, kind } = request;
-    assertExternalCopyId(request);
+    const { orderId, generation, copyId, kind } = request;
+    const copy = plainCopyId({ copyId, kind });
+    const nowMs = this.nowMs();
     const row = this.rows.get(orderId);
-    const reason = refusal(row, request.generation);
+    const reason = refusal(row, generation);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
     // A confirmed copy is gone. Media that is sent again is another copy and needs its own id.
-    if (this.isUsedForAnother(orderId, request) || row.externalCopies.get(copyId)?.confirmation) {
+    if (this.isUsedForAnother(orderId, copy) || row.externalCopies.get(copyId)?.confirmation) {
       return { ok: false, reason: "id_already_used" };
     }
-    this.addExternalCopies(row, [{ copyId, kind }], this.nowMs());
+    this.addExternalCopies(row, [copy], nowMs);
     return { ok: true };
   }
 
@@ -124,9 +135,12 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
     orderId: string;
     copies: readonly ExternalCopyId[];
   }): Promise<ExternalCopyList> {
-    const row = this.mustFind(request.orderId);
-    this.assertDeclarable(request.orderId, request.copies);
-    this.addExternalCopies(row, request.copies, this.nowMs());
+    const { orderId, copies: givenCopies } = request;
+    const copies = [...givenCopies].map(plainCopyId);
+    const nowMs = this.nowMs();
+    const row = this.mustFind(orderId);
+    this.assertDeclarable(orderId, copies);
+    this.addExternalCopies(row, copies, nowMs);
     return externalCopiesOf(row);
   }
 
@@ -134,11 +148,13 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
     orderId: string;
     copies: readonly ExternalCopyId[];
   }): Promise<ExternalCopyList> {
-    const row = this.mustFind(request.orderId);
-    if (row.order.deletionState === "ACTIVE") throw new Error(`Order ${request.orderId} is not being deleted`);
-    this.assertDeclarable(request.orderId, request.copies);
+    const { orderId, copies: givenCopies } = request;
+    const copies = [...givenCopies].map(plainCopyId);
     const nowMs = this.nowMs();
-    this.addExternalCopies(row, request.copies, nowMs);
+    const row = this.mustFind(orderId);
+    if (row.order.deletionState === "ACTIVE") throw new Error(`Order ${orderId} is not being deleted`);
+    this.assertDeclarable(orderId, copies);
+    this.addExternalCopies(row, copies, nowMs);
     row.externalCopiesClosedAtMs ??= nowMs;
     return externalCopiesOf(row);
   }
@@ -149,9 +165,10 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
     const { orderId, copyId, confirmedBy, evidenceRef } = request;
     assertReference(confirmedBy, "confirmer");
     assertReference(evidenceRef, "evidence reference");
+    const recordedAtMs = this.nowMs();
     const copy = this.mustFind(orderId).externalCopies.get(copyId);
     if (!copy) throw new Error(`Unknown external copy for order ${orderId}`);
-    copy.confirmation ??= { confirmedBy, evidenceRef, recordedAtMs: this.nowMs() };
+    copy.confirmation ??= { confirmedBy, evidenceRef, recordedAtMs };
     return structuredClone(copy);
   }
 
@@ -160,13 +177,15 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
   }
 
   async beginDeletion(request: { orderId: string; horizonMs: number }): Promise<FencedOrderRecord> {
-    const row = this.mustFind(request.orderId);
+    const { orderId, horizonMs } = request;
+    const nowMs = this.nowMs();
+    const row = this.mustFind(orderId);
     const { order } = row;
     if (order.deletionState === "DELETED") return orderOf(row);
-    const startedAtMs = order.deletionStartedAtMs ?? this.nowMs();
+    const startedAtMs = order.deletionStartedAtMs ?? nowMs;
     const horizonExpiresAtMs = row.grants.reduce(
       (latest, grant) => Math.max(latest, grantSettledAtMs(startedAtMs, grant)),
-      Math.max(order.horizonExpiresAtMs ?? 0, deadlineAfter(startedAtMs, request.horizonMs)),
+      Math.max(order.horizonExpiresAtMs ?? 0, deadlineAfter(startedAtMs, horizonMs)),
     );
     row.order = {
       ...order,
@@ -194,11 +213,10 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
     return owner !== orderId || this.rows.get(owner)?.externalCopies.get(copyId)?.kind !== kind;
   }
 
-  /** Checks the whole batch, so that a bad entry cannot leave the ones before it behind. */
+  /** Checks the whole batch against the state, so that a bad entry cannot leave the ones before it behind. */
   private assertDeclarable(orderId: string, copies: readonly ExternalCopyId[]): void {
     const kinds = new Map<string, string>();
     for (const copy of copies) {
-      assertExternalCopyId(copy);
       const sameId = kinds.get(copy.copyId);
       if (this.isUsedForAnother(orderId, copy) || (sameId !== undefined && sameId !== copy.kind)) {
         throw new Error("An external copy id is already used for another copy");
@@ -216,11 +234,14 @@ export class InMemoryDeletionStore implements DeletionAuthorizationStore {
   }
 }
 
-function refusal(row: OrderRow | undefined, generation?: number): FenceRefusal | null {
+function stateRefusal(row: OrderRow | undefined): FenceRefusal | null {
   if (!row) return "order_not_found";
-  if (row.order.deletionState !== "ACTIVE") return `order_state_${row.order.deletionState}`;
-  if (generation !== undefined && generation !== row.order.orderGeneration) return "stale_generation";
-  return null;
+  return row.order.deletionState === "ACTIVE" ? null : `order_state_${row.order.deletionState}`;
+}
+
+/** For calls that name the generation they belong to. A missing one is refused like an old one. */
+function refusal(row: OrderRow | undefined, generation: number): FenceRefusal | null {
+  return stateRefusal(row) ?? (row?.order.orderGeneration === generation ? null : "stale_generation");
 }
 
 /** Ids and references end up in logs and receipts, so free text is refused. The value is not repeated in the error. */
@@ -228,9 +249,11 @@ function assertReference(value: string, name: string): void {
   if (typeof value !== "string" || !/^[A-Za-z0-9_.:-]{1,120}$/.test(value)) throw new Error(`Invalid ${name}`);
 }
 
-function assertExternalCopyId({ copyId, kind }: ExternalCopyId): void {
+/** Reads each field once. What was checked here is what is compared and stored. */
+function plainCopyId({ copyId, kind }: ExternalCopyId): ExternalCopyId {
   assertReference(copyId, "external copy id");
   if (!EXTERNAL_COPY_KINDS.includes(kind)) throw new Error("Unknown kind of external copy");
+  return { copyId, kind };
 }
 
 function orderOf(row: OrderRow): FencedOrderRecord {

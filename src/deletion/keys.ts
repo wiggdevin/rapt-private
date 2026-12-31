@@ -41,6 +41,12 @@ export function isFinalFilename(name: string): boolean {
   return typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name);
 }
 
+/** True for exactly the keys a promotion of this order may write: its final prefix and one plain filename. */
+export function isFinalKeyOf(key: unknown, orderId: string): key is string {
+  const prefix = finalPrefixFor(orderId);
+  return typeof key === "string" && key.startsWith(prefix) && isFinalFilename(key.slice(prefix.length));
+}
+
 /**
  * One exact ETag in visible ASCII, so that a header can carry it. `*` or a list would let `x-amz-copy-source-if-match`
  * accept bytes that nobody verified.
