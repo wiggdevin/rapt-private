@@ -71,6 +71,8 @@ export const REVIEW_REASONS = [
   "payment_bound_to_another_order",
   "session_bound_to_another_order",
   "order_bound_to_another_session",
+  // No session was saved for the order, so nothing but the event says that this one is the order's.
+  "unknown_session",
   // The payment we already have for this order comes back with another charge.
   "payment_has_another_charge",
   // Stripe says a payment failed on an order that is already paid.

@@ -262,13 +262,15 @@ describe("starting checkout", () => {
       expect(await codeOf(checkout.start(id))).toBe("order_not_found");
     }
     expect(asked).toEqual(["ord_missing"]);
+    const { sessionId } = await checkout.start(ORDER_ID);
+    calls.length = 0;
     await orders.apply({
       kind: "mark_paid",
       commandId: "c1",
       eventId: "evt_1",
       occurredAt: START_SECONDS,
       orderId: ORDER_ID,
-      checkoutSessionId: "cs_1",
+      checkoutSessionId: sessionId,
       paymentIntentId: PAYMENT_ID,
       chargeId: CHARGE_ID,
       amount: TOTAL,

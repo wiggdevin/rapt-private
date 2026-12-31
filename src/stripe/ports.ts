@@ -86,6 +86,7 @@ export type RejectionReason = Extract<
   | "payment_bound_to_another_order"
   | "session_bound_to_another_order"
   | "order_bound_to_another_session"
+  | "unknown_session"
   | "payment_has_another_charge"
   /** The order was canceled, or its deletion has started, before the buyer paid. */
   | "order_closed"
@@ -100,7 +101,10 @@ export type CommandResult =
   | { outcome: "applied"; review?: RejectionReason }
   /** The effect was already in place. Repeats the `review` of the first time. */
   | { outcome: "duplicate"; review?: RejectionReason }
-  /** Nothing was changed, and it will never succeed. `withdraw_playback` may not be rejected. */
+  /**
+   * Nothing was changed, and as things are it never succeeds. Do not remember it: once a person has put
+   * right what was wrong, the same command has to go through. `withdraw_playback` may not be rejected.
+   */
   | { outcome: "rejected"; reason: RejectionReason };
 
 export interface CheckoutOrder {
@@ -130,9 +134,13 @@ export interface OrderCommands {
    * - A payment intent, a charge and a checkout session each belong to one order for good, and an
    *   order to one of each. A command that says otherwise is rejected and changes neither order.
    *   Two of them at the same moment must not both pass.
+   * - Only the session that `saveCheckoutSession` saved for an order may pay or fail it. If none was
+   *   saved, that is `unknown_session`. The order id in the event is no proof: the buyer gets the
+   *   address after the save, so nobody can have paid on a page of this order.
    * - `mark_paid` is applied only if the amount equals the order's own and is one we can charge
    *   (`isChargeable`), so a free order is never paid. It never reopens a canceled or deleting
-   *   order: that is `order_closed`.
+   *   order: that is `order_closed`. On such an order `mark_payment_failed` is a duplicate, also if no
+   *   session was ever saved for it.
    * - `withdraw_playback` is kept against the payment, by payment intent and by charge, so an order
    *   paid later by that payment never becomes playable. No command here undoes it.
    * - `mark_paid` and `withdraw_playback` for one payment can run at the same moment. The

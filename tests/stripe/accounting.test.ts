@@ -11,6 +11,7 @@ import {
   CHARGE_ID,
   dispute,
   harness,
+  openPage,
   order,
   ORDER_ID,
   PAYMENT_ID,
@@ -251,6 +252,7 @@ describe("refund accounting", () => {
     const twoOrders = () => {
       const h = harness();
       h.orders.addOrder(order({ orderId: SECOND }));
+      void openPage(h.orders, SECOND, other.id);
       return h;
     };
     const events: [string, string, Record<string, unknown>, string][] = [
