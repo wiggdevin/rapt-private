@@ -199,7 +199,7 @@ export class ResendMailer {
     let begun: Begun | number | null = null;
     let open = true;
     // Synchronous on purpose: with an `await` in here, the lock could go between the last check and the request.
-    const start = (): void => {
+    const start = (): undefined => {
       const nowMs = this.now();
       // The port gave up before, it called us twice, or the read took too long.
       if (!open || begun !== null || nowMs > untilMs) return;

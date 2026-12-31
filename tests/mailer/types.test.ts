@@ -49,6 +49,14 @@ describe("recipient address", () => {
     expect(normalizeMailAddress(address)).toBeNull();
     expect(() => validateMail({ ...message, to: address })).toThrow("Email message refused: invalid to");
   });
+
+  it.each([[["pat@example.com"]], [{ toString: () => "pat@example.com" }], [new String("pat@example.com")], [null], [undefined], [1]])(
+    "refuses %j, which is not a string",
+    (value) => {
+      expect(normalizeMailAddress(value)).toBeNull();
+      expect(() => validateMail({ ...message, to: value as string })).toThrow("Email message refused: invalid to");
+    },
+  );
 });
 
 describe("message check", () => {
@@ -59,12 +67,29 @@ describe("message check", () => {
     ["subject", { subject: "x".repeat(501) }],
     ["body", { html: "" }],
     ["body", { text: " " }],
+    ["subject", { subject: 1 }],
+    ["subject", { subject: ["Your card"] }],
+    ["body", { html: ["<p>Hi</p>"] }],
+    ["body", { text: undefined }],
     ["template", { template: "order confirmation" }],
+    ["template", { template: undefined }],
+    ["template", { template: null }],
+    ["template", { template: ["order_confirmation"] }],
+    ["idempotencyKey", { idempotencyKey: ["a"] }],
     ["idempotencyKey", { idempotencyKey: null }],
     ["idempotencyKey", { idempotencyKey: "" }],
     ["idempotencyKey", { idempotencyKey: "a b" }],
     ["idempotencyKey", { idempotencyKey: "k".repeat(257) }],
     ["tags", { tags: [{ name: "kind", value: "a b" }] }],
+    ["tags", { tags: [{ name: "a b", value: "kind" }] }],
+    ["tags", { tags: [{ name: "", value: "kind" }] }],
+    ["tags", { tags: [{ name: "n".repeat(257), value: "kind" }] }],
+    ["tags", { tags: [{}] }],
+    ["tags", { tags: [{ name: "kind" }] }],
+    ["tags", { tags: [{ name: null, value: "kind" }] }],
+    ["tags", { tags: [{ name: ["kind"], value: "a" }] }],
+    ["tags", { tags: [null] }],
+    ["tags", { tags: "kind" }],
     ["tags", { tags: [{ name: "kind", value: "a" }, { name: "kind", value: "b" }] }],
   ])("refuses a bad %s and never quotes it", (field, change) => {
     expect(() => validateMail({ ...message, ...change } as MailMessage)).toThrow(
@@ -80,12 +105,14 @@ describe("message check", () => {
     });
   });
 
-  it("gives another digest when anything the reader sees changes, but not for another key", () => {
+  it("gives another digest when anything the reader sees or a tag changes, but not for another key", () => {
     const digest = (change: Partial<MailMessage>) => mailDigest(validateMail({ ...message, ...change }));
     const original = digest({});
     expect(digest({ idempotencyKey: "other" })).toBe(original);
     for (const change of [{ to: "sam@example.com" }, { subject: "x" }, { html: "x" }, { text: "x" }, { template: "x" }]) {
       expect(digest(change)).not.toBe(original);
     }
+    const tagged = (name: string, value: string) => digest({ tags: [{ name, value }] });
+    expect(new Set([original, tagged("kind", "a"), tagged("kind", "b"), tagged("other", "a")]).size).toBe(4);
   });
 });
