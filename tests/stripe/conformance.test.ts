@@ -294,7 +294,8 @@ const VARIANTS: [variant: string, Breakage][] = [
     (parts) =>
       breaking(parts, ["mark_paid", "mark_payment_failed"], async (command) => {
         const order = insidesOf(parts).orders.get(command.orderId);
-        if (order && !order.checkoutSession) return { outcome: "rejected", reason: "unknown_session" };
+        const dropped = order?.status === "closed" && command.kind === "mark_payment_failed";
+        if (order && !order.checkoutSession && !dropped) return { outcome: "rejected", reason: "unknown_session" };
         return parts.orders.apply(command);
       }),
   ],
@@ -1770,6 +1771,27 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
         await atStep();
         if (order && before && order.status === "closed") order.status = before;
         return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "asks a person about a failed payment for a closed order that never had a session",
+    "an order that was canceled or is being deleted",
+    (parts) =>
+      breaking(parts, ["mark_payment_failed"], async (command) =>
+        insidesOf(parts).orders.get(command.orderId)?.checkoutSession === null
+          ? { outcome: "rejected", reason: "unknown_session" }
+          : parts.orders.apply(command),
+      ),
+  ],
+  [
+    "ties the session of a failed payment to a closed order",
+    "an order that was canceled or is being deleted",
+    (parts) =>
+      breaking(parts, ["mark_payment_failed"], async (command) => {
+        const result = await parts.orders.apply(command);
+        const order = insidesOf(parts).orders.get(command.orderId);
+        if (order && result.outcome !== "rejected") order.checkoutSession ??= { id: command.checkoutSessionId };
+        return result;
       }),
   ],
   [

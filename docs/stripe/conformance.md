@@ -82,7 +82,7 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
   A payment intent, a charge and a session each count for one order, and an order for one of each, also
   when two claims meet. A repeat with other facts is no repeat. An order that was canceled or is being
   deleted is not paid and does not play, not even if that happens in the middle of its payment. A failed
-  payment does not open it again.
+  payment for it is a duplicate: it does not open the order again and does not tie a session to it.
 - **Booking.** A refund that cannot belong to its payment, a total from a charge that was not for this
   payment, and a refund that names two payments are left out, and a person is asked, again for a repeat.
   The refunds that do fit are booked all the same. Refunds are added up by refund id, by their latest

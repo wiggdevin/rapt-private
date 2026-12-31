@@ -139,7 +139,8 @@ export interface OrderCommands {
    *   address after the save, so nobody can have paid on a page of this order.
    * - `mark_paid` is applied only if the amount equals the order's own and is one we can charge
    *   (`isChargeable`), so a free order is never paid. It never reopens a canceled or deleting
-   *   order: that is `order_closed`.
+   *   order: that is `order_closed`. On such an order `mark_payment_failed` is a duplicate, also if no
+   *   session was ever saved for it.
    * - `withdraw_playback` is kept against the payment, by payment intent and by charge, so an order
    *   paid later by that payment never becomes playable. No command here undoes it.
    * - `mark_paid` and `withdraw_playback` for one payment can run at the same moment. The

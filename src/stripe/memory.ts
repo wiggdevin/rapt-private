@@ -387,8 +387,9 @@ export class InMemoryOrderCommands implements OrderCommands {
     if (!state) return reject("unknown_order");
     if (state.status === "paid") return reject("already_paid");
     const conflict = this.wrongSession(state, checkoutSessionId);
+    // A closed order has nothing left to fail, even if it never had a session.
+    if (state.status === "closed" && (conflict === null || conflict === "unknown_session")) return { outcome: "duplicate" };
     if (conflict) return reject(conflict);
-    if (state.status === "closed") return { outcome: "duplicate" };
     state.status = "payment_failed";
     return { outcome: "applied" };
   }

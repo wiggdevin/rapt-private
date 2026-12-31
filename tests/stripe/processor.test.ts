@@ -251,6 +251,38 @@ describe("payments", () => {
     expect(h.orders.applied).toEqual([]);
   });
 
+  it("drops a failed payment for an order that was closed before it had a session", async () => {
+    const answers: CommandResult[] = [];
+    const h = harness({
+      checkedOut: false,
+      wrapOrders: (orders) => ({
+        async apply(command) {
+          const answer = await orders.apply(command);
+          answers.push(answer);
+          return answer;
+        },
+      }),
+    });
+    h.orders.addOrder(order({ orderId: "ord_200" }));
+    h.orders.closeOrder(ORDER_ID);
+    await h.deliver(asyncFailed());
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, needsReview: [] });
+    expect(answers).toEqual([{ outcome: "duplicate" }]);
+    expect(h.orders.orderStatus(ORDER_ID)).toBe("closed");
+    // The closed order did not take the session, so another one still can.
+    expect(await openPage(h.orders, "ord_200", "cs_test_100")).toBe(true);
+  });
+
+  it("asks a person about a failed payment that names the session of another order, even if it is closed", async () => {
+    const h = harness({ checkedOut: false });
+    h.orders.addOrder(order({ orderId: "ord_200" }));
+    await openPage(h.orders, "ord_200", "cs_test_100");
+    h.orders.closeOrder(ORDER_ID);
+    await h.deliver(asyncFailed());
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "session_bound_to_another_order" }]);
+    expect(h.orders.orderStatus("ord_200")).toBe("pending_payment");
+  });
+
   it("treats a late repeat of a payment as a repeat after the order was closed", async () => {
     const h = harness();
     await h.deliver(completed());

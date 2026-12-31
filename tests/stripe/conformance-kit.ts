@@ -1568,10 +1568,18 @@ const PAYING: ConformanceCase[] = [
       await openOrder(store, ports, unpaid);
       await store.closeOrder(unpaid.orderId, why);
       isRejected(await ports.orders.apply(payment(unpaid)), "order_closed");
-      // Whatever the answer is, it does not open the order again.
-      await ports.orders.apply(failure(unpaid));
+      isDone(await ports.orders.apply(failure(unpaid)), "duplicate", undefined, "nobody has to look at that");
       isRejected(await ports.orders.apply(payment(unpaid)), "order_closed");
       await isOff(ports, unpaid, `though its order was ${why}`);
+      // This one was closed before it had a session, and does not take one now.
+      const [bare, next] = [purchase(`${why}_bare`), purchase(`${why}_next`)];
+      for (const { orderId } of [bare, next]) await store.addOrder({ orderId, total: TOTAL });
+      await store.closeOrder(bare.orderId, why);
+      isDone(await ports.orders.apply(failure(bare)), "duplicate", undefined, "there is no session that it could miss");
+      // Closed or without a session: either reason is true.
+      assert.equal((await ports.orders.apply(payment(bare))).outcome, "rejected", `a payment for an order that was ${why}`);
+      const saved = await ports.orders.saveCheckoutSession(next.orderId, pageOf(bare.sessionId));
+      assert.equal(saved, true, "a closed order took the session of a failed payment");
       await buy(store, ports, paid);
       await store.closeOrder(paid.orderId, why);
       await isOff(ports, paid, `though its order was ${why}`);
