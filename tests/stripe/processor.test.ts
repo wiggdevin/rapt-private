@@ -43,6 +43,8 @@ const asyncFailed = () =>
   stripeEvent("checkout.session.async_payment_failed", session({ payment_status: "unpaid" }));
 const opened = (overrides: Record<string, unknown> = {}) =>
   stripeEvent("charge.dispute.created", dispute(overrides));
+const updated = (overrides: Record<string, unknown> = {}) =>
+  stripeEvent("charge.dispute.updated", dispute(overrides));
 const closed = (overrides: Record<string, unknown> = {}) =>
   stripeEvent("charge.dispute.closed", dispute(overrides));
 const refunded = (overrides: Record<string, unknown> = {}) => stripeEvent("charge.refunded", charge(overrides));
@@ -434,6 +436,8 @@ describe("refunds and disputes", () => {
     ["dispute", "dispute", stripeEvent("charge.dispute.created", dispute()), "record_dispute"],
     ["dispute lost at once", "dispute", opened({ status: "lost" }), "record_dispute"],
     ["prevented dispute", "dispute", closed({ status: "prevented" }), "record_dispute"],
+    ["dispute with new evidence", "dispute", updated({ status: "under_review" }), "record_dispute"],
+    ["dispute that was lost since", "dispute", updated({ status: "lost" }), "record_dispute"],
     ["lost dispute", "dispute", stripeEvent("charge.dispute.closed", dispute({ status: "lost" })), "record_dispute"],
   ])("withdraws playback before it records a %s", async (_, hold, event, record) => {
     const h = harness();
@@ -519,6 +523,8 @@ describe("refunds and disputes", () => {
     ["dispute_closed_in_our_favour", "dispute", "charge.dispute.closed", dispute({ status: "won" })],
     ["dispute_closed_in_our_favour", "inquiry", "charge.dispute.closed", dispute({ status: "warning_closed" })],
     ["inquiry_opened", "inquiry", "charge.dispute.created", dispute({ status: "warning_needs_response" })],
+    ["inquiry_opened", "inquiry", "charge.dispute.updated", dispute({ status: "warning_under_review" })],
+    ["dispute_closed_in_our_favour", "dispute", "charge.dispute.updated", dispute({ status: "won" })],
     ["refund_did_not_complete", "refund", "refund.failed", refund({ status: "failed" })],
     ["refund_did_not_complete", "refund", "refund.failed", refund({ status: null })],
     ["refund_did_not_complete", "refund", "refund.updated", refund({ status: "failed" })],

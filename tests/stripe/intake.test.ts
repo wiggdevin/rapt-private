@@ -294,6 +294,7 @@ describe("what the inbox keeps", () => {
     expect([...HANDLED_EVENT_TYPES].sort()).toEqual([
       "charge.dispute.closed",
       "charge.dispute.created",
+      "charge.dispute.updated",
       "charge.refunded",
       "checkout.session.async_payment_failed",
       "checkout.session.async_payment_succeeded",

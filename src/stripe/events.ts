@@ -243,6 +243,8 @@ const HANDLED = {
   // How Stripe announces a refund that did not go through.
   "refund.failed": REFUND,
   "charge.dispute.created": DISPUTE,
+  // Mostly new evidence. But if the event that opened the dispute was lost, this is the first word of it.
+  "charge.dispute.updated": DISPUTE,
   "charge.dispute.closed": DISPUTE,
 } as const satisfies Record<string, Handling>;
 

@@ -122,6 +122,7 @@ describe("a refund or dispute whose webhook never arrived", () => {
     ["charge.refunded", charge({ payment_intent: null })],
     ["charge.dispute.created", dispute()],
     ["charge.dispute.created", dispute({ payment_intent: null, status: "warning_needs_response" })],
+    ["charge.dispute.updated", dispute({ status: "under_review" })],
     ["charge.dispute.closed", dispute({ status: "won" })],
   ])("takes the card off before the run ends: %s", async (type, object) => {
     const { h, stripe, sweep } = setup();
