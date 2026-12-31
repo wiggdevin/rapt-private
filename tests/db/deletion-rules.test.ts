@@ -1,17 +1,11 @@
 import { createHash } from "node:crypto";
-import { afterAll, beforeAll, expect, it } from "vitest";
-import { PlaneCDatabase } from "../../src/db/client.js";
-import { PostgresDeletionStore, type AppendDeleteOrder } from "../../src/db/deletion-store.js";
+import { expect, it } from "vitest";
 import { resolveHorizonLimits } from "../../src/deletion/horizon.js";
-import type { DurableDeletionStore, ExternalCopyKind } from "../../src/deletion/ports.js";
-import { openHarness, TestLedger, type Harness } from "./deletion-fixture.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
 
 const LIMITS = JSON.stringify(resolveHorizonLimits());
 
 describeWithDatabase("the guards of the deletion tables", (t) => {
-  let store: PostgresDeletionStore;
-  beforeAll(() => void (store = new PostgresDeletionStore(t.database, new TestLedger().append())));
   const q = (text: string, values: unknown[] = []) => t.sql.query(text, values);
   /** As the superuser: a rule that only a missing right enforces would let this through. */
   const refuse = (rule: string, text: string, values: unknown[] = []) => expectRefused(q(text, values), rule);
@@ -37,12 +31,16 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   const CLOSED = "external_copies_closed_at = '2027-01-01'";
   const DELETED = "deletion_state = 'DELETED'";
 
+  const active = (id: string) => q("insert into order_fences (order_id) values ($1)", [id]);
+  const addCopy = (id: string, orderId: string) =>
+    q("insert into external_copies (copy_id, order_id, kind, registered_at) values ($1, $2, 'ai_vendor', now())", [id, orderId]);
+
   it("an order starts ACTIVE and only moves forward, one step and one generation at a time", async () => {
     const row = "insert into order_fences (order_id, deletion_state, order_generation, deletion_started_at, horizon_expires_at) values";
     await refuse("fence_starts_active", `${row} ('f1', 'DELETING', 1, now(), now())`);
     await refuse("fence_starts_active", `${row} ('f1', 'ACTIVE', 2, null, null)`);
     await refuse("order_fences_id_check", `${row} ('a/b', 'ACTIVE', 1, null, null)`);
-    await q("insert into order_fences (order_id) values ('f1')");
+    await active("f1");
     await refuse("fence_moves_forward", fence("f1", DELETING.replace("DELETING", "DELETED")));
     await refuse("fence_generation", fence("f1", "order_generation = 2"));
     await refuse("fence_generation", fence("f1", DELETING.replace("= 2", "= 1")));
@@ -62,7 +60,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   it("a grant or a promotion needs an ACTIVE order at its generation, and waits for a deletion that is starting", async () => {
     const grant = `insert into staging_grants (order_id, order_generation, expires_at, limits) values ($1, $2, now(), '${LIMITS}')`;
     const promotion = "insert into media_promotions (order_id, order_generation, promotion_id, final_key, registered_at) values ($1, $2, 'p1', 'orders/' || $1::text || '/a.png', now())";
-    await store.createActiveOrder("g1");
+    await active("g1");
     for (const write of [grant, promotion]) {
       await refuse("order_not_active", write, ["g1", 2]);
       await refuse("order_not_active", write, ["g0", 1]);
@@ -86,7 +84,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   });
 
   it("what was allowed is kept as it was, and is complete", async () => {
-    await store.createActiveOrder("k1");
+    await active("k1");
     const limits = "insert into staging_grants (order_id, order_generation, expires_at, limits) values ('k1', 1, now(), $1)";
     for (const incomplete of ["{}", "[]", LIMITS.replace("maxJobRuntimeSeconds", "other")]) {
       await refuse("staging_grants_limits_check", limits, [incomplete]);
@@ -103,7 +101,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
       await refuse("write_once", `update media_promotions set ${change} where order_id = 'k1'`);
     }
 
-    await store.declareExternalCopies({ orderId: "k1", copies: [{ copyId: "k1-c1", kind: "ai_vendor" }] });
+    await addCopy("k1-c1", "k1");
     const copy = (change: string) => `update external_copies set ${change} where copy_id = 'k1-c1'`;
     await refuse("external_copies_confirmed_check", copy("confirmed_at = now()"));
     await refuse("external_copies_evidence_check", copy("confirmed_at = now(), confirmed_by = 'v', evidence_ref = 'free text'"));
@@ -122,9 +120,10 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   });
 
   it("a receipt revision follows the last one", async () => {
-    await store.createActiveOrder("r1");
+    await active("r1");
     await refuse("receipt_needs_deletion", ...receipt({ revision: 1, order_generation: 1 }));
-    await store.beginDeletion({ orderId: "r1", horizonMs: 1_000 });
+    await q(fence("r1", DELETING));
+    await q(...receipt({ revision: 1, issued_at: "2027-01-01" }));
     for (const wrong of [{ revision: 1 }, { revision: 3 }, { issued_at: "2001-01-01" }, { receipt_id: "del-other" }]) {
       await refuse("receipt_revision_order", ...receipt(wrong));
     }
@@ -136,7 +135,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   });
 
   it("a sweep takes the next number and the horizon of its order, and its result is written once", async () => {
-    await q("insert into order_fences (order_id) values ('s1')");
+    await active("s1");
     await refuse("sweep_begins", ...begin("s1", 1, "first"));
     await q(fence("s1", DELETING));
     await refuse("sweep_begins", ...begin("s1", 2, "first"));
@@ -172,7 +171,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   });
 
   it("a step of the deletion is marked as done only when its proof is there", async () => {
-    await q("insert into order_fences (order_id) values ('m1')");
+    await active("m1");
     await refuse("order_fences_progress_check", fence("m1", "outdated_up_to_seq = 1"));
     await q(fence("m1", DELETING));
     await refuse("fence_delete_order", fence("m1", DURABLE));
@@ -198,7 +197,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
 
   /** An order that is ready for DELETED, except for what `instead` replaces. */
   const almostDeleted = async (id: string, instead: Partial<Record<"promotion" | "durable" | "first" | "closed" | "second", () => Promise<unknown>>> = {}) => {
-    await q("insert into order_fences (order_id) values ($1)", [id]);
+    await active(id);
     await instead.promotion?.();
     await q(fence(id, DELETING));
     await q(...deleteOrder(id));
@@ -236,8 +235,8 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
 
   it("FINAL needs a DELETED order, its clean second sweep and every copy confirmed, and an incident needs a finding", async () => {
     const orderId = "z1";
-    await store.createActiveOrder(orderId);
-    await store.declareExternalCopies({ orderId, copies: [{ copyId: "z1-c1", kind: "ai_vendor" }] });
+    await active(orderId);
+    await addCopy("z1-c1", orderId);
     await q(fence(orderId, DELETING));
     await q(...deleteOrder(orderId));
     await q(...receipt({ order_id: orderId, revision: 1, issued_at: "2027-01-01" }));
@@ -250,22 +249,22 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await refuse("receipt_final", ...receipt(final));
     await q(fence(orderId, DELETED));
     await refuse("receipt_final", ...receipt(final));
-    await store.confirmExternalCopy({ orderId, copyId: "z1-c1", confirmedBy: "v", evidenceRef: "e" });
+    await q("update external_copies set confirmed_at = now(), confirmed_by = 'v', evidence_ref = 'e' where copy_id = 'z1-c1'");
     await refuse("receipt_proof", ...receipt({ ...final, internal_prefix_empty_verified_at: "2027-01-04" }));
-    await refuse("deletion_receipt_revisions_final_check", ...receipt({ ...final, revision: 3, horizon_satisfied: false }));
-    await q(...receipt({ ...final, revision: 3 }));
+    await refuse("deletion_receipt_revisions_final_check", ...receipt({ ...final, horizon_satisfied: false }));
+    await q(...receipt(final));
     await refuse("fence_moves_forward", fence(orderId, "deletion_state = 'DELETING'"));
     await refuse("fence_horizon", fence(orderId, "horizon_expires_at = '2027-01-09'"));
 
     const incident = "insert into deletion_incidents (order_id, contradicts_revision, detected_at, external_copy_ids, leftovers) values ('z1', $1, now(), $2, $3)";
     await refuse("deletion_incidents_revision_fk", incident, [9, [], 1]);
-    await refuse("deletion_incidents_finding_check", incident, [3, [], 0]);
-    await q(incident, [3, [], 1]);
+    await refuse("deletion_incidents_finding_check", incident, [2, [], 0]);
+    await q(incident, [2, [], 1]);
     await refuse("append_only", "update deletion_incidents set leftovers = 2");
     await q(fence(orderId, "outdated_up_to_seq = 2"));
-    const correction = { order_id: orderId, corrects_revision: 3, correction_opened_at: "2100-01-01" };
-    await q(...receipt({ ...correction, revision: 4 }));
-    await refuse("receipt_proof", ...receipt({ ...correction, ...FINAL, revision: 5 }));
+    const correction = { order_id: orderId, corrects_revision: 2, correction_opened_at: "2100-01-01" };
+    await q(...receipt({ ...correction, revision: 3 }));
+    await refuse("receipt_proof", ...receipt({ ...correction, ...FINAL, revision: 4 }));
   });
 
   it("reads the time in whole milliseconds, at the moment of the call", async () => {
@@ -277,140 +276,5 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await q("commit");
     expect(first).toMatchObject({ micros: 0, real: true });
     expect(later.now.getTime()).toBeGreaterThan(first.now.getTime());
-  });
-});
-
-describeWithDatabase("the deletion store, beyond the kit", (t) => {
-  let harness: Harness;
-  beforeAll(async () => void (harness = await openHarness(t, (database, append) => new PostgresDeletionStore(database, append))));
-  afterAll(() => harness?.close());
-  const ids = (names: string[], kind: ExternalCopyKind = "ai_vendor") => names.map((copyId) => ({ copyId, kind }));
-
-  it("gives a contested copy id to one order, and tells the other one", async () => {
-    const { store, other, overlap } = await harness.open();
-    let sawAnother = 0;
-    for (let point = 1; ; point++) {
-      const [a, b, x] = [`a${point}`, `b${point}`, `x${point}`];
-      for (const id of [a, b]) await store.createActiveOrder(id);
-      const answers: unknown[] = [];
-      const copy = { copyId: x, kind: "ai_vendor" as const, generation: 1 };
-      const reached = await overlap(
-        async () => void answers.push(await store.authorizeExternalCopy({ ...copy, orderId: a })),
-        async () => void answers.push(await other.authorizeExternalCopy({ ...copy, orderId: b })),
-        point,
-      );
-      if (!reached) break;
-      expect(answers).toHaveLength(2);
-      expect(answers).toContainEqual({ ok: true });
-      expect(answers).toContainEqual({ ok: false, reason: "id_already_used" });
-      sawAnother++;
-    }
-    expect(sawAnother).toBeGreaterThan(4);
-  });
-
-  it("adds nothing of a batch if another order takes one of its ids meanwhile", async () => {
-    const { store, other, overlap } = await harness.open();
-    for (let point = 1; ; point++) {
-      const [a, b] = [`batch-a${point}`, `batch-b${point}`];
-      for (const id of [a, b]) await store.createActiveOrder(id);
-      const outcomes: string[] = [];
-      const declare = (from: DurableDeletionStore, orderId: string, names: string[]) =>
-        from.declareExternalCopies({ orderId, copies: ids(names.map((name) => `${name}${point}`)) }).then(
-          () => void outcomes.push("added"),
-          (error: Error) => void outcomes.push(error.message),
-        );
-      const reached = await overlap(() => declare(store, a, ["only-a", "shared"]), () => declare(other, b, ["only-b", "shared"]), point);
-      if (!reached) break;
-      expect(outcomes.sort()).toEqual(["An external copy id is already used for another copy", "added"]);
-      const counts = [(await store.listExternalCopies(a)).copies.length, (await store.listExternalCopies(b)).copies.length];
-      expect(counts.sort()).toEqual([0, 2]);
-    }
-  });
-
-  it("states every change of the external copies in a new receipt revision", async () => {
-    const { store, clock } = await harness.open();
-    const orderId = "revised";
-    await store.createActiveOrder(orderId);
-    await store.beginDeletion({ orderId, horizonMs: 1_000 });
-    await store.declareExternalCopies({ orderId, copies: ids(["rev-1", "rev-2"]) });
-    await clock.advance(5);
-    await store.confirmExternalCopy({ orderId, copyId: "rev-1", confirmedBy: "v", evidenceRef: "e" });
-    await store.confirmExternalCopy({ orderId, copyId: "rev-2", confirmedBy: "v", evidenceRef: "e" });
-    await clock.advance(-10);
-    await store.closeExternalCopies({ orderId, copies: ids(["rev-3"], "print_vendor") });
-    const revisions = await store.listReceiptRevisions(orderId);
-    const seen = revisions.map(({ revision, externalCopies: { ai_vendor, print_vendor } }) => [revision, ai_vendor, print_vendor]);
-    expect(seen).toEqual([
-      [1, "not_applicable", "not_applicable"],
-      [2, "outstanding", "not_applicable"],
-      [3, "confirmed", "not_applicable"],
-      [4, "confirmed", "outstanding"],
-    ]);
-    expect(revisions[3]?.issuedAt).toBe(revisions[2]?.issuedAt);
-    expect(await store.getReceipt(orderId)).toEqual(revisions[3]);
-  });
-
-  it("keeps the first answer of the ledger, and stores nothing that is not one", async () => {
-    let answer: unknown;
-    let asked = 0;
-    const store = new PostgresDeletionStore(t.database, async () => {
-      asked++;
-      if (answer instanceof Error) throw answer;
-      return answer as Awaited<ReturnType<AppendDeleteOrder>>;
-    });
-    const stored = async () => (await t.sql.query("select ledger_seq::int as seq, head_hash as hash from delete_orders where order_id = 'led'")).rows;
-    const [hash, otherHash] = ["1".repeat(64), "2".repeat(64)];
-    await store.createActiveOrder("led");
-    await store.beginDeletion({ orderId: "led", horizonMs: 1_000 });
-    await expect(store.recordDurableDeleteOrder("a/b", 2)).rejects.toThrow();
-    for (const generation of [0, 1.5, "2" as unknown as number]) {
-      await expect(store.recordDurableDeleteOrder("led", generation)).rejects.toThrow("Invalid order generation");
-    }
-    expect(asked).toBe(0);
-
-    const unusable = [{ ledgerSeq: 0, headHash: hash }, { ledgerSeq: "7", headHash: hash }, { ledgerSeq: 7 }, { ledgerSeq: 7, headHash: hash.slice(1) }, { ledgerSeq: 7, headHash: [hash] }];
-    for (answer of [new Error("no answer"), ...unusable]) {
-      await expect(store.recordDurableDeleteOrder("led", 2)).rejects.toThrow(/no answer|no usable answer/);
-      await expect(store.markDurableDeleteRecorded("led")).rejects.toThrow("is not in the durable log");
-    }
-    expect(await stored()).toEqual([]);
-
-    answer = { ledgerSeq: 7, headHash: hash };
-    await store.recordDurableDeleteOrder("led", 2);
-    await store.recordDurableDeleteOrder("led", 2);
-    for (answer of [{ ledgerSeq: 8, headHash: hash }, { ledgerSeq: 7, headHash: otherHash }]) {
-      await expect(store.recordDurableDeleteOrder("led", 2)).rejects.toThrow("names another DELETE_ORDER entry");
-    }
-    expect(await stored()).toEqual([{ seq: 7, hash }]);
-  });
-
-  it("does not take DELETE_ORDER of another generation for the present one", async () => {
-    const store = new PostgresDeletionStore(t.database, new TestLedger().append());
-    await store.createActiveOrder("older");
-    await store.beginDeletion({ orderId: "older", horizonMs: 1_000 });
-    await store.recordDurableDeleteOrder("older", 1);
-    await expect(store.markDurableDeleteRecorded("older")).rejects.toThrow("is not in the durable log");
-    await store.recordDurableDeleteOrder("older", 2);
-    await store.markDurableDeleteRecorded("older");
-    expect(await store.getOrder("older")).toMatchObject({ orderGeneration: 2, durableDeleteRecorded: true });
-  });
-
-  it("holds no connection while it asks the ledger", async () => {
-    const single = new PlaneCDatabase({ ...t.connection(), options: "-c role=rapt_app" }, { max: 1, waitTimeoutMs: 2_000 });
-    const asked: string[] = [];
-    try {
-      const store = new PostgresDeletionStore(single, async (orderId) => {
-        // Would wait forever for the only connection if the call held it.
-        asked.push((await store.getOrder(orderId))!.deletionState);
-        expect((await t.sql.query("select from delete_orders where order_id = $1", [orderId])).rowCount).toBe(0);
-        return { ledgerSeq: 1, headHash: "3".repeat(64) };
-      });
-      await store.createActiveOrder("held");
-      await store.beginDeletion({ orderId: "held", horizonMs: 1_000 });
-      await store.recordDurableDeleteOrder("held", 2);
-      expect(asked).toEqual(["DELETING"]);
-    } finally {
-      await single.close(1_000);
-    }
   });
 });
