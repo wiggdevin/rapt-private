@@ -1,0 +1,116 @@
+// UNFINISHED. Not compiled and not run by any test (note the .draft extension).
+//
+// What it is: the swap of the workload's stand-in edge for the manifest v2
+// publisher and verifier, through the EdgeUnderTest seam.
+//
+// State: written against PR 5 at 2a3fc50, where the simulated peak day passed
+// with it. On main at 6c024be it no longer type checks: the publisher's store
+// now also needs `head` (ObjectInfoPort). Nothing else was reported.
+//
+// To use it: rename to edge-v2.ts, add `head` to the store, then run
+//   runWorkload(PEAK_DAY, { edge: edgeV2 })        -> violations must be []
+//   databaseCallsCausedByScans(SMALL_DAY, { edge: edgeV2 })  -> must be {}
+// and point the import test in load.test.ts at the v2 verifier.
+
+/** Dry run only: the manifest v2 edge behind the workload's EdgeUnderTest seam. */
+import { generateKeyPairSync } from "node:crypto";
+import { EdgeManifestPublisher } from "../../src/edge/publisher.js";
+import type { EdgeObjectStore } from "../../src/edge/r2.js";
+import { createEdgeRefDeriver } from "../../src/edge/refs.js";
+import { createEdgeSigner } from "../../src/edge/signer.js";
+import { checkCard, memoryRollbackStore } from "../../src/edge/verifier.js";
+import type { EdgeUnderTest } from "./ports.js";
+import type { EdgeDeps } from "./system.js";
+
+export function edgeV2({ db, clock, cacheMs }: EdgeDeps): EdgeUnderTest {
+  const objects = new Map<string, { body: Uint8Array; etag: string }>();
+  let etag = 0;
+  const store: EdgeObjectStore = {
+    get: async (key) => objects.get(key) ?? null,
+    put: async (key, body, { condition }) => {
+      const existing = objects.get(key);
+      if ("ifNoneMatch" in condition ? existing : existing?.etag !== condition.ifMatch) {
+        return { ok: false, reason: "precondition_failed" };
+      }
+      const next = `e${++etag}`;
+      objects.set(key, { body, etag: next });
+      return { ok: true, etag: next };
+    },
+  };
+  const signer = createEdgeSigner({ privateKey: generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey, kid: "sim-1" });
+  const keys = { [signer.kid]: { x: signer.publicJwk.x, y: signer.publicJwk.y } };
+  const publisher = new EdgeManifestPublisher({
+    store,
+    signer,
+    refs: createEdgeRefDeriver("s".repeat(32)),
+    trustedKeys: keys,
+    alert: () => {},
+    now: () => clock.now(),
+    sleep: async () => {},
+    random: () => 0.5,
+    ledger: {
+      readSnapshot: async () => {
+        const { seq, editions } = await db.readCatalogue();
+        return {
+          epoch: 1,
+          seq,
+          readAtMs: clock.now(),
+          primary: true,
+          reinstatements: [],
+          activeEditions: editions
+            .filter((e) => !e.withdrawn)
+            .map((e) => ({
+              editionId: e.editionId,
+              designId: e.editionId,
+              bundleSha256: "0".repeat(64),
+              bundleUrl: `https://cdn.example.com/r/${e.editionId}/`,
+              minShellVersion: "1.0.0",
+              genericPublic: true,
+              publicationRev: 1,
+              releaseEpoch: 1,
+            })),
+          withdrawnEditionIds: editions.filter((e) => e.withdrawn).map((e) => e.editionId),
+          withdrawnCopies: [],
+          deletedOrders: [],
+        };
+      },
+    },
+  });
+  let bootstrapped = false;
+  let originReads = 0;
+  const cache = new Map<string, { at: number; body: Uint8Array }>();
+  const cdn = (async (input: unknown) => {
+    const key = new URL(String(input)).pathname.slice(1);
+    let hit = cache.get(key);
+    if (!hit || (key === "v2/head.json" && clock.now() - hit.at >= cacheMs)) {
+      originReads += 1;
+      const object = objects.get(key);
+      if (!object) return new Response("", { status: 404 });
+      hit = { at: clock.now(), body: object.body };
+      cache.set(key, hit);
+    }
+    return new Response(hit.body as Uint8Array<ArrayBuffer>);
+  }) as typeof fetch;
+  return {
+    async publish() {
+      if (bootstrapped) await publisher.publish();
+      else await publisher.bootstrap({ generation: 1 });
+      bootstrapped = true;
+    },
+    async scan(editionId) {
+      const { verdict } = await checkCard({
+        baseUrl: "https://edge.example.com",
+        editionId,
+        // Each scan is a phone that has never scanned before.
+        identity: { kind: "public_preview" },
+        rollback: memoryRollbackStore(),
+        keys,
+        fetch: cdn,
+        now: () => clock.now(),
+        elapsedMs: () => 0,
+      });
+      return { allowed: verdict.status === "active", reason: verdict.status === "unavailable" ? verdict.reason : verdict.status };
+    },
+    originReads: () => originReads,
+  };
+}
