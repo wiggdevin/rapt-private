@@ -40,26 +40,15 @@ COMMIT. Both mean UNKNOWN to the caller: repeat the call with the same input, or
 Two orders meet only at the id of an external copy. The unique key decides there, and the one that comes second
 is told that the id is used.
 
-## What the database refuses by itself
+One call can add at most 16,383 external copies, because a statement takes 65,535 values. A longer list fails as a
+whole and adds nothing.
 
-The rules below hold for every connection, also for one that does not use the store. Each refusal is SQLSTATE
-23514 with one of these names.
-
-| Name | Refuses |
-|---|---|
-| `fence_starts_active`, `fence_moves_forward`, `fence_generation` | Any other way than ACTIVE, DELETING, DELETED, with one new generation at the start of the deletion |
-| `fence_horizon` | An earlier horizon |
-| `order_not_active` | A grant or a promotion for an order that is not ACTIVE at that generation. The write locks the order, so it cannot slip past a deletion that is starting |
-| `write_once` | Changing a time, a release or a confirmation that is set |
-| `receipt_revision_order`, `receipt_needs_deletion`, `receipt_correction` | A revision that does not follow the last one |
-| `receipt_final` | FINAL for an order that is not DELETED, or with a copy that is not confirmed |
-
-The database does not check that the horizon waits for every grant, or that a receipt states every copy. The
-store does.
+What the database refuses by itself, also for a connection that does not use the store, is in
+[deletion-tables.md](deletion-tables.md).
 
 ## Tests
 
 `tests/db/deletion-store.test.ts` runs the conformance kit on two connections as `rapt_app`.
 `tests/db/deletion-fixture.ts` holds or cuts the first connection before any statement and after COMMIT, and
 replaces `rapt_deletion_clock()` with a clock that the test moves. The same file gives the kit a store that commits
-after every statement, and expects the kit to reject it. `tests/db/deletion-rules.test.ts` tests the names above.
+after every statement, and expects the kit to reject it. `tests/db/deletion-rules.test.ts` tests the names in deletion-tables.md.

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { DEFAULT_DELETION_HORIZON_LIMITS, grantSettledAtMs, resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
+import { DEFAULT_DELETION_HORIZON_LIMITS, grantSettledAtMs, MAX_DELETION_LIMITS_SUM_SECONDS, resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
 import { isFinalKeyOf } from "../../src/deletion/keys.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
 
@@ -145,9 +145,8 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     }
     const summing = (seconds: number) =>
       JSON.stringify(Object.fromEntries(LIMIT_NAMES.map((name, i) => [name, i === 0 ? seconds - (LIMIT_NAMES.length - 1) * 1000 : 1000])));
-    const year = 365 * 24 * 60 * 60;
-    const largest = summing(year);
-    await refuse("staging_grants_limits_check", write, [soon, summing(year + 1)]);
+    const largest = summing(MAX_DELETION_LIMITS_SUM_SECONDS);
+    await refuse("staging_grants_limits_check", write, [soon, summing(MAX_DELETION_LIMITS_SUM_SECONDS + 1)]);
     for (const never of ["infinity", "-infinity", "1969-12-31 23:59:59.999Z", "9999-01-01Z", "20000-01-01Z"]) {
       await refuse("staging_grants_expires_check", write, [never, largest]);
     }

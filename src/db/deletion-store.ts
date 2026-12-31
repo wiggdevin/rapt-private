@@ -43,6 +43,7 @@ const clock = sql`rapt_deletion_clock()`.mapWith(externalCopies.registeredAt);
  *
  * Every write is one transaction that locks the order's row first, in a statement of its own, and reads after that.
  * Input is copied before the first `await`, because `withTransaction` may run its callback more than once.
+ * Every method checks the order id before it looks for it: Postgres would take the number 12345 for the text "12345".
  */
 export class PostgresDeletionStore
   implements DeletionAuthorizationStore, Pick<DeletionSweepStore, "getReceipt" | "listReceiptRevisions">
@@ -50,6 +51,7 @@ export class PostgresDeletionStore
   constructor(private readonly database: PlaneCDatabase) {}
 
   async getOrder(orderId: string): Promise<FencedOrderRecord | null> {
+    assertFencedOrderId(orderId);
     return readOrder(this.database.db, orderId);
   }
 
@@ -78,6 +80,7 @@ export class PostgresDeletionStore
   }
 
   async listStagingGrants(orderId: string): Promise<StagingGrantRecord[]> {
+    assertFencedOrderId(orderId);
     return readGrants(this.database.db, orderId);
   }
 
@@ -118,6 +121,7 @@ export class PostgresDeletionStore
   }
 
   async listPromotions(orderId: string): Promise<PromotionRecord[]> {
+    assertFencedOrderId(orderId);
     const rows = await this.database.db
       .select()
       .from(mediaPromotions)
@@ -197,6 +201,7 @@ export class PostgresDeletionStore
   }
 
   async listExternalCopies(orderId: string): Promise<ExternalCopyList> {
+    assertFencedOrderId(orderId);
     const rows = await this.database.db
       .select({ closedAt: orderFences.externalCopiesClosedAt, copy: externalCopies })
       .from(orderFences)
@@ -235,17 +240,20 @@ export class PostgresDeletionStore
   }
 
   async getReceipt(orderId: string): Promise<DeletionReceiptRecord | null> {
+    assertFencedOrderId(orderId);
     return readReceipt(this.database.db, orderId);
   }
 
   async listReceiptRevisions(orderId: string): Promise<DeletionReceiptRecord[]> {
+    assertFencedOrderId(orderId);
     const { db } = this.database;
     const isOfOrder = eq(deletionReceiptRevisions.orderId, orderId);
     const rows = await db.select().from(deletionReceiptRevisions).where(isOfOrder).orderBy(asc(deletionReceiptRevisions.revision));
     return rows.map(receiptOf);
   }
 
-  private step<T>(orderId: string, work: (order: Locked) => Promise<T>): Promise<T> {
+  private async step<T>(orderId: string, work: (order: Locked) => Promise<T>): Promise<T> {
+    assertFencedOrderId(orderId);
     return this.database.withTransaction(async (tx) => {
       // On its own: a statement sees the other tables as they were before it waited for the lock.
       const [fence] = await tx.select().from(orderFences).where(eq(orderFences.orderId, orderId)).for("update");

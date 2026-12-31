@@ -15,6 +15,7 @@ vi.setConfig({ testTimeout: 60_000 });
 const LATER = [
   "an order starts ACTIVE at generation 1, and creating it again changes nothing, whatever its state",
   "nothing is allowed any more once the deletion has started, nor after it",
+  "no upload grant is given once the deletion has started, nor after it, and the earlier ones stay as they are",
   "a copy declared after FINAL opens a correction, and a new sweep after its confirmation closes it",
 ];
 const CHECKS: readonly StoreCheck[] = [
