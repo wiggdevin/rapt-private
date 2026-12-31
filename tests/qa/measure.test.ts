@@ -223,8 +223,9 @@ describe("blur score across sizes", () => {
 });
 
 describe("blur score one pixel apart, at the limit", () => {
-  // Pinned on purpose: a file of exactly the reference size is not filtered and one a pixel larger is,
-  // so the same fine grain passes at one size and not at the next. A change of the filter shows up here.
+  // Pinned on purpose: the spline runs at both sizes, but at 1:1 every output pixel sits on an input pixel
+  // and one pixel larger most of them fall between two, which softens fine grain more. So the same grain
+  // passes at one size and not at the next. A change of the filter shows up here.
   const limit = QA_DEFAULT_CONFIG.thresholds.print_composite.minLaplacianVariance;
   const grain = (w: number, h: number) => paint(w, h, (x, y) => {
     const v = 120 + Math.round((hash2(x, y) / 99 - 0.5) * 16);
