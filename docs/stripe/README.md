@@ -30,7 +30,8 @@ Import from `src/stripe/index.ts`. The package root still exports only `webhooks
 | 413, 405 | Not a Stripe delivery | |
 | 500 `not_stored`, `unexpected_event_shape` | Genuine, but we could not keep it | Retries |
 
-Stripe retries for up to three days in live mode, and three times over a few hours in a sandbox.
+Stripe retries for up to three days in live mode, and three times over a few hours in a sandbox. An
+event that never arrives is found by the hourly [sweep](sweep.md).
 
 The inbox keeps ids, amounts and states. It never keeps the payload, which holds the buyer's name,
 email and address. Read an event in the Stripe Dashboard by its id if you need the rest.
@@ -173,7 +174,8 @@ closes. A page may exist all the same. Look for it in the Stripe Dashboard befor
   `apiVersionMatches: false`. Alert on it. The inbox keeps `pinned`, `other` or `missing`, not the
   version.
 - Event types: exactly `HANDLED_EVENT_TYPES` in `events.ts`.
-- API key: write access to Checkout Sessions and read access to PaymentIntents. Nothing more.
+- API key: write access to Checkout Sessions and read access to PaymentIntents. Nothing more. The
+  [sweep](sweep.md#the-client) has a key of its own.
 - Rotating the signing secret: roll it in Stripe with a delay, deploy the new one as `signingSecret`
   and the old one as `previousSigningSecret`, then remove the old one when Stripe has expired it.
 
@@ -319,6 +321,7 @@ in a test database, delete them.
 | `IntakeFailure` has no `errorName` | The same |
 | New: `PortError` with a `code`, and `FAILURE_CODES`. `receive()` and `CheckoutService.start()` throw it when a port fails, and never the adapter's own error. For the Stripe port, `start()` throws a new `StripeApiError` instead. An answer of the wrong type counts as a failure. The adapters are given copies | Catch both where you caught the adapter's error |
 | New: `storeEvent(inbox, event)` | Use it for an event that did not come from a webhook |
+| New: `StripeEventSweep` with the port `StripeEventsApi` | Run it every hour, with an API key of its own. See [the sweep](sweep.md) |
 | New: `CheckoutPage`, which is what `start()` already returned, and `StripeIdSchema` | Nothing |
 | `CheckoutService` needs the two new `save` methods. `invalid_order` also covers a total below $0.50 or above $999,999.99. `checkout_window_closed` now means that no page is open, and `session_mismatch` also covers a wrong expiry and a session that could not be tied to the order | See the table under "Checkout" |
 | `StripeHttpRequest.method` can be `GET`, and `body` can be null | Handle both in the HTTP client |
