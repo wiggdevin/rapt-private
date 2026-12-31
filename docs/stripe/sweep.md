@@ -12,6 +12,10 @@ have done.
   period is not stored, no missed payment is either. Its order could be the one that was refunded, and its
   card would come on. A refund or dispute that is made during a run, and whose webhook is lost too, is
   found by the next run. Until then its card can be on.
+- **A list that does not add up ends the run.** The same event twice, a newer one after an older one, a
+  type that was not asked for, or an empty page where there should be events: then others can be missing
+  too, and no payment that comes after is stored. The refunds and disputes on that page still are. If
+  Stripe leaves out an event and nothing shows it, the sweep cannot know.
 - **Doing it again changes nothing.** The inbox knows its events by id. Runs may overlap each other, the
   webhook and any drain. If the webhook comes in later, it is a duplicate.
 
@@ -21,25 +25,33 @@ have done.
 const sweep = new StripeEventSweep({ livemode: true, inbox, stripe: events });
 
 try {
-  const { replayed } = await sweep.run();
+  // `from` is what the last run left behind, kept where the next one finds it. Null if there is nothing.
+  const { replayed } = await sweep.run({ from });
+  from = null;
   // Alert if one of them is older than a few minutes.
 } catch (error) {
-  // Alert. A SweepIncompleteError has `failures` and a `report`.
+  // Alert. A SweepIncompleteError has `failures`, a `report` and `nextFrom`.
+  if (error instanceof SweepIncompleteError) from = error.nextFrom;
 } finally {
   await processor.drain();
 }
 ```
 
 `run` returns only if every event Stripe listed for the period is in the inbox. Every run starts over from
-the newest event, so there is nothing to store between runs, and what one run missed the next one tries
-again.
+the newest event, and what one run missed the next one tries again.
+
+**After a run that did not finish, you have to give its `nextFrom` to the next one as `from`.** It is where
+that run began to look, in Unix seconds. An hour later, the 3 days no longer reach back that far, and what
+is older by then would never be looked at again. Keep it until a run finishes, also over a restart. If a
+run throws anything else, keep the one you have. `from` can only make the period longer.
 
 A run looks back 3 days, as long as Stripe retries in live mode. It ends after 500 pages of 100 events or
 after 10 minutes, and then fails with `limit_reached`, because it has not seen the oldest events. The
 limits are in `SweepOptions`.
 
 After an outage of more than 3 days, run it once with `lookbackDays: 30` and higher limits. Stripe keeps
-events no longer than that. Older refunds and disputes have to be looked up in the Dashboard.
+events no longer than that. Older refunds and disputes have to be looked up in the Dashboard. The same goes
+if `from` is more than 30 days ago.
 
 ## What to alert on
 
@@ -50,7 +62,8 @@ events no longer than that. Older refunds and disputes have to be looked up in t
 | `checked: 0` on a shop that sells | The key has no access, or it is for another account | Check the key |
 | `WrongStripeModeError` | A test key in production, or the other way round. Nothing was stored | Change the key |
 | `SweepIncompleteError` with `event_unreadable` | We cannot read an event in `report.unreadable`. **Its card may still be on.** If it is a refund or dispute, missed payments wait until it can be read or is out of the period | Look it up in Stripe by its id, and fix the reader |
-| `SweepIncompleteError` with `limit_reached` | The oldest events were not looked at | Raise the limits |
+| `SweepIncompleteError` with `limit_reached` | The oldest events were not looked at | Raise the limits. With the same ones, the next run ends at the same place |
+| `SweepIncompleteError` with `list_inconsistent` | Stripe's list does not add up, or our client changes it. Missed payments wait | The next run tries again. If it happens twice in a row, check the client |
 | `SweepIncompleteError` with anything else | Stripe or the inbox failed. `report.notStored` lists the events that the inbox refused. There can be more, because a run stops after five in a row | The next run tries again. Alert if it happens twice in a row |
 
 `failures` can name several of these. The report and the errors hold ids, types, times, field names and

@@ -65,6 +65,8 @@ export type SweepOptions = z.input<typeof SweepOptionsSchema>;
  * run could mark an order paid whose refund it has not stored, and turn a refunded card on.
  */
 const isPayment = (type: HandledEventType): boolean => type.startsWith("checkout.session.");
+const isIn = (types: readonly HandledEventType[], type: unknown): type is HandledEventType =>
+  (types as readonly unknown[]).includes(type);
 const PASSES: readonly HandledEventType[][] = [
   HANDLED_EVENT_TYPES.filter((type) => !isPayment(type)),
   HANDLED_EVENT_TYPES.filter(isPayment),
@@ -89,6 +91,8 @@ export type SweepFailure =
   | FailureCode
   /** `SweepReport.unreadable` has the events. */
   | "event_unreadable"
+  /** Stripe's list does not add up, so it can have left events out. See `newPageCheck`. */
+  | "list_inconsistent"
   /** The run used up its pages or its time, so it has not looked at the oldest events. */
   | "limit_reached";
 
@@ -101,9 +105,34 @@ export class SweepIncompleteError extends Error {
   constructor(
     readonly report: SweepReport,
     readonly failures: readonly SweepFailure[],
+    /**
+     * Where this run began to look, in Unix seconds. The next run has to get it as `from`. Its own
+     * period starts later, and nobody would look at what lies between.
+     */
+    readonly nextFrom: number,
   ) {
     super(`Stripe event sweep did not finish: ${failures.join(", ")}`);
   }
+}
+
+/**
+ * Looks at the pages of one pass in turn, and says for each if it can follow the ones before. Every
+ * event has to be of a type we asked for, come once, and be no newer than the one before it. Only the
+ * first page may be empty, and then there is no other.
+ */
+function newPageCheck(types: readonly HandledEventType[]): (page: StripeEventPage) => boolean {
+  const seen = new Set<string>();
+  let oldest = Number.POSITIVE_INFINITY;
+  return ({ events, hasMore }) => {
+    let addsUp = events.length > 0 || (seen.size === 0 && !hasMore);
+    for (const { id, type, created } of events) {
+      const isNext = typeof created === "number" && created <= oldest;
+      if (!isNext || seen.has(id) || !isIn(types, type)) addsUp = false;
+      seen.add(id);
+      if (isNext) oldest = created;
+    }
+    return addsUp;
+  };
 }
 
 /** One run on its way. */
@@ -147,15 +176,18 @@ export class StripeEventSweep {
 
   /**
    * One run over the whole period, newest events first. It returns only if every event Stripe
-   * listed is in the inbox, and throws `SweepIncompleteError` if not. The next run starts over, so
-   * there is nothing to remember in between. Throws `WrongStripeModeError` if the API key is for
-   * the other mode, and `PortError` if the clock fails before anything was done.
+   * listed is in the inbox, and throws `SweepIncompleteError` if not. The next run starts over, and
+   * all it needs is the `nextFrom` of that error as `from`. Throws `WrongStripeModeError` if the API
+   * key is for the other mode, and `PortError` if the clock fails before anything was done.
    */
-  async run(): Promise<SweepReport> {
+  async run({ from }: { from?: number | null } = {}): Promise<SweepReport> {
     const { lookbackDays, maxPages, maxDurationMs } = this.options;
     const startMs = await readClock(this.clock);
+    const start = Math.floor(startMs / 1000);
+    const createdFrom = start - lookbackDays * DAY_SECONDS;
     const run: Run = {
-      createdFrom: Math.floor(startMs / 1000) - lookbackDays * DAY_SECONDS,
+      // No later than now, or a time in milliseconds would change nothing, and nobody would notice.
+      createdFrom: Math.min(z.number().int().min(0).max(start).nullish().parse(from) ?? createdFrom, createdFrom),
       endMs: startMs + maxDurationMs,
       pagesLeft: maxPages,
       report: { checked: 0, replayed: [], unreadable: [], notStored: [] },
@@ -168,15 +200,16 @@ export class StripeEventSweep {
         if (error instanceof WrongStripeModeError) throw error;
         run.failures.add(failureCodeOf(error));
       }
-      if (run.failures.size > 0) throw new SweepIncompleteError(run.report, [...run.failures]);
+      if (run.failures.size > 0) throw new SweepIncompleteError(run.report, [...run.failures], run.createdFrom);
     }
     return run.report;
   }
 
-  /** Throws if Stripe fails, and stops early if the inbox is down or a limit is reached. */
+  /** Throws if Stripe fails, and stops early if its list does not add up, the inbox is down or a limit is reached. */
   private async pass(types: HandledEventType[], run: Run): Promise<void> {
     const { createdFrom, failures } = run;
     const outOfTime = async (): Promise<boolean> => (await readClock(this.clock)) >= run.endMs;
+    const canFollow = newPageCheck(types);
     let startingAfter: string | null = null;
     let failuresInARow = 0;
     let hasMore = true;
@@ -191,7 +224,11 @@ export class StripeEventSweep {
       const page: StripeEventPage = await this.call(async () =>
         AnsweredPage.parse(structuredClone(await this.stripe.listEvents(request))),
       );
-      for (const listed of page.events) {
+      const addsUp = canFollow(page);
+      if (!addsUp) failures.add("list_inconsistent");
+      // Taking a card off is right whatever else is missing. Turning one on is not.
+      const events = addsUp ? page.events : page.events.filter(({ type }) => isIn(types, type) && !isPayment(type));
+      for (const listed of events) {
         if (await outOfTime()) {
           failures.add("limit_reached");
           return;
@@ -200,9 +237,8 @@ export class StripeEventSweep {
         if (failuresInARow >= GIVE_UP_AFTER_FAILURES) return;
         startingAfter = listed.id;
       }
+      if (!addsUp) return;
       hasMore = page.hasMore;
-      // There would be nothing to go on from.
-      if (hasMore && page.events.length === 0) throw new StripeApiError("unavailable");
     }
   }
 
@@ -219,7 +255,7 @@ export class StripeEventSweep {
       return true;
     }
     if (event.livemode !== this.livemode) throw new WrongStripeModeError();
-    // Not a type we asked for.
+    // Cannot be, because only types we handle get here.
     if (!event.handled) return true;
 
     const { eventId, type: eventType, createdAt } = event;
