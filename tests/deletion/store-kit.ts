@@ -96,14 +96,18 @@ export async function runCheck(open: () => Promise<DeletionStoreFixture>, run: S
 export type OrderCalls = ReturnType<typeof callsFor>;
 
 /** An order id that no other check uses, also in a database that is not emptied. */
+export const newOrderId = () => `kit-${randomUUID()}`;
+
+/** The ids of promotions and copies begin with `prefix`, so they can be well formed also when the order id is not. */
 export function newOrder(
   fixture: DeletionStoreFixture,
-  orderId = `kit-${randomUUID()}`,
+  orderId = newOrderId(),
   tickets: number[] = [],
+  prefix = orderId,
 ): { order: OrderCalls; other: OrderCalls } {
   return {
-    order: callsFor(fixture, fixture.store, orderId, tickets),
-    other: callsFor(fixture, fixture.other, orderId, tickets),
+    order: callsFor(fixture, fixture.store, orderId, tickets, prefix),
+    other: callsFor(fixture, fixture.other, orderId, tickets, prefix),
   };
 }
 
@@ -113,12 +117,18 @@ export async function preparedOrder(fixture: DeletionStoreFixture, steps: readon
   return both;
 }
 
-/** The calls of one order in short form. Ids of promotions and copies get the order id in front. */
-function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, orderId: string, tickets: number[]) {
+/** The calls of one order in short form. */
+function callsFor(
+  fixture: DeletionStoreFixture,
+  store: DurableDeletionStore,
+  orderId: string,
+  tickets: number[],
+  prefix: string,
+) {
   const startMs = fixture.clock.nowMs();
   /** The generation that the last call of `promote` or `print` named. */
   const named: { generation?: number } = {};
-  const id = (name: string) => `${orderId}-${name}`;
+  const id = (name: string) => `${prefix}-${name}`;
   const copiesOf = (names: readonly string[], kind: ExternalCopyKind) =>
     names.map((name) => ({ copyId: id(name), kind }));
   const reads = {
@@ -214,7 +224,19 @@ async function use<Result>(pending: Promise<Result>): Promise<Result> {
   const result = await pending;
   const copy = structuredClone(result);
   spoil(result);
-  return copy;
+  return inOneNotation(copy);
+}
+
+const TIME_WITH_OFFSET = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,3}0*)?)?(Z|[+-]\d\d:\d\d)$/;
+
+/** A store may write the same instant as `Z` or as `+00:00`. A time without an offset stays as it is: it is none. */
+function inOneNotation<T>(value: T): T {
+  if (typeof value !== "object" || value === null) return value;
+  for (const [key, entry] of Object.entries(value)) {
+    const isTime = key.endsWith("At") && typeof entry === "string" && TIME_WITH_OFFSET.test(entry);
+    Reflect.set(value, key, isTime ? new Date(entry).toISOString() : inOneNotation(entry));
+  }
+  return value;
 }
 
 function spoil(value: unknown): void {
