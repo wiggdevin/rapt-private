@@ -11,6 +11,7 @@
     { "idx": 8, "tag": "0008_stripe_commands" },
     { "idx": 9, "tag": "0009_cards" },
     { "idx": 10, "tag": "0010_print" },
-    { "idx": 11, "tag": "0011_media" }
+    { "idx": 11, "tag": "0011_media" },
+    { "idx": 12, "tag": "0012_email_outbox" }
   ]
 }

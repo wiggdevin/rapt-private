@@ -29,6 +29,9 @@ const rights: Record<string, string> = {
   deletion_sweeps: "INSERT,SELECT", // and UPDATE of the result
   disputes: "INSERT,SELECT", // and UPDATE of what a later report can change
   edition_pointers: "INSERT,SELECT", // and UPDATE of publication fields and status
+  email_events: "INSERT,SELECT",
+  email_outbox: "INSERT,SELECT", // and UPDATE of delivery state, lease and acknowledgement fields
+  email_suppressions: "INSERT,SELECT", // and UPDATE of reason
   external_copies: "INSERT,SELECT", // and UPDATE of the confirmation
   inventory_movements: "INSERT,SELECT",
   inventory_reservations: "INSERT,SELECT,UPDATE",
@@ -174,11 +177,13 @@ describeWithDatabase("shared rules", (t) => {
     await denied("select nextval('audit_log_id_seq')");
   });
 
-  it("a function that runs as the owner or guards the sign-in, inventory, order, payment, Stripe, card, print or media tables uses nothing that somebody else put into the public schema", async () => {
-    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders|payments|media|print|stripe|approver|card|consume|edition|publication|reinstatement|restricted|restriction)_') and pronamespace = 'public'::regnamespace order by 1");
+  it("a function that runs as the owner or guards the sign-in, inventory, order, payment, Stripe, card, print, media or email tables uses nothing that somebody else put into the public schema", async () => {
+    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders|payments|email|media|print|stripe|approver|card|consume|edition|publication|reinstatement|restricted|restriction)_') and pronamespace = 'public'::regnamespace order by 1");
     const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_approver_is_current",
       "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit",
-      "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_edition_pointer_guard", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp",
+      "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_edition_pointer_guard",
+      "rapt_email_check", "rapt_email_eligibility", "rapt_email_outbox_guard", "rapt_email_suppression_guard",
+      "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp",
       "rapt_media_check", "rapt_media_copy_guard", "rapt_media_eligibility", "rapt_media_job_guard",
       "rapt_orders_audit", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_may_play_or_print", "rapt_orders_need_active", "rapt_orders_recipient_guard", "rapt_outdate_sweeps",
       "rapt_payments_audit", "rapt_payments_created", "rapt_payments_guard", "rapt_payments_handover", "rapt_payments_lock", "rapt_payments_order_paid", "rapt_payments_pay_order", "rapt_payments_report",
