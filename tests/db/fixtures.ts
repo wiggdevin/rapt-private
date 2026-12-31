@@ -38,10 +38,10 @@ export const passkeyRow = (userId: string, credentialId: string): Row => ({
   id: uid("pk"), user_id: userId, public_key: "x", credential_id: credentialId, counter: 0, device_type: "singleDevice", backed_up: false,
 });
 
-/** A passkey, enrolled through an invite like every other. */
+/** The first passkey of a person, enrolled through an invite like every other. */
 export async function seedPasskey(client: Client, userId: string): Promise<{ id: string; credentialId: string }> {
   const credentialId = uid("cred");
-  await spendInvite(client, await seedInvite(client, userId, { created_by: userId }), credentialId);
+  await spendInvite(client, await seedInvite(client, userId), credentialId);
   const row = passkeyRow(userId, credentialId);
   await insert(client, "auth_passkeys", row);
   return { id: row.id as string, credentialId };

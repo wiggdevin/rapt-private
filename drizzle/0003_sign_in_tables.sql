@@ -169,13 +169,25 @@ begin
     perform rapt_refuse('auth_enrollment_invites_start_open', 'a new invite starts open');
   end if;
   perform rapt_require_read_committed();
-  perform 1 from auth_users where id = new.user_id and disabled_at is null for no key update;
-  if not found then
+  -- Both people, always in the same order. The creator too, so that ending their access and an invite
+  -- they are just issuing cannot pass each other.
+  perform 1 from auth_users where id in (new.user_id, new.created_by) order by id for no key update;
+  if not exists (select 1 from auth_users where id = new.user_id and disabled_at is null) then
     perform rapt_refuse('auth_enrollment_invites_enabled_user', 'only an enabled user can be invited');
   end if;
-  -- Nobody vouches for the first owner or for a recovery, so no older passkey may be left beside it.
-  if new.created_by is null and exists (select 1 from auth_passkeys where user_id = new.user_id) then
-    perform rapt_refuse('auth_enrollment_invites_no_passkeys', 'remove the passkeys of this person first');
+  if new.created_by is null then
+    -- Nobody vouches for the first owner or for a recovery. The application has every other right on
+    -- this table, so what counts is owning it.
+    if not (select pg_has_role(current_user, relowner, 'usage') from pg_class where oid = tg_relid) then
+      perform rapt_refuse('auth_enrollment_invites_operator_only', 'only the owner of the table can store an invite without a creator');
+    end if;
+    if exists (select 1 from auth_passkeys where user_id = new.user_id) then
+      perform rapt_refuse('auth_enrollment_invites_no_passkeys', 'remove the passkeys of this person first');
+    end if;
+  elsif not exists (select 1 from auth_users u join auth_passkeys p on p.user_id = u.id
+                    where u.id = new.created_by and u.role = 'owner' and u.disabled_at is null) then
+    -- Otherwise the application could name anybody, even the invited person.
+    perform rapt_refuse('auth_enrollment_invites_creator', 'only an enabled owner with a passkey can invite');
   end if;
   update auth_enrollment_invites set cancelled_at = clock_timestamp()
     where user_id = new.user_id and cancelled_at is null and enrolled_at is null;

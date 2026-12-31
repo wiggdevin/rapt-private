@@ -60,7 +60,7 @@ export interface R2ObjectStoreOptions extends R2Location {
   fetch?: typeof fetch;
   now?: () => number;
   timeoutMs?: number;
-  /** A larger object is not read. Default 32 MiB: eight times the largest shard that a player accepts. */
+  /** Whole bytes. A larger object is not read. Default 32 MiB: eight times the largest shard that a player accepts. */
   maxObjectBytes?: number;
 }
 
@@ -118,6 +118,7 @@ export function assertBucketName(bucket: string): string {
 export class R2ObjectStore implements EdgeObjectStore, ObjectInfoPort {
   private readonly host: string;
   private readonly bucket: string;
+  private readonly maxObjectBytes: number;
 
   /** `#`, not `private`: it holds the credentials and must stay out of `console.log` and `JSON.stringify`. */
   readonly #options: R2ObjectStoreOptions;
@@ -126,6 +127,11 @@ export class R2ObjectStore implements EdgeObjectStore, ObjectInfoPort {
     this.#options = options;
     this.host = r2Host(options.accountId);
     this.bucket = assertBucketName(options.bucket);
+    this.maxObjectBytes = options.maxObjectBytes ?? MAX_OBJECT_BYTES;
+    // No length is above NaN or Infinity, so they would switch the limit off.
+    if (!Number.isSafeInteger(this.maxObjectBytes) || this.maxObjectBytes < 0) {
+      throw new Error("maxObjectBytes must be a whole number of bytes, zero or more");
+    }
   }
 
   async get(key: string): Promise<{ body: Uint8Array; etag: string } | null> {
@@ -142,7 +148,7 @@ export class R2ObjectStore implements EdgeObjectStore, ObjectInfoPort {
       drop(res);
       throw new EdgeStoreError("get", 200, "NoUsableETag", false);
     }
-    const body = await readAtMost(res, this.#options.maxObjectBytes ?? MAX_OBJECT_BYTES).catch(() => {
+    const body = await readAtMost(res, this.maxObjectBytes).catch(() => {
       throw new EdgeStoreError("get", 200, "BodyReadFailed", true);
     });
     if (!body) throw new EdgeStoreError("get", 200, "BodyTooLarge", false);
