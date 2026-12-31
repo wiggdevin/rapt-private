@@ -81,6 +81,21 @@ export function deadlineAfter(startMs: number, durationMs: number): number {
   return assertTimestampMs(startMs + durationMs, "The deadline");
 }
 
+/**
+ * From when on nothing that this grant allowed can still write, for a deletion that started at `startedAtMs`: the last
+ * moment an upload may start, plus that grant's own limits for the job, the upload, the clocks and the transaction.
+ */
+export function grantSettledAtMs(
+  startedAtMs: number,
+  grant: { expiresAtMs: number; limits: DeletionHorizonLimits },
+): number {
+  const horizonMs = minimumDeletionHorizonMs(grant.limits);
+  const lifeMs = grant.limits.maxTokenLifeSeconds * 1000;
+  // The expiry is the later one only if the store's clock went back after the grant.
+  const lastUploadStartMs = Math.max(deadlineAfter(startedAtMs, lifeMs), grant.expiresAtMs);
+  return deadlineAfter(lastUploadStartMs, horizonMs - lifeMs);
+}
+
 function assertDurationMs(value: number, name: string): number {
   return assertWholeMs(value, `${name} is not a usable number of milliseconds`);
 }
