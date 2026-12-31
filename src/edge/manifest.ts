@@ -54,7 +54,12 @@ export function signEdgeManifest(unsigned: UnsignedEdgeManifest, signingKey: str
   return SignedEdgeManifestSchema.parse({ ...normalized, signature_hex });
 }
 
-export function verifyEdgeManifest(manifest: SignedEdgeManifest, signingKey: string): boolean {
+/**
+ * Parses a manifest and checks its signature. Returns the parsed copy, in which the signature covers every
+ * field but `signature_hex` itself, or null when it does not match. Throws when the manifest does not fit
+ * the schema.
+ */
+function readSignedManifest(manifest: SignedEdgeManifest, signingKey: string): SignedEdgeManifest | null {
   const parsed = SignedEdgeManifestSchema.parse(manifest);
   const { signature_hex, ...unsigned } = parsed;
   const expected = createHmac("sha256", signingKey)
@@ -62,13 +67,18 @@ export function verifyEdgeManifest(manifest: SignedEdgeManifest, signingKey: str
     .digest("hex");
   const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(signature_hex, "utf8");
-  return a.length === b.length && timingSafeEqual(a, b);
+  return a.length === b.length && timingSafeEqual(a, b) ? parsed : null;
+}
+
+export function verifyEdgeManifest(manifest: SignedEdgeManifest, signingKey: string): boolean {
+  return readSignedManifest(manifest, signingKey) !== null;
 }
 
 /**
  * Evaluates a public generic scan from the verified CDN manifest WITH currency enforcement:
  * - Rejects stale manifests older than `maxAgeSeconds` (default 300s).
  * - Rejects manifests lagging behind a known `minRequiredLedgerSeq` (fail-closed against stale cache).
+ * Reads only the copy that was parsed and checked, never the object it was handed.
  */
 export function evaluateGenericScan(
   manifest: SignedEdgeManifest,
@@ -86,26 +96,27 @@ export function evaluateGenericScan(
     | "unknown_edition";
   bundleUrl?: string;
 } {
-  if (!verifyEdgeManifest(manifest, signingKey)) {
+  const checked = readSignedManifest(manifest, signingKey);
+  if (checked === null) {
     return { allowed: false, reason: "invalid_signature" };
   }
   const nowMs = (options.now ?? new Date()).getTime();
   const maxAgeMs = (options.maxAgeSeconds ?? 300) * 1000;
-  const generatedMs = Date.parse(manifest.generated_at);
+  const generatedMs = Date.parse(checked.generated_at);
   if (nowMs - generatedMs > maxAgeMs) {
     return { allowed: false, reason: "stale_manifest" };
   }
-  if (options.minRequiredLedgerSeq !== undefined && manifest.ledger_seq < options.minRequiredLedgerSeq) {
+  if (options.minRequiredLedgerSeq !== undefined && checked.ledger_seq < options.minRequiredLedgerSeq) {
     return { allowed: false, reason: "stale_manifest" };
   }
-  if (manifest.tombstoned_editions.includes(editionId)) {
+  if (checked.tombstoned_editions.includes(editionId)) {
     return { allowed: false, reason: "withdrawn_edition" };
   }
-  const entry = manifest.editions[editionId];
+  const entry = Object.hasOwn(checked.editions, editionId) ? checked.editions[editionId] : undefined;
   if (!entry) {
     return { allowed: false, reason: "unknown_edition" };
   }
-  if (entry.status !== "active" || manifest.tombstoned_bundles.includes(entry.bundle_sha256)) {
+  if (entry.status !== "active" || checked.tombstoned_bundles.includes(entry.bundle_sha256)) {
     return { allowed: false, reason: "withdrawn_edition" };
   }
   if (!entry.generic_public) {
