@@ -17,7 +17,8 @@ CREATE TABLE "order_fences" (
 	CONSTRAINT "order_fences_id_check" CHECK ("order_id" ~ '^[A-Za-z0-9_-]{1,64}$'),
 	CONSTRAINT "order_fences_state_check" CHECK ("deletion_state" in ('ACTIVE', 'DELETING', 'DELETED')),
 	CONSTRAINT "order_fences_started_check" CHECK ((deletion_state = 'ACTIVE') = (deletion_started_at is null) and (deletion_state = 'ACTIVE') = (horizon_expires_at is null)),
-	CONSTRAINT "order_fences_closed_check" CHECK (deletion_state <> 'ACTIVE' or external_copies_closed_at is null)
+	CONSTRAINT "order_fences_closed_check" CHECK (deletion_state <> 'ACTIVE' or external_copies_closed_at is null),
+	CONSTRAINT "order_fences_horizon_check" CHECK (horizon_expires_at >= deletion_started_at)
 );
 --> statement-breakpoint
 CREATE TABLE "staging_grants" (
@@ -26,7 +27,8 @@ CREATE TABLE "staging_grants" (
 	"order_generation" integer NOT NULL,
 	"expires_at" timestamp (3) with time zone NOT NULL,
 	"limits" jsonb NOT NULL,
-	CONSTRAINT "staging_grants_limits_check" CHECK (jsonb_typeof(limits) = 'object' and limits ?& array['maxTokenLifeSeconds', 'maxJobRuntimeSeconds', 'maxUploadTransferSeconds', 'clockSkewSeconds', 'transactionDelaySeconds'])
+	CONSTRAINT "staging_grants_limits_check" CHECK (case when jsonb_typeof(limits) = 'object' and limits ?& array['maxTokenLifeSeconds', 'maxJobRuntimeSeconds', 'maxUploadTransferSeconds', 'clockSkewSeconds', 'transactionDelaySeconds'] and limits - array['maxTokenLifeSeconds', 'maxJobRuntimeSeconds', 'maxUploadTransferSeconds', 'clockSkewSeconds', 'transactionDelaySeconds'] = '{}' and (limits -> 'maxTokenLifeSeconds')::text ~ '^[1-9][0-9]{0,7}$' and (limits -> 'maxJobRuntimeSeconds')::text ~ '^(0|[1-9][0-9]{0,7})$' and (limits -> 'maxUploadTransferSeconds')::text ~ '^[1-9][0-9]{0,7}$' and (limits -> 'clockSkewSeconds')::text ~ '^(0|[1-9][0-9]{0,7})$' and (limits -> 'transactionDelaySeconds')::text ~ '^[1-9][0-9]{0,7}$' then (limits ->> 'maxTokenLifeSeconds')::integer + (limits ->> 'maxJobRuntimeSeconds')::integer + (limits ->> 'maxUploadTransferSeconds')::integer + (limits ->> 'clockSkewSeconds')::integer + (limits ->> 'transactionDelaySeconds')::integer <= 31536000 else false end),
+	CONSTRAINT "staging_grants_expires_check" CHECK (expires_at >= '1970-01-01 00:00:00+00' and expires_at < '9999-01-01 00:00:00+00')
 );
 --> statement-breakpoint
 CREATE TABLE "media_promotions" (
@@ -39,7 +41,7 @@ CREATE TABLE "media_promotions" (
 	CONSTRAINT "media_promotions_order_id_promotion_id_pk" PRIMARY KEY("order_id","promotion_id"),
 	CONSTRAINT "media_promotions_id_check" CHECK (("promotion_id" is null or "promotion_id" ~ '^[A-Za-z0-9_.:-]{1,120}$')),
 	CONSTRAINT "media_promotions_registered_check" CHECK (num_nonnulls(final_key, registered_at, order_generation) in (0, 3) and (final_key is not null or released_at is not null)),
-	CONSTRAINT "media_promotions_key_check" CHECK (starts_with(final_key, 'orders/' || order_id || '/'))
+	CONSTRAINT "media_promotions_key_check" CHECK (starts_with(final_key, 'orders/' || order_id || '/') and substr(final_key, length('orders/' || order_id || '/') + 1) ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 );
 --> statement-breakpoint
 CREATE TABLE "external_copies" (
@@ -73,6 +75,7 @@ CREATE TABLE "deletion_receipt_revisions" (
 	"corrects_revision" integer,
 	"correction_opened_at" timestamp (3) with time zone,
 	CONSTRAINT "deletion_receipt_revisions_order_id_revision_pk" PRIMARY KEY("order_id","revision"),
+	CONSTRAINT "deletion_receipt_revisions_receipt_id_check" CHECK ("receipt_id" ~ '^[A-Za-z0-9_.:-]{1,128}$'),
 	CONSTRAINT "deletion_receipt_revisions_status_check" CHECK ("status" in ('PROVISIONAL', 'FINAL')),
 	CONSTRAINT "deletion_receipt_revisions_ai_vendor_check" CHECK ("ai_vendor" in ('not_applicable', 'outstanding', 'confirmed')),
 	CONSTRAINT "deletion_receipt_revisions_downloaded_print_composite_check" CHECK ("downloaded_print_composite" in ('not_applicable', 'outstanding', 'confirmed')),
@@ -161,12 +164,25 @@ begin
   if fence.deletion_state is not distinct from 'ACTIVE' or new.order_generation is distinct from fence.order_generation then
     perform rapt_refuse('receipt_needs_deletion', 'a receipt belongs to the deletion of its order');
   end if;
-  if new.corrects_revision is distinct from (case when last.status = 'FINAL' then last.revision else last.corrects_revision end) then
-    perform rapt_refuse('receipt_correction', 'a revision names the FINAL one that it corrects, and only that');
+  if new.revision = 1 and (new.status <> 'PROVISIONAL' or new.issued_at <> fence.deletion_started_at) then
+    perform rapt_refuse('receipt_first', 'revision 1 is PROVISIONAL and issued when the deletion started');
+  end if;
+  if new.corrects_revision is distinct from (case when last.status = 'FINAL' then last.revision else last.corrects_revision end)
+    or new.correction_opened_at is distinct from (case when last.status = 'FINAL' then new.issued_at else last.correction_opened_at end) then
+    perform rapt_refuse('receipt_correction', 'a revision names the FINAL one that it corrects and when that was opened, and only that');
   end if;
   if new.status = 'FINAL' and (last.status is distinct from 'PROVISIONAL' or fence.deletion_state <> 'DELETED'
     or exists (select 1 from external_copies where order_id = new.order_id and confirmed_at is null)) then
     perform rapt_refuse('receipt_final', 'FINAL needs a DELETED order, every copy confirmed, and a PROVISIONAL one before it');
+  end if;
+  -- isSendableDeletionReceipt believes these two values, so they may not be there before anything was proven.
+  if (new.horizon_satisfied or new.internal_prefix_empty_verified_at is not null) and (new.revision = 1
+    or fence.deletion_state <> 'DELETED' or new.internal_prefix_empty_verified_at < fence.deletion_started_at) then
+    perform rapt_refuse('receipt_unproven', 'only the receipt of a DELETED order says that our storage is empty, and since when');
+  end if;
+  -- The verification time does go back to null, when media was found again. The horizon has still passed.
+  if last.horizon_satisfied and not new.horizon_satisfied then
+    perform rapt_refuse('receipt_horizon', 'a horizon that has passed stays passed');
   end if;
   return new;
 end $$;

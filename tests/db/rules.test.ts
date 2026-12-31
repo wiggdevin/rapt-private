@@ -57,13 +57,52 @@ describeWithDatabase("shared rules", (t) => {
     const { rows } = await q("select occurred_at > now() - interval '1 minute' as recent from audit_log where action = 'test.time'");
     expect(rows).toEqual([{ recent: true }]);
     const details = "insert into audit_log (actor_kind, action, outcome, details) values ('anonymous', 'test.pii', 'denied', $1)";
-    for (const value of ['{"e":"a@example.test"}', '{"order_id":"Jamie Example"}', '{"reason":"Jamie called"}', '{"order_id":"a@example.test"}', '{"count":"3"}', '{"count":{"name":"Jamie"}}', '{"automatic":"yes"}', '["Jamie"]', '{"order_id":null}']) {
+    for (const value of ['{"count":1.5}', '{"count":1234567890123}', '{"e":"a@example.test"}', '{"order_id":"Jamie Example"}', '{"reason":"Jamie called"}', '{"order_id":"a@example.test"}', '{"count":"3"}', '{"count":{"name":"Jamie"}}', '{"automatic":"yes"}', '["Jamie"]', '{"order_id":null}']) {
       await refuse("audit_log_details_typed", details, [value]);
     }
     await q(details, ['{"order_id":"ord_1","reason":"stale","count":3,"automatic":true}']);
     const target = "insert into audit_log (actor_kind, action, outcome, target_type, target_id) values ('anonymous', 'test.pii', 'denied', $1, $2)";
     for (const id of ["a@example.test", "Jamie Example", "1 Test St"]) await refuse("audit_log_target_id_check", target, ["order", id]);
     await refuse("audit_log_target_type_check", target, ["jamie", "x"]);
+  });
+
+  it("audit log: takes ids and listed roles only, in the writer and in the database", async () => {
+    const entry = { action: "test.ids", outcome: "denied" } as const;
+    const row = "insert into audit_log (actor_kind, action, outcome, actor_id, actor_role, request_id) values ('human', 'test.ids', 'denied', $1, $2, $3)";
+    for (const text of ["a@example.test", "Jamie Example", "jamie.example", "", "_x", "u1\n", "x".repeat(129)]) {
+      await expect(writeAudit(t.database.db, { ...entry, actor: { id: text, kind: "human" } })).rejects.toThrow("Invalid audit actor id");
+      await expect(writeAudit(t.database.db, { ...entry, actor: null, requestId: text })).rejects.toThrow("Invalid audit request id");
+      await expect(writeAudit(t.database.db, { ...entry, actor: null, target: { type: "user", id: text } })).rejects.toThrow("Invalid audit target id");
+      await expect(writeAudit(t.database.db, { ...entry, actor: { id: "u1", kind: "human", role: text as "owner" } })).rejects.toThrow("Invalid audit actor role");
+      await refuse("audit_log_actor_id_check", row, [text, null, null]);
+      await refuse("audit_log_actor_role_check", row, ["u1", text, null]);
+      await refuse("audit_log_request_id_check", row, ["u1", null, text]);
+    }
+    await refuse("audit_log_actor_role_check", row, ["u1", "admin", null]);
+    for (const role of ["owner", "operator", "agent"] as const) {
+      await writeAudit(t.database.db, { ...entry, actor: { id: newId("usr"), kind: "human", role }, requestId: crypto.randomUUID() });
+    }
+    // System actors have a short name for an id, and no role.
+    for (const id of ["bootstrap", "recovery"]) await writeAudit(t.database.db, { ...entry, actor: { id, kind: "system" } });
+    expect((await q("select 1 from audit_log where action = 'test.ids'")).rowCount).toBe(5);
+  });
+
+  it("audit log: the database gives the id, also when the caller tries to choose it", async () => {
+    const chosen = "insert into audit_log (id, actor_kind, action, outcome) overriding system value values (900000, 'anonymous', 'test.id', 'denied')";
+    // One connection has drawn no number yet, the other one has.
+    const fresh = t.open({ max: 1 });
+    try {
+      await expectRefused(fresh.db.execute(chosen), "generated_id");
+      await fresh.db.execute(chosen.replace("(id, ", "(").replace("overriding system value ", "").replace("900000, ", ""));
+      await expectRefused(fresh.db.execute(chosen), "generated_id");
+    } finally {
+      await fresh.close(1_000);
+    }
+    await expectRefused(app(chosen), "generated_id");
+    const many = "insert into audit_log (actor_kind, action, outcome) select 'anonymous', 'test.many', 'denied' from generate_series(1, 50) n order by n desc returning id";
+    const { rows } = await app(many);
+    expect(new Set(rows.map(({ id }) => id)).size).toBe(50);
+    await denied("select nextval('audit_log_id_seq')");
   });
 
   it("closes every table and opens it to rapt_app by its class", async () => {
@@ -108,8 +147,7 @@ describeWithDatabase("shared rules", (t) => {
     await expect(q("select rapt_own_table('public.theirs', 'anything')")).rejects.toThrow("unknown table class");
     await denied("select * from theirs");
     await denied("select rapt_own_table('public.theirs', 'deletable')");
-    const own = await q("select has_function_privilege('rapt_app', 'rapt_own_table(regclass, text)', 'execute') as may");
-    expect(own.rows).toEqual([{ may: false }]);
+    await denied("select rapt_generated_id()");
     const { rows } = await q("select relrowsecurity as rls, relacl::text as acl from pg_class where oid = 'theirs'::regclass");
     expect(rows).toEqual([{ rls: false, acl: null }]);
   });
@@ -169,17 +207,30 @@ describeWithDatabase("migrating on a server that has its own roles", (t) => {
   };
   const role = (name: string) => `do $$ begin if not exists (select 1 from pg_roles where rolname = '${name}') then create role ${name}; end if; end $$;`;
 
-  it("closes the tables to REST roles that are granted every new table", async () => {
+  it("gives nobody more when every new table, sequence and function is granted to them", async () => {
     const rest = ["anon", "authenticated", "service_role"];
-    await migrated(`${rest.map(role).join("")} alter default privileges in schema public grant all on tables to ${rest.join(", ")};`, async () => {
+    const everybody = ["rapt_app", ...rest];
+    /** Every right on a table, a column or a sequence, and on the functions that work with the owner's rights. */
+    const rights = async () => {
       const { rows } = await t.sql.query(
-        `select r.name, bool_or(has_table_privilege(r.name, c.oid, p.name)) as may
-         from unnest($1::text[]) as r (name), pg_class c, unnest(array['select', 'insert', 'update', 'delete', 'truncate']) as p (name)
-         where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' group by 1 order by 1`,
-        [rest],
+        `select r.name || ' ' || what as may from unnest($1::text[]) as r (name), lateral (
+           select c.relname || ' ' || a.privilege_type as what from pg_class c, aclexplode(c.relacl) a
+             where c.relnamespace = 'public'::regnamespace and a.grantee = r.name::regrole
+           union all select c.relname || '.' || k.attname || ' ' || a.privilege_type from pg_class c join pg_attribute k on k.attrelid = c.oid, aclexplode(k.attacl) a
+             where c.relnamespace = 'public'::regnamespace and a.grantee = r.name::regrole
+           union all select p.proname from pg_proc p where p.pronamespace = 'public'::regnamespace
+             and (p.prosecdef or p.proname = 'rapt_own_table') and has_function_privilege(r.name, p.oid, 'execute')
+         ) as found order by 1`,
+        [everybody],
       );
-      expect(rows).toEqual(rest.map((name) => ({ name, may: false })));
-    });
+      return rows.map(({ may }) => may as string);
+    };
+    let usual: string[] = [];
+    await migrated(everybody.map(role).join(""), async () => void (usual = await rights()));
+    expect(usual).toContain("rapt_app audit_log INSERT");
+    expect(usual.filter((may) => !may.startsWith("rapt_app ") || may.includes("_seq") || /audit_log (?!INSERT|SELECT)/.test(may))).toEqual([]);
+    const grants = ["all on tables", "all on sequences", "execute on functions"].map((what) => `alter default privileges in schema public grant ${what} to ${everybody.join(", ")};`);
+    await migrated([...everybody.map(role), ...grants].join(""), async () => expect(await rights()).toEqual(usual));
   });
 
   it("works for a database owner who may not change an existing rapt_app", async () => {

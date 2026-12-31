@@ -94,6 +94,23 @@ begin
   return new;
 end $$;
 --> statement-breakpoint
+-- Refuses an identity value that the caller chose, also with OVERRIDING SYSTEM VALUE or COPY: a generated value
+-- is the one that the sequence has just given to this session. Column rights cannot do this, because Drizzle
+-- names the column in every insert (as DEFAULT). It runs as the owner, because rapt_app may not read a sequence.
+create function rapt_generated_id() returns trigger
+language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+begin
+  if (to_jsonb(new) ->> tg_argv[0])::bigint
+    is distinct from currval(pg_get_serial_sequence(format('%I.%I', tg_table_schema, tg_table_name), tg_argv[0])) then
+    raise object_not_in_prerequisite_state;
+  end if;
+  return new;
+exception when object_not_in_prerequisite_state then
+  -- currval raises the same when the sequence has given this session no value yet.
+  perform rapt_refuse('generated_id', format('%s.%s is given by the database', tg_table_name, tg_argv[0]));
+  return null;
+end $$;
+--> statement-breakpoint
 CREATE TABLE "audit_log" (
 	"id" bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "audit_log_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1),
 	"occurred_at" timestamp with time zone DEFAULT now() NOT NULL,
@@ -109,10 +126,13 @@ CREATE TABLE "audit_log" (
 	"details" jsonb DEFAULT '{}'::jsonb NOT NULL,
 	CONSTRAINT "audit_log_actor_kind_check" CHECK ("actor_kind" in ('human', 'agent', 'system', 'anonymous')),
 	CONSTRAINT "audit_log_actor_check" CHECK ((actor_kind = 'anonymous') = (actor_id is null)),
+	CONSTRAINT "audit_log_actor_id_check" CHECK (("actor_id" is null or "actor_id" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
+	CONSTRAINT "audit_log_actor_role_check" CHECK (actor_role is null or "actor_role" in ('owner', 'operator', 'agent')),
 	CONSTRAINT "audit_log_action_check" CHECK (action ~ '^[a-z][a-z0-9_]*([.][a-z0-9_]+)+$'),
 	CONSTRAINT "audit_log_outcome_check" CHECK ("outcome" in ('allowed', 'denied', 'failed')),
 	CONSTRAINT "audit_log_target_type_check" CHECK (target_type is null or "target_type" in ('batch', 'card', 'contact', 'content', 'customer', 'deletion_receipt', 'dispute', 'edition', 'email', 'invite', 'media_copy', 'mode_b_job', 'order', 'order_item', 'passkey', 'payment', 'print_job', 'publication_approval', 'refund', 'reinstatement', 'reservation', 'session', 'sku', 'upload_grant', 'user')),
-	CONSTRAINT "audit_log_target_id_check" CHECK (target_id is null or target_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'),
+	CONSTRAINT "audit_log_target_id_check" CHECK (("target_id" is null or "target_id" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
+	CONSTRAINT "audit_log_request_id_check" CHECK (("request_id" is null or "request_id" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
 	CONSTRAINT "audit_log_reason_check" CHECK (("reason_code" is null or "reason_code" ~ '^[A-Za-z0-9_.:-]{1,120}$')),
 	CONSTRAINT "audit_log_details_check" CHECK (jsonb_typeof(details) = 'object' and position('@' in details::text) = 0 and length(details::text) <= 4000)
 );
@@ -150,8 +170,23 @@ exception when insufficient_privilege then
   raise warning 'rapt_app timeouts not set: the migrating role has no ADMIN option on rapt_app';
 end $$;
 --> statement-breakpoint
--- Closes one table to everybody and opens it to rapt_app as far as its class allows. A migration calls
--- this for each table it adds. A table that somebody else keeps in the schema is never touched.
+-- Takes every right on one object from everybody but its owner. Some hosts have default privileges that give
+-- the application or Supabase's REST roles rights on each new table, sequence and function.
+create function rapt_close(object text) returns void
+language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+declare
+  grantee text;
+begin
+  execute format('revoke all on %s from public', object);
+  foreach grantee in array array['rapt_app', 'anon', 'authenticated', 'service_role'] loop
+    if exists (select 1 from pg_roles where rolname = grantee) then
+      execute format('revoke all on %s from %I', object, grantee);
+    end if;
+  end loop;
+end $$;
+--> statement-breakpoint
+-- Closes one table and its sequences to everybody and opens the table to rapt_app as far as its class allows.
+-- A migration calls this for each table it adds. A table that somebody else keeps in the schema is never touched.
 --   append_only  read and insert
 --   derived      read; only triggers write it
 --   keep_rows    read, insert and update
@@ -160,7 +195,8 @@ create function rapt_own_table(t regclass, class text) returns void
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 declare
   name text := (select relname from pg_class where oid = t);
-  public_role text;
+  sequence regclass;
+  identity text := (select attname from pg_attribute where attrelid = t and attidentity <> '' and not attisdropped);
 begin
   if class is null or class not in ('append_only', 'derived', 'keep_rows', 'deletable') then
     raise exception 'unknown table class %', class;
@@ -168,12 +204,16 @@ begin
   -- Row security with a policy only for rapt_app closes Supabase's public REST roles.
   execute format('alter table %s enable row level security', t);
   execute format('create policy rapt_app_access on %s to rapt_app using (true) with check (true)', t);
-  execute format('revoke all on %s from public', t);
-  foreach public_role in array array['anon', 'authenticated', 'service_role'] loop
-    if exists (select 1 from pg_roles where rolname = public_role) then
-      execute format('revoke all on %s from %I', t, public_role);
-    end if;
+  perform rapt_close(format('table %s', t));
+  for sequence in
+    select s.oid::regclass from pg_depend d join pg_class s on s.oid = d.objid and s.relkind = 'S'
+    where d.classid = 'pg_class'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjid = t
+  loop
+    perform rapt_close(format('sequence %s', sequence));
   end loop;
+  if identity is not null then
+    execute format('create trigger %I before insert on %s for each row execute function rapt_generated_id(%L)', name || '_generated_id', t, identity);
+  end if;
 
   execute format('grant select on %s to rapt_app', t);
   if class <> 'derived' then
@@ -199,7 +239,7 @@ begin
   end if;
 end $$;
 --> statement-breakpoint
-revoke execute on function rapt_own_table(regclass, text) from public;
+select rapt_close('function rapt_own_table(regclass, text)'), rapt_close('function rapt_generated_id()');
 --> statement-breakpoint
 select rapt_own_table('public.audit_log', 'append_only');
 --> statement-breakpoint
