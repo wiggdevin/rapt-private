@@ -1,0 +1,28 @@
+Rapt Cards
+
+YOUR DELETION IS IN PROGRESS
+
+Hi Sample Buyer,
+
+We refunded $31.14 to the card you paid with. Refunds usually take 5 to 10 business days to appear on your statement.
+
+The photos and personalized media for this order have been deleted from our storage. Deletion is not yet confirmed for: Print partner. We will send a final receipt once every digital copy listed below is confirmed.
+
+Order number: ord_test_1001
+Receipt number: del-ord_test_1001-g2
+Receipt status: Provisional
+Our storage verified empty: January 20, 2027 at 16:45 UTC
+AI image provider: Deleted and confirmed
+Downloaded print file: No copy was held
+Print partner: Deletion requested, awaiting confirmation
+Receipt issued: January 20, 2027 at 16:45 UTC
+
+This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.
+
+Keep this email as your record. Our storage was verified empty on January 20, 2027 at 16:45 UTC, and we cannot restore the media. No action is needed from you.
+
+--
+You are receiving this email because a deletion was requested for Rapt Cards order ord_test_1001.
+This is a service message about your order, not marketing.
+Questions? Email help@example.com.
+Rapt Cards · https://raptcards.com/

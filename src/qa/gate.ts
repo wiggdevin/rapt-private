@@ -17,6 +17,10 @@ export interface VisionQaDecision {
 }
 
 /**
+ * @deprecated Never decide what to print with this. It trusts scores the caller made up and looks at
+ * no pixels. `QaGateService` is the only entry point: `evaluate()` to judge an asset and
+ * `disposition()` right before printing it. See docs/qa/README.md.
+ *
  * 1,000+ Customers/Day Automated Vision QA Gate (Amends Dec 29 manual-every-card rule).
  * - Clean ~95% auto-approve immediately into Prodigi print submission.
  * - Safety violations auto-reject (triggers buyer re-upload).
