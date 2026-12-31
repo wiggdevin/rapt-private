@@ -30,7 +30,7 @@ export function orderConfirmation(data: OrderConfirmationData, ctx: TemplateCont
     details(rows),
   ];
   if (data.shipTo) blocks.push(details([["Shipping to", data.shipTo.join(", ")]]));
-  blocks.push(paragraph("We will email you again with a tracking link as soon as your card ships."));
+  blocks.push(paragraph("We will email you again as soon as your card ships, and tracking details will follow."));
   if (data.orderUrl) blocks.push(button("View your order", data.orderUrl));
   blocks.push(note("Keep your order number handy if you need to contact us about this order."));
 

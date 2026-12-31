@@ -1,0 +1,17 @@
+Rapt Cards
+
+YOUR ORDER IS CANCELED
+
+Hi Sample Buyer,
+
+Your order was canceled before your card was printed.
+
+We are returning your payment. When it shows on your statement depends on your bank.
+
+Order number: ord_test_1001
+
+--
+You are receiving this email because order ord_test_1001 was canceled.
+This is a service message about your order, not marketing.
+Questions? Email help@example.com.
+Rapt Cards · https://raptcards.com/

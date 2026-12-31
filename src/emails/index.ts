@@ -17,19 +17,35 @@ export type {
   ResendEmailPayload,
 } from "./render.js";
 export {
+  CARD_BRANDS,
+  DEFAULT_TRACKING_HOSTS,
+  HELP_PATHS,
   RAPT_HOSTS,
   SUPPORTED_CURRENCIES,
+  cardDeliveredSchema,
   cardShippedSchema,
   deletionReceiptSchema,
+  deletionRequestReceivedSchema,
   giftReceivedSchema,
+  orderCancelledSchema,
   orderConfirmationSchema,
+  playbackTurnedOffSchema,
+  printDelayedSchema,
+  refundIssuedSchema,
 } from "./schemas.js";
 export type {
+  CardDeliveredInput,
   CardShippedInput,
   DeletionReceiptInput,
+  DeletionRequestReceivedInput,
   GiftReceivedInput,
+  OrderCancelledInput,
   OrderConfirmationInput,
+  PlaybackTurnedOffInput,
+  PrintDelayedInput,
+  RefundDestination,
+  RefundIssuedInput,
 } from "./schemas.js";
-export { canonicalize, isScanLink } from "./scan-link.js";
+export { canonicalize, isScanLink, namesStoreHost, normalise } from "./scan-link.js";
 export { escapeHtml, safeHttpsUrl, singleLine } from "./escape.js";
 export { formatDate, formatDateTime, formatMoney } from "./format.js";

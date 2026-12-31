@@ -11,42 +11,114 @@ second record. Before rendering, the caller must make sure that:
 - the ship date is not before the order date;
 - a FINAL deletion receipt matches its PROVISIONAL receipt (same order and
   receipt id) and is not dated before it;
-- `refund.paidCents` is the amount the order record says was paid, and
-  `refund.amountCents` covers this refund and any earlier ones;
+- `refund.paidCents` is the amount the order record says was paid. On a deletion
+  receipt `refund.amountCents` covers this refund and any earlier ones. On
+  `refund_issued` it is this one refund alone;
 - the deletion fence's upload-grant horizon is configured to cover the whole
   period in which an upload can still arrive;
 - a gift `notificationId` is stable per recipient per card and is not derived
-  from the card's code.
+  from the card's code;
+- `refund_issued` is sent only for a refund the payment provider reports as
+  pending or succeeded, and only once playback is off. `refundId` is stable per
+  refund;
+- `order_cancelled` is only for an order canceled before anything was printed.
+  `payment` is `not_charged` only if no money was taken and none can still arrive
+  (no open checkout page, no delayed payment settling), and `being_returned` only
+  once the refund exists. One cancellation gets this email or `refund_issued`,
+  not both;
+- `print_delayed` is sent only when the order is still expected to ship and
+  nothing is asked of the customer, so not while a new photo is wanted. It goes
+  once per order: a second delay is not announced;
+- `card_delivered` is sent only on the carrier's delivery report, and only while
+  playback is on;
+- `deletion_request_received` is sent only once the request is recorded.
+  `externalCopies` and `internalPrefixEmptyVerifiedAt` are passed as the deletion
+  record has them at that moment;
+- `playback_turned_off` is for a dispute or a withdrawal, sent only once a card
+  is off. A refund has its own email. `notificationId` is stable per change from
+  playing to off (not per event or ledger record) and is not derived from the
+  card's code.
 
 ## Deletion receipts
 
 Pass a fence record through `toDeletionReceiptInput(record, extras)`. It returns
 the renderer's input type, or throws if the record is not sendable.
 
-## Known limits
-
-- Bare domain names (`example.com`) are accepted in customer text. `://`, `www.`
-  and card scan links are not. A mail client may still link a bare domain.
-- A card link disguised with look-alike letters from another script is not
-  detected. It is not a working link, and the card is the sender's to share.
-
 ## What is deliberately refused
 
-After the store's hostname, the detector reads the link's path on its own and
-then the whole remainder of the link as if it were one path. A link is refused if
-`c` or `e` is ever the first segment on either reading, as written or after `.`
-and `..` are resolved. The second reading catches a path split by an encoded `?`
-or `#`. It also means that a link which names the store's hostname and later,
-anywhere in the same link, holds a sequence that resolves to `/c/...` or `/e/...`
-is refused, even when that sequence sits in a query string or a fragment and the
-link is not a scan link.
+No email may carry a card link, because a card's code is its key.
 
-Link fields are also checked against their own origin: a query value or fragment
-that starts with `/` is read as a path on the link's own host, so
-`/help?next=/c/...` on the store's host is refused.
+### Free text
+
+Free text never names the store's hostname, with or without a path. This covers
+customer names, item descriptions, address lines, carrier, tracking number, gift
+names, the receipt id, the brand name (also as it appears in the From name) and
+the footer line.
+
+Customer text, the brand name and the footer line must each be one line with no
+control characters or direction overrides, and must show something. A From name
+that shows nothing once punctuation is removed is replaced by the default.
+
+A refund destination is not text. It is `{ brand, last4 }`, with `brand` from
+`CARD_BRANDS` and `last4` four digits. Leave it out for anything else: the email
+then says the original payment method.
+
+The value is read as it could be displayed: Unicode compatibility forms and case
+folded, invisible, format and control characters removed, and percent escapes and
+HTML character references (every numeric one, and every named one in the HTML
+standard that reads as ASCII or as nothing) decoded until nothing changes, at most
+five rounds. A value that needs more is refused. The older names that HTML also
+reads with no semicolon are read both ways, and either reading can refuse. If `raptcards.com` appears anywhere in the
+result, accents and other marks ignored, the value is refused, whatever stands
+before or after it.
+
+Free text must be well-formed Unicode. It also may not hold an encoded mail header
+word (`=?utf-8?b?...`), which a mail client would decode in the subject or the
+From name.
+
+So `help@raptcards.com`, `evil-raptcards.com` and `raptcards.community` are
+refused too. That is the price of not guessing where a mail client will start or
+end a link.
+
+### Link fields
+
+Each link field has a list of hosts it may use:
+
+- the order, help and site links: `raptcards.com` or `www.raptcards.com`. The
+  help link must also be `/help` or `/help/` with no query and no fragment, since
+  a parameter could carry a card code;
+- the tracking link: the send config's `trackingHosts`, matched exactly. The
+  built-in list is `tools.usps.com`, `www.ups.com`, `www.fedex.com` and
+  `www.dhl.com`. Giving `trackingHosts` replaces that list, so to add a carrier
+  pass `[...DEFAULT_TRACKING_HOSTS, "its.host"]`.
+
+A shipping email whose tracking link is missing, or is on a host that is not
+listed, is still sent: the link is left out and the carrier name and tracking
+number are shown as text. A link that carries a card link or names the store is
+refused on any host. A link that is given must be an absolute https URL: when
+there is none, leave `trackingUrl` out rather than pass `null` or an empty string.
+
+No query key, query value or fragment may name the store, read the same way as
+free text, which covers redirect parameters. On another host neither may the path.
+A card link is a path on the store's host that starts `/c/`, `/e/` or `/watch/`.
+On that host, a path, query value or fragment that could lead a redirect or a
+router to one of them is refused, since that needs no hostname. A `;` parameter
+on a path segment is read as if it were not there.
+
+The whole link also goes through `isScanLink`. It reads the path after the store's
+hostname on its own and then the whole remainder of the link as one path, and
+refuses the link if `c`, `e` or `watch` is ever the first segment on either
+reading, as written or after `.` and `..` are resolved. The finished email goes through the
+same check.
 
 These checks refuse when in doubt, so they can block an email that carried no
-card. A real carrier link would need both the store's hostname and such a
-sequence to hit it. If an operator sees a tracking link refused for this reason,
-send the carrier's plain tracking link instead, without the query string or
-fragment that carries the store address.
+card. If a tracking link is refused for naming the store, send the carrier's plain
+tracking link instead.
+
+## Known limits
+
+- Bare domain names other than the store's (`example.com`) are accepted in
+  customer text. `://` is not, and nor is `www.` followed by a host name. A mail
+  client may still link a bare domain.
+- The store's hostname written with look-alike letters from another script is not
+  detected. It is not a working link, and the card is the sender's to share.

@@ -1,25 +1,49 @@
 import { z } from "zod/v3";
 import { singleLine } from "./escape.js";
 import { renderLayoutHtml, renderLayoutText } from "./layout.js";
-import { isScanLink } from "./scan-link.js";
+import { isScanLink, namesStoreHost } from "./scan-link.js";
 import type { LayoutInput } from "./layout.js";
 import {
+  DEFAULT_TRACKING_HOSTS,
+  ENCODED_WORD,
+  ENCODED_WORD_MESSAGE,
+  cardDeliveredSchema,
   cardShippedSchema,
   deletionReceiptSchema,
+  deletionRequestReceivedSchema,
   giftReceivedSchema,
+  helpPageUrl,
+  operatorText,
+  orderCancelledSchema,
   orderConfirmationSchema,
+  playbackTurnedOffSchema,
+  printDelayedSchema,
   raptSiteUrl,
+  refundIssuedSchema,
+  showsSomething,
 } from "./schemas.js";
 import type {
+  CardDeliveredInput,
   CardShippedInput,
   DeletionReceiptInput,
+  DeletionRequestReceivedInput,
   GiftReceivedInput,
+  OrderCancelledInput,
   OrderConfirmationInput,
+  PlaybackTurnedOffInput,
+  PrintDelayedInput,
+  RefundIssuedInput,
 } from "./schemas.js";
+import { cardDelivered } from "./templates/card-delivered.js";
 import { cardShipped } from "./templates/card-shipped.js";
 import { deletionReceipt } from "./templates/deletion-receipt.js";
+import { deletionRequestReceived } from "./templates/deletion-request-received.js";
 import { giftReceived } from "./templates/gift-received.js";
+import { orderCancelled } from "./templates/order-cancelled.js";
 import { orderConfirmation } from "./templates/order-confirmation.js";
+import { playbackTurnedOff } from "./templates/playback-turned-off.js";
+import { printDelayed } from "./templates/print-delayed.js";
+import { refundIssued } from "./templates/refund-issued.js";
 import type { TemplateContent, TemplateContext } from "./templates/types.js";
 
 /** The verified sending domain. Every From address must be on it. */
@@ -48,6 +72,11 @@ export interface EmailSendConfig {
   siteUrl?: string;
   /** Optional extra footer line, for example a postal address. */
   footerLine?: string;
+  /**
+   * Hosts a tracking link may use, matched exactly. Replaces the built-in list of
+   * carrier hosts when given. A link on any other host is left out of the email.
+   */
+  trackingHosts?: readonly string[];
 }
 
 const DEFAULT_BRAND_NAME = "Rapt Cards";
@@ -58,7 +87,13 @@ export type EmailRequest =
   | { template: "order_confirmation"; data: OrderConfirmationInput }
   | { template: "card_shipped"; data: CardShippedInput }
   | { template: "gift_received"; data: GiftReceivedInput }
-  | { template: "deletion_receipt"; data: DeletionReceiptInput };
+  | { template: "deletion_receipt"; data: DeletionReceiptInput }
+  | { template: "refund_issued"; data: RefundIssuedInput }
+  | { template: "order_cancelled"; data: OrderCancelledInput }
+  | { template: "print_delayed"; data: PrintDelayedInput }
+  | { template: "card_delivered"; data: CardDeliveredInput }
+  | { template: "deletion_request_received"; data: DeletionRequestReceivedInput }
+  | { template: "playback_turned_off"; data: PlaybackTurnedOffInput };
 
 export type EmailTemplateName = EmailRequest["template"];
 
@@ -67,6 +102,12 @@ export const EMAIL_TEMPLATE_NAMES: readonly EmailTemplateName[] = [
   "card_shipped",
   "gift_received",
   "deletion_receipt",
+  "refund_issued",
+  "order_cancelled",
+  "print_delayed",
+  "card_delivered",
+  "deletion_request_received",
+  "playback_turned_off",
 ];
 
 export interface RenderedEmail {
@@ -145,7 +186,11 @@ const onSendingDomain = (address: string): boolean => {
   return domain === SENDING_DOMAIN || domain.endsWith(`.${SENDING_DOMAIN}`);
 };
 
-const noScanLink = [(value: string) => !isScanLink(value), { message: "must not contain a card scan link" }] as const;
+const hostname = z
+  .string()
+  .max(253)
+  .regex(/^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i)
+  .transform((value) => value.toLowerCase());
 
 const configSchema = z
   .object({
@@ -155,10 +200,15 @@ const configSchema = z
     replyTo: mailbox.refine((value) => !onSendingDomain(value), {
       message: `must not be on ${SENDING_DOMAIN}, which cannot receive mail`,
     }),
-    helpUrl: raptSiteUrl,
-    brandName: z.string().trim().min(1).max(60).refine(...noScanLink).default(DEFAULT_BRAND_NAME),
+    helpUrl: helpPageUrl,
+    brandName: operatorText(60).default(DEFAULT_BRAND_NAME),
     siteUrl: raptSiteUrl.default(DEFAULT_SITE_URL),
-    footerLine: z.string().trim().min(1).max(200).refine(...noScanLink).optional(),
+    footerLine: operatorText(200).optional(),
+    trackingHosts: z
+      .array(hostname)
+      .min(1)
+      .max(50)
+      .default([...DEFAULT_TRACKING_HOSTS]),
   })
   .strict();
 
@@ -168,16 +218,45 @@ function parse<S extends z.ZodTypeAny>(schema: S, value: unknown, what: string):
   return result.data as z.output<S>;
 }
 
-function buildContent(request: EmailRequest, ctx: TemplateContext): TemplateContent {
+/** A known carrier's host, on the default port. */
+function isCarrierLink(trackingUrl: string, allowed: readonly string[]): boolean {
+  const url = new URL(trackingUrl);
+  return url.port === "" && allowed.includes(url.hostname);
+}
+
+function buildContent(
+  request: EmailRequest,
+  ctx: TemplateContext,
+  trackingHosts: readonly string[],
+): TemplateContent {
   switch (request.template) {
     case "order_confirmation":
       return orderConfirmation(parse(orderConfirmationSchema, request.data, "order_confirmation data"), ctx);
-    case "card_shipped":
-      return cardShipped(parse(cardShippedSchema, request.data, "card_shipped data"), ctx);
+    case "card_shipped": {
+      const { trackingUrl, ...data } = parse(cardShippedSchema, request.data, "card_shipped data");
+      // A link elsewhere is left out, and the customer still hears that the card shipped.
+      const usable = trackingUrl !== undefined && isCarrierLink(trackingUrl, trackingHosts);
+      return cardShipped(usable ? { ...data, trackingUrl } : data, ctx);
+    }
     case "gift_received":
       return giftReceived(parse(giftReceivedSchema, request.data, "gift_received data"), ctx);
     case "deletion_receipt":
       return deletionReceipt(parse(deletionReceiptSchema, request.data, "deletion_receipt data"), ctx);
+    case "refund_issued":
+      return refundIssued(parse(refundIssuedSchema, request.data, "refund_issued data"), ctx);
+    case "order_cancelled":
+      return orderCancelled(parse(orderCancelledSchema, request.data, "order_cancelled data"), ctx);
+    case "print_delayed":
+      return printDelayed(parse(printDelayedSchema, request.data, "print_delayed data"), ctx);
+    case "card_delivered":
+      return cardDelivered(parse(cardDeliveredSchema, request.data, "card_delivered data"), ctx);
+    case "deletion_request_received":
+      return deletionRequestReceived(
+        parse(deletionRequestReceivedSchema, request.data, "deletion_request_received data"),
+        ctx,
+      );
+    case "playback_turned_off":
+      return playbackTurnedOff(parse(playbackTurnedOffSchema, request.data, "playback_turned_off data"), ctx);
     default: {
       const unknown: never = request;
       void unknown;
@@ -189,9 +268,11 @@ function buildContent(request: EmailRequest, ctx: TemplateContext): TemplateCont
 
 /**
  * The last gate, over what actually leaves: input checks cannot see what
- * joining or cleaning up values might produce.
+ * joining or cleaning up values might produce. The From name is free text by
+ * now, so it may not name the store's address either, and removing punctuation
+ * from it must not have formed an encoded mail header word.
  */
-function assertNoScanLink(parts: Record<string, readonly string[]>): void {
+function assertNoScanLink(parts: Record<string, readonly string[]>, displayName: string): void {
   const issues: z.ZodIssue[] = Object.entries(parts)
     .filter(([, values]) => values.some(isScanLink))
     .map(([part]) => ({
@@ -199,6 +280,16 @@ function assertNoScanLink(parts: Record<string, readonly string[]>): void {
       path: ["output", part],
       message: "must not contain a card scan link",
     }));
+  if (!isScanLink(displayName) && namesStoreHost(displayName)) {
+    issues[issues.length] = {
+      code: z.ZodIssueCode.custom,
+      path: ["output", "from"],
+      message: "must not name the store's web address",
+    };
+  }
+  if (ENCODED_WORD.test(displayName)) {
+    issues[issues.length] = { code: z.ZodIssueCode.custom, path: ["output", "from"], message: ENCODED_WORD_MESSAGE };
+  }
   if (issues.length > 0) throw new EmailValidationError("rendered email", new z.ZodError(issues));
 }
 
@@ -236,7 +327,7 @@ export function toDeletionReceiptInput(
 export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig): RenderedEmail {
   const config = parse(configSchema, sendConfig, "send config");
   const brandName = singleLine(config.brandName);
-  const content = buildContent(request, { brandName, helpUrl: config.helpUrl });
+  const content = buildContent(request, { brandName, helpUrl: config.helpUrl }, config.trackingHosts);
 
   const fullSubject = singleLine(content.subject);
   const subject = fullSubject.length <= MAX_SUBJECT_LENGTH ? fullSubject : content.fallbackSubject;
@@ -254,15 +345,20 @@ export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig):
     footerLines,
   };
 
-  const displayName = brandName.replace(/[<>"\\,;:@]/g, "").trim();
+  const cleaned = brandName.replace(/[<>"\\,;:@]/g, "").trim();
+  // Removing punctuation can leave only characters that draw nothing.
+  const displayName = showsSomething(cleaned) ? cleaned : DEFAULT_BRAND_NAME;
   const text = renderLayoutText(layout);
-  assertNoScanLink({
-    subject: [subject],
-    from: [displayName],
-    preheader: [layout.preheader],
-    text: [text],
-    href: content.blocks.flatMap((block) => ("href" in block ? [block.href] : [])),
-  });
+  assertNoScanLink(
+    {
+      subject: [subject],
+      from: [displayName],
+      preheader: [layout.preheader],
+      text: [text],
+      href: content.blocks.flatMap((block) => ("href" in block ? [block.href] : [])),
+    },
+    displayName,
+  );
 
   const tags: RenderedEmail["tags"] = [{ name: "template", value: request.template }];
   if (content.orderId) tags.push({ name: "order_id", value: content.orderId });
