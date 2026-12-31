@@ -97,4 +97,6 @@ export const SCAN_LINKS: readonly string[] = [
   "https://raptcards.com/help?next=https%3A%2F%2Fraptcards.com%2Fc%2FTESTCODE",
   "https://tracking.example.com/r?u=https%3A%2F%2Fraptcards.com%2Fe%2FTESTCODE",
   "https://tracking.example.com/r#https://raptcards.com/c/TESTCODE",
+  "https://raptcards.com./c/TESTCODE",
+  "https://tracking.example.com/r?u=https%253A%252F%252Fraptcards.com%252Fc%252FTESTCODE",
 ];

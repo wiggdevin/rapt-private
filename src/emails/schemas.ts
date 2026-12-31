@@ -1,7 +1,17 @@
 import { z } from "zod";
 import { safeHttpsUrl } from "./escape.js";
 
-const text = (max: number) => z.string().trim().min(1).max(max);
+/**
+ * Free text that will be printed in an email. A scan link typed into a name,
+ * an address line or any other field is refused just like one in a URL field.
+ */
+const text = (max: number) =>
+  z
+    .string()
+    .trim()
+    .min(1)
+    .max(max)
+    .refine((value) => !containsScanLink(value), { message: "must not contain a card scan link" });
 
 /** Hosts that count as "ours" for links back to the site. */
 export const RAPT_HOSTS: readonly string[] = ["raptcards.com", "www.raptcards.com"];
@@ -12,15 +22,11 @@ export const SUPPORTED_CURRENCIES = ["USD"] as const;
 const SCAN_PATH = /^\/+(c|e)(\/|$)/i;
 const SCAN_LINK_ANYWHERE = /raptcards\.com(:\d+)?\/+(c|e)(\/|\?|#|$)/i;
 
+/** Undoes percent-encoding, repeatedly, without giving up on a stray `%`. */
 function decodeFully(value: string): string {
   let current = value;
   for (let i = 0; i < 3; i++) {
-    let next: string;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return current;
-    }
+    const next = current.replace(/%([0-9a-f]{2})/gi, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)));
     if (next === current) break;
     current = next;
   }
@@ -28,7 +34,8 @@ function decodeFully(value: string): string {
 }
 
 function isRaptHost(hostname: string): boolean {
-  const host = hostname.toLowerCase();
+  // A trailing dot names the same host.
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
   return host === "raptcards.com" || host.endsWith(".raptcards.com");
 }
 
@@ -46,6 +53,19 @@ export function isScanLink(value: string): boolean {
   }
   if (isRaptHost(url.hostname) && SCAN_PATH.test(decodeFully(url.pathname))) return true;
   return SCAN_LINK_ANYWHERE.test(decodeFully(url.href));
+}
+
+/**
+ * True when free text holds a scan link, with or without a scheme, encoded or not.
+ * Each word is also read as a URL, which resolves dot segments and odd host spellings.
+ */
+export function containsScanLink(value: string): boolean {
+  const decoded = decodeFully(value);
+  if (SCAN_LINK_ANYWHERE.test(decoded)) return true;
+  return decoded.split(/[\s<>"'()[\]{},;]+/).some((word) => {
+    if (!word.includes("/")) return false;
+    return isScanLink(/^[a-z][a-z0-9+.-]*:\/\//i.test(word) ? word : `https://${word}`);
+  });
 }
 
 const httpsUrlBase = z.string().max(2048);
@@ -123,6 +143,8 @@ export const orderConfirmationSchema = z
       .max(50),
     shippingCents: minorUnits.optional(),
     taxCents: minorUnits.optional(),
+    /** Taken off the order. Lines plus shipping plus tax minus this must equal the total. */
+    discountCents: minorUnits.optional(),
     totalCents: minorUnits,
     currency,
     /** Already-formatted postal address lines. Passed in at send time, never stored here. */
@@ -130,7 +152,18 @@ export const orderConfirmationSchema = z
     /** Order status page. Must be on a Rapt host and can never be a scan link. */
     orderUrl: raptSiteUrl.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    const lines = value.items.reduce((sum, item) => sum + item.quantity * item.unitAmountCents, 0);
+    const expected = lines + (value.shippingCents ?? 0) + (value.taxCents ?? 0) - (value.discountCents ?? 0);
+    if (expected !== value.totalCents) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["totalCents"],
+        message: "must equal lines plus shipping plus tax minus discount",
+      });
+    }
+  });
 
 export const cardShippedSchema = z
   .object({
@@ -151,7 +184,24 @@ export const cardShippedSchema = z
       .optional(),
     shipTo: z.array(text(200)).min(1).max(8).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    const window = value.estimatedDelivery;
+    if (!window) return;
+    // Compared by UTC calendar day, which is what the email shows.
+    const end = Date.parse(window.latest ?? window.earliest);
+    const shipped = Date.parse(value.shippedAt);
+    // An unparseable timestamp already has its own issue.
+    if (Number.isNaN(end) || Number.isNaN(shipped)) return;
+    const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+    if (day(end) < day(shipped)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["estimatedDelivery"],
+        message: "must not end before shippedAt",
+      });
+    }
+  });
 
 /**
  * The gift email takes no URL at all. Its only link is the fixed help page
@@ -190,7 +240,8 @@ export const deletionReceiptSchema = z
     issuedAt: isoTimestamp,
     internalPrefixEmptyVerifiedAt: isoTimestamp,
     /** A receipt is only sendable once the upload-grant horizon has elapsed. */
-    horizonSatisfied: z.literal(true),
+    // Typed as the fence declares it (boolean); only `true` passes at run time.
+    horizonSatisfied: z.boolean().pipe(z.literal(true)),
     finalizedAt: isoTimestamp.optional(),
     externalCopies: z
       .object({
@@ -201,7 +252,7 @@ export const deletionReceiptSchema = z
       .strict(),
     refund: z
       .object({
-        amountCents: minorUnits,
+        amountCents: minorUnits.positive(),
         currency,
         /** How the refund reaches the customer, for example "Visa ending 4242". */
         destination: text(80).optional(),
@@ -234,6 +285,13 @@ export const deletionReceiptSchema = z
         code: z.ZodIssueCode.custom,
         path: ["finalizedAt"],
         message: "must be absent when status is PROVISIONAL",
+      });
+    }
+    if (value.status === "FINAL" && value.finalizedAt !== undefined && !notBefore(value.finalizedAt, value.issuedAt)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["finalizedAt"],
+        message: "must not be earlier than issuedAt",
       });
     }
     if (value.finalizedAt !== undefined && !notBefore(value.finalizedAt, value.internalPrefixEmptyVerifiedAt)) {

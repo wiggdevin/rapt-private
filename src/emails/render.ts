@@ -7,6 +7,7 @@ import {
   deletionReceiptSchema,
   giftReceivedSchema,
   orderConfirmationSchema,
+  containsScanLink,
   raptSiteUrl,
 } from "./schemas.js";
 import type {
@@ -144,6 +145,8 @@ const onSendingDomain = (address: string): boolean => {
   return domain === SENDING_DOMAIN || domain.endsWith(`.${SENDING_DOMAIN}`);
 };
 
+const noScanLink = [(value: string) => !containsScanLink(value), { message: "must not contain a card scan link" }] as const;
+
 const configSchema = z
   .object({
     fromAddress: mailbox.refine((value) => value.toLowerCase().endsWith(`@${SENDING_DOMAIN}`), {
@@ -153,9 +156,9 @@ const configSchema = z
       message: `must not be on ${SENDING_DOMAIN}, which cannot receive mail`,
     }),
     helpUrl: raptSiteUrl,
-    brandName: z.string().trim().min(1).max(60).default(DEFAULT_BRAND_NAME),
+    brandName: z.string().trim().min(1).max(60).refine(...noScanLink).default(DEFAULT_BRAND_NAME),
     siteUrl: raptSiteUrl.default(DEFAULT_SITE_URL),
-    footerLine: z.string().trim().min(1).max(200).optional(),
+    footerLine: z.string().trim().min(1).max(200).refine(...noScanLink).optional(),
   })
   .strict();
 
@@ -201,7 +204,7 @@ export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig):
 
   const footerLines = [content.reason, content.kind];
   footerLines.push(`Questions? Email ${config.replyTo}.`);
-  if (config.footerLine) footerLines.push(config.footerLine);
+  if (config.footerLine) footerLines.push(singleLine(config.footerLine));
   footerLines.push(`${brandName} · ${config.siteUrl}`);
 
   const layout: LayoutInput = {

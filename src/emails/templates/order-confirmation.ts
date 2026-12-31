@@ -18,6 +18,7 @@ export function orderConfirmation(data: OrderConfirmationData, ctx: TemplateCont
   }
   if (data.shippingCents !== undefined) rows.push(["Shipping", money(data.shippingCents)]);
   if (data.taxCents !== undefined) rows.push(["Tax", money(data.taxCents)]);
+  if (data.discountCents) rows.push(["Discount", `-${money(data.discountCents)}`]);
   rows.push(["Total paid", money(data.totalCents)]);
 
   const blocks: EmailBlock[] = [

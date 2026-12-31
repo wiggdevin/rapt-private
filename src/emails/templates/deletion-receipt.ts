@@ -87,7 +87,7 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
     subject: `${subjectLead} for order ${data.orderId} (${suffix})`,
     fallbackSubject: `${subjectLead} (${suffix})`,
     preheader: isFinal
-      ? "Every digital copy of your media is accounted for. This is your final receipt."
+      ? "Every digital copy listed in this receipt is accounted for. This is your final receipt."
       : "Your media is deleted from our storage. A final receipt will follow.",
     blocks,
     reason: `You are receiving this email because a deletion was requested for ${ctx.brandName} order ${data.orderId}.`,
