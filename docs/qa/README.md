@@ -163,8 +163,10 @@ DPI value is ignored, because only pixels over inches decide how a print looks.
 
 An image rejected on its pixels or its QR code is never sent to the model.
 
-Blur is measured after scaling to the reference size with a cubic B-spline, so the score changes
-smoothly with the size of the file. The spline softens a little at every scale. Scores are therefore
+Blur is measured after scaling to the reference size with a cubic B-spline, so the score hardly depends
+on the size of the file. One small step is left: with the finest detail, a file one pixel larger than
+the reference scored up to 16 percent lower than one of exactly that size. The spline softens a little
+at every scale. Scores are therefore
 lower than those of an unfiltered Laplacian, and the same limits are stricter. A box sample counts only
 if nothing outside the box can influence it. A box with fewer than 64 such samples is "not measured"
 and goes to a person.
@@ -224,7 +226,8 @@ composite. The reservation shrinks once the real size is known and again after d
 A vision model, QR verifier or store must not block the event loop. A blocked loop stalls every order
 in the process and stops timers from firing. The gate also checks the elapsed time itself, so a late
 answer never counts, but it cannot interrupt synchronous work. Run local inference in a worker thread
-or another process, and stop when the `AbortSignal` fires.
+or another process, and stop when the `AbortSignal` fires. `PixelQrVerifier` does run on the event loop,
+because its work is short: at most 25 ms for the largest crop on a Mac Studio, noise included.
 
 ## Reason codes
 

@@ -25,7 +25,7 @@ const SMALL: QaConfig = QaConfigSchema.parse({
   },
 });
 /** Only for tests that hang on purpose, so a slow machine cannot time out the others. */
-const IMPATIENT: QaConfig = { ...SMALL, visionTimeoutMs: 40, mediaReadTimeoutMs: 40, qrTimeoutMs: 40, persistenceTimeoutMs: 40 };
+const IMPATIENT: QaConfig = { ...SMALL, visionTimeoutMs: 40, mediaReadTimeoutMs: 40, persistenceTimeoutMs: 40 };
 /** Made up. A payload is a key to a card, so the privacy tests look for it everywhere. */
 const CARD_KEY = "TEST-CARD-KEY-0001";
 const QR_AT = { x: 200, y: 120, module: 3 };

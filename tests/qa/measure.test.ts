@@ -202,7 +202,7 @@ describe("blur score across sizes", () => {
     ["1x", 290, 210, 0],
     ["2x, blurred", 580, 420, 3],
     ["3x", 870, 630, 0],
-  ])("print composite: no jump around %s", (_name, w, h, radius) => {
+  ])("print composite: no large step around %s", (_name, w, h, radius) => {
     const full = mosaic(w + 3, h + 3, 12);
     const picture = radius ? blur(full, radius) : full;
     const score = (dw: number, dh: number) =>
@@ -212,7 +212,7 @@ describe("blur score across sizes", () => {
     }
   });
 
-  it("customer photo: no jump around the reference size and its double", () => {
+  it("customer photo: no large step around the reference size and its double", () => {
     for (const size of [240, 480]) {
       const picture = mosaic(size + 3, 180, 10);
       const values = [-3, -2, -1, 0, 1, 2, 3].map((d) =>
