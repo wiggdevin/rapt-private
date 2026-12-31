@@ -324,6 +324,29 @@ export const giftReceivedSchema = z
 
 const externalCopyStatus = z.enum(["not_applicable", "outstanding", "confirmed"]);
 
+const externalCopies = z
+  .object({
+    ai_vendor: externalCopyStatus,
+    downloaded_print_composite: externalCopyStatus,
+    print_vendor: externalCopyStatus,
+  })
+  .strict();
+
+const refundDetails = z
+  .object({
+    amountCents: positiveMinorUnits,
+    /** What the order record says was paid. A refund can never be more. */
+    paidCents: positiveMinorUnits,
+    currency,
+    /** How the refund reaches the customer, for example "Visa ending 4242". */
+    destination: text(80).optional(),
+  })
+  .strict()
+  .refine((refund) => refund.amountCents <= refund.paidCents, {
+    path: ["amountCents"],
+    message: "must not be more than paidCents",
+  });
+
 /**
  * Accepts a `DeletionReceiptRecord` from the deletion fence as it is, plus the
  * optional `customerName` and `refund` that the caller adds.
@@ -345,28 +368,8 @@ export const deletionReceiptSchema = z
     // Typed as the fence declares it (boolean); only `true` passes at run time.
     horizonSatisfied: z.boolean().pipe(z.literal(true)),
     finalizedAt: isoTimestamp.optional(),
-    externalCopies: z
-      .object({
-        ai_vendor: externalCopyStatus,
-        downloaded_print_composite: externalCopyStatus,
-        print_vendor: externalCopyStatus,
-      })
-      .strict(),
-    refund: z
-      .object({
-        amountCents: positiveMinorUnits,
-        /** What the order record says was paid. A refund can never be more. */
-        paidCents: positiveMinorUnits,
-        currency,
-        /** How the refund reaches the customer, for example "Visa ending 4242". */
-        destination: text(80).optional(),
-      })
-      .strict()
-      .refine((refund) => refund.amountCents <= refund.paidCents, {
-        path: ["amountCents"],
-        message: "must not be more than paidCents",
-      })
-      .optional(),
+    externalCopies,
+    refund: refundDetails.optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -418,7 +421,98 @@ export const deletionReceiptSchema = z
     }
   });
 
+/**
+ * Sent for one refund. The amount is shown; how long the bank takes is not
+ * promised. Every refund turns playback off, so the email has no switch for that.
+ * `refund.amountCents` is this refund alone, unlike the running total the
+ * deletion receipt takes.
+ */
+export const refundIssuedSchema = z
+  .object({
+    orderId,
+    /**
+     * Stable id of this one refund. It is part of the idempotency key, so two
+     * refunds on one order must use two ids. Never shown in the email.
+     */
+    refundId: opaqueId,
+    customerName: text(120).optional(),
+    refund: refundDetails,
+  })
+  .strict();
+
+/** For an order canceled before anything was printed. */
+export const orderCancelledSchema = z
+  .object({
+    orderId,
+    customerName: text(120).optional(),
+    /** `not_charged`: no money was taken. `being_returned`: it was, and it is going back. */
+    payment: z.enum(["not_charged", "being_returned"]),
+  })
+  .strict();
+
+export const printDelayedSchema = z
+  .object({
+    orderId,
+    customerName: text(120).optional(),
+  })
+  .strict();
+
+/** Like the gift email, it takes no URL: the only link is the help page from the send config. */
+export const cardDeliveredSchema = z
+  .object({
+    orderId,
+    customerName: text(120).optional(),
+    /** When the carrier says it delivered. */
+    deliveredAt: isoTimestamp.optional(),
+  })
+  .strict();
+
+export const deletionRequestReceivedSchema = z
+  .object({
+    orderId,
+    customerName: text(120).optional(),
+    requestedAt: isoTimestamp,
+    /**
+     * Set only once our storage has been checked and found empty. Null or absent
+     * until then, as a deletion fence record has it.
+     */
+    internalPrefixEmptyVerifiedAt: isoTimestamp.nullable().optional(),
+    externalCopies,
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const verified = value.internalPrefixEmptyVerifiedAt;
+    if (verified && !notBefore(verified, value.requestedAt)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["internalPrefixEmptyVerifiedAt"],
+        message: "must not be earlier than requestedAt",
+      });
+    }
+  });
+
+/** For a card turned off by a dispute or a withdrawal. There is deliberately no field for a reason. */
+export const playbackTurnedOffSchema = z
+  .object({
+    orderId,
+    /**
+     * Stable id of this one change from playing to off, for example the dispute's
+     * id. Not the id of each event or ledger record, of which one dispute makes
+     * several. It is part of the idempotency key, so a card turned off again
+     * needs a new id. Never shown in the email.
+     */
+    notificationId: opaqueId,
+    customerName: text(120).optional(),
+  })
+  .strict();
+
 export type OrderConfirmationInput = z.input<typeof orderConfirmationSchema>;
+export type RefundIssuedInput = z.input<typeof refundIssuedSchema>;
+export type OrderCancelledInput = z.input<typeof orderCancelledSchema>;
+export type PrintDelayedInput = z.input<typeof printDelayedSchema>;
+export type CardDeliveredInput = z.input<typeof cardDeliveredSchema>;
+export type DeletionRequestReceivedInput = z.input<typeof deletionRequestReceivedSchema>;
+export type PlaybackTurnedOffInput = z.input<typeof playbackTurnedOffSchema>;
 export type CardShippedInput = z.input<typeof cardShippedSchema>;
 export type GiftReceivedInput = z.input<typeof giftReceivedSchema>;
 /**
@@ -433,3 +527,9 @@ export type OrderConfirmationData = z.output<typeof orderConfirmationSchema>;
 export type CardShippedData = z.output<typeof cardShippedSchema>;
 export type GiftReceivedData = z.output<typeof giftReceivedSchema>;
 export type DeletionReceiptData = z.output<typeof deletionReceiptSchema>;
+export type RefundIssuedData = z.output<typeof refundIssuedSchema>;
+export type OrderCancelledData = z.output<typeof orderCancelledSchema>;
+export type PrintDelayedData = z.output<typeof printDelayedSchema>;
+export type CardDeliveredData = z.output<typeof cardDeliveredSchema>;
+export type DeletionRequestReceivedData = z.output<typeof deletionRequestReceivedSchema>;
+export type PlaybackTurnedOffData = z.output<typeof playbackTurnedOffSchema>;

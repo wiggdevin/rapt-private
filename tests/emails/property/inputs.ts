@@ -1,10 +1,16 @@
 /** Generators for valid input to each template, with every optional field sometimes present. */
 import type {
+  CardDeliveredInput,
   CardShippedInput,
   DeletionReceiptInput,
+  DeletionRequestReceivedInput,
   EmailSendConfig,
   GiftReceivedInput,
+  OrderCancelledInput,
   OrderConfirmationInput,
+  PlaybackTurnedOffInput,
+  PrintDelayedInput,
+  RefundIssuedInput,
 } from "../../../src/emails/index.js";
 import type { Source } from "./harness.js";
 
@@ -202,4 +208,58 @@ export function deletionReceipt(s: Source): DeletionReceiptInput {
       destination: s.optional(() => text(s, 80)),
     })),
   };
+}
+
+export function refundIssued(s: Source): RefundIssuedInput {
+  const paidCents = 1 + s.int(99_999_999);
+  return {
+    orderId: opaqueId(s),
+    refundId: opaqueId(s),
+    customerName: s.optional(() => text(s, 120)),
+    refund: {
+      amountCents: s.pick([paidCents, 1, 1 + s.int(paidCents - 1)]),
+      paidCents,
+      currency: s.pick(["USD", "usd"]),
+      destination: s.optional(() => text(s, 80)),
+    },
+  };
+}
+
+export function orderCancelled(s: Source): OrderCancelledInput {
+  return {
+    orderId: opaqueId(s),
+    customerName: s.optional(() => text(s, 120)),
+    payment: s.pick(["not_charged", "being_returned"]),
+  };
+}
+
+export function printDelayed(s: Source): PrintDelayedInput {
+  return { orderId: opaqueId(s), customerName: s.optional(() => text(s, 120)) };
+}
+
+export function cardDelivered(s: Source): CardDeliveredInput {
+  return {
+    orderId: opaqueId(s),
+    customerName: s.optional(() => text(s, 120)),
+    deliveredAt: s.optional(() => when(s, instant(s))),
+  };
+}
+
+export function deletionRequestReceived(s: Source): DeletionRequestReceivedInput {
+  const requested = instant(s);
+  return {
+    orderId: opaqueId(s),
+    customerName: s.optional(() => text(s, 120)),
+    requestedAt: when(s, requested),
+    internalPrefixEmptyVerifiedAt: s.pick([undefined, null, when(s, requested + s.int(1000) * 60_000)]),
+    externalCopies: {
+      ai_vendor: s.pick(COPY),
+      downloaded_print_composite: s.pick(COPY),
+      print_vendor: s.pick(COPY),
+    },
+  };
+}
+
+export function playbackTurnedOff(s: Source): PlaybackTurnedOffInput {
+  return { orderId: opaqueId(s), notificationId: opaqueId(s), customerName: s.optional(() => text(s, 120)) };
 }

@@ -1,6 +1,7 @@
 import { button, heading, note, paragraph, steps } from "../blocks.js";
 import type { EmailBlock } from "../blocks.js";
 import type { GiftReceivedData } from "../schemas.js";
+import { CODE_IS_KEY, SCAN_STEPS } from "./copy.js";
 import { greeting } from "./types.js";
 import type { TemplateContent, TemplateContext } from "./types.js";
 
@@ -21,16 +22,8 @@ export function giftReceived(data: GiftReceivedData, ctx: TemplateContext): Temp
     heading("Your card comes to life"),
     paragraph(greeting(data.recipientName)),
     paragraph(intro),
-    steps([
-      "Lay the card flat somewhere with good light.",
-      "Open the camera on your phone and point it at the code printed on the card.",
-      "Tap the link that appears. It opens in your browser, so there is nothing to install.",
-      "Allow camera access when your browser asks.",
-      "Hold your phone over the card and watch the show.",
-    ]),
-    note(
-      "The code on your card is its key. Anyone with a photo of the code can open the show, so share the card, not a picture of the code.",
-    ),
+    steps(SCAN_STEPS),
+    note(CODE_IS_KEY),
   ];
   blocks.push(button("Get help scanning", ctx.helpUrl));
 

@@ -11,12 +11,33 @@ second record. Before rendering, the caller must make sure that:
 - the ship date is not before the order date;
 - a FINAL deletion receipt matches its PROVISIONAL receipt (same order and
   receipt id) and is not dated before it;
-- `refund.paidCents` is the amount the order record says was paid, and
-  `refund.amountCents` covers this refund and any earlier ones;
+- `refund.paidCents` is the amount the order record says was paid. On a deletion
+  receipt `refund.amountCents` covers this refund and any earlier ones. On
+  `refund_issued` it is this one refund alone;
 - the deletion fence's upload-grant horizon is configured to cover the whole
   period in which an upload can still arrive;
 - a gift `notificationId` is stable per recipient per card and is not derived
-  from the card's code.
+  from the card's code;
+- `refund_issued` is sent only for a refund the payment provider reports as
+  pending or succeeded, and only once playback is off. `refundId` is stable per
+  refund;
+- `order_cancelled` is only for an order canceled before anything was printed.
+  `payment` is `not_charged` only if no money was taken and none can still arrive
+  (no open checkout page, no delayed payment settling), and `being_returned` only
+  once the refund exists. One cancellation gets this email or `refund_issued`,
+  not both;
+- `print_delayed` is sent only when the order is still expected to ship and
+  nothing is asked of the customer, so not while a new photo is wanted. It goes
+  once per order: a second delay is not announced;
+- `card_delivered` is sent only on the carrier's delivery report, and only while
+  playback is on;
+- `deletion_request_received` is sent only once the request is recorded.
+  `externalCopies` and `internalPrefixEmptyVerifiedAt` are passed as the deletion
+  record has them at that moment;
+- `playback_turned_off` is for a dispute or a withdrawal, sent only once a card
+  is off. A refund has its own email. `notificationId` is stable per change from
+  playing to off (not per event or ledger record) and is not derived from the
+  card's code.
 
 ## Deletion receipts
 

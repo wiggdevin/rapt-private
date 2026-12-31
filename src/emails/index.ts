@@ -20,16 +20,28 @@ export {
   DEFAULT_TRACKING_HOSTS,
   RAPT_HOSTS,
   SUPPORTED_CURRENCIES,
+  cardDeliveredSchema,
   cardShippedSchema,
   deletionReceiptSchema,
+  deletionRequestReceivedSchema,
   giftReceivedSchema,
+  orderCancelledSchema,
   orderConfirmationSchema,
+  playbackTurnedOffSchema,
+  printDelayedSchema,
+  refundIssuedSchema,
 } from "./schemas.js";
 export type {
+  CardDeliveredInput,
   CardShippedInput,
   DeletionReceiptInput,
+  DeletionRequestReceivedInput,
   GiftReceivedInput,
+  OrderCancelledInput,
   OrderConfirmationInput,
+  PlaybackTurnedOffInput,
+  PrintDelayedInput,
+  RefundIssuedInput,
 } from "./schemas.js";
 export { canonicalize, isScanLink, namesStoreHost, normalise } from "./scan-link.js";
 export { escapeHtml, safeHttpsUrl, singleLine } from "./escape.js";

@@ -25,6 +25,12 @@ const GENERATORS: Record<EmailRequest["template"], (s: Source) => EmailRequest> 
   card_shipped: (s) => ({ template: "card_shipped", data: inputs.cardShipped(s) }),
   gift_received: (s) => ({ template: "gift_received", data: inputs.giftReceived(s) }),
   deletion_receipt: (s) => ({ template: "deletion_receipt", data: inputs.deletionReceipt(s) }),
+  refund_issued: (s) => ({ template: "refund_issued", data: inputs.refundIssued(s) }),
+  order_cancelled: (s) => ({ template: "order_cancelled", data: inputs.orderCancelled(s) }),
+  print_delayed: (s) => ({ template: "print_delayed", data: inputs.printDelayed(s) }),
+  card_delivered: (s) => ({ template: "card_delivered", data: inputs.cardDelivered(s) }),
+  deletion_request_received: (s) => ({ template: "deletion_request_received", data: inputs.deletionRequestReceived(s) }),
+  playback_turned_off: (s) => ({ template: "playback_turned_off", data: inputs.playbackTurnedOff(s) }),
 };
 
 function render({ request, config }: Case): { email: RenderedEmail; read: ReadEmail } {
@@ -279,6 +285,167 @@ describe("what both bodies show matches the input", SUITE, () => {
         expect(refund[0]).toContain(`We refunded ${money(data.refund.amountCents)}${to}`);
       }
       expect(read.hrefs).toEqual([]);
+    });
+  });
+
+  it("refund issued: the amount, where it goes, playback off and no link", () => {
+    forAll(caseOf(inputs.refundIssued), ({ data, config }) => {
+      const rendered = render({ request: { template: "refund_issued", data }, config });
+      const { read } = rendered;
+      const amount = money(data.refund.amountCents);
+      expectFrame(rendered, config, {
+        subject: `Your refund for order ${data.orderId} is on its way`,
+        fallback: "Your refund is on its way",
+        heading: "Your refund is on its way",
+        preheader: `We issued a refund of ${amount}. Playback for this order is turned off.`,
+        reason: `You are receiving this email because a refund was issued for order ${data.orderId}.`,
+        kind: ORDER_KIND,
+      });
+      expect(rows(read)).toEqual([
+        ["Order number", data.orderId],
+        ["Refund amount", amount],
+      ]);
+      expect(paragraphs(read)).toContain(greeting(data.customerName));
+      const to = data.refund.destination ? ` to ${data.refund.destination}.` : " to your original payment method.";
+      expect(paragraphs(read).join("\n")).toContain(`We issued a refund of ${amount}${to}`);
+      expect(paragraphs(read).join("\n")).toContain("Playback for this order is now turned off");
+      expect(read.hrefs).toEqual([]);
+    });
+  });
+
+  it("order canceled: the variant the input picks, and no amount or link", () => {
+    forAll(caseOf(inputs.orderCancelled), ({ data, config }) => {
+      const rendered = render({ request: { template: "order_cancelled", data }, config });
+      const { read } = rendered;
+      const returned = data.payment === "being_returned";
+      expectFrame(rendered, config, {
+        subject: `Your ${brandOf(config)} order ${data.orderId} is canceled`,
+        fallback: "Your order is canceled",
+        heading: "Your order is canceled",
+        preheader: returned ? "Your payment is being returned." : "You were not charged.",
+        reason: `You are receiving this email because order ${data.orderId} was canceled.`,
+        kind: ORDER_KIND,
+      });
+      expect(rows(read)).toEqual([["Order number", data.orderId]]);
+      expect(paragraphs(read)).toEqual([
+        greeting(data.customerName),
+        "Your order was canceled before your card was printed.",
+        returned
+          ? "We are returning your payment. When it shows on your statement depends on your bank."
+          : "You were not charged for this order.",
+      ]);
+      expect(read.hrefs).toEqual([]);
+    });
+  });
+
+  it("print delayed: the order number and no link", () => {
+    forAll(caseOf(inputs.printDelayed), ({ data, config }) => {
+      const rendered = render({ request: { template: "print_delayed", data }, config });
+      const { read } = rendered;
+      expectFrame(rendered, config, {
+        subject: `Your ${brandOf(config)} order ${data.orderId} is delayed`,
+        fallback: "Your order is delayed",
+        heading: "Your card is taking longer",
+        preheader: "There is nothing you need to do.",
+        reason: `You are receiving this email because you placed order ${data.orderId}.`,
+        kind: ORDER_KIND,
+      });
+      expect(rows(read)).toEqual([["Order number", data.orderId]]);
+      expect(paragraphs(read)).toContain(greeting(data.customerName));
+      expect(read.hrefs).toEqual([]);
+    });
+  });
+
+  it("card delivered: the date, the scan steps and only the help link", () => {
+    forAll(caseOf(inputs.cardDelivered), ({ data, config }) => {
+      const rendered = render({ request: { template: "card_delivered", data }, config });
+      const { read } = rendered;
+      expectFrame(rendered, config, {
+        subject: `Your ${brandOf(config)} order ${data.orderId} was delivered`,
+        fallback: "Your card was delivered",
+        heading: "Your card was delivered",
+        preheader: "How to scan the card and start the show.",
+        reason: `You are receiving this email because order ${data.orderId} was reported delivered.`,
+        kind: ORDER_KIND,
+      });
+      expect(rows(read)).toEqual(
+        present([
+          ["Order number", data.orderId],
+          ["Delivered on", data.deliveredAt !== undefined && date(data.deliveredAt)],
+        ]),
+      );
+      expect(paragraphs(read)).toContain(greeting(data.customerName));
+      expect(read.blocks.filter((block) => block.type === "steps")).toHaveLength(1);
+      expect(read.hrefs).toEqual([normalised(config.helpUrl)]);
+    });
+  });
+
+  it("deletion request: the times, every copy, the receipt to come and no link", () => {
+    const labels = {
+      ai_vendor: "AI image provider",
+      downloaded_print_composite: "Downloaded print file",
+      print_vendor: "Print partner",
+    } as const;
+    const states = {
+      confirmed: "Deleted and confirmed",
+      outstanding: "Not yet confirmed deleted",
+      not_applicable: "No copy was held",
+    } as const;
+    forAll(caseOf(inputs.deletionRequestReceived), ({ data, config }) => {
+      const rendered = render({ request: { template: "deletion_request_received", data }, config });
+      const { read } = rendered;
+      expectFrame(rendered, config, {
+        subject: `Deletion request received for order ${data.orderId}`,
+        fallback: "Deletion request received",
+        heading: "We recorded your deletion request",
+        preheader: "Your request is recorded. A deletion receipt will follow.",
+        reason: `You are receiving this email because a deletion was requested for ${brandOf(config)} order ${data.orderId}.`,
+        kind: ORDER_KIND,
+      });
+      const verified = data.internalPrefixEmptyVerifiedAt ? dateTime(data.internalPrefixEmptyVerifiedAt) : null;
+      expect(rows(read)).toEqual([
+        ["Order number", data.orderId],
+        ["Request recorded", dateTime(data.requestedAt)],
+        verified ? ["Our storage verified empty", verified] : ["Our storage", "Not yet verified empty"],
+        ...(Object.keys(labels) as Array<keyof typeof labels>).map((key): [string, string] => [
+          labels[key],
+          states[data.externalCopies[key]],
+        ]),
+      ]);
+      const said = paragraphs(read).join("\n");
+      expect(paragraphs(read)).toContain(greeting(data.customerName));
+      expect(said).toContain(
+        verified
+          ? `Our storage for this order was verified empty on ${verified}.`
+          : "We have not yet verified that our storage for this order is empty.",
+      );
+      const outstanding = (Object.keys(labels) as Array<keyof typeof labels>)
+        .filter((key) => data.externalCopies[key] === "outstanding")
+        .map((key) => labels[key]);
+      const listed =
+        outstanding.length > 1 ? `${outstanding.slice(0, -1).join(", ")} and ${outstanding.at(-1)}` : outstanding[0];
+      if (listed) expect(said).toContain(`Deletion is not yet confirmed for: ${listed}. Copies outside our storage`);
+      else expect(said).not.toContain("not yet confirmed for");
+      expect(said).toContain("We will email you a deletion receipt.");
+      expect(read.hrefs).toEqual([]);
+    });
+  });
+
+  it("playback turned off: the order number and one help link", () => {
+    forAll(caseOf(inputs.playbackTurnedOff), ({ data, config }) => {
+      const rendered = render({ request: { template: "playback_turned_off", data }, config });
+      const { read } = rendered;
+      expectFrame(rendered, config, {
+        subject: `Playback is turned off for a card from order ${data.orderId}`,
+        fallback: "Playback is turned off for a card",
+        heading: "Playback is turned off",
+        preheader: "A card that is turned off does not start the show when scanned.",
+        reason: `You are receiving this email because you placed order ${data.orderId}.`,
+        kind: ORDER_KIND,
+      });
+      expect(rows(read)).toEqual([["Order number", data.orderId]]);
+      expect(paragraphs(read)).toContain(greeting(data.customerName));
+      expect(read.hrefs).toEqual([normalised(config.helpUrl)]);
     });
   });
 });

@@ -3,11 +3,17 @@ import { renderEmail } from "../../../src/emails/index.js";
 import type { EmailRequest, EmailSendConfig, RenderedEmail } from "../../../src/emails/index.js";
 import {
   TEST_CONFIG,
+  cardDeliveredFixture,
   cardShippedFixture,
+  deletionRequestFixture,
   finalReceiptFixture,
   giftReceivedFixture,
+  orderCancelledFixture,
   orderConfirmationFixture,
+  playbackTurnedOffFixture,
+  printDelayedFixture,
   provisionalReceiptFixture,
+  refundIssuedFixture,
 } from "../fixtures.js";
 
 export interface Field {
@@ -54,6 +60,45 @@ export const TEXT_FIELDS: readonly Field[] = [
     name: "final receipt customerName",
     max: 120,
     render: (v) => send({ template: "deletion_receipt", data: { ...finalReceiptFixture, customerName: v } }),
+  },
+  {
+    name: "refund issued customerName",
+    max: 120,
+    render: (v) => send({ template: "refund_issued", data: { ...refundIssuedFixture, customerName: v } }),
+  },
+  {
+    name: "refund issued destination",
+    max: 80,
+    render: (v) =>
+      send({
+        template: "refund_issued",
+        data: { ...refundIssuedFixture, refund: { ...refundIssuedFixture.refund, destination: v } },
+      }),
+  },
+  {
+    name: "order cancelled customerName",
+    max: 120,
+    render: (v) => send({ template: "order_cancelled", data: { ...orderCancelledFixture, customerName: v } }),
+  },
+  {
+    name: "print delayed customerName",
+    max: 120,
+    render: (v) => send({ template: "print_delayed", data: { ...printDelayedFixture, customerName: v } }),
+  },
+  {
+    name: "card delivered customerName",
+    max: 120,
+    render: (v) => send({ template: "card_delivered", data: { ...cardDeliveredFixture, customerName: v } }),
+  },
+  {
+    name: "deletion request customerName",
+    max: 120,
+    render: (v) => send({ template: "deletion_request_received", data: { ...deletionRequestFixture, customerName: v } }),
+  },
+  {
+    name: "playback off customerName",
+    max: 120,
+    render: (v) => send({ template: "playback_turned_off", data: { ...playbackTurnedOffFixture, customerName: v } }),
   },
   { name: "config brandName", max: 60, render: (v) => gift({}, { ...TEST_CONFIG, brandName: v }) },
   { name: "config footerLine", max: 200, render: (v) => gift({}, { ...TEST_CONFIG, footerLine: v }) },

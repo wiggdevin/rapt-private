@@ -1,5 +1,27 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
+exports[`transactional email snapshots > card-delivered renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "card_delivered/ord_test_1001",
+  "replyTo": "help@example.com",
+  "subject": "Your Rapt Cards order ord_test_1001 was delivered",
+  "tags": [
+    {
+      "name": "template",
+      "value": "card_delivered",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "card_delivered",
+  "text": undefined,
+}
+`;
+
 exports[`transactional email snapshots > card-shipped renders stable HTML and text 3`] = `
 {
   "from": "Rapt Cards <orders@send.raptcards.com>",
@@ -66,6 +88,28 @@ exports[`transactional email snapshots > deletion-receipt-provisional renders st
 }
 `;
 
+exports[`transactional email snapshots > deletion-request-received renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "deletion_request_received/ord_test_1001",
+  "replyTo": "help@example.com",
+  "subject": "Deletion request received for order ord_test_1001",
+  "tags": [
+    {
+      "name": "template",
+      "value": "deletion_request_received",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "deletion_request_received",
+  "text": undefined,
+}
+`;
+
 exports[`transactional email snapshots > gift-received renders stable HTML and text 3`] = `
 {
   "from": "Rapt Cards <orders@send.raptcards.com>",
@@ -88,6 +132,50 @@ exports[`transactional email snapshots > gift-received renders stable HTML and t
 }
 `;
 
+exports[`transactional email snapshots > order-cancelled-being-returned renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "order_cancelled/ord_test_1001/being_returned",
+  "replyTo": "help@example.com",
+  "subject": "Your Rapt Cards order ord_test_1001 is canceled",
+  "tags": [
+    {
+      "name": "template",
+      "value": "order_cancelled",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "order_cancelled",
+  "text": undefined,
+}
+`;
+
+exports[`transactional email snapshots > order-cancelled-not-charged renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "order_cancelled/ord_test_1001/not_charged",
+  "replyTo": "help@example.com",
+  "subject": "Your Rapt Cards order ord_test_1001 is canceled",
+  "tags": [
+    {
+      "name": "template",
+      "value": "order_cancelled",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "order_cancelled",
+  "text": undefined,
+}
+`;
+
 exports[`transactional email snapshots > order-confirmation renders stable HTML and text 3`] = `
 {
   "from": "Rapt Cards <orders@send.raptcards.com>",
@@ -106,6 +194,72 @@ exports[`transactional email snapshots > order-confirmation renders stable HTML 
     },
   ],
   "template": "order_confirmation",
+  "text": undefined,
+}
+`;
+
+exports[`transactional email snapshots > playback-turned-off renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "playback_turned_off/ord_test_1001/off_test_0001",
+  "replyTo": "help@example.com",
+  "subject": "Playback is turned off for a card from order ord_test_1001",
+  "tags": [
+    {
+      "name": "template",
+      "value": "playback_turned_off",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "playback_turned_off",
+  "text": undefined,
+}
+`;
+
+exports[`transactional email snapshots > print-delayed renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "print_delayed/ord_test_1001",
+  "replyTo": "help@example.com",
+  "subject": "Your Rapt Cards order ord_test_1001 is delayed",
+  "tags": [
+    {
+      "name": "template",
+      "value": "print_delayed",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "print_delayed",
+  "text": undefined,
+}
+`;
+
+exports[`transactional email snapshots > refund-issued renders stable HTML and text 3`] = `
+{
+  "from": "Rapt Cards <orders@send.raptcards.com>",
+  "html": undefined,
+  "idempotencyKey": "refund_issued/ord_test_1001/refund_test_0001",
+  "replyTo": "help@example.com",
+  "subject": "Your refund for order ord_test_1001 is on its way",
+  "tags": [
+    {
+      "name": "template",
+      "value": "refund_issued",
+    },
+    {
+      "name": "order_id",
+      "value": "ord_test_1001",
+    },
+  ],
+  "template": "refund_issued",
   "text": undefined,
 }
 `;

@@ -27,11 +27,17 @@ import {
   SCAN_LINKS,
   TEST_CONFIG,
   TEST_RECIPIENT,
+  cardDeliveredFixture,
   cardShippedFixture,
+  deletionRequestFixture,
   finalReceiptFixture,
   giftReceivedFixture,
+  orderCancelledFixture,
   orderConfirmationFixture,
+  playbackTurnedOffFixture,
+  printDelayedFixture,
   provisionalReceiptFixture,
+  refundIssuedFixture,
 } from "./fixtures.js";
 
 const CASES: Array<[name: string, request: EmailRequest]> = [
@@ -40,6 +46,16 @@ const CASES: Array<[name: string, request: EmailRequest]> = [
   ["gift-received", { template: "gift_received", data: giftReceivedFixture }],
   ["deletion-receipt-provisional", { template: "deletion_receipt", data: provisionalReceiptFixture }],
   ["deletion-receipt-final", { template: "deletion_receipt", data: finalReceiptFixture }],
+  ["refund-issued", { template: "refund_issued", data: refundIssuedFixture }],
+  ["order-cancelled-not-charged", { template: "order_cancelled", data: orderCancelledFixture }],
+  [
+    "order-cancelled-being-returned",
+    { template: "order_cancelled", data: { ...orderCancelledFixture, payment: "being_returned" } },
+  ],
+  ["print-delayed", { template: "print_delayed", data: printDelayedFixture }],
+  ["card-delivered", { template: "card_delivered", data: cardDeliveredFixture }],
+  ["deletion-request-received", { template: "deletion_request_received", data: deletionRequestFixture }],
+  ["playback-turned-off", { template: "playback_turned_off", data: playbackTurnedOffFixture }],
 ];
 
 const renderEmail = (request: EmailRequest, config: EmailSendConfig = TEST_CONFIG): RenderedEmail =>
@@ -162,6 +178,18 @@ describe("subject length", () => {
     [
       "How to bring your card to life",
       { template: "gift_received", data: { ...giftReceivedFixture, senderName: "S".repeat(120) } },
+    ],
+    ["Your refund is on its way", { template: "refund_issued", data: { ...refundIssuedFixture, orderId: longId } }],
+    ["Your order is canceled", { template: "order_cancelled", data: { ...orderCancelledFixture, orderId: longId } }],
+    ["Your order is delayed", { template: "print_delayed", data: { ...printDelayedFixture, orderId: longId } }],
+    ["Your card was delivered", { template: "card_delivered", data: { ...cardDeliveredFixture, orderId: longId } }],
+    [
+      "Deletion request received",
+      { template: "deletion_request_received", data: { ...deletionRequestFixture, orderId: longId } },
+    ],
+    [
+      "Playback is turned off for a card",
+      { template: "playback_turned_off", data: { ...playbackTurnedOffFixture, orderId: longId } },
     ],
   ];
 
@@ -949,6 +977,27 @@ describe("scan links typed into free text", () => {
         renderEmail({
           template: "deletion_receipt",
           data: { ...provisionalReceiptFixture, refund: { amountCents: 100, paidCents: 100, currency: "USD", destination: v } },
+        }),
+    ],
+    ...(
+      [
+        ["refund_issued", refundIssuedFixture],
+        ["order_cancelled", orderCancelledFixture],
+        ["print_delayed", printDelayedFixture],
+        ["card_delivered", cardDeliveredFixture],
+        ["deletion_request_received", deletionRequestFixture],
+        ["playback_turned_off", playbackTurnedOffFixture],
+      ] as const
+    ).map(([template, data]): [string, (value: string) => unknown] => [
+      `${template} customerName`,
+      (v) => renderEmail({ template, data: { ...data, customerName: v } } as EmailRequest),
+    ]),
+    [
+      "refund_issued destination",
+      (v) =>
+        renderEmail({
+          template: "refund_issued",
+          data: { ...refundIssuedFixture, refund: { ...refundIssuedFixture.refund, destination: v } },
         }),
     ],
     ["brandName", (v) => renderEmail({ template: "card_shipped", data: shipped }, { ...TEST_CONFIG, brandName: v })],

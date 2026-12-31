@@ -7,23 +7,41 @@ import {
   DEFAULT_TRACKING_HOSTS,
   ENCODED_WORD,
   ENCODED_WORD_MESSAGE,
+  cardDeliveredSchema,
   cardShippedSchema,
   deletionReceiptSchema,
+  deletionRequestReceivedSchema,
   giftReceivedSchema,
+  orderCancelledSchema,
   orderConfirmationSchema,
+  playbackTurnedOffSchema,
+  printDelayedSchema,
   raptSiteUrl,
+  refundIssuedSchema,
   refuseStoreAddress,
 } from "./schemas.js";
 import type {
+  CardDeliveredInput,
   CardShippedInput,
   DeletionReceiptInput,
+  DeletionRequestReceivedInput,
   GiftReceivedInput,
+  OrderCancelledInput,
   OrderConfirmationInput,
+  PlaybackTurnedOffInput,
+  PrintDelayedInput,
+  RefundIssuedInput,
 } from "./schemas.js";
+import { cardDelivered } from "./templates/card-delivered.js";
 import { cardShipped } from "./templates/card-shipped.js";
 import { deletionReceipt } from "./templates/deletion-receipt.js";
+import { deletionRequestReceived } from "./templates/deletion-request-received.js";
 import { giftReceived } from "./templates/gift-received.js";
+import { orderCancelled } from "./templates/order-cancelled.js";
 import { orderConfirmation } from "./templates/order-confirmation.js";
+import { playbackTurnedOff } from "./templates/playback-turned-off.js";
+import { printDelayed } from "./templates/print-delayed.js";
+import { refundIssued } from "./templates/refund-issued.js";
 import type { TemplateContent, TemplateContext } from "./templates/types.js";
 
 /** The verified sending domain. Every From address must be on it. */
@@ -67,7 +85,13 @@ export type EmailRequest =
   | { template: "order_confirmation"; data: OrderConfirmationInput }
   | { template: "card_shipped"; data: CardShippedInput }
   | { template: "gift_received"; data: GiftReceivedInput }
-  | { template: "deletion_receipt"; data: DeletionReceiptInput };
+  | { template: "deletion_receipt"; data: DeletionReceiptInput }
+  | { template: "refund_issued"; data: RefundIssuedInput }
+  | { template: "order_cancelled"; data: OrderCancelledInput }
+  | { template: "print_delayed"; data: PrintDelayedInput }
+  | { template: "card_delivered"; data: CardDeliveredInput }
+  | { template: "deletion_request_received"; data: DeletionRequestReceivedInput }
+  | { template: "playback_turned_off"; data: PlaybackTurnedOffInput };
 
 export type EmailTemplateName = EmailRequest["template"];
 
@@ -76,6 +100,12 @@ export const EMAIL_TEMPLATE_NAMES: readonly EmailTemplateName[] = [
   "card_shipped",
   "gift_received",
   "deletion_receipt",
+  "refund_issued",
+  "order_cancelled",
+  "print_delayed",
+  "card_delivered",
+  "deletion_request_received",
+  "playback_turned_off",
 ];
 
 export interface RenderedEmail {
@@ -210,6 +240,21 @@ function buildContent(
       return giftReceived(parse(giftReceivedSchema, request.data, "gift_received data"), ctx);
     case "deletion_receipt":
       return deletionReceipt(parse(deletionReceiptSchema, request.data, "deletion_receipt data"), ctx);
+    case "refund_issued":
+      return refundIssued(parse(refundIssuedSchema, request.data, "refund_issued data"), ctx);
+    case "order_cancelled":
+      return orderCancelled(parse(orderCancelledSchema, request.data, "order_cancelled data"), ctx);
+    case "print_delayed":
+      return printDelayed(parse(printDelayedSchema, request.data, "print_delayed data"), ctx);
+    case "card_delivered":
+      return cardDelivered(parse(cardDeliveredSchema, request.data, "card_delivered data"), ctx);
+    case "deletion_request_received":
+      return deletionRequestReceived(
+        parse(deletionRequestReceivedSchema, request.data, "deletion_request_received data"),
+        ctx,
+      );
+    case "playback_turned_off":
+      return playbackTurnedOff(parse(playbackTurnedOffSchema, request.data, "playback_turned_off data"), ctx);
     default: {
       const unknown: never = request;
       void unknown;

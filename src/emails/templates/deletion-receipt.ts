@@ -2,29 +2,16 @@ import { details, heading, note, paragraph } from "../blocks.js";
 import type { EmailBlock } from "../blocks.js";
 import { formatDateTime, formatMoney } from "../format.js";
 import type { DeletionReceiptData } from "../schemas.js";
+import { COPY_LABELS, COPY_ORDER, listOf } from "./copy.js";
+import type { ExternalCopyKey } from "./copy.js";
 import { ORDER_MESSAGE_KIND, greeting } from "./types.js";
 import type { TemplateContent, TemplateContext } from "./types.js";
-
-type ExternalCopyKey = keyof DeletionReceiptData["externalCopies"];
-
-const COPY_LABELS: Record<ExternalCopyKey, string> = {
-  ai_vendor: "AI image provider",
-  downloaded_print_composite: "Downloaded print file",
-  print_vendor: "Print partner",
-};
 
 const STATUS_LABELS: Record<DeletionReceiptData["externalCopies"][ExternalCopyKey], string> = {
   confirmed: "Deleted and confirmed",
   outstanding: "Deletion requested, awaiting confirmation",
   not_applicable: "No copy was held",
 };
-
-const COPY_ORDER: readonly ExternalCopyKey[] = ["ai_vendor", "downloaded_print_composite", "print_vendor"];
-
-function listOf(labels: readonly string[]): string {
-  if (labels.length <= 1) return labels[0] ?? "";
-  return `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`;
-}
 
 /**
  * Refund and deletion receipt. PROVISIONAL means our own storage is verified

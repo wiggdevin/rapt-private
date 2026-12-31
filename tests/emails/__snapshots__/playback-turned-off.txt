@@ -1,0 +1,19 @@
+Rapt Cards
+
+PLAYBACK IS TURNED OFF
+
+Hi Sample Buyer,
+
+Playback is turned off for one or more cards from this order. A card that is turned off does not start the show when scanned.
+
+Order number: ord_test_1001
+
+If you have a question about this, reply to this email or use the help page.
+
+Get help: https://raptcards.com/help
+
+--
+You are receiving this email because you placed order ord_test_1001.
+This is a service message about your order, not marketing.
+Questions? Email help@example.com.
+Rapt Cards · https://raptcards.com/

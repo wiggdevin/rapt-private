@@ -1,0 +1,18 @@
+Rapt Cards
+
+YOUR REFUND IS ON ITS WAY
+
+Hi Sample Buyer,
+
+We issued a refund of $12.00 to your original payment method. When it shows on your statement depends on your bank.
+
+Order number: ord_test_1001
+Refund amount: $12.00
+
+Playback for this order is now turned off, so scanning a printed card from it no longer starts the show. Every refund turns playback off, including a partial one.
+
+--
+You are receiving this email because a refund was issued for order ord_test_1001.
+This is a service message about your order, not marketing.
+Questions? Email help@example.com.
+Rapt Cards · https://raptcards.com/

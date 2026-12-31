@@ -14,10 +14,16 @@ import {
 import type { EmailSendConfig } from "../../src/emails/index.js";
 import {
   TEST_CONFIG,
+  cardDeliveredFixture,
   cardShippedFixture,
+  deletionRequestFixture,
   giftReceivedFixture,
+  orderCancelledFixture,
   orderConfirmationFixture,
+  playbackTurnedOffFixture,
+  printDelayedFixture,
   provisionalReceiptFixture,
+  refundIssuedFixture,
 } from "./fixtures.js";
 
 const SCAN = "must not contain a card scan link";
@@ -49,6 +55,50 @@ const FREE_TEXT: Attempt[] = [
   [
     "refund destination",
     (v) => receipt({ refund: { amountCents: 100, paidCents: 100, currency: "USD", destination: v } }),
+  ],
+  [
+    "refund_issued customerName",
+    (v) => renderEmail({ template: "refund_issued", data: { ...refundIssuedFixture, customerName: v } }, TEST_CONFIG),
+  ],
+  [
+    "refund_issued destination",
+    (v) =>
+      renderEmail(
+        {
+          template: "refund_issued",
+          data: { ...refundIssuedFixture, refund: { ...refundIssuedFixture.refund, destination: v } },
+        },
+        TEST_CONFIG,
+      ),
+  ],
+  [
+    "order_cancelled customerName",
+    (v) =>
+      renderEmail({ template: "order_cancelled", data: { ...orderCancelledFixture, customerName: v } }, TEST_CONFIG),
+  ],
+  [
+    "print_delayed customerName",
+    (v) => renderEmail({ template: "print_delayed", data: { ...printDelayedFixture, customerName: v } }, TEST_CONFIG),
+  ],
+  [
+    "card_delivered customerName",
+    (v) => renderEmail({ template: "card_delivered", data: { ...cardDeliveredFixture, customerName: v } }, TEST_CONFIG),
+  ],
+  [
+    "deletion_request_received customerName",
+    (v) =>
+      renderEmail(
+        { template: "deletion_request_received", data: { ...deletionRequestFixture, customerName: v } },
+        TEST_CONFIG,
+      ),
+  ],
+  [
+    "playback_turned_off customerName",
+    (v) =>
+      renderEmail(
+        { template: "playback_turned_off", data: { ...playbackTurnedOffFixture, customerName: v } },
+        TEST_CONFIG,
+      ),
   ],
   ["brandName", (v) => gift({}, { ...TEST_CONFIG, brandName: v })],
   ["footerLine", (v) => gift({}, { ...TEST_CONFIG, footerLine: v })],
