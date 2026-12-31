@@ -79,7 +79,8 @@ function readLimits(
   refuseUnknownNames(given);
   const limits = { ...DEFAULT_DELETION_HORIZON_LIMITS };
   for (const name of LIMIT_NAMES) {
-    const seconds = defaults && !(name in given) ? defaults[name] : given[name];
+    const value = given[name];
+    const seconds = value === undefined && defaults && !(name in given) ? defaults[name] : value;
     const smallest = MAY_BE_ZERO.has(name) ? 0 : 1;
     if (seconds === undefined || !Number.isSafeInteger(seconds) || seconds < smallest) {
       throw new Error(`${name} must be a whole number of seconds, at least ${smallest}`);
