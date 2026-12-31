@@ -4,6 +4,8 @@ import { DEFAULT_DELETION_HORIZON_LIMITS, type DeletionHorizonLimits } from "../
 import { EXTERNAL_COPY_KINDS, type ExternalCopyStatus, type OrderDeletionState, type SweepResultRefusal } from "../../deletion/ports.js";
 import { hex64, oneOf, pathSafeId, reasonCode, tstzMs } from "./columns.js";
 
+const STATES = ["ACTIVE", "DELETING", "DELETED"] as const satisfies OrderDeletionState[];
+
 /**
  * Where an order stands in its deletion. One row per order, and the row every step locks first. Only
  * `PostgresDeletionStore` writes the tables in this file; src/deletion/ports.ts has the rules.
@@ -12,7 +14,7 @@ export const orderFences = pgTable(
   "order_fences",
   {
     orderId: text("order_id").primaryKey(),
-    deletionState: text("deletion_state").$type<OrderDeletionState>().notNull().default("ACTIVE"),
+    deletionState: text("deletion_state", { enum: STATES }).notNull().default("ACTIVE"),
     orderGeneration: integer("order_generation").notNull().default(1),
     deletionStartedAt: tstzMs("deletion_started_at"),
     horizonExpiresAt: tstzMs("horizon_expires_at"),
@@ -28,7 +30,7 @@ export const orderFences = pgTable(
   },
   () => [
     check("order_fences_id_check", pathSafeId("order_id")),
-    check("order_fences_state_check", oneOf("deletion_state", ["ACTIVE", "DELETING", "DELETED"])),
+    check("order_fences_state_check", oneOf("deletion_state", STATES)),
     check(
       "order_fences_started_check",
       sql`(deletion_state = 'ACTIVE') = (deletion_started_at is null) and (deletion_state = 'ACTIVE') = (horizon_expires_at is null)`,
@@ -131,8 +133,8 @@ export const externalCopies = pgTable(
   ],
 );
 
-const copyStatus = (name: string) => text(name).$type<ExternalCopyStatus>().notNull();
-const COPY_STATUSES = ["not_applicable", "outstanding", "confirmed"];
+const COPY_STATUSES = ["not_applicable", "outstanding", "confirmed"] as const satisfies ExternalCopyStatus[];
+const copyStatus = (name: string) => text(name, { enum: COPY_STATUSES }).notNull();
 
 /** Append-only. The highest revision is the current receipt. */
 export const deletionReceiptRevisions = pgTable(
@@ -195,7 +197,7 @@ export const deleteOrders = pgTable(
   ],
 );
 
-const RESULT_REFUSALS: SweepResultRefusal[] = ["horizon_moved", "horizon_not_passed", "older_than_a_finding", "clock_behind_receipt"];
+const RESULT_REFUSALS = ["horizon_moved", "horizon_not_passed", "older_than_a_finding", "clock_behind_receipt"] as const satisfies SweepResultRefusal[];
 
 /** One row per ticket. Without a result the sweep is still running, or its process died. */
 export const deletionSweeps = pgTable(
@@ -208,7 +210,7 @@ export const deletionSweeps = pgTable(
     beganAt: tstzMs("began_at").notNull(),
     recordedAt: tstzMs("recorded_at"),
     leftovers: bigint("leftovers", { mode: "number" }),
-    refusal: text("refusal").$type<SweepResultRefusal>(),
+    refusal: text("refusal", { enum: RESULT_REFUSALS }),
   },
   (t) => [
     primaryKey({ columns: [t.orderId, t.seq] }),

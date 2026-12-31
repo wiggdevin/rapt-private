@@ -26,7 +26,7 @@ import type {
 import { firstReceiptRevision, nextReceiptRevision } from "../deletion/receipts.js";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "./client.js";
-import { copyOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf, type FenceRow } from "./deletion-rows.js";
+import { checkFence, copyOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf, timeOf, type FenceRow } from "./deletion-rows.js";
 import {
   deleteOrders,
   deletionIncidents,
@@ -165,7 +165,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       const [known] = await order.tx.select().from(externalCopies).where(eq(externalCopies.copyId, copyId));
       if (known) {
         // A confirmed copy is gone. Media that is sent again is another copy and needs its own id.
-        const isSame = known.orderId === orderId && known.kind === kind && !known.confirmedAt;
+        const isSame = known.orderId === orderId && known.kind === kind && !copyOf(known).confirmation;
         return isSame ? { ok: true } : { ok: false, reason: "id_already_used" };
       }
       const [added] = await insertCopies(order, orderId, [copy]);
@@ -235,7 +235,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       .orderBy(asc(externalCopies.registeredAt), asc(externalCopies.copyId));
     const [first] = rows;
     if (!first) throw new Error(`Unknown order ${orderId}`);
-    return { copies: rows.flatMap(({ copy }) => (copy ? copyOf(copy) : [])), closedAtMs: first.closedAt?.getTime() ?? null };
+    return { copies: rows.flatMap(({ copy }) => (copy ? copyOf(copy) : [])), closedAtMs: first.closedAt && timeOf(first.closedAt) };
   }
 
   async beginDeletion(request: { orderId: string; horizonMs: number }): Promise<FencedOrderRecord> {
@@ -254,7 +254,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
         deletionStartedAt: new Date(startedAtMs),
         horizonExpiresAt: new Date(horizonExpiresAtMs),
       };
-      await updateFence(tx, orderId, changes);
+      if (isStart || horizonExpiresAtMs !== fence.horizonExpiresAt?.getTime()) await updateFence(tx, orderId, changes);
       const order = orderOf({ ...fence, ...changes }, inFlight);
       if (isStart) {
         const receipt = firstReceiptRevision(order, await readCopies(tx, orderId), startedAtMs);
@@ -371,6 +371,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
     return this.database.withTransaction(async (tx) => {
       // On its own: a statement sees the other tables as they were before it waited for the lock.
       const [fence] = await tx.select().from(orderFences).where(eq(orderFences.orderId, orderId)).for("update");
+      if (fence) checkFence(fence);
       const [read] = await tx
         .select({ now: clock, inFlight: inFlightPromotions(orderId) })
         .from(sql`(select 1) as one`);
@@ -416,7 +417,7 @@ function cleanResultRefusal(
   receipt: DeletionReceiptRecord,
   copies: readonly ExternalCopyRecord[],
   nowMs: number,
-): SweepResultRefusal | null {
+): Exclude<SweepResultRefusal, "ticket_already_used"> | null {
   if (sweep.horizonExpiresAtMs !== fence.horizonExpiresAt?.getTime()) return "horizon_moved";
   // The clock went back since the sweep began, so it may have begun too early.
   if (sweep.kind === "second" && nowMs < sweep.horizonExpiresAtMs) return "horizon_not_passed";

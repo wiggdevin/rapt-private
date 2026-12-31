@@ -1,3 +1,5 @@
+import { assertTimestampMs, minimumDeletionHorizonMs } from "../deletion/horizon.js";
+import { isFinalKeyOf } from "../deletion/keys.js";
 import type {
   DeletionIncident,
   DeletionReceiptRecord,
@@ -7,7 +9,7 @@ import type {
   StagingGrantRecord,
   SweepRecord,
 } from "../deletion/ports.js";
-import type {
+import {
   deletionIncidents,
   deletionReceiptRevisions,
   deletionSweeps,
@@ -20,8 +22,41 @@ import type {
 export type FenceRow = typeof orderFences.$inferSelect;
 export type ReceiptRow = typeof deletionReceiptRevisions.$inferSelect;
 
+/**
+ * Checks a rule of the table again, by its name there. The table refuses such a row, so there is one only if the rule is
+ * missing or a value was read wrongly. A record without the damaged part could hide a copy, a promotion or a finding.
+ */
+function need(rule: string, holds: boolean): void {
+  if (!holds) throw new Error(`A stored row breaks ${rule}`);
+}
+const isNull = (value: unknown) => value === null;
+/** Whether all of them are null or none is. */
+const goTogether = (...values: unknown[]) => values.every(isNull) || !values.some(isNull);
+
+/** Throws for `infinity` too, which Postgres takes for a time and JavaScript does not: nothing is before or after NaN. */
+export const timeOf = (time: Date): number => assertTimestampMs(time.getTime(), "A stored time");
+function needTimes(row: object): void {
+  for (const value of Object.values(row)) if (value instanceof Date) timeOf(value);
+}
+
+/** The store also decides with the row itself, so every step checks it first. */
+export function checkFence(row: FenceRow): void {
+  needTimes(row);
+  const { deletionState, deletionStartedAt, horizonExpiresAt, externalCopiesClosedAt } = row;
+  const isActive = deletionState === "ACTIVE";
+  need("order_fences_state_check", orderFences.deletionState.enumValues.includes(deletionState));
+  need("order_fences_started_check", isActive === isNull(deletionStartedAt) && isActive === isNull(horizonExpiresAt));
+  need("order_fences_closed_check", !isActive || isNull(externalCopiesClosedAt));
+  need(
+    "order_fences_progress_check",
+    !isActive || (isNull(row.durableDeleteRecordedAt) && isNull(row.firstSweepDoneAt) && row.outdatedUpToSeq === 0),
+  );
+  need("order_fences_horizon_check", !deletionStartedAt || !horizonExpiresAt || horizonExpiresAt >= deletionStartedAt);
+}
+
 /** The records of src/deletion/ports.ts leave a field out when it has no value, or have null: each as stated there. */
 export function orderOf(row: FenceRow, inFlightPromotions: number): FencedOrderRecord {
+  checkFence(row);
   return {
     orderId: row.orderId,
     deletionState: row.deletionState,
@@ -35,17 +70,28 @@ export function orderOf(row: FenceRow, inFlightPromotions: number): FencedOrderR
 }
 
 export function grantOf(row: typeof stagingGrants.$inferSelect): StagingGrantRecord {
+  needTimes(row);
+  minimumDeletionHorizonMs(row.limits);
   return { generation: row.orderGeneration, expiresAtMs: row.expiresAt.getTime(), limits: row.limits };
 }
 
 /** Null for an id that was released before it was registered. */
 export function promotionOf(row: typeof mediaPromotions.$inferSelect): PromotionRecord | null {
-  const { promotionId, finalKey, registeredAt } = row;
+  needTimes(row);
+  const { promotionId, finalKey, registeredAt, orderGeneration, releasedAt } = row;
+  need(
+    "media_promotions_registered_check",
+    goTogether(finalKey, registeredAt, orderGeneration) && !(isNull(finalKey) && isNull(releasedAt)),
+  );
+  need("media_promotions_key_check", isNull(finalKey) || isFinalKeyOf(finalKey, row.orderId));
   return finalKey !== null && registeredAt ? { promotionId, finalKey, registeredAtMs: registeredAt.getTime() } : null;
 }
 
 export function copyOf(row: typeof externalCopies.$inferSelect): ExternalCopyRecord {
+  needTimes(row);
   const { copyId, kind, confirmedAt, confirmedBy, evidenceRef } = row;
+  need("external_copies_kind_check", externalCopies.kind.enumValues.includes(kind));
+  need("external_copies_confirmed_check", goTogether(confirmedAt, confirmedBy, evidenceRef));
   return {
     copyId,
     kind,
@@ -57,7 +103,14 @@ export function copyOf(row: typeof externalCopies.$inferSelect): ExternalCopyRec
 }
 
 export function sweepOf(row: typeof deletionSweeps.$inferSelect): SweepRecord {
+  needTimes(row);
   const { seq, kind, leftovers, recordedAt, refusal } = row;
+  need("deletion_sweeps_kind_check", deletionSweeps.kind.enumValues.includes(kind));
+  need("deletion_sweeps_result_check", goTogether(recordedAt, leftovers) && (leftovers === null || leftovers >= 0));
+  need(
+    "deletion_sweeps_refusal_check",
+    refusal === null || (leftovers === 0 && deletionSweeps.refusal.enumValues.includes(refusal)),
+  );
   return {
     seq,
     kind,
@@ -69,28 +122,50 @@ export function sweepOf(row: typeof deletionSweeps.$inferSelect): SweepRecord {
 }
 
 export function incidentOf(row: typeof deletionIncidents.$inferSelect): DeletionIncident {
+  needTimes(row);
   const { contradictsRevision, detectedAt, externalCopyIds, leftovers } = row;
+  need("deletion_incidents_finding_check", leftovers > 0 || (leftovers === 0 && externalCopyIds.length > 0));
   return { contradictsRevision, detectedAtMs: detectedAt.getTime(), externalCopyIds, leftovers };
 }
 
 export function receiptOf(row: ReceiptRow): DeletionReceiptRecord {
+  needTimes(row);
+  const { status, internalPrefixEmptyVerifiedAt: verifiedAt, horizonSatisfied, issuedAt, finalizedAt } = row;
+  const { correctsRevision, correctionOpenedAt } = row;
+  const externalCopies = {
+    ai_vendor: row.aiVendor,
+    downloaded_print_composite: row.downloadedPrintComposite,
+    print_vendor: row.printVendor,
+  };
+  const isFinal = status === "FINAL";
+  const hasOutstanding = Object.values(externalCopies).includes("outstanding");
+  need("deletion_receipt_revisions_status_check", deletionReceiptRevisions.status.enumValues.includes(status));
+  for (const [kind, copies] of Object.entries(externalCopies)) {
+    need(`deletion_receipt_revisions_${kind}_check`, deletionReceiptRevisions.aiVendor.enumValues.includes(copies));
+  }
+  need("deletion_receipt_revisions_verified_check", isNull(verifiedAt) || horizonSatisfied);
+  need(
+    "deletion_receipt_revisions_final_check",
+    isFinal !== isNull(finalizedAt) && !(isFinal && (!horizonSatisfied || isNull(verifiedAt) || hasOutstanding)),
+  );
+  need("deletion_receipt_revisions_finalized_check", !finalizedAt || finalizedAt >= issuedAt);
+  need(
+    "deletion_receipt_revisions_correction_check",
+    goTogether(correctsRevision, correctionOpenedAt) && (correctsRevision === null || correctsRevision < row.revision),
+  );
   return {
     receiptId: row.receiptId,
     orderId: row.orderId,
     orderGeneration: row.orderGeneration,
     revision: row.revision,
-    status: row.status,
-    internalPrefixEmptyVerifiedAt: row.internalPrefixEmptyVerifiedAt?.toISOString() ?? null,
-    horizonSatisfied: row.horizonSatisfied,
-    externalCopies: {
-      ai_vendor: row.aiVendor,
-      downloaded_print_composite: row.downloadedPrintComposite,
-      print_vendor: row.printVendor,
-    },
-    issuedAt: row.issuedAt.toISOString(),
-    ...(row.finalizedAt && { finalizedAt: row.finalizedAt.toISOString() }),
-    ...(row.correctsRevision !== null && { correctsRevision: row.correctsRevision }),
-    ...(row.correctionOpenedAt && { correctionOpenedAt: row.correctionOpenedAt.toISOString() }),
+    status,
+    internalPrefixEmptyVerifiedAt: verifiedAt?.toISOString() ?? null,
+    horizonSatisfied,
+    externalCopies,
+    issuedAt: issuedAt.toISOString(),
+    ...(finalizedAt && { finalizedAt: finalizedAt.toISOString() }),
+    ...(correctsRevision !== null && { correctsRevision }),
+    ...(correctionOpenedAt && { correctionOpenedAt: correctionOpenedAt.toISOString() }),
   };
 }
 

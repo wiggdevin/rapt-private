@@ -1,0 +1,180 @@
+import { afterAll, beforeAll, expect, it } from "vitest";
+import { PostgresDeletionStore } from "../../src/db/deletion-store.js";
+import { DEFAULT_DELETION_HORIZON_LIMITS } from "../../src/deletion/horizon.js";
+import type { DurableDeletionStore, SweepKind } from "../../src/deletion/ports.js";
+import { openHarness, TestLedger, type Harness } from "./deletion-fixture.js";
+import { describeWithDatabase } from "./support.js";
+
+/** Three ways to a wrong FINAL that the conformance kit does not try. */
+describeWithDatabase("what is found late, or while the clock goes back", (t) => {
+  let harness: Harness;
+  beforeAll(async () => void (harness = await openHarness(t, (database, append) => new PostgresDeletionStore(database, append))));
+  afterAll(() => harness?.close());
+
+  const HORIZON_MS = 3_000;
+  const copy = (copyId: string) => ({ copyId, kind: "print_vendor" as const });
+  const stepsOf = (store: DurableDeletionStore, orderId: string) => {
+    const begin = async (kind: SweepKind) => {
+      const begun = await store.beginSweep({ orderId, kind });
+      if (!begun.ok) throw new Error(begun.reason);
+      return begun.ticket.seq;
+    };
+    const record = (seq: number, leftovers = 0) => store.recordSweep({ orderId, seq, leftovers });
+    return { begin, record, sweep: async (kind: SweepKind) => record(await begin(kind)) };
+  };
+  /** DELETING with every step done but the second sweep, and with two first sweeps that are still running. */
+  const ready = async (store: DurableDeletionStore, orderId: string, copies: string[] = []) => {
+    const steps = stepsOf(store, orderId);
+    await store.beginDeletion({ orderId, horizonMs: HORIZON_MS });
+    await store.recordDurableDeleteOrder(orderId, 2);
+    await store.markDurableDeleteRecorded(orderId);
+    const late = [await steps.begin("first"), await steps.begin("first")] as const;
+    expect(await steps.sweep("first")).toMatchObject({ ok: true });
+    await store.closeExternalCopies({ orderId, copies: copies.map(copy) });
+    return { ...steps, late };
+  };
+  const outdated = { ok: false, reason: "older_than_a_finding" };
+
+  it("takes a second finding in the same correction, and lets it outdate the sweep that began between them", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "twice";
+    await store.createActiveOrder(orderId);
+    const { begin, record, sweep, late } = await ready(store, orderId);
+    await clock.advance(HORIZON_MS);
+    expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL", revision: 2 } });
+
+    const found: unknown[] = [];
+    const tickets: number[] = [];
+    for (const [index, seq] of late.entries()) {
+      await clock.advance(1);
+      const leftovers = index + 1;
+      found.push({ contradictsRevision: 2, detectedAtMs: clock.nowMs(), externalCopyIds: [], leftovers });
+      expect(await record(seq, leftovers)).toMatchObject({
+        ok: true,
+        receipt: { status: "PROVISIONAL", correctsRevision: 2, internalPrefixEmptyVerifiedAt: null },
+      });
+      expect(await store.listIncidents(orderId)).toEqual(found);
+      tickets.push(await begin("second"));
+    }
+    expect(await record(tickets[0]!)).toEqual(outdated);
+    expect(await store.getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
+    // The one that began after both proves it.
+    expect(await record(tickets[1]!)).toMatchObject({ ok: true, receipt: { status: "FINAL", correctsRevision: 2 } });
+  });
+
+  it("takes a finding after the last confirmation, while the receipt waits for its next clean sweep", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "confirmed";
+    await store.createActiveOrder(orderId);
+    const { begin, record, sweep, late } = await ready(store, orderId, ["confirmed-1"]);
+    await clock.advance(HORIZON_MS);
+    const verified = { status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: new Date(clock.nowMs()).toISOString() };
+    expect(await sweep("second")).toMatchObject({ ok: true, receipt: verified });
+    await store.confirmExternalCopy({ orderId, copyId: "confirmed-1", confirmedBy: "v", evidenceRef: "e" });
+    expect(await store.getReceipt(orderId)).toMatchObject({ ...verified, externalCopies: { print_vendor: "confirmed" } });
+    expect(await store.getOrder(orderId)).toMatchObject({ deletionState: "DELETED" });
+
+    const ticket = await begin("second");
+    await clock.advance(1);
+    const withdrawn = { status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null };
+    expect(await record(late[0], 3)).toMatchObject({ ok: true, receipt: withdrawn });
+    expect(await store.listIncidents(orderId)).toEqual([]);
+    expect(await record(ticket)).toEqual(outdated);
+    expect(await store.getReceipt(orderId)).toMatchObject(withdrawn);
+    expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
+  });
+
+  it("refuses a clean result while the clock is behind the horizon of a grant, however short the requested one was", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "back";
+    await store.createActiveOrder(orderId);
+    const startedAtMs = clock.nowMs();
+    expect(await store.authorizeStagingGrant({ orderId, limits: DEFAULT_DELETION_HORIZON_LIMITS })).toMatchObject({ ok: true });
+    const { begin, record, sweep } = await ready(store, orderId);
+    const { horizonExpiresAtMs } = (await store.getOrder(orderId))!;
+    expect(horizonExpiresAtMs).toBeGreaterThan(startedAtMs + HORIZON_MS + 10);
+    await clock.advance(horizonExpiresAtMs! - startedAtMs);
+    const tickets = [await begin("second"), await begin("second")] as const;
+    await clock.advance(-10);
+    expect(await record(tickets[0])).toEqual({ ok: false, reason: "horizon_not_passed" });
+    await clock.advance(9);
+    expect(await record(tickets[1])).toEqual({ ok: false, reason: "horizon_not_passed" });
+    expect(await store.getOrder(orderId)).toMatchObject({ deletionState: "DELETING" });
+    expect(await store.listReceiptRevisions(orderId)).toMatchObject([{ status: "PROVISIONAL", horizonSatisfied: false }]);
+    await clock.advance(1);
+    expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
+  });
+
+  it("changes nothing when a release is repeated after the clock moved", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "released";
+    await store.createActiveOrder(orderId);
+    await store.registerPromotion({ orderId, generation: 1, promotionId: "used", finalKey: `orders/${orderId}/a.png` });
+    const rows = async () =>
+      (await t.sql.query("select promotion_id, released_at, final_key, xmin::text, ctid::text from media_promotions where order_id = $1 order by 1", [orderId])).rows;
+    // The second one was never registered.
+    for (const id of ["used", "unused"]) await store.releasePromotion(orderId, id);
+    const before = await rows();
+    expect(before).toMatchObject(["unused", "used"].map((promotion_id) => ({ promotion_id, released_at: new Date(clock.nowMs()) })));
+    for (const ms of [1_000, -2_000]) {
+      await clock.advance(ms);
+      for (const id of ["used", "unused"]) await store.releasePromotion(orderId, id);
+      expect(await rows()).toEqual(before);
+    }
+  });
+
+  it("writes the order again only when a repeated start moves the horizon", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "again";
+    await store.createActiveOrder(orderId);
+    const started = await store.beginDeletion({ orderId, horizonMs: HORIZON_MS });
+    const version = async () => (await t.sql.query("select xmin::text, ctid::text from order_fences where order_id = $1", [orderId])).rows[0];
+    const before = await version();
+    await clock.advance(500);
+    for (const horizonMs of [HORIZON_MS, HORIZON_MS - 1]) {
+      expect(await store.beginDeletion({ orderId, horizonMs })).toEqual(started);
+      expect(await version()).toEqual(before);
+    }
+    const horizonExpiresAtMs = started.horizonExpiresAtMs! + 1;
+    expect(await store.beginDeletion({ orderId, horizonMs: HORIZON_MS + 1 })).toEqual({ ...started, horizonExpiresAtMs });
+    expect(await version()).not.toEqual(before);
+    expect(await store.getOrder(orderId)).toMatchObject({ horizonExpiresAtMs });
+  });
+});
+
+describeWithDatabase("a store on tables that have lost their rules", (t) => {
+  it("stops at a damaged row, and neither guesses nor changes anything", async () => {
+    const store = new PostgresDeletionStore(t.database, new TestLedger().append());
+    const orderId = "damaged";
+    await store.createActiveOrder(orderId);
+    await store.registerPromotion({ orderId, generation: 1, promotionId: "p", finalKey: `orders/${orderId}/a.png` });
+    await store.declareExternalCopies({ orderId, copies: [{ copyId: "damaged-1", kind: "ai_vendor" }] });
+    for (const table of ["order_fences", "media_promotions", "external_copies"]) await t.sql.query(`alter table ${table} disable trigger user`);
+    await t.sql.query("alter table media_promotions drop constraint media_promotions_registered_check");
+    await t.sql.query("alter table external_copies drop constraint external_copies_confirmed_check");
+    await t.sql.query("update media_promotions set registered_at = null");
+    await t.sql.query("update external_copies set confirmed_at = now(), confirmed_by = 'v'");
+    const refused = (rule: string) => ({ message: `A stored row breaks ${rule}` });
+    await expect(store.listPromotions(orderId)).rejects.toMatchObject(refused("media_promotions_registered_check"));
+    for (const call of [
+      () => store.listExternalCopies(orderId),
+      () => store.authorizeExternalCopy({ orderId, generation: 1, copyId: "damaged-1", kind: "ai_vendor" }),
+      () => store.beginDeletion({ orderId, horizonMs: 1 }),
+    ]) {
+      await expect(call()).rejects.toMatchObject(refused("external_copies_confirmed_check"));
+    }
+    expect(await store.getOrder(orderId)).toMatchObject({ deletionState: "ACTIVE", orderGeneration: 1 });
+
+    // JavaScript would take a horizon of `infinity` for one that has passed.
+    await store.createActiveOrder("endless");
+    await store.beginDeletion({ orderId: "endless", horizonMs: 1 });
+    await t.sql.query("update order_fences set horizon_expires_at = 'infinity', external_copies_closed_at = 'infinity' where order_id = 'endless'");
+    for (const call of [
+      () => store.getOrder("endless"),
+      () => store.beginSweep({ orderId: "endless", kind: "first" }),
+      () => store.listExternalCopies("endless"),
+    ]) {
+      await expect(call()).rejects.toThrow("A stored time is not a usable timestamp");
+    }
+  });
+});

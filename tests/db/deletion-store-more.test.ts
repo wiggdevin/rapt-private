@@ -4,7 +4,7 @@ import { PlaneCDatabase } from "../../src/db/client.js";
 import { PostgresDeletionStore, type AppendDeleteOrder } from "../../src/db/deletion-store.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS, MAX_DELETION_LIMITS_SUM_SECONDS, MAX_TIMESTAMP_MS } from "../../src/deletion/horizon.js";
 import type { DurableDeletionStore, ExternalCopyKind } from "../../src/deletion/ports.js";
-import { openHarness, TestLedger, type Harness } from "./deletion-fixture.js";
+import { openHarness, PausePoints, TestLedger, type Harness } from "./deletion-fixture.js";
 import { describeWithDatabase } from "./support.js";
 
 describeWithDatabase("the deletion store, beyond the kit", (t) => {
@@ -115,7 +115,7 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
   });
 
   it("refuses a number where an order id belongs, in every method", async () => {
-    const { store } = await harness.open();
+    const { store, lookups } = await harness.open();
     await store.createActiveOrder("12345");
     const orderId = 12345 as unknown as string;
     const before = await store.getOrder("12345");
@@ -145,8 +145,17 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     expect(Object.keys(calls).sort()).toEqual(
       Object.getOwnPropertyNames(PostgresDeletionStore.prototype).filter((name) => !["constructor", "step", "stepOnKnown"].includes(name)).sort(),
     );
+    const lookupsBefore = lookups();
     for (const [name, call] of Object.entries(calls)) await expect(call(), name).rejects.toThrow("Invalid order id");
+    // Neither the database nor the ledger was asked.
+    expect(lookups()).toBe(lookupsBefore);
     expect(await store.getOrder("12345")).toEqual(before);
+  });
+
+  it("is watched at the ledger too, where a call that gets no further still counts as a lookup", async () => {
+    const points = new PausePoints();
+    await new TestLedger().append(points)("o1", 2);
+    expect(points.lookups).toBe(1);
   });
 
   it("gives no grant that a deletion could not wait for, however late it is", async () => {

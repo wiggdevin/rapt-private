@@ -66,6 +66,11 @@ any recorded confirmation of an external copy. That also holds when only a PROVI
 
 Deadlines work for database clocks up to the year 9998.
 
+Every row the store reads is checked against the CHECK rules of its table before it is used, and its times have to be
+usable. A row that breaks one can only come from a table that lost its rules. The call then fails with
+`A stored row breaks <name of the rule>`, or with `A stored time is not a usable timestamp`, and changes nothing. What
+the triggers enforce is not checked again.
+
 What the database refuses by itself, also for a connection that does not use the store, is in
 [deletion-tables.md](deletion-tables.md).
 
@@ -76,4 +81,5 @@ What the database refuses by itself, also for a connection that does not use the
 replaces `rapt_deletion_clock()` with a clock that the test moves. The same file gives the kit a store that commits
 after every statement, and expects the kit to reject it. `tests/db/deletion-rules.test.ts` tests the names in
 deletion-tables.md. `tests/db/deletion-store-more.test.ts` tests what the kit does not: the ledger, contested ids, and
-receipt revisions.
+receipt revisions. `tests/db/deletion-store-findings.test.ts` tests what is found late or while the clock goes back, calls
+that must change nothing, and damaged tables. `tests/db/deletion-rows.test.ts` tests the check of each rule on a row.
