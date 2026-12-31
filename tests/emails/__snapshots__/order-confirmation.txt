@@ -1,0 +1,29 @@
+Rapt Cards
+
+THANKS FOR YOUR ORDER
+
+Hi Sample Buyer,
+
+We received your order and your payment of $31.14. We are getting your card ready for print now.
+
+Order number: ord_test_1001
+Order date: January 10, 2027
+Our Date Book card × 2: $24.00
+Blank envelope: $0.00
+Shipping: $4.99
+Tax: $2.15
+Total paid: $31.14
+
+Shipping to: Sample Buyer, 123 Example Street, Springfield, EX 00000
+
+We will email you again with a tracking link as soon as your card ships.
+
+View your order: https://raptcards.com/orders/ord_test_1001
+
+Keep your order number handy if you need to contact us about this order.
+
+--
+You are receiving this email because you placed order ord_test_1001.
+This is a service message about your order, not marketing.
+Questions? Email help@example.com.
+Rapt Cards · https://raptcards.com/

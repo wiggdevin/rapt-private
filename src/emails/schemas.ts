@@ -1,0 +1,329 @@
+import { z } from "zod/v3";
+import { safeHttpsUrl } from "./escape.js";
+import { canonicalize, isScanLink } from "./scan-link.js";
+
+const SCAN_LINK_MESSAGE = "must not contain a card scan link";
+
+const CONTROL_CHARACTERS = /[\p{Cc}\u2028\u2029]/u;
+/** Bidirectional embedding, override and isolate controls. Ordinary right-to-left text does not need them. */
+const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/;
+/** Characters that draw nothing on their own. */
+const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{White_Space}\p{Cc}\p{Cf}\p{M}\u2800]/gu;
+
+/**
+ * Single-line, customer-controlled text that will be printed in an email.
+ * It cannot carry a scan link, a web address, a forged extra line or reordering
+ * controls, and it must show something. Bare domain names are accepted.
+ */
+const text = (max: number) =>
+  z
+    .string()
+    // Checked before trimming, which would silently remove a leading or trailing one.
+    .refine((value) => !CONTROL_CHARACTERS.test(value), { message: "must be a single line without control characters" })
+    .pipe(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(max)
+        .refine((value) => !isScanLink(value), { message: SCAN_LINK_MESSAGE })
+        .refine((value) => !BIDI_CONTROLS.test(value), { message: "must not contain bidirectional controls" })
+        .refine((value) => value.replace(INVISIBLE, "") !== "", { message: "must contain visible characters" })
+        .refine(
+          (value) => {
+            const canonical = canonicalize(value) ?? "";
+            return !canonical.includes("://") && !canonical.includes("www.");
+          },
+          { message: "must not contain a web address" },
+        ),
+    );
+
+/** Hosts that count as "ours" for links back to the site. */
+export const RAPT_HOSTS: readonly string[] = ["raptcards.com", "www.raptcards.com"];
+
+/** Currencies the store charges in. USD only at launch; anything else is refused. */
+export const SUPPORTED_CURRENCIES = ["USD"] as const;
+
+const MAX_URL_LENGTH = 2048;
+
+/**
+ * Checks a URL field. The raw value, the normalised URL, every query value and
+ * the fragment all go through the one detector, so a nested link in `next=` is
+ * caught, including a path-only one on our own host.
+ */
+function urlHoldsScanLink(raw: string, safe: string): boolean {
+  const url = new URL(safe);
+  const nested = [...url.searchParams.values(), url.hash.slice(1)];
+  return [raw, safe, ...nested].some(
+    (part) => isScanLink(part) || (part.startsWith("/") && isScanLink(`${url.origin}${part}`)),
+  );
+}
+
+function checkUrl(value: string, ctx: z.RefinementCtx): string | null {
+  const fail = (message: string) => {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+    return null;
+  };
+  const safe = safeHttpsUrl(value);
+  if (safe === null) return fail("must be an absolute https URL without credentials");
+  // Normalising percent-encodes, so the result is measured too.
+  if (safe.length > MAX_URL_LENGTH) return fail("is too long once normalised");
+  if (urlHoldsScanLink(value, safe)) return fail(SCAN_LINK_MESSAGE);
+  return safe;
+}
+
+const httpsUrlBase = z.string().max(MAX_URL_LENGTH);
+
+/** Any absolute https URL without credentials, as long as it is not a scan link. Used for carrier tracking. */
+export const externalHttpsUrl = httpsUrlBase.transform((value, ctx) => checkUrl(value, ctx) ?? z.NEVER);
+
+/** An https URL on an allow-listed Rapt host that is not a scan link. Used for every link back to the site. */
+export const raptSiteUrl = httpsUrlBase.transform((value, ctx) => {
+  const safe = checkUrl(value, ctx);
+  if (safe === null) return z.NEVER;
+  const url = new URL(safe);
+  if (!RAPT_HOSTS.includes(url.hostname.toLowerCase()) || url.port !== "") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be on an allow-listed Rapt host" });
+    return z.NEVER;
+  }
+  return safe;
+});
+
+/** Ids appear in tags and idempotency keys, so the alphabet is strict. */
+const opaqueId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "must be 1-64 letters, digits, _ or -");
+export const orderId = opaqueId;
+
+export const currency = z
+  .string()
+  .max(3)
+  .transform((value) => value.toUpperCase())
+  .pipe(z.enum(SUPPORTED_CURRENCIES));
+
+/** ISO 8601 with an offset, and it must also be a real instant (so `+24:00` is refused). */
+export const isoTimestamp = z
+  .string()
+  .max(40)
+  .datetime({ offset: true })
+  .refine((value) => !Number.isNaN(Date.parse(value)), { message: "must be a real point in time" })
+  // Date.parse drops anything past milliseconds, which would make order comparisons lie.
+  .refine((value) => !/\.\d{4,}/.test(value), { message: "must not be more precise than milliseconds" });
+
+const notBefore = (later: string, earlier: string): boolean => Date.parse(later) >= Date.parse(earlier);
+
+const positiveMinorUnits = z.number().int().positive().max(100_000_000);
+
+const minorUnits = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(100_000_000)
+  // Turns -0 into 0, which would otherwise print as "-$0.00".
+  .transform((value) => value + 0);
+
+export const orderConfirmationSchema = z
+  .object({
+    orderId,
+    customerName: text(120).optional(),
+    placedAt: isoTimestamp,
+    items: z
+      .array(
+        z
+          .object({
+            description: text(200),
+            quantity: z.number().int().positive().max(10_000),
+            unitAmountCents: minorUnits,
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(50),
+    shippingCents: minorUnits.optional(),
+    taxCents: minorUnits.optional(),
+    /** Taken off the order. Lines plus shipping plus tax minus this must equal the total. */
+    discountCents: minorUnits.optional(),
+    totalCents: minorUnits,
+    currency,
+    /** Already-formatted postal address lines. Passed in at send time, never stored here. */
+    shipTo: z.array(text(200)).min(1).max(8).optional(),
+    /** Order status page. Must be on a Rapt host and can never be a scan link. */
+    orderUrl: raptSiteUrl.optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const lines = value.items.reduce((sum, item) => sum + item.quantity * item.unitAmountCents, 0);
+    const expected = lines + (value.shippingCents ?? 0) + (value.taxCents ?? 0) - (value.discountCents ?? 0);
+    if (expected !== value.totalCents) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["totalCents"],
+        message: "must equal lines plus shipping plus tax minus discount",
+      });
+    }
+  });
+
+export const cardShippedSchema = z
+  .object({
+    orderId,
+    customerName: text(120).optional(),
+    shippedAt: isoTimestamp,
+    carrier: text(80).optional(),
+    trackingNumber: text(80).optional(),
+    /** Carrier tracking page. Any https host, but never a scan link. */
+    trackingUrl: externalHttpsUrl,
+    estimatedDelivery: z
+      .object({ earliest: isoTimestamp, latest: isoTimestamp.optional() })
+      .strict()
+      .refine((value) => value.latest === undefined || notBefore(value.latest, value.earliest), {
+        path: ["latest"],
+        message: "must not be earlier than earliest",
+      })
+      .optional(),
+    shipTo: z.array(text(200)).min(1).max(8).optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const window = value.estimatedDelivery;
+    if (!window) return;
+    const start = Date.parse(window.earliest);
+    const shipped = Date.parse(value.shippedAt);
+    // An unparseable timestamp already has its own issue.
+    if (Number.isNaN(start) || Number.isNaN(shipped)) return;
+    // UTC calendar day, which is what the email shows. Numeric, so it holds past year 9999.
+    const day = (ms: number) => Math.floor(ms / 86_400_000);
+    if (day(start) < day(shipped)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["estimatedDelivery"],
+        message: "must not start before shippedAt",
+      });
+    }
+  });
+
+/**
+ * The gift email takes no URL at all. Its only link is the fixed help page
+ * from brand config, so no caller can pass a scan link into it.
+ */
+export const giftReceivedSchema = z
+  .object({
+    /**
+     * Stable opaque id for this one gift notification (one per recipient per card).
+     * It is the idempotency key, so two gifts on one order must use two ids.
+     * It must not be, or contain, the card's code.
+     */
+    notificationId: opaqueId,
+    recipientName: text(120).optional(),
+    senderName: text(120).optional(),
+    /** Name of the card design, for example "Our Date Book". */
+    cardName: text(120).optional(),
+    /** Used only for a provider tag; never shown in the email. */
+    orderId: orderId.optional(),
+  })
+  .strict();
+
+const externalCopyStatus = z.enum(["not_applicable", "outstanding", "confirmed"]);
+
+/**
+ * Accepts a `DeletionReceiptRecord` from the deletion fence as it is, plus the
+ * optional `customerName` and `refund` that the caller adds.
+ */
+export const deletionReceiptSchema = z
+  .object({
+    orderId,
+    customerName: text(120).optional(),
+    receiptId: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),
+    orderGeneration: z.number().int().positive().safe(),
+    status: z.enum(["PROVISIONAL", "FINAL"]),
+    issuedAt: isoTimestamp,
+    internalPrefixEmptyVerifiedAt: isoTimestamp,
+    /** A receipt is only sendable once the upload-grant horizon has elapsed. */
+    // Typed as the fence declares it (boolean); only `true` passes at run time.
+    horizonSatisfied: z.boolean().pipe(z.literal(true)),
+    finalizedAt: isoTimestamp.optional(),
+    externalCopies: z
+      .object({
+        ai_vendor: externalCopyStatus,
+        downloaded_print_composite: externalCopyStatus,
+        print_vendor: externalCopyStatus,
+      })
+      .strict(),
+    refund: z
+      .object({
+        amountCents: positiveMinorUnits,
+        /** What the order record says was paid. A refund can never be more. */
+        paidCents: positiveMinorUnits,
+        currency,
+        /** How the refund reaches the customer, for example "Visa ending 4242". */
+        destination: text(80).optional(),
+      })
+      .strict()
+      .refine((refund) => refund.amountCents <= refund.paidCents, {
+        path: ["amountCents"],
+        message: "must not be more than paidCents",
+      })
+      .optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const outstanding = Object.values(value.externalCopies).includes("outstanding");
+    if (value.status === "FINAL" && outstanding) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["status"],
+        message: "a FINAL receipt cannot have an outstanding external copy",
+      });
+    }
+    if (value.status === "FINAL" && value.finalizedAt === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["finalizedAt"], message: "required when status is FINAL" });
+    }
+    if (value.status === "PROVISIONAL" && !outstanding) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["status"],
+        message: "a PROVISIONAL receipt must have at least one outstanding external copy",
+      });
+    }
+    if (value.status === "PROVISIONAL" && value.finalizedAt !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["finalizedAt"],
+        message: "must be absent when status is PROVISIONAL",
+      });
+    }
+    if (value.status === "FINAL" && value.finalizedAt !== undefined && !notBefore(value.finalizedAt, value.issuedAt)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["finalizedAt"],
+        message: "must not be earlier than issuedAt",
+      });
+    }
+    if (value.finalizedAt !== undefined && !notBefore(value.finalizedAt, value.internalPrefixEmptyVerifiedAt)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["finalizedAt"],
+        message: "must not be earlier than internalPrefixEmptyVerifiedAt",
+      });
+    }
+    if (!notBefore(value.issuedAt, value.internalPrefixEmptyVerifiedAt)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["issuedAt"],
+        message: "must not be earlier than internalPrefixEmptyVerifiedAt",
+      });
+    }
+  });
+
+export type OrderConfirmationInput = z.input<typeof orderConfirmationSchema>;
+export type CardShippedInput = z.input<typeof cardShippedSchema>;
+export type GiftReceivedInput = z.input<typeof giftReceivedSchema>;
+/**
+ * `horizonSatisfied` must be the literal `true` at compile time as well as at run
+ * time. A fence record declares a boolean: convert it with `toDeletionReceiptInput`.
+ */
+export type DeletionReceiptInput = Omit<z.input<typeof deletionReceiptSchema>, "horizonSatisfied"> & {
+  horizonSatisfied: true;
+};
+
+export type OrderConfirmationData = z.output<typeof orderConfirmationSchema>;
+export type CardShippedData = z.output<typeof cardShippedSchema>;
+export type GiftReceivedData = z.output<typeof giftReceivedSchema>;
+export type DeletionReceiptData = z.output<typeof deletionReceiptSchema>;
