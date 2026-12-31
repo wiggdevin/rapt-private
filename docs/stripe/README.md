@@ -16,7 +16,8 @@ Import from `src/stripe/index.ts`. The package root still exports only `webhooks
    secret, constant time, 300 seconds either way.
 2. **Store.** The event goes into the inbox under its id. A refund or dispute also stores a **pending
    restriction**, in the same transaction. A second delivery of the same id adds nothing. But it does
-   put the restriction back if that was ever lost, before it is acknowledged.
+   put the restriction back if that was ever lost, before it is acknowledged. The event as first stored
+   says for which payment, whatever the second delivery says.
 3. **Acknowledge.** 200 goes back only after the store has committed. A refunded card is already off.
 4. **Process.** `StripeInboxProcessor.drain()` claims stored events and issues commands. Call it from
    `onStored` for speed and from a schedule (once a minute) so nothing waits on a lost call. Drains
@@ -46,7 +47,7 @@ both kinds of restriction:
   committed, so there is no moment without either.
 
 The pending one is not dropped on trust either. The inbox first looks for the permanent one of the same
-event, and keeps the pending one if it is not there.
+event, for the payment that the stored event names. If it is not there, the pending one stays.
 
 A restriction has a `hold`: `refund`, `inquiry` (the bank asked a question) or `dispute` (a formal
 chargeback). An inquiry can end without a chargeback, so a person should look at those first. It counts
@@ -120,6 +121,9 @@ and the wait doubles from there. Nothing is ever given up.
 - **Refunds and disputes still kept aside after a day.** Their payment is not one of ours, or its event
   never came. The adapter has the list.
 - **`DrainReport.stuck`**, and **`DrainIncompleteError`**, which means the inbox itself failed.
+- **`DrainReport.leaseLost` in run after run.** Once is normal: a worker was slow. If it goes on, look for
+  an event that never leaves the `restricting` lane. Its permanent restriction is missing or names another
+  payment. The card stays off, but nothing is booked.
 - **`onFailure`** with `not_stored` or `unexpected_event_shape`. Stripe is still retrying.
 
 Failures carry a code from a fixed list and never the original error, which can quote a customer's
@@ -131,6 +135,9 @@ row. Log the original inside the adapter if it is safe there.
 order. Lines must be in one currency, in whole cents, and add up to the order total. The total must be
 from $0.50 to $999,999.99, which is what Stripe can charge. Shipping and tax are lines. Take discounts
 off the unit price first. Descriptions are catalog text only, never a name or a message.
+
+An order's email address is taken and checked before `start()`. The rule for it is in
+[recipient-addresses.md](recipient-addresses.md).
 
 - The buyer comes back to `https://raptcards.com/order-status/?session_id={CHECKOUT_SESSION_ID}`, or to
   `https://raptcards.com/cart/` after canceling. Set them as `successUrl` and `cancelUrl`. Stripe fills in
@@ -186,11 +193,11 @@ them on Postgres.
 | Repeated payment | Keep the session, charge, amount and currency of an applied `mark_paid` with its command id. A repeat that differs in any of them is rejected with a review code, never answered as a duplicate. |
 | Charge ownership | A charge belongs to one order, and an order has one charge. Unique constraint on the charge id. |
 | Session ownership | A checkout session belongs to one order, and an order has one session. Enforce both: a unique constraint on the session id, and a conditional write that never replaces an order's session with another. |
-| Session rule | `saveCheckoutSession` ties the session to the order before the buyer gets the address. Every later `mark_paid` and `mark_payment_failed` checks that tie in its own transaction and is rejected if it names another session. If the order has none yet, the command sets it. |
+| Session rule | `saveCheckoutSession` ties the session to the order before the buyer gets the address. Every later `mark_paid` and `mark_payment_failed` checks that tie in its own transaction and is rejected if it names another session. If the order has none yet, a command that is applied sets it. On a canceled or deleting order neither is applied, so none is set: `mark_paid` is rejected there, and `mark_payment_failed` is a duplicate. |
 | Payment references | A restriction, refund or dispute belongs to a payment if the payment intents are equal **or** the charges are equal. One is enough, even if the other differs. A null equals nothing, not even another null, so use `=` and never `is not distinct from`. A restriction with two nulls cannot exist. |
 | Restrictions | Independent payment/charge-keyed pending and permanent restriction records, each unique on the event id. No foreign key requiring an existing order. No dependency on locks held by payment or grant processing. |
-| Handover | Delete a pending restriction only in a transaction that has found the permanent one with the same event id. Without it, change nothing and return false. |
-| Repair | Every delivery of a refund or dispute sets the pending restriction again if it is missing, unless the permanent one is there. It leaves none behind when it meets the handover. |
+| Handover | Delete a pending restriction only in a transaction that has found the permanent one of the same event for the same payment. Same payment means both ids as in the stored event, not in what the worker hands in. Without it, change nothing and return false. |
+| Repair | Every delivery of a refund or dispute sets the pending restriction again if it is missing, unless the permanent one of the same event for the same payment is there. The stored event says for which payment. Never replace a pending restriction. Leave none behind when it meets the handover. |
 | Eligibility | Fresh paid-order check against pending and committed restrictions at playback, grant and print authorization. Never for an order that was canceled after it was paid, or whose deletion has started. Recheck in-flight work before irreversible publication or handoff. |
 | Accounting | Unique provider refund and dispute IDs, retained currency, monotonic cumulative refund accounting, deferred reconciliation and safe handling of ambiguous status snapshots. The successful refunds of a payment are added up by refund id. No two of `mark_paid`, the refund commands and the dispute commands may miss each other for one payment: see `apply` below. |
 | Recovery | Separate restricting capacity and connection pool, bounded transaction timeouts, fair retry scheduling, durable review alerts and reconciliation for unresolved provider identities. |
@@ -199,14 +206,18 @@ How that maps to the ports:
 
 - **`insertIfNew`** writes the inbox row and the pending restriction in one transaction:
   `insert ... on conflict do nothing` for the row, then the restriction only if the row was new.
-- **`ensurePending`** locks the inbox row first (`select ... for update`). Then, in a second statement of
-  the same transaction, it inserts the restriction `where not exists` a permanent one with this event id,
-  `on conflict do nothing`. A single statement could miss a handover it had to wait for, and leave a
+- **`ensurePending`** locks the inbox row first (`select ... for update`), and throws if there is none. It
+  takes `restrictionOf` of the stored event, or the `delivered` one if that gives null. Then, in a second
+  statement of the same transaction, it inserts it `where not exists` the same permanent one, `on conflict
+  (event_id) do nothing`. A single statement could miss a handover it had to wait for, and leave a
   restriction behind that nobody drops.
 - **`claim`** orders by `due_at`, then by an insertion sequence.
 - **`moveToAccounting`** locks the inbox row. Then, in later statements of the same transaction, it looks
   for the permanent restriction, deletes the pending one and moves the row. An event that names no payment
-  has neither, and just moves. Add the `hold` to the row in `complete`, so the review queue can sort on it.
+  has neither, and just moves.
+- **The same restriction,** here and in `ensurePending`, means `sameRestriction`: equal event id, payment
+  intent and charge. Two nulls are equal in this one comparison, so use `is not distinct from`.
+- **The review queue** can sort on the `hold`. Add it to the row in `complete`.
 - **`complete`, `release` and `moveToAccounting`** all have `where event_id = $1 and status = 'leased'
   and attempt = $2 and due_at > now()`. Finishing late is not allowed, even if nobody else has claimed
   the event yet. It is safe to do the work again.
@@ -227,9 +238,9 @@ How that maps to the ports:
 - **Timeouts.** Set statement, lock and idle-in-transaction timeouts below `callTimeoutMs`.
 - **To run a reviewed event again,** set it back to waiting in the `accounting` or `standard` lane.
 
-The inbox table is built with this adapter. The database pull request leaves it out on purpose. Its order
-status has no `payment_failed`: keep the failure on a payment attempt, and make sure that `payable` is then
-false. Its `refunds_within_payment` trigger refuses a refund that takes the sum above the payment. Then
+The inbox table is built with this adapter. The database pull request leaves it out on purpose. An order
+with the status `payment_failed` stays that way there, so make sure that `payable` is then false. The
+`refunds_within_payment` trigger refuses a refund that takes the sum above the payment. Then
 `apply` would fail and be retried for ever, and nobody would be asked. Relax the trigger for refunds that
 Stripe reported, or keep such a refund in the table for the ones set aside, and return the review.
 
@@ -262,7 +273,7 @@ in a test database, delete them.
 | Changed | What to do |
 |---|---|
 | `WebhookInbox.insertIfNew(event, pending)` has a second argument | Store the row and the restriction in one transaction |
-| `WebhookInbox.ensurePending(pending)` is new | See `ensurePending` above |
+| `WebhookInbox.ensurePending(delivered)` is new | See `ensurePending` above |
 | `WebhookInbox.moveToAccounting(claimed)` is new | See `moveToAccounting` above |
 | `WebhookInbox.claim` orders by due time and takes a third lane, `accounting`. `ClaimedEvent` has the `lane` it was claimed from | Return it. `HandledEvent.lane` stays the lane the event started in |
 | `WebhookInbox.release` takes `failure`, a `FailureCode`, instead of `errorName` | Rename the column. It holds one of `FAILURE_CODES` |
@@ -280,8 +291,10 @@ in a test database, delete them.
 |---|---|
 | `refund.created` is handled, so `HANDLED_EVENT_TYPES` has nine types | Subscribe the endpoint to it |
 | `apiVersion` is `pinned`, `other` or `missing` (`ApiVersionIndicator`) instead of the version text | Make it a short column |
-| `StripeFacts` of a refund or dispute have `paymentIntentId`, `chargeId` and `details`, which is null if it could not be read. A refund's status can be null. A dispute's `status` is beside `details` and can be null as well | Read amounts and ids from `details` |
-| `StripeFacts` of a checkout session have `sessionStatus`, and of `charge.refunded` have `details.charged` | Nothing |
+| `StripeFacts` of `charge.refunded`: `refundedTotal` and `fullyRefunded` moved into `details`, which also has `charged`, what the charge was for. `details` is null if any of them could not be read. `chargeId` can be null | Read all three from `details`. Check `details` and `chargeId` for null first |
+| `StripeFacts` of a refund: `refundId`, `amount` and `status` moved into `details`, which is null if any of them could not be read. `status` can be null too. `chargeId` is new and can be null | Read all three from `details`. Check `details`, `details.status` and `chargeId` for null first |
+| `StripeFacts` of a dispute: `disputeId`, `amount` and `reason` moved into `details`, which is null if any of them could not be read. `status` stayed where it was and can be null. `chargeId` is new and can be null | Read all three from `details`. Check `details`, `status` and `chargeId` for null first |
+| `StripeFacts` of a checkout session have `sessionStatus`, which can be null | Set it where you build facts yourself, as in a test. A stored event without it is not processed |
 | `planCommands` and `CommandPlan` are now `planEvent` and `EventPlan`: `withdraw`, `settle` and `review` instead of a list | Issue `withdraw` first and on its own |
 | `mark_paid` has a `chargeId`. The plan has a `PaymentToConfirm`, which is the same without it | The processor fills it in |
 | `withdraw_playback` has `hold` instead of `reason` (`HoldKind`), with `inquiry` as a third value | Rename the column |
@@ -289,7 +302,7 @@ in a test database, delete them.
 | `record_refund_total` has `charged` | Checked by `refundFits` |
 | `ReviewReason` comes from the list `REVIEW_REASONS`, which has twelve more values: the seven new rejection reasons, `unexpected_event_state`, `no_payment_reference`, `unreadable_details`, `inquiry_opened` and `unrecognized_refusal`. The comments there say what each one means | Show them in the review queue |
 | `refundSupersedes` and `disputeSupersedes` give two statuses from the same second a fixed order, unknown ones too | Nothing |
-| New: `Restriction`, `restrictionOf`, `samePayment`, `AccountingCommand`, `isConsistent`, `isChargeable`, `paymentConflict`, `refundFits`, `refundsExceed` | Use them in the adapter, so that both sides apply the same rule |
+| New: `Restriction`, `restrictionOf`, `samePayment`, `sameRestriction`, `AccountingCommand`, `isConsistent`, `isChargeable`, `paymentConflict`, `refundFits`, `refundsExceed` | Use them in the adapter, so that both sides apply the same rule |
 
 ### Processor, intake and checkout
 
@@ -300,7 +313,7 @@ in a test database, delete them.
 | `DrainReport.needsReview` has `hold`, and its `reason` is a `ReviewReason`. `DrainReport.stuck` has `failure` instead of `errorName`. `leaseLost` also counts a withdrawal that the inbox did not hand over | Rename |
 | `DrainIncompleteError` has `failure` instead of `cause` | Alert on the code. The original error is in the adapter's log |
 | `IntakeFailure` has no `errorName` | The same |
-| New: `PortError` with a `code`, and `FAILURE_CODES`. `receive()` and `CheckoutService.start()` throw it when a port fails, and never the adapter's own error. For the Stripe port, `start()` throws a new `StripeApiError` instead | Catch both where you caught the adapter's error |
+| New: `PortError` with a `code`, and `FAILURE_CODES`. `receive()` and `CheckoutService.start()` throw it when a port fails, and never the adapter's own error. For the Stripe port, `start()` throws a new `StripeApiError` instead. An answer of the wrong type counts as a failure | Catch both where you caught the adapter's error |
 | New: `storeEvent(inbox, event)` | Use it for an event that did not come from a webhook |
 | New: `CheckoutPage`, which is what `start()` already returned, and `StripeIdSchema` | Nothing |
 | `CheckoutService` needs the two new `save` methods. `checkout_window_closed` now means that no page is open, and `session_mismatch` also covers a wrong expiry and a session that could not be tied to the order | See the table under "Checkout" |
@@ -311,6 +324,7 @@ in a test database, delete them.
 | Changed | What to do |
 |---|---|
 | `InMemoryWebhookInbox` and `InMemoryOrderCommands` need an `InMemoryRestrictions` | Give both the same one |
+| `InMemoryOrderCommands.addOrder()` for an order that is already there changes its lines, total and `createdAt`, and keeps the rest. It used to start the order again as unpaid | If a test relied on that, use a new order id or a new `InMemoryOrderCommands` |
 | `InMemoryOrderCommands.payment()` takes an order id. `isPlayable()` is gone. `unmatched()` is new | Use `mayPlayOrPrint` |
 | `PaymentRecord` has `orderId`, `paymentIntentId`, `chargeId`, `paid` and `refundedTotal`, and no longer `withdrawn` or `refundedMinor`. `InboxRow` has `lane` and `hold`, and its `note` is a `ReviewReason` or a `FailureCode` | Ask `InMemoryRestrictions.holdsOn` why a card is off |
 | `FakeStripeApi` has `getChargeId` and `setCharge`, and keeps only a fingerprint of each request | Nothing |

@@ -26,7 +26,14 @@ import type {
   StripeApi,
   WebhookInbox,
 } from "./ports.js";
-import { restrictionOf, samePayment, type HoldKind, type PaymentReference, type Restriction } from "./restrictions.js";
+import {
+  restrictionOf,
+  samePayment,
+  sameRestriction,
+  type HoldKind,
+  type PaymentReference,
+  type Restriction,
+} from "./restrictions.js";
 
 /** In-memory ports for tests and local development. Nothing here is durable. */
 
@@ -53,8 +60,12 @@ export class InMemoryRestrictions {
   private readonly pending = new Map<string, Restriction>();
   private readonly permanent = new Map<string, Restriction>();
 
+  /** An event has one, and the first one stays. Replacing it could take the hold off its payment. */
   addPending(restriction: Restriction): void {
-    this.pending.set(restriction.eventId, copy(restriction));
+    if (!this.hasPending(restriction.eventId)) this.pending.set(restriction.eventId, copy(restriction));
+  }
+  hasPending(eventId: string): boolean {
+    return this.pending.has(eventId);
   }
   dropPending(eventId: string): void {
     this.pending.delete(eventId);
@@ -62,8 +73,10 @@ export class InMemoryRestrictions {
   addPermanent(restriction: Restriction): void {
     this.permanent.set(restriction.eventId, copy(restriction));
   }
-  isPermanent(eventId: string): boolean {
-    return this.permanent.has(eventId);
+  /** If this one is in, for the same payment. One of the same event for another payment does not count. */
+  isPermanent(restriction: Restriction): boolean {
+    const found = this.permanent.get(restriction.eventId);
+    return found !== undefined && sameRestriction(found, restriction);
   }
   /** Why a payment's card is off. Empty if nothing holds it. */
   holdsOn(payment: PaymentReference, stage: "pending" | "permanent" | "either" = "either"): HoldKind[] {
@@ -89,6 +102,9 @@ export interface InboxRow {
   hold: HoldKind | null;
 }
 
+/** The restriction the stored event calls for. */
+const neededBy = ({ event }: InboxRow): Restriction | null => (event.handled ? restrictionOf(event) : null);
+
 export class InMemoryWebhookInbox implements WebhookInbox {
   private readonly rows = new Map<string, InboxRow>();
 
@@ -108,14 +124,25 @@ export class InMemoryWebhookInbox implements WebhookInbox {
       note: null,
       hold: null,
     };
-    // The restriction first: if it fails there is no row, and nothing after it can fail.
-    if (pending) this.restrictions.addPending(pending);
-    this.rows.set(event.eventId, row);
+    // Everything that can fail on its own is done. Now both are written, or neither.
+    const { eventId } = row.event;
+    const hadPending = this.restrictions.hasPending(eventId);
+    try {
+      if (pending) this.restrictions.addPending(pending);
+      this.rows.set(eventId, row);
+    } catch (error) {
+      this.rows.delete(eventId);
+      if (!hadPending) this.restrictions.dropPending(eventId);
+      throw error;
+    }
     return "inserted";
   }
 
-  async ensurePending(pending: Restriction): Promise<void> {
-    if (!this.restrictions.isPermanent(pending.eventId)) this.restrictions.addPending(pending);
+  async ensurePending(delivered: Restriction): Promise<void> {
+    const row = this.rows.get(delivered.eventId);
+    if (!row) throw new Error("event is not stored");
+    const needed = neededBy(row) ?? delivered;
+    if (!this.restrictions.isPermanent(needed)) this.restrictions.addPending(needed);
   }
 
   async claim(request: { lane: InboxLane; limit: number; leaseMs: number }): Promise<ClaimedEvent[]> {
@@ -138,13 +165,16 @@ export class InMemoryWebhookInbox implements WebhookInbox {
   async moveToAccounting(claimed: ClaimedEvent): Promise<boolean> {
     const row = this.leasedRow(claimed);
     if (!row) return false;
-    const { eventId } = row.event;
-    if (row.event.handled && restrictionOf(row.event) && !this.restrictions.isPermanent(eventId)) return false;
-    // The restriction first, as in `insertIfNew`: nothing after it can fail.
-    this.restrictions.dropPending(eventId);
+    const dueAtMs = this.nowMs();
+    // From the row, not from `claimed`: what the worker was given may name another payment.
+    const needed = neededBy(row);
+    if (needed) {
+      if (!this.restrictions.isPermanent(needed)) return false;
+      this.restrictions.dropPending(needed.eventId);
+    }
     row.lane = "accounting";
     row.status = "waiting";
-    row.dueAtMs = this.nowMs();
+    row.dueAtMs = dueAtMs;
     row.note = null;
     return true;
   }

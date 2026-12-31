@@ -1,6 +1,6 @@
 import { StripeWebhookConfigSchema, type StripeWebhookConfig } from "./config.js";
 import { toInboxEvent, UnexpectedEventShapeError, type InboxEvent } from "./events.js";
-import { acrossPort } from "./failures.js";
+import { acrossPort, readClock } from "./failures.js";
 import { systemClock, type Clock, type WebhookInbox } from "./ports.js";
 import { restrictionOf } from "./restrictions.js";
 import { StripeSignatureError, verifyStripeWebhookSignature } from "./webhooks.js";
@@ -58,7 +58,7 @@ export class StripeWebhookIntake {
 
   async receive(rawBody: Uint8Array, signatureHeader: string | null): Promise<IntakeReceipt> {
     const { signingSecret, previousSigningSecret, livemode } = this.config;
-    const nowMs = await acrossPort(() => this.clock.now().getTime());
+    const nowMs = await readClock(this.clock);
     const verified = verifyStripeWebhookSignature(
       rawBody,
       signatureHeader,

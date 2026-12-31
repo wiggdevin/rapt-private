@@ -8,7 +8,7 @@ import {
   type CheckoutCurrency,
 } from "./config.js";
 import { OrderIdSchema, type Money } from "./events.js";
-import { acrossPort, inspect, PortError, StripeApiError, stripeErrorKindOf } from "./failures.js";
+import { acrossPort, inspect, readClock, StripeApiError, stripeErrorKindOf } from "./failures.js";
 import { systemClock, type CheckoutOrder, type Clock, type OrderCommands, type StripeApi } from "./ports.js";
 
 /**
@@ -84,6 +84,39 @@ const CheckoutLineSchema = z.object({
   quantity: z.number().int().min(1).max(100),
 });
 
+/**
+ * What the ports answer. Parsing reads every field once, inside the boundary, and gives plain values.
+ * So an answer that throws when it is read, or is of another type, fails there and nowhere else. Only
+ * the types are checked here. What the values may be is up to the code below, which says what is wrong.
+ */
+const AnsweredMoney = z.object({ amountMinor: z.number(), currency: z.string() });
+const AnsweredSession = z.object({
+  id: z.string(),
+  url: z.string(),
+  total: AnsweredMoney,
+  expiresAt: z.number(),
+  livemode: z.boolean(),
+});
+const AnsweredAttempt = z.object({
+  request: z.object({
+    orderId: z.string(),
+    currency: z.enum(CHECKOUT_CURRENCIES),
+    lines: z.array(z.object({ description: z.string(), unitAmountMinor: z.number(), quantity: z.number() })),
+    successUrl: z.string(),
+    cancelUrl: z.string(),
+    expiresAt: z.number(),
+  }),
+  session: AnsweredSession.nullable(),
+});
+const AnsweredOrder = z.object({
+  orderId: z.string(),
+  createdAt: z.date().transform((date) => new Date(date.getTime())),
+  payable: z.boolean(),
+  lines: z.array(z.object({ description: z.string(), unitAmount: AnsweredMoney, quantity: z.number() })),
+  total: AnsweredMoney,
+  checkout: AnsweredAttempt.nullable(),
+});
+
 function invalid(detail: string): never {
   throw new CheckoutError("invalid_order", detail);
 }
@@ -145,18 +178,10 @@ export class CheckoutService {
    * `PortError`, which means that our own store failed, perhaps after Stripe had opened the page.
    */
   async start(orderId: string): Promise<CheckoutPage> {
-    try {
-      return await this.openOrFind(orderId);
-    } catch (error) {
-      if (error instanceof CheckoutError || error instanceof StripeApiError || error instanceof PortError) throw error;
-      // All that is left is a port that answered with something other than its type says.
-      throw new PortError("port_failed");
-    }
-  }
-
-  private async openOrFind(orderId: string): Promise<CheckoutPage> {
     if (!OrderIdSchema.safeParse(orderId).success) throw new CheckoutError("order_not_found");
-    const order = await acrossPort(() => this.orders.getCheckoutOrder(orderId));
+    const order = await acrossPort(async () =>
+      AnsweredOrder.nullable().parse(await this.orders.getCheckoutOrder(orderId)),
+    );
     if (!order) throw new CheckoutError("order_not_found");
     if (!order.payable) throw new CheckoutError("order_not_payable");
     const priced = priceOrder(order);
@@ -173,33 +198,38 @@ export class CheckoutService {
     ) {
       throw new CheckoutError("session_mismatch");
     }
-    if (!saved && !(await acrossPort(() => this.orders.saveCheckoutSession(order.orderId, session)))) {
+    if (!saved && !(await this.saveSession(order.orderId, session))) {
       throw new CheckoutError("session_mismatch", "tied to another order");
     }
     return { sessionId: session.id, url: session.url, expiresAt: new Date(session.expiresAt * 1000) };
   }
 
   private async secondsUntil(unixSeconds: number): Promise<number> {
-    return unixSeconds - (await acrossPort(() => this.clock.now().getTime())) / 1000;
+    return unixSeconds - (await readClock(this.clock)) / 1000;
   }
 
   private async saveRequest(order: CheckoutOrder, priced: PricedOrder): Promise<CheckoutAttempt> {
     const expiresAt = Math.floor(order.createdAt.getTime() / 1000) + CHECKOUT_WINDOW_SECONDS;
-    // Written so that an invalid date closes the window.
-    if (!((await this.secondsUntil(expiresAt)) >= SHORTEST_SESSION_SECONDS)) {
+    if ((await this.secondsUntil(expiresAt)) < SHORTEST_SESSION_SECONDS) {
       throw new CheckoutError("checkout_window_closed");
     }
     const { successUrl, cancelUrl } = this.config;
     const request = { orderId: order.orderId, ...priced, successUrl, cancelUrl, expiresAt };
-    return acrossPort(() => this.orders.saveCheckoutRequest(request));
+    return acrossPort(async () => AnsweredAttempt.parse(await this.orders.saveCheckoutRequest(request)));
+  }
+
+  private saveSession(orderId: string, session: StripeCheckoutSession): Promise<boolean> {
+    return acrossPort(async () => z.boolean().parse(await this.orders.saveCheckoutSession(orderId, session)));
   }
 
   private async send(request: CreateCheckoutSessionParams): Promise<StripeCheckoutSession> {
     try {
-      return await this.stripe.createCheckoutSession(request, checkoutIdempotencyKey(request.orderId));
+      return AnsweredSession.parse(
+        await this.stripe.createCheckoutSession(request, checkoutIdempotencyKey(request.orderId)),
+      );
     } catch (error) {
       // From `parseCheckoutSessionResponse`: Stripe answered, but not with a session we can use. A new
-      // error, because the one we caught passed through the adapter.
+      // error here and below, because the one we caught passed through the adapter.
       if (inspect(() => error instanceof CheckoutError && error.code === "session_mismatch", false)) {
         throw new CheckoutError("session_mismatch", UNUSABLE_SESSION);
       }

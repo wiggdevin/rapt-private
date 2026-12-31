@@ -29,6 +29,7 @@ import {
   signatureHeader,
   stripeEvent,
   WEBHOOK_CONFIG,
+  type Harness,
   type HarnessOptions,
 } from "./support.js";
 
@@ -236,30 +237,138 @@ describe("what a failing adapter says stays with the adapter", () => {
     expect(unknown).toMatchObject({ name: "StripeApiError", kind: "unavailable" });
   });
 
-  it("turns an answer of the wrong type at checkout into a known code", async () => {
-    const h = harness();
-    const stored = await h.orders.getCheckoutOrder(ORDER_ID);
-    const lines = {
-      get: () => {
-        throw new Error(MARKER);
+  /** Starts checkout with some methods replaced, and gives back what it failed with, if it did. */
+  const startWith = (h: Harness, orders: object, stripe: object = {}): Promise<unknown> =>
+    new CheckoutService({
+      config: CHECKOUT_CONFIG,
+      orders: Object.assign(Object.create(h.orders) as OrderCommands, orders),
+      stripe: Object.assign(Object.create(h.stripe) as FakeStripeApi, stripe),
+      clock: h.clock,
+    })
+      .start(ORDER_ID)
+      .then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+
+  /** Every answer that checkout reads: how to get a good one, and which method to replace to return it. */
+  interface Answer {
+    name: string;
+    good: (h: Harness) => Promise<object | null>;
+    replace: (answer: unknown) => [orders: object, stripe?: object];
+  }
+  const answers: Answer[] = [
+    {
+      name: "order",
+      good: (h) => h.orders.getCheckoutOrder(ORDER_ID),
+      replace: (answer) => [{ getCheckoutOrder: async () => answer }],
+    },
+    {
+      name: "order with an open page",
+      good: async (h) => {
+        await startWith(h, {});
+        return h.orders.getCheckoutOrder(ORDER_ID);
       },
-    };
-    const start = (orders: object, stripe: object = h.stripe): Promise<unknown> =>
-      new CheckoutService({
-        config: CHECKOUT_CONFIG,
-        orders: Object.assign(Object.create(h.orders) as OrderCommands, orders),
-        stripe: stripe as FakeStripeApi,
-        clock: h.clock,
-      })
-        .start(ORDER_ID)
-        .catch((reason: unknown) => reason);
-    for (const error of [
-      await start({ getCheckoutOrder: async () => ({ ...stored, createdAt: MARKER }) }),
-      await start({ getCheckoutOrder: async () => Object.defineProperty({ ...stored }, "lines", lines) }),
-      await start({ saveCheckoutRequest: async () => undefined }),
-      await start({}, { createCheckoutSession: async () => undefined }),
+      replace: (answer) => [{ getCheckoutOrder: async () => answer }],
+    },
+    {
+      name: "saved request",
+      good: async (h) => {
+        await startWith(h, { saveCheckoutSession: fails });
+        return (await h.orders.getCheckoutOrder(ORDER_ID))?.checkout ?? null;
+      },
+      replace: (answer) => [{ saveCheckoutRequest: async () => answer }],
+    },
+    {
+      name: "session",
+      good: async (h) => {
+        await startWith(h, {});
+        return h.stripe.sessions[0] ?? null;
+      },
+      replace: (answer) => [{}, { createCheckoutSession: async () => answer }],
+    },
+  ];
+
+  /** One copy for each value in it, however deep, in which only that value cannot be read. */
+  function* trapped(answer: object, trap: () => never, path = ""): Generator<[path: string, copy: object]> {
+    const copy = (): object => (Array.isArray(answer) ? [...(answer as unknown[])] : { ...answer });
+    for (const [key, value] of Object.entries(answer) as [string, unknown][]) {
+      yield [`${path}${key}`, Object.defineProperty(copy(), key, { get: trap, enumerable: true })];
+      if (typeof value !== "object" || value === null || value instanceof Date) continue;
+      for (const [deeper, inner] of trapped(value, trap, `${path}${key}.`)) {
+        yield [deeper, Object.assign(copy(), { [key]: inner })];
+      }
+    }
+  }
+
+  it.each(forged)("turns %s, thrown while checkout reads an answer, into our own error", async (_, make, code) => {
+    const read = new Set<string>();
+    for (const { name, good: goodAnswer, replace } of answers) {
+      const good = await goodAnswer(harness());
+      if (!good) throw new Error(`no ${name}`);
+      expect(await startWith(harness(), ...replace(good))).toBeNull();
+
+      let thrown: unknown;
+      const trap = (): never => {
+        throw (thrown = make());
+      };
+      for (const [path, answer] of trapped(good, trap)) {
+        const h = harness();
+        const error = await startWith(h, ...replace(answer));
+        read.add(`${name}: ${path}`);
+        expect(error).not.toBe(thrown);
+        if (name === "session") {
+          const kind = code === "stripe_rejected" ? "rejected" : "unavailable";
+          expect(error).toMatchObject({ name: "StripeApiError", kind });
+          expect(error).toBeInstanceOf(StripeApiError);
+        } else {
+          expect(error).toMatchObject({ name: "PortError", code });
+          expect(error).toBeInstanceOf(PortError);
+        }
+        expect((error as Error).cause).toBeUndefined();
+        expect(dump(error)).not.toContain(MARKER);
+        // The answer is readable again, and there is still only one page.
+        expect(await startWith(h, {})).toBeNull();
+        expect(h.stripe.sessions).toHaveLength(1);
+      }
+    }
+    for (const path of [
+      "order: lines.0.unitAmount.amountMinor",
+      "order: createdAt",
+      "order: checkout",
+      "order with an open page: checkout.session.total.currency",
+      "saved request: request",
+      "saved request: request.lines.0.description",
+      "session: total",
+      "session: url",
     ]) {
+      expect([...read]).toContain(path);
+    }
+  });
+
+  it("turns an answer of the wrong type at checkout into a known code", async () => {
+    const createdAt = Object.defineProperty(new Date(), "getTime", { value: () => fails });
+    const stored = await harness().orders.getCheckoutOrder(ORDER_ID);
+    for (const orders of [
+      { getCheckoutOrder: async () => ({ ...stored, createdAt: MARKER }) },
+      { getCheckoutOrder: async () => ({ ...stored, createdAt: new Date(Number.NaN) }) },
+      { getCheckoutOrder: async () => ({ ...stored, createdAt }) },
+      { getCheckoutOrder: async () => ({ ...stored, payable: MARKER }) },
+      { getCheckoutOrder: async () => MARKER },
+      { saveCheckoutRequest: async () => undefined },
+      { saveCheckoutRequest: async () => ({ request: { orderId: MARKER }, session: null }) },
+      // Not a yes, so the session is not known to be this order's.
+      { saveCheckoutSession: async () => undefined },
+      { saveCheckoutSession: async () => MARKER },
+    ]) {
+      const error = await startWith(harness(), orders);
       expect(error).toMatchObject({ name: "PortError", code: "port_failed" });
+      expect(dump(error)).not.toContain(MARKER);
+    }
+    for (const answer of [undefined, MARKER, { id: MARKER }]) {
+      const error = await startWith(harness(), {}, { createCheckoutSession: async () => answer });
+      // Stripe may have opened a page all the same.
+      expect(error).toMatchObject({ name: "StripeApiError", kind: "unavailable" });
       expect(dump(error)).not.toContain(MARKER);
     }
   });
@@ -279,6 +388,52 @@ describe("what a failing adapter says stays with the adapter", () => {
         expect(error).toMatchObject({ name: "PortError", code: failure });
         expect(dump(error)).not.toContain(MARKER);
       }
+    }
+  });
+
+  it("refuses a clock that does not give a time", async () => {
+    const strange = {
+      valueOf: () => {
+        throw withMarker(new PortError("call_timeout"));
+      },
+    };
+    for (const time of [Number.NaN, MARKER, undefined, strange]) {
+      const h = harness();
+      const clock = { now: () => ({ getTime: () => time }) as Date };
+      const intake = new StripeWebhookIntake({ config: WEBHOOK_CONFIG, inbox: h.inbox, clock });
+      const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, orders: h.orders, stripe: h.stripe, clock });
+      for (const work of [intake.receive(Buffer.from("{}"), null), checkout.start(ORDER_ID)]) {
+        const error: unknown = await work.catch((reason: unknown) => reason);
+        expect(error).toMatchObject({ name: "PortError", code: "port_failed" });
+        expect(dump(error)).not.toContain(MARKER);
+      }
+      expect(h.stripe.sessions).toEqual([]);
+    }
+  });
+
+  it.each(forged)("turns %s, thrown while the processor reads an answer, into a known code", async (_, make, code) => {
+    const trap = (): never => {
+      throw make();
+    };
+    const unreadableIn = (key: string, rest: object = {}) =>
+      Object.defineProperty({ ...rest }, key, { get: trap, enumerable: true });
+    const applied = { outcome: "applied" };
+    for (const answer of [unreadableIn("outcome"), unreadableIn("review", applied)]) {
+      const h = harness({
+        wrapOrders: () => ({ apply: async () => answer as CommandResult }),
+        processor: { stuckAfterAttempts: 1 },
+      });
+      const event = paid();
+      await h.deliver(event);
+      const report = await h.processor.drain();
+      expect(report.stuck).toEqual([{ eventId: event.id, attempt: 1, failure: code }]);
+      expect(dump(report) + dump(h.inbox.all())).not.toContain(MARKER);
+    }
+    for (const batch of [unreadableIn("length"), [unreadableIn("event")], [unreadableIn("attempt")]]) {
+      const h = harness({ wrapInbox: broken("claim", (async () => batch) as () => Promise<never>) });
+      const stopped: unknown = await h.processor.drain().catch((reason: unknown) => reason);
+      expect(stopped).toMatchObject({ name: "DrainIncompleteError", failure: code });
+      expect(dump(stopped)).not.toContain(MARKER);
     }
   });
 

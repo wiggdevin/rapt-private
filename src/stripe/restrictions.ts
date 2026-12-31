@@ -23,6 +23,14 @@ export function samePayment(a: PaymentReference, b: PaymentReference): boolean {
   );
 }
 
+/**
+ * The same event and the same payment, both ids. Unlike in `samePayment`, two missing ids are equal
+ * here, and one shared id is not enough: a restriction on less would no longer cover all of it.
+ */
+export function sameRestriction(a: Restriction, b: Restriction): boolean {
+  return a.eventId === b.eventId && a.paymentIntentId === b.paymentIntentId && a.chargeId === b.chargeId;
+}
+
 function holdOf({ facts }: HandledEvent): HoldKind | null {
   if (facts.kind === "checkout_session") return null;
   if (facts.kind !== "dispute") return "refund";
