@@ -35,30 +35,17 @@ export const MAX_TIMESTAMP_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 
 /** Missing limits get their default. The result is frozen: a deletion and a link minter may share it. */
 export function resolveHorizonLimits(limits: Partial<DeletionHorizonLimits> = {}): Readonly<DeletionHorizonLimits> {
-  for (const name of Object.keys(limits)) {
-    // A misspelled limit would otherwise fall back to its default without a word.
-    if (!Object.hasOwn(DEFAULT_DELETION_HORIZON_LIMITS, name)) throw new Error(`Unknown deletion limit ${name}`);
-  }
-  const resolved = Object.freeze({ ...DEFAULT_DELETION_HORIZON_LIMITS, ...limits });
-  minimumDeletionHorizonMs(resolved);
+  const resolved = readLimits(limits, DEFAULT_DELETION_HORIZON_LIMITS);
+  sumMs(resolved);
   return resolved;
 }
 
 /** The sum of all five limits. Refuses limits that are not whole, too small, or too large to add to a date. */
 export function minimumDeletionHorizonMs(limits: DeletionHorizonLimits): number {
-  let totalMs = 0;
-  for (const name of LIMIT_NAMES) {
-    const seconds = limits[name];
-    const smallest = MAY_BE_ZERO.has(name) ? 0 : 1;
-    if (!Number.isSafeInteger(seconds) || seconds < smallest) {
-      throw new Error(`${name} must be a whole number of seconds, at least ${smallest}`);
-    }
-    totalMs += seconds * 1000;
-  }
-  return assertDurationMs(totalMs, "The sum of the deletion limits");
+  return sumMs(readLimits(limits));
 }
 
-/** A configured horizon can only lengthen the minimum. A shorter one is raised to it. */
+/** A configured horizon must be above zero. It can only lengthen the minimum: a shorter one is raised to it. */
 export function effectiveHorizonMs(limits: DeletionHorizonLimits, configuredMs?: number): number {
   const minimumMs = minimumDeletionHorizonMs(limits);
   if (configuredMs === undefined) return minimumMs;
@@ -79,6 +66,44 @@ export function deadlineAfter(startMs: number, durationMs: number): number {
   assertTimestampMs(startMs, "The start time");
   assertDurationMs(durationMs, "The duration");
   return assertTimestampMs(startMs + durationMs, "The deadline");
+}
+
+/**
+ * The only place that reads limits. It reads each one once and by name, so a getter or an inherited value counts, and
+ * what was checked is what is used.
+ */
+function readLimits(
+  given: Partial<DeletionHorizonLimits>,
+  defaults?: Readonly<DeletionHorizonLimits>,
+): Readonly<DeletionHorizonLimits> {
+  refuseUnknownNames(given);
+  const limits = { ...DEFAULT_DELETION_HORIZON_LIMITS };
+  for (const name of LIMIT_NAMES) {
+    const seconds = defaults && !(name in given) ? defaults[name] : given[name];
+    const smallest = MAY_BE_ZERO.has(name) ? 0 : 1;
+    if (seconds === undefined || !Number.isSafeInteger(seconds) || seconds < smallest) {
+      throw new Error(`${name} must be a whole number of seconds, at least ${smallest}`);
+    }
+    limits[name] = seconds;
+  }
+  return Object.freeze(limits);
+}
+
+/** A misspelled limit would otherwise fall back to its default, or be left out, without a word. */
+function refuseUnknownNames(given: object): void {
+  for (let owner = given; owner && owner !== Object.prototype; owner = Object.getPrototypeOf(owner)) {
+    for (const name of Object.getOwnPropertyNames(owner)) {
+      const isConstructor = owner !== given && name === "constructor";
+      if (!isConstructor && !Object.hasOwn(DEFAULT_DELETION_HORIZON_LIMITS, name)) {
+        throw new Error(`Unknown deletion limit ${name}`);
+      }
+    }
+  }
+}
+
+function sumMs(limits: Readonly<DeletionHorizonLimits>): number {
+  const seconds = LIMIT_NAMES.reduce((sum, name) => sum + limits[name], 0);
+  return assertDurationMs(seconds * 1000, "The sum of the deletion limits");
 }
 
 function assertDurationMs(value: number, name: string): number {
