@@ -323,17 +323,40 @@ export interface FenceReceiptRecord {
   externalCopies: DeletionReceiptInput["externalCopies"];
   issuedAt: string;
   finalizedAt?: string;
+  revision?: number;
+  correctsRevision?: number;
+  correctionOpenedAt?: string;
 }
+
+/** What says which revision a receipt is. An extra may add these, never change them. */
+const REVISION_FIELDS = ["revision", "correctsRevision", "correctionOpenedAt"] as const;
 
 /**
  * Checked conversion of a fence record into the renderer's input type.
- * Throws `EmailValidationError` if the record is not sendable.
+ * An extra that is undefined leaves what the record says.
+ * Throws `EmailValidationError` if the record is not sendable, or if an extra
+ * disagrees with the record about which revision this is.
  */
 export function toDeletionReceiptInput(
   record: FenceReceiptRecord,
-  extras: Pick<DeletionReceiptInput, "customerName" | "refund" | "revision" | "correctsRevision"> = {},
+  extras: Pick<
+    DeletionReceiptInput,
+    "customerName" | "refund" | "revision" | "correctsRevision" | "correctionOpenedAt"
+  > = {},
 ): DeletionReceiptInput {
-  return parse(deletionReceiptSchema, { ...record, ...extras }, "deletion_receipt data");
+  const changed = REVISION_FIELDS.filter(
+    (field) => record[field] !== undefined && extras[field] !== undefined && extras[field] !== record[field],
+  );
+  if (changed.length > 0) {
+    const issues = changed.map((field) => ({
+      code: z.ZodIssueCode.custom,
+      path: [field],
+      message: "disagrees with the record",
+    }));
+    throw new EmailValidationError("deletion_receipt data", new z.ZodError(issues));
+  }
+  const given = Object.fromEntries(Object.entries(extras).filter(([, value]) => value !== undefined));
+  return parse(deletionReceiptSchema, { ...record, ...given }, "deletion_receipt data");
 }
 
 /**

@@ -19,6 +19,7 @@ const reopened: DeletionReceiptInput = {
   issuedAt: "2027-02-03T10:00:00.000Z",
   revision: 4,
   correctsRevision: 3,
+  correctionOpenedAt: "2027-02-03T10:00:00.000Z",
 };
 const finalAgain: DeletionReceiptInput = {
   ...finalReceiptFixture,
@@ -27,6 +28,7 @@ const finalAgain: DeletionReceiptInput = {
   finalizedAt: "2027-02-05T11:30:00.000Z",
   revision: 6,
   correctsRevision: 3,
+  correctionOpenedAt: "2027-02-03T10:00:00.000Z",
 };
 
 const render = (data: object, config: EmailSendConfig = ON): RenderedEmail =>
@@ -196,8 +198,138 @@ describe("corrected receipt input", () => {
 
   it("can be added to a fence record by the caller", () => {
     const { refund: _refund, ...record } = finalReceiptFixture;
-    const input = toDeletionReceiptInput(record, { revision: 6, correctsRevision: 3 });
+    const found = { correctsRevision: 3, correctionOpenedAt: "2027-01-21T09:00:00.000Z" };
+    const verifiedAgain = { ...record, internalPrefixEmptyVerifiedAt: "2027-01-21T10:00:00.000Z" };
+    const later = { ...verifiedAgain, issuedAt: "2027-01-21T10:00:00.000Z" };
+    const input = toDeletionReceiptInput(later, { revision: 6, ...found });
     expect(render(input).idempotencyKey).toBe("deletion_receipt/del-ord_test_1001-g2/final/corrects-3");
-    expect(refusedPaths(() => toDeletionReceiptInput(record, { correctsRevision: 3 }))).toEqual(["revision"]);
+    expect(refusedPaths(() => toDeletionReceiptInput(later, found))).toEqual(["revision"]);
+  });
+});
+
+describe("converting a fence record that says which revision it is", () => {
+  const { refund: _refund, customerName: _name, ...base } = reopened;
+  const record = { ...base, horizonSatisfied: true as boolean };
+  const KEY = "deletion_receipt/del-ord_test_1001-g2/provisional/corrects-3";
+  const NONE = {
+    revision: undefined,
+    correctsRevision: undefined,
+    correctionOpenedAt: undefined,
+    refund: undefined,
+    customerName: undefined,
+  };
+
+  it.each([
+    ["no extras", undefined],
+    ["extras that are undefined", NONE],
+    ["extras that agree", { revision: 4, correctsRevision: 3, correctionOpenedAt: "2027-02-03T10:00:00.000Z" }],
+  ])("keeps the correction with %s, from conversion to the email", (_name, extras) => {
+    const input = toDeletionReceiptInput(record, extras);
+    expect(input).toMatchObject({
+      revision: 4,
+      correctsRevision: 3,
+      correctionOpenedAt: "2027-02-03T10:00:00.000Z",
+    });
+    expect(render(input).idempotencyKey).toBe(KEY);
+    expect(render(input).subject).toBe("Corrected deletion receipt for order ord_test_1001 (provisional)");
+    expect(refusedPaths(() => render(input, TEST_CONFIG))).toEqual(["correctsRevision"]);
+  });
+
+  it.each([
+    ["revision", { revision: 5 }],
+    ["correctsRevision", { correctsRevision: 2 }],
+    ["correctionOpenedAt", { correctionOpenedAt: "2027-02-02T10:00:00.000Z" }],
+  ])("refuses an extra %s that disagrees with the record", (field, extras) => {
+    expect(() => toDeletionReceiptInput(record, extras)).toThrow(
+      `Invalid deletion_receipt data: ${field} disagrees with the record`,
+    );
+  });
+
+  it("keeps a customer name and a refund the record already has when the extras are undefined", () => {
+    const named = { ...provisionalReceiptFixture, horizonSatisfied: true as boolean };
+    const input = toDeletionReceiptInput(named, { customerName: undefined, refund: undefined });
+    expect(input.customerName).toBe(provisionalReceiptFixture.customerName);
+    expect(input.refund).toEqual(provisionalReceiptFixture.refund);
+  });
+});
+
+describe("where a correction can start", () => {
+  const { revision: _r, correctsRevision: _c, correctionOpenedAt: _o, ...plain } = finalAgain;
+
+  it("takes a numbered revision 1 only while it is provisional", () => {
+    for (const config of [TEST_CONFIG, ON]) {
+      expect(refusedPaths(() => render({ ...plain, revision: 1 }, config))).toEqual(["revision"]);
+      expect(render({ ...provisionalReceiptFixture, revision: 1 }, config).text).toContain("Receipt revision: 1");
+    }
+    expect(render({ ...plain, revision: 2 }, TEST_CONFIG).text).toContain("Receipt revision: 2");
+    expect(render(plain, TEST_CONFIG).text).not.toContain("Receipt revision");
+  });
+
+  it.each([
+    ["an open one at revision 2", reopened, 2, 1],
+    ["a final one replacing revision 1", finalAgain, 3, 1],
+    ["one on revision 1 itself", reopened, 1, 1],
+    ["one on revision 1 that names revision 2", reopened, 1, 2],
+  ])("has no correction of revision 1 or on it: %s", (_name, data, revision, correctsRevision) => {
+    for (const config of [TEST_CONFIG, ON]) {
+      expect(refusedPaths(() => render({ ...data, revision, correctsRevision }, config))).toContain("correctsRevision");
+    }
+  });
+
+  it("starts at revision 3, replacing a FINAL revision 2, and is off there too", () => {
+    const first = { ...reopened, revision: 3, correctsRevision: 2 };
+    const second = { ...finalAgain, revision: 4, correctsRevision: 2 };
+    for (const data of [first, second]) {
+      expect(refusedPaths(() => render(data, TEST_CONFIG))).toEqual(["correctsRevision"]);
+      expect(render(data).text).toContain("Replaces final revision: 2");
+    }
+  });
+});
+
+describe("the dates of a correction", () => {
+  const opened = "2027-02-03T10:00:00.000Z";
+  const before = "2027-02-03T09:59:59.999Z";
+
+  it("needs the time it was opened, and takes none on a receipt that corrects nothing", () => {
+    for (const data of [reopened, finalAgain]) {
+      expect(refusedPaths(() => render({ ...data, correctionOpenedAt: undefined }))).toEqual(["correctionOpenedAt"]);
+      expect(refusedPaths(() => render({ ...data, correctionOpenedAt: "February 3" }))).toEqual(["correctionOpenedAt"]);
+    }
+    for (const data of [provisionalReceiptFixture, finalReceiptFixture]) {
+      expect(refusedPaths(() => render({ ...data, correctionOpenedAt: opened }))).toEqual(["correctionOpenedAt"]);
+    }
+  });
+
+  it("does not let a new FINAL rest on the verification made before the copy was found", () => {
+    const old = { ...finalReceiptFixture, refund: undefined, revision: 4, correctsRevision: 2 };
+    expect(refusedPaths(() => render({ ...old, correctionOpenedAt: opened }))).toEqual([
+      "issuedAt",
+      "internalPrefixEmptyVerifiedAt",
+      "finalizedAt",
+    ]);
+    const redated = { ...old, issuedAt: "2027-02-05T11:30:00.000Z", finalizedAt: "2027-02-05T11:30:00.000Z" };
+    expect(refusedPaths(() => render({ ...redated, correctionOpenedAt: opened }))).toEqual([
+      "internalPrefixEmptyVerifiedAt",
+    ]);
+  });
+
+  it("accepts a new FINAL verified, issued and finalized at the moment it was opened", () => {
+    const at = { internalPrefixEmptyVerifiedAt: opened, issuedAt: opened, finalizedAt: opened };
+    expect(() => render({ ...finalAgain, ...at })).not.toThrow();
+    expect(refusedPaths(() => render({ ...finalAgain, ...at, internalPrefixEmptyVerifiedAt: before }))).toEqual([
+      "internalPrefixEmptyVerifiedAt",
+    ]);
+  });
+
+  it("keeps the earlier verification on an open correction, but not an earlier issue time", () => {
+    expect(() => render(reopened)).not.toThrow();
+    expect(refusedPaths(() => render({ ...reopened, issuedAt: before }))).toEqual(["issuedAt"]);
+  });
+
+  it("compares instants, not the way they are written", () => {
+    expect(() => render({ ...reopened, correctionOpenedAt: "2027-02-03T11:00:00+01:00" })).not.toThrow();
+    expect(refusedPaths(() => render({ ...reopened, correctionOpenedAt: "2027-02-03T10:00:00-01:00" }))).toEqual([
+      "issuedAt",
+    ]);
   });
 });

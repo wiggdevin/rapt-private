@@ -435,10 +435,60 @@ export const deletionReceiptSchema = z
      * correction, which renders only if the send config allows it.
      */
     correctsRevision: revisionNumber.optional(),
+    /**
+     * Required with `correctsRevision` and refused without it: when the correction
+     * was opened, which is when the superseding PROVISIONAL revision was recorded.
+     * The dispatcher takes it from the revision history. Not shown in the email.
+     */
+    correctionOpenedAt: isoTimestamp.optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.correctsRevision !== undefined) {
+    // Revision 1 is written when deletion starts, so it can only be PROVISIONAL.
+    if (value.status === "FINAL" && value.revision === 1) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["revision"], message: "revision 1 is always PROVISIONAL" });
+    }
+    if (value.correctsRevision === undefined) {
+      if (value.correctionOpenedAt !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctionOpenedAt"],
+          message: "must be absent without correctsRevision",
+        });
+      }
+    } else {
+      if (value.correctsRevision < 2) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctsRevision"],
+          message: "must be at least 2, because revision 1 is never FINAL",
+        });
+      }
+      if (value.correctionOpenedAt === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctionOpenedAt"],
+          message: "required with correctsRevision",
+        });
+      } else {
+        // A correction's own times cannot come from before it was opened. An open
+        // correction still carries the earlier verification, so only a new FINAL
+        // is held to a new one.
+        const fields =
+          value.status === "FINAL"
+            ? (["issuedAt", "internalPrefixEmptyVerifiedAt", "finalizedAt"] as const)
+            : (["issuedAt"] as const);
+        for (const field of fields) {
+          const time = value[field];
+          if (time !== undefined && !notBefore(time, value.correctionOpenedAt)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [field],
+              message: "must not be earlier than correctionOpenedAt",
+            });
+          }
+        }
+      }
       if (value.revision === undefined) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["revision"], message: "required with correctsRevision" });
       } else if (value.correctsRevision >= value.revision) {

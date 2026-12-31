@@ -39,7 +39,9 @@ second record. Before rendering, the caller must make sure that:
   playing to off (not per event or ledger record) and is not derived from the
   card's code;
 - `deletion_receipt` for a receipt that has already had a FINAL revision carries
-  `correctsRevision` (see below).
+  `correctsRevision` and `correctionOpenedAt`, derived from the receipt's
+  immutable revision history. A record whose history is ambiguous is not sent
+  (see below).
 
 ## Deletion receipts
 
@@ -49,13 +51,22 @@ the renderer's input type, or throws if the record is not sendable.
 ### Corrected receipts
 
 A FINAL revision is never edited. When a copy is found after one, a new
-PROVISIONAL revision supersedes it and a new FINAL one follows. Two optional
+PROVISIONAL revision supersedes it and a new FINAL one follows. Three optional
 fields cover this:
 
-- `revision`: the number of the revision being sent. Shown when given.
-- `correctsRevision`: the number of the FINAL revision being replaced. It must be
-  lower than `revision`, by at least two on a new FINAL, and a correction carries
-  no `refund`.
+- `revision`: the number of the revision being sent. Shown when given. Revision 1
+  is written when deletion starts, so a FINAL numbered 1 is refused.
+- `correctsRevision`: the number of the FINAL revision being replaced. It is at
+  least 2 and lower than `revision`, by at least two on a new FINAL, and a
+  correction carries no `refund`.
+- `correctionOpenedAt`: when the superseding PROVISIONAL revision was recorded.
+  Required with `correctsRevision`. No revision of the correction may be issued
+  before it, and a new FINAL must be verified and finalized no earlier than it.
+  It is not shown in the email.
+
+`toDeletionReceiptInput` takes these from the record or from the extras. An extra
+that is undefined leaves the record's value, and one that disagrees with it is
+refused.
 
 On a correction, `issuedAt` is when this revision was made, not when the receipt
 was first issued. On a FINAL one, pass `finalizedAt`. A store that keeps the
@@ -80,7 +91,9 @@ one, and only for a copy found after it, which is what the email says happened.
 The renderer cannot know a receipt's history, so the setting cannot catch a
 missing one. Without it a reopened receipt reads as the first one: it can be sent
 even while corrections are off, or be refused by the mailer for reusing the first
-receipt's key.
+receipt's key. So the dispatcher must derive the correction from the immutable
+revision history, never from the latest record alone, and must not send a record
+whose history is ambiguous.
 
 ## What is deliberately refused
 
