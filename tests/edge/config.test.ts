@@ -6,7 +6,7 @@ import {
   loadEdgePublisherConfig,
 } from "../../src/edge/config.js";
 import { parseEdgePrivateKey } from "../../src/edge/signer.js";
-import { ACCOUNT, CREDENTIALS } from "./support.js";
+import { ACCOUNT, CREDENTIALS, DELETION } from "./support.js";
 
 const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const der = privateKey.export({ format: "der", type: "pkcs8" }).toString("base64");
@@ -35,7 +35,7 @@ describe("edge configuration", () => {
     expect(() => loadEdgePublisherConfig({ ...env, EDGE_MANIFEST_KID: " ", R2_BUCKET_EDGE: undefined })).toThrow(
       "Missing environment: R2_BUCKET_EDGE, EDGE_MANIFEST_KID",
     );
-    expect(() => createMediaUrlMinterFromEnv(env, { getOrder: async () => null }, {})).toThrow(
+    expect(() => createMediaUrlMinterFromEnv(env, { getOrder: async () => null }, {}, DELETION)).toThrow(
       "Missing environment: R2_BUCKET_MEDIA",
     );
     const others = [

@@ -1,27 +1,8 @@
 import { stagingPrefixFor, type MediaBucketAdapter, type RaceFreeDeletionFence } from "../deletion/fence.js";
-import { isMediaFilename, UPLOAD_GRANT_MAX_SECONDS, type OrderAccessPort, type UploadGrant } from "./presign.js";
+import { isMediaFilename, type OrderAccessPort, type UploadGrant } from "./presign.js";
 import type { ObjectInfoPort } from "./r2.js";
 
-/**
- * How long a deletion must wait after the order left ACTIVE before its second sweep: the longest life of an upload URL,
- * plus the longest job, plus the longest upload, plus the clock difference between the parties.
- *
- * The store checks a signed URL when the request STARTS. An upload that began one second before expiry may finish long
- * after it, so the life of the URL alone is never enough. The first two limits have no default because this module
- * cannot know them: whoever runs the jobs must also enforce them.
- */
-export function deletionHorizonSeconds(limits: {
-  maxJobRuntimeSeconds: number;
-  maxUploadTransferSeconds: number;
-  clockSkewSeconds: number;
-}): number {
-  const { maxJobRuntimeSeconds, maxUploadTransferSeconds, clockSkewSeconds } = limits;
-  for (const [name, value] of Object.entries({ maxJobRuntimeSeconds, maxUploadTransferSeconds, clockSkewSeconds })) {
-    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${name} must be a whole number of seconds`);
-  }
-  if (maxUploadTransferSeconds === 0) throw new Error("maxUploadTransferSeconds must be above zero");
-  return UPLOAD_GRANT_MAX_SECONDS + maxJobRuntimeSeconds + maxUploadTransferSeconds + clockSkewSeconds;
-}
+export { deletionHorizonSeconds } from "./presign.js";
 
 export type StagedObjectProblem = "missing" | "size_mismatch" | "content_type_mismatch" | "late_upload";
 

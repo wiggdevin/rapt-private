@@ -145,6 +145,17 @@ const cases = [
   ["lifetime of 600 s", { head: signed({ issued_at: iso(-1), expires_at: iso(599) }), expect: active }],
   ["lifetime of 601 s", { head: signed({ issued_at: iso(-1), expires_at: iso(600) }), expect: no("lifetime_too_long") }],
   ["no signature", { head: JSON.stringify({ payload: parsed.payload, protected: parsed.protected }), expect: no("unsigned") }],
+  ...[
+    ["header with a crit member", { header: { crit: ["b64"] } }],
+    ["header with another alg", { header: { alg: "none" } }],
+    ["header with another typ", { header: { typ: "JWT" } }],
+    ["empty header", { header: {} }],
+    ["signatures next to a signature", { signatures: [{ protected: parsed.protected, signature: parsed.signature }] }],
+    ["signatures without a signature", { signatures: [], signature: undefined }],
+    ["any other member", { kid: "vector-1" }],
+  ].map(([name, extra]) => [`unsigned envelope member: ${name}`, {
+    head: JSON.stringify({ ...parsed, ...extra }), expect: no("malformed"),
+  }]),
   ["alg none", { head: custom({ ...header, alg: "none" }), expect: no("unsigned") }],
   ["alg ES384", { head: custom({ ...header, alg: "ES384" }), expect: no("unsupported_version") }],
   ["alg HS256", { head: custom({ ...header, alg: "HS256" }), expect: no("unsupported_version") }],

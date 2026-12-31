@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   checkCard,
   memoryRollbackStore,
+  newestSeen,
   openEdgeHead,
   replayCard,
   storageRollbackStore,
@@ -10,6 +11,7 @@ import {
   type CheckCardOptions,
   type EdgeEntitlement,
   type EdgeIdentity,
+  type EdgeRollbackStore,
   type EdgeSeenHead,
   type VerifiedEdgeCard,
 } from "../../src/edge/verifier.js";
@@ -47,7 +49,7 @@ describe("edge verifier", () => {
 
   it.each(vectors.cases as Array<Record<string, any>>)("vector: $name", async (c) => {
     const { rollback } = memoryStorage();
-    if (c["seen"]) await rollback.save(c["seen"]);
+    if (c["seen"]) await rollback.save(c["seen"], vectors.pinned_keys);
     const { verdict } = await checkCard({
       baseUrl: BASE,
       editionId: c["edition_id"] ?? vectors.default_edition_id,
@@ -340,6 +342,65 @@ describe("edge verifier", () => {
       expect((await checkCard({ ...w.options, fetch: edge })).verdict.status).toBe("active");
     });
 
+    it("a shard's Date counts when the head's response has none that can be read", async () => {
+      const w = await world();
+      w.clock.ms = T0 + 500_000;
+      const dated = (async (url: string, init: RequestInit) => {
+        const res = await w.options.fetch!(url, init);
+        return isHead(url) ? res : new Response(res.body, { headers: { date: utc(T0 + 600_000) } });
+      }) as typeof fetch;
+      expect((await checkCard({ ...w.options, fetch: dated })).verdict).toEqual(no("expired"));
+    });
+
+    /** A phone that sets its own clock back by `backMs` during an 11 s wait, 599 s into the head's 600 s. */
+    async function correctedPhone(backMs: number) {
+      const w = await world();
+      const phone = { clock: T0 + 599_000, timer: 0 };
+      const correct = () => {
+        phone.clock += 11_000 - backMs;
+        phone.timer += 11_000;
+      };
+      const memory = memoryRollbackStore();
+      return { ...w, correct, memory, options: { ...w.options, now: () => phone.clock, elapsedMs: () => phone.timer } };
+    }
+
+    it.each([5_000, 60_000])("a clock set back by %s ms while the mark is saved gives no extra time", async (backMs) => {
+      const w = await correctedPhone(backMs);
+      const rollback: EdgeRollbackStore = {
+        load: () => w.memory.load(),
+        save: async (seen, keys) => {
+          await w.memory.save(seen, keys);
+          w.correct();
+        },
+      };
+      const { verdict } = await checkCard({ ...w.options, rollback });
+      expect(verdict).toEqual(no("expired"));
+    });
+
+    it("a clock set back while the head's body arrives gives no extra time", async () => {
+      const w = await correctedPhone(60_000);
+      const slowBody = (async (url: string, init: RequestInit) => {
+        const res = await w.options.fetch!(url, init);
+        if (!isHead(url) || new URL(url).search) return res;
+        const bytes = await res.arrayBuffer();
+        const arrayBuffer = async () => (w.correct(), bytes);
+        return { status: 200, headers: new Headers({ date: utc(T0 + 599_000) }), arrayBuffer } as unknown as Response;
+      }) as typeof fetch;
+      expect((await checkCard({ ...w.options, fetch: slowBody })).verdict).toEqual(no("expired"));
+    });
+
+    it("remembers the time of the first answer when the second has no Date", async () => {
+      const w = await world();
+      const phone = T0 + 300_000; // Five minutes slow: the true time is ten minutes after the head was made.
+      const edge = (async (url: string, init: RequestInit) => {
+        const res = await w.options.fetch!(url, init);
+        const date: Record<string, string> = isHead(url) && !new URL(url).search ? { date: utc(T0 + 600_000) } : {};
+        return new Response(res.body, { headers: date });
+      }) as typeof fetch;
+      expect((await checkCard({ ...w.options, now: () => phone, fetch: edge })).verdict).toEqual(no("expired"));
+      expect(w.urls).toHaveLength(2);
+    });
+
     it("a wrong server Date can only end a card sooner", async () => {
       const w = await slowPhone(0, (ms) => utc(ms + 3_600_000));
       expect((await checkCard(w.options)).verdict).toEqual(no("expired"));
@@ -497,7 +558,7 @@ describe("edge verifier", () => {
     const { rollback, items } = memoryStorage();
     const kid = w.signer.kid;
     const slow = (async (url: string, init: RequestInit) => {
-      if (url.includes("head.json")) await rollback.save({ kid, generation: 50, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" });
+      if (url.includes("head.json")) await rollback.save({ kid, generation: 50, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" }, w.keys);
       return w.options.fetch!(url, init);
     }) as typeof fetch;
     expect((await checkCard({ ...w.options, rollback, fetch: slow })).verdict).toEqual({
@@ -574,6 +635,109 @@ describe("edge verifier", () => {
     stored = { kid: w.signer.kid, generation: 2, ledgerEpoch: 1, ledgerSeq: 10, digest: "x" };
     expect(await w.replay(card, { rollback })).toEqual(no("rolled_back"));
     expect((await checkCard({ ...w.options, rollback })).verdict).toEqual(no("rolled_back"));
+  });
+
+  describe("pages that share one storage", () => {
+    const mark = (over: Partial<EdgeSeenHead> = {}): EdgeSeenHead => ({
+      kid: "k",
+      generation: 5,
+      ledgerEpoch: 1,
+      ledgerSeq: 50,
+      digest: "five",
+      ...over,
+    });
+    const keys = { k: { x: "", y: "" } };
+
+    it("a page keeps the newer mark it read from another page, also when storage fails later", async () => {
+      const w = await beforeAndAfter();
+      const items = new Map<string, string>();
+      let blocked = false;
+      const page = () =>
+        storageRollbackStore(() => {
+          if (blocked) throw new Error("SecurityError");
+          return { getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v) };
+        });
+      const [a, b] = [page(), page()];
+      const { card, verdict } = await checkCard({ ...w.options, rollback: a, fetch: w.stale() });
+      expect(verdict.status).toBe("active");
+      expect((await checkCard({ ...w.options, rollback: b })).verdict.status).toBe("withdrawn");
+      expect(await w.replay(card, { rollback: a })).toEqual(no("rolled_back"));
+
+      blocked = true;
+      expect(await w.replay(card, { rollback: a })).toEqual(no("rolled_back"));
+      expect((await checkCard({ ...w.options, rollback: a, fetch: w.stale() })).verdict).toEqual(no("rolled_back"));
+    });
+
+    it("a late save from one page does not lower what another page stored", async () => {
+      const w = await beforeAndAfter();
+      const { items, rollback: b } = memoryStorage();
+      const inner = storageRollbackStore(() => ({
+        getItem: (k) => items.get(k) ?? null,
+        setItem: (k, v) => void items.set(k, v),
+      }));
+      let release = () => {};
+      const held = new Promise<void>((r) => (release = r));
+      let saving = () => {};
+      const started = new Promise<void>((r) => (saving = r));
+      const a: EdgeRollbackStore = {
+        load: () => inner.load(),
+        save: async (seen, pinned) => {
+          saving();
+          await held;
+          await inner.save(seen, pinned);
+        },
+      };
+      const slow = checkCard({ ...w.options, rollback: a, fetch: w.stale() });
+      await started;
+      expect((await checkCard({ ...w.options, rollback: b })).verdict.status).toBe("withdrawn");
+      release();
+      expect((await slow).verdict).toEqual(no("rolled_back"));
+      expect(JSON.parse([...items.values()][0]!)).toMatchObject({ generation: 2 });
+      // A page opened after both.
+      const rollback = storageRollbackStore(() => ({ getItem: (k) => items.get(k) ?? null, setItem: () => {} }));
+      expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict).toEqual(no("rolled_back"));
+    });
+
+    it.each([
+      ["memory", () => memoryRollbackStore()],
+      ["storage", () => memoryStorage().rollback],
+    ])("a save to %s takes the higher of each number", async (_, create) => {
+      const store = create();
+      await store.save(mark(), keys);
+      await store.save(mark({ generation: 4, ledgerSeq: 60, digest: "four" }), keys);
+      expect(await store.load()).toEqual(mark({ ledgerSeq: 60 }));
+      await store.save(mark({ generation: 6, ledgerEpoch: 0, ledgerSeq: 1, digest: "six" }), keys);
+      expect(await store.load()).toEqual(mark({ generation: 6, ledgerSeq: 60, digest: "six" }));
+      await store.save(mark({ generation: 6, digest: "other" }), keys);
+      expect(await store.load()).toMatchObject({ digest: "six" });
+    });
+
+    it("a stored mark from a key that is not pinned is replaced, not merged", async () => {
+      const { rollback } = memoryStorage();
+      await rollback.save(mark({ kid: "leaked", generation: 900, ledgerSeq: 900 }), { ...keys, leaked: keys.k });
+      await rollback.save(mark(), keys);
+      expect(await rollback.load()).toEqual(mark());
+      expect(newestSeen(mark(), mark({ kid: "leaked", generation: 900 }), keys)).toEqual(mark());
+      expect(newestSeen(null, null, keys)).toBeNull();
+    });
+
+    it("a store that returns something that is not a mark does not switch the protection off", async () => {
+      const w = await beforeAndAfter();
+      const rollback = { load: () => ({ generation: "high" }) as unknown as EdgeSeenHead, save: () => {} };
+      expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("withdrawn");
+      expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict).toEqual(no("rolled_back"));
+    });
+  });
+
+  it("refuses a signature of 63 bytes before it asks for any crypto", async () => {
+    const w = await world();
+    const jws = JSON.parse(Buffer.from(w.r2.objects.get(HEAD_PATH)!.body).toString());
+    const signature = Buffer.from(jws.signature, "base64url").subarray(0, 63).toString("base64url");
+    vi.stubGlobal("crypto", {});
+    expect(await openEdgeHead(Buffer.from(JSON.stringify({ ...jws, signature })), w.keys)).toEqual({
+      ok: false,
+      reason: "bad_signature",
+    });
   });
 
   it("keeps the newest generation when an asynchronous store is written in parallel", async () => {

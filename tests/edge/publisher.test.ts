@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { LedgerReinstatement } from "../../src/edge/content.js";
-import { publishEdgeJwks } from "../../src/edge/publisher.js";
+import type { LedgerReinstatement, LedgerSnapshot } from "../../src/edge/content.js";
+import { EDGE_PUBLICATION_BUDGET_MS, publishEdgeJwks, type EdgePublisherOptions } from "../../src/edge/publisher.js";
 import { createEdgeRefDeriver } from "../../src/edge/refs.js";
 import { pinnedKeysFromJwks } from "../../src/edge/signer.js";
 import { memoryRollbackStore, openEdgeHead, type EdgeHeadPayload } from "../../src/edge/verifier.js";
@@ -17,6 +17,7 @@ import {
   setup,
   shardPaths,
   snapshot,
+  T0,
   type World,
 } from "./support.js";
 
@@ -268,6 +269,56 @@ describe("edge manifest publisher", () => {
     expect(shardPaths(w)).toHaveLength(paths.length);
   });
 
+  it("reads back the shards it has just written, and repairs one that the store cut short", async () => {
+    w.ledger.current = snapshot({ activeEditions: spread() });
+    const cut = new Set<string>();
+    w.r2.after = (method, path) => {
+      if (method !== "PUT" || path === HEAD_PATH || cut.has(path)) return;
+      cut.add(path);
+      const object = w.r2.objects.get(path)!;
+      w.r2.objects.set(path, { ...object, etag: '"cut"', body: object.body.slice(0, 20) });
+    };
+    const { warnings } = await w.publisher().bootstrap({ generation: 1 });
+    expect(cut.size).toBe(32);
+    expect(warnings).toEqual({ published_shard_restored: 32 });
+    expect(await scan(w, "e-7")).toMatchObject({ status: "active" });
+  });
+
+  describe("the publication budget", () => {
+    beforeEach(async () => {
+      await w.publisher().bootstrap({ generation: 1 });
+      w.clock.ms += 60_000;
+      w.ledger.current = snapshot({ seq: 11, withdrawnEditionIds: ["alpha"] });
+    });
+    /** Head and shard read, shard and head written: four requests, one after another. */
+    const slow = (ms: number) => {
+      w.r2.before = () => void (w.clock.ms += ms);
+    };
+
+    it("reports a withdrawal that took longer than the documented time counts on", async () => {
+      slow(4_500);
+      const result = await w.publisher().publish();
+      expect(result).toMatchObject({ status: "published", publicationMs: 18_000, warnings: { publish_over_budget: 1 } });
+      expect(w.alerts).toEqual([{ code: "publish_over_budget", count: 1 }]);
+      expect(await scan(w, "alpha")).toEqual(WITHDRAWN);
+    });
+
+    it("allows exactly the budget, and does not count the check of the shards afterwards", async () => {
+      slow(3_750);
+      expect(await w.publisher().publish()).toMatchObject({ publicationMs: EDGE_PUBLICATION_BUDGET_MS, warnings: {} });
+      expect(w.alerts).toEqual([]);
+    });
+
+    it("also measures a heartbeat that had nothing to publish, on a timer that the clock does not move", async () => {
+      w.ledger.current = snapshot();
+      await w.publisher().publish();
+      let timer = 0;
+      w.r2.before = () => void (timer += 15_001);
+      const result = await w.publisher({ elapsedMs: () => timer }).publish();
+      expect(result).toMatchObject({ status: "unchanged", publicationMs: 15_001, warnings: { publish_over_budget: 1 } });
+    });
+  });
+
   it("replaces wrong bytes under a new shard's name before the head points to it", async () => {
     const other = setup();
     other.ledger.current = snapshot({ seq: 11, activeEditions: [edition("next")] });
@@ -333,6 +384,26 @@ describe("edge manifest publisher", () => {
     const sent = w.r2.requests.length;
     await expect(w.publisher().publish()).rejects.toMatchObject({ name: "EdgeStoreError", status: 403 });
     expect(w.r2.requests.length).toBe(sent + 1);
+  });
+
+  it("survives five failures in a row, and never waits longer than five seconds", async () => {
+    await w.publisher().bootstrap({ generation: 1 });
+    w.clock.ms += 60_000;
+    let failures = 5;
+    w.r2.before = (method) => (method === "PUT" && failures-- > 0 ? new Response("", { status: 503 }) : undefined);
+    const waits: number[] = [];
+    const sleep = async (ms: number) => void waits.push(ms);
+    expect(await w.publisher({ sleep, random: () => 1 }).publish()).toMatchObject({ status: "published", generation: 2 });
+    expect(waits).toEqual([500, 1000, 2000, 4000, 5000]);
+  });
+
+  it("measures the age of an unchanged head on the database's clock, which dated it", async () => {
+    await w.publisher().bootstrap({ generation: 1 });
+    w.clock.ms = T0 + 30_000;
+    w.ledger.current = snapshot({ readAtMs: T0 + 29_999 });
+    expect((await w.publisher().publish()).status).toBe("unchanged");
+    w.ledger.current = snapshot({ readAtMs: T0 + 30_000 });
+    expect((await w.publisher().publish()).status).toBe("published");
   });
 
   it("treats a missing bucket as a fault, not as a missing head", async () => {
@@ -535,6 +606,17 @@ describe("edge manifest publisher", () => {
       expect(Date.parse(expiresAt)).toBe(readAtMs + 600_000);
     });
 
+    it("accepts a database that is exactly ten seconds behind", async () => {
+      w.ledger.current = snapshot({ readAtMs: w.clock.ms - 10_000 });
+      expect((await w.publisher().bootstrap({ generation: 1 })).status).toBe("published");
+    });
+
+    it("a new epoch does not let the sequence go back", async () => {
+      await w.publisher().bootstrap({ generation: 1 });
+      w.ledger.current = snapshot({ epoch: 2, seq: 9 });
+      await expect(w.publisher().publish()).rejects.toMatchObject({ code: "ledger_behind_pointer" });
+    });
+
     it("tells the ledger which position is published", async () => {
       const asked: unknown[] = [];
       const ledger = {
@@ -630,6 +712,100 @@ describe("edge manifest publisher", () => {
       expect(warnings).toEqual({ restriction_kept: 1, restriction_unmatched: 1 });
       expect(await scan(w, "beta", copy("c", newRefs))).toEqual(EDITION_OFF);
       expect(await scan(w, "alpha", copy("x", newRefs))).toMatchObject({ status: "active" });
+    });
+
+    describe("a restriction that has no name under the new key", () => {
+      let seq = 10;
+      const both = { refs: newRefs, previousRefs: [refs] };
+      const lift = (over: Partial<LedgerReinstatement>) =>
+        ({ kind: "edition", editionId: "beta", opId: "op-1", commitSeq: seq + 1, witnessed: true, ...over }) as LedgerReinstatement;
+      const liftCopy = (copyId = "c") => lift({ kind: "copy", copyId } as Partial<LedgerReinstatement>);
+      /** One publication, two hours after the last one. */
+      const publish = async (over: Partial<LedgerSnapshot> = {}, keys: Partial<EdgePublisherOptions> = both) => {
+        w.clock.ms += 7_200_000;
+        w.ledger.current = snapshot({ ...over, seq: ++seq });
+        return (await w.publisher(keys).publish()).warnings;
+      };
+      const anyCopyIsOff = async () => {
+        expect(await scan(w, "beta")).toEqual(EDITION_OFF);
+        expect(await scan(w, "beta", copy("c", newRefs))).toEqual(EDITION_OFF);
+        // The live check says yes and brings refs made with the new key, which no published hash matches.
+        const entitled = personalized({ copyRef: newRefs.copyRef("c"), orderRef: newRefs.orderRef("ord-7") });
+        expect(await scan(w, "beta", entitled)).toEqual(EDITION_OFF);
+      };
+      const row = { withdrawnCopies: [{ copyId: "c", editionId: "beta" }] };
+      beforeEach(() => {
+        seq = 10;
+      });
+
+      it("keeps its edition off for twelve generations and a day, however often the edition is reinstated", async () => {
+        await publish();
+        await anyCopyIsOff();
+        for (let generation = 0; generation < 12; generation++) {
+          expect(await publish({ reinstatements: [lift({})] })).toMatchObject({
+            restriction_unmatched: 1,
+            reinstatement_rejected: 1,
+          });
+          await anyCopyIsOff();
+        }
+        expect(await scan(w, "alpha", copy("x", newRefs))).toMatchObject({ status: "active" });
+      });
+
+      it("a deleted order keeps it off when an ordinary copy next to it is reinstated", async () => {
+        w.ledger.current = snapshot({
+          seq: ++seq,
+          ...row,
+          deletedOrders: [{ orderId: "ord-7", editionId: "beta", copyIds: ["copy-7"] }],
+        });
+        await w.publisher().publish();
+        // The copy, the order, its copy and that copy's mark.
+        expect(await publish()).toEqual({ restriction_kept: 4, restriction_unmatched: 4 });
+        const warnings = await publish({ reinstatements: [lift({}), liftCopy(), liftCopy("copy-7")] });
+        expect(warnings).toMatchObject({ restriction_unmatched: 3, reinstatement_rejected: 1 });
+        await publish({ reinstatements: [lift({}), liftCopy("copy-7")] });
+        await anyCopyIsOff();
+      });
+
+      it("the row coming back resolves it, and then the edition needs its own reinstatement", async () => {
+        await publish();
+        expect(await publish(row)).toEqual({ restriction_kept: 1 }); // The edition.
+        await anyCopyIsOff();
+        expect(await publish({ ...row, reinstatements: [lift({})] })).toEqual({});
+        expect(await scan(w, "beta", copy("c", newRefs))).toEqual(WITHDRAWN_COPY);
+        expect(await scan(w, "beta", copy("d", newRefs))).toMatchObject({ status: "active" });
+      });
+
+      it("reinstating the copy resolves it, also together with the edition", async () => {
+        await publish();
+        expect(await publish({ reinstatements: [lift({}), liftCopy()] })).toEqual({});
+        expect(await scan(w, "beta", copy("c", newRefs))).toMatchObject({ status: "active" });
+        expect(await scan(w, "beta", copy("c"))).toMatchObject({ status: "active" });
+      });
+
+      it("outlives the old key, and is resolved only after that key is back", async () => {
+        const third = createEdgeRefDeriver("m".repeat(40));
+        await publish();
+        const lifts = () => ({ ...row, reinstatements: [lift({}), liftCopy()] });
+        expect(await publish(lifts(), { refs: newRefs })).toMatchObject({ restriction_unmatched: 1 });
+        await anyCopyIsOff();
+        expect(await publish(lifts(), { refs: third, previousRefs: [newRefs] })).toMatchObject({ restriction_unmatched: 1 });
+        expect(await scan(w, "beta", copy("d", third))).toEqual(EDITION_OFF);
+
+        expect(await publish(lifts(), { refs: third, previousRefs: [newRefs, refs] })).toEqual({});
+        expect(await scan(w, "beta", copy("c", third))).toEqual(WITHDRAWN_COPY);
+        expect(await scan(w, "beta", copy("d", third))).toMatchObject({ status: "active" });
+      });
+
+      it("a deleted order's copy stays protected when the old key was away in between", async () => {
+        w.ledger.current = snapshot({ seq: ++seq, deletedOrders: [{ orderId: "o", editionId: "beta", copyIds: ["copy-7"] }] });
+        await w.publisher().publish();
+        await publish();
+        await publish({}, { refs: newRefs });
+        const lifts = () => ({ reinstatements: [lift({}), liftCopy(), liftCopy("copy-7")] });
+        // Copy c, whose row was gone too, is the only one that can be lifted.
+        expect(await publish(lifts())).toMatchObject({ restriction_unmatched: 3 });
+        await anyCopyIsOff();
+      });
     });
   });
 });

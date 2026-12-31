@@ -1,9 +1,10 @@
 import { inspect } from "node:util";
 import { beforeEach, describe, expect, it } from "vitest";
 import { InMemoryDurableDeletionStore, RaceFreeDeletionFence, InMemoryMediaBucket } from "../../src/deletion/fence.js";
-import { MediaUrlMinter } from "../../src/edge/presign.js";
+import { MediaUrlMinter, type UploadDeletionGuard } from "../../src/edge/presign.js";
 import { R2ObjectStore } from "../../src/edge/r2.js";
-import { ACCOUNT, Clock, CREDENTIALS, FakeR2 } from "./support.js";
+import { deletionHorizonSeconds } from "../../src/edge/staging.js";
+import { ACCOUNT, Clock, CREDENTIALS, DELETION, FakeR2 } from "./support.js";
 
 const BUCKET = "media-test";
 const BODY = new Uint8Array(1000).fill(7);
@@ -20,7 +21,10 @@ describe("signed media URLs", () => {
     r2 = new FakeR2(clock);
     orders = new InMemoryDurableDeletionStore();
     const now = () => new Date(clock.ms);
-    fence = new RaceFreeDeletionFence(new InMemoryMediaBucket(now), orders, { now });
+    fence = new RaceFreeDeletionFence(new InMemoryMediaBucket(now), orders, {
+      now,
+      maxGrantHorizonMs: DELETION.fenceHorizonMs,
+    });
     await fence.registerActiveOrder("ord-1");
     minter = new MediaUrlMinter({
       accountId: ACCOUNT,
@@ -28,6 +32,7 @@ describe("signed media URLs", () => {
       credentials: CREDENTIALS,
       orders,
       maxUploadBytes: { "image/jpeg": 5000 },
+      deletion: DELETION,
       now: clock.now,
     });
   });
@@ -96,6 +101,7 @@ describe("signed media URLs", () => {
       bucket: BUCKET,
       credentials: CREDENTIALS,
       maxUploadBytes: { "image/jpeg": 5000 },
+      deletion: DELETION,
       now: clock.now,
       orders: {
         getOrder: async (id) => {
@@ -150,9 +156,51 @@ describe("signed media URLs", () => {
             credentials: CREDENTIALS,
             orders,
             maxUploadBytes: { "image/jpeg": limit },
+            deletion: DELETION,
           }),
       ).toThrow(/maxUploadBytes/);
     }
+  });
+
+  describe("the deletion fence must outlast every upload", () => {
+    const guarded = (deletion: Partial<UploadDeletionGuard>) =>
+      new MediaUrlMinter({
+        accountId: ACCOUNT,
+        bucket: BUCKET,
+        credentials: CREDENTIALS,
+        orders,
+        maxUploadBytes: { "image/jpeg": 5000 },
+        deletion: { ...DELETION, ...deletion },
+        now: clock.now,
+      });
+
+    it("mints at exactly the limit and refuses one millisecond below it", async () => {
+      // 120 s for the URL, 900 + 600 + 30 for the limits, 10 for the commit.
+      expect(DELETION.fenceHorizonMs).toBe(1_660_000);
+      expect((await guarded({}).mintUpload(request)).key).toBe("staging/ord-1/1/1");
+      const short = guarded({ fenceHorizonMs: 1_659_999 });
+      await expect(short.mintUpload(request)).rejects.toMatchObject({ code: "deletion_horizon_too_short" });
+      expect((await short.mintRead({ orderId: "ord-1", filename: "final.mp4" })).method).toBe("GET");
+    });
+
+    it("refuses the fence's own default, and a horizon that forgets the commit", async () => {
+      for (const fenceHorizonMs of [300_000, 1000 * deletionHorizonSeconds(DELETION.limits)]) {
+        await expect(guarded({ fenceHorizonMs }).mintUpload(request)).rejects.toMatchObject({
+          code: "deletion_horizon_too_short",
+        });
+      }
+    });
+
+    it("needs every number", () => {
+      for (const value of [undefined, 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const bad = value as number;
+        expect(() => guarded({ fenceHorizonMs: bad })).toThrow(/fenceHorizonMs/);
+        expect(() => guarded({ transactionDelaySeconds: bad })).toThrow(/transactionDelaySeconds/);
+        expect(() => guarded({ limits: { ...DELETION.limits, maxUploadTransferSeconds: bad } })).toThrow(
+          /maxUploadTransferSeconds/,
+        );
+      }
+    });
   });
 
   it("signs the host in the case that clients send", async () => {
@@ -162,6 +210,7 @@ describe("signed media URLs", () => {
       credentials: CREDENTIALS,
       orders,
       maxUploadBytes: { "image/jpeg": 5000 },
+      deletion: DELETION,
       now: clock.now,
     });
     const { url, headers } = await upper.mintUpload(request);

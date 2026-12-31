@@ -15,14 +15,23 @@ export interface EdgeRefDeriver {
   deletedCopyMark(copyId: string): string;
 }
 
+/** The one rule for copy, order and operation ids: printable ASCII without blanks, so a stray space is an error. */
+export function isLedgerId(value: unknown): value is string {
+  return typeof value === "string" && /^[\x21-\x7e]{1,256}$/.test(value);
+}
+
+/** Every method throws for a blank or malformed id: its ref would match no card, so a withdrawal would do nothing. */
 export function createEdgeRefDeriver(signingKey: string): EdgeRefDeriver {
   if (signingKey.length < 32) throw new Error("EDGE_MANIFEST_SIGNING_KEY must have at least 32 characters");
   const derive = (info: string) => Buffer.from(hkdfSync("sha256", signingKey, "", info, 32));
   const key = derive("rapt-edge-ref-v2");
   // A fingerprint from a separate derivation, so publishing it says nothing about the key in use.
   const refKid = createHash("sha256").update(derive("rapt-edge-ref-kid-v2")).digest("hex").slice(0, 8);
-  const ref = (kind: "copy" | "order" | "deleted-copy", id: string) =>
-    `${refKid}.${createHmac("sha256", key).update(`${kind}\0${id}`, "utf8").digest("base64url").slice(0, 16)}`;
+  const ref = (kind: "copy" | "order" | "deleted-copy", id: string) => {
+    // The id stays out of the message, which may be logged.
+    if (!isLedgerId(id)) throw new Error("A copy or order id is blank or malformed");
+    return `${refKid}.${createHmac("sha256", key).update(`${kind}\0${id}`, "utf8").digest("base64url").slice(0, 16)}`;
+  };
   return {
     refKid,
     copyRef: (id) => ref("copy", id),

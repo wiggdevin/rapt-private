@@ -37,6 +37,11 @@ export const EDGE_JWKS_KEY = "v2/jwks.json";
 const JSON_TYPE = "application/json";
 /** How far the database clock and this server's clock may differ before a read no longer counts as fresh. */
 const MAX_LEDGER_READ_SKEW_MS = 10_000;
+/**
+ * How long a publication may take, from the start of the run until the head is out. The documented time until a
+ * withdrawal arrives counts on it, so a slower one is reported. See "How long a withdrawal takes".
+ */
+export const EDGE_PUBLICATION_BUDGET_MS = 15_000;
 /** Shard requests in flight at once. */
 const BATCH = 8;
 
@@ -56,6 +61,8 @@ export interface EdgePublishResult {
   expiresAt: string;
   shardBits: number;
   shardsUploaded: number;
+  /** From the start of this run until the head was out. The check of the shards afterwards is not in it. */
+  publicationMs: number;
   /** Counts only. Alert on any of these. */
   warnings: EdgeWarnings;
 }
@@ -83,15 +90,15 @@ export interface EdgePublisherOptions {
   refreshAfterSeconds?: number;
   maxAttempts?: number;
   now?: () => number;
+  /** A timer that clock corrections do not move, for the publication budget. Default `performance.now()`. */
+  elapsedMs?: () => number;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
 }
 
 interface Landed {
-  result: EdgePublishResult;
+  result: Omit<EdgePublishResult, "publicationMs">;
   shards: readonly EdgeShardObject[];
-  /** Written by this run, so there is no need to read them back. */
-  uploaded: ReadonlySet<string>;
 }
 
 interface CurrentHead {
@@ -155,12 +162,16 @@ export class EdgeManifestPublisher {
   }
 
   private async run(bootstrap: number | null, atLeast: LedgerPosition | null): Promise<EdgePublishResult> {
+    const elapsed = this.options.elapsedMs ?? (() => performance.now());
+    const startedMs = elapsed();
     try {
-      const landed = await this.land(bootstrap, atLeast);
-      const { warnings } = landed.result;
-      await this.checkShards(landed, warnings);
+      const { result, shards } = await this.land(bootstrap, atLeast);
+      const publicationMs = elapsed() - startedMs;
+      const { warnings } = result;
+      if (publicationMs > EDGE_PUBLICATION_BUDGET_MS) warn(warnings, "publish_over_budget");
+      await this.checkShards(shards, warnings);
       for (const [code, count] of Object.entries(warnings)) this.alert(code as EdgeWarning, count);
-      return landed.result;
+      return { ...result, publicationMs };
     } catch (error) {
       this.alert(error instanceof EdgePublishRefusedError ? error.code : "publish_failed", 1);
       throw error;
@@ -217,8 +228,7 @@ export class EdgeManifestPublisher {
     if (current && samePosition && current.kid === this.options.signer.kid && sameShards(shards, current.head)) {
       const age = readAtMs - Date.parse(current.head.issued_at);
       if (age >= 0 && age < this.refreshAfterMs) {
-        const result: EdgePublishResult = { status: "unchanged", ...describe(current.head, 0, warnings) };
-        return { result, shards, uploaded: new Set() };
+        return { result: { status: "unchanged", ...describe(current.head, 0, warnings) }, shards };
       }
     }
 
@@ -226,7 +236,7 @@ export class EdgeManifestPublisher {
       // Its cards show "temporarily unavailable". Stopping here would do that to every card once the head expires.
       if (!(await verifyEdgeShard(body, sha256)).ok) warn(warnings, "shard_refused_by_players");
     }
-    const uploaded = await this.uploadShards(shards, current?.head, warnings);
+    const shardsUploaded = await this.uploadShards(shards, current?.head, warnings);
     const head: EdgeHeadPayload = {
       v: 2,
       generation: current ? current.head.generation + 1 : (bootstrap ?? 1),
@@ -242,15 +252,15 @@ export class EdgeManifestPublisher {
     const check = await openEdgeHead(body, this.options.trustedKeys);
     if (!check.ok) throw new EdgePublishRefusedError("signer_untrusted");
 
-    const result: EdgePublishResult = { status: "published", ...describe(head, uploaded.size, warnings) };
-    written.set(check.value.digest, { result, shards, uploaded });
+    const landing: Landed = { result: { status: "published", ...describe(head, shardsUploaded, warnings) }, shards };
+    written.set(check.value.digest, landing);
     const condition: EdgePutCondition = current ? { ifMatch: current.etag } : { ifNoneMatch: "*" };
     const put = await this.options.store.put(EDGE_HEAD_KEY, body, {
       contentType: JSON_TYPE,
       cacheControl: EDGE_HEAD_CACHE_CONTROL,
       condition,
     });
-    return put.ok ? { result, shards, uploaded } : null;
+    return put.ok ? landing : null;
   }
 
   /** `readAtMs` is the earlier of the two clocks, so a head never outlives its data by more than the TTL. */
@@ -316,12 +326,12 @@ export class EdgeManifestPublisher {
     shards: readonly EdgeShardObject[],
     current: EdgeHeadPayload | undefined,
     warnings: EdgeWarnings,
-  ): Promise<Set<string>> {
+  ): Promise<number> {
     const have = new Set(current?.shards);
     const missing = distinct(shards).filter((s) => !have.has(s.sha256));
-    const uploaded = new Set<string>();
+    let uploaded = 0;
     await mapInBatches(missing, async (shard) => {
-      if (await this.putShard(shard, { ifNoneMatch: "*" })) uploaded.add(shard.sha256);
+      if (await this.putShard(shard, { ifNoneMatch: "*" })) uploaded++;
       // Something is there already. It must be these exact bytes before a head may point to it.
       else if (await this.repairShard(shard)) warn(warnings, "published_shard_restored");
     });
@@ -346,11 +356,12 @@ export class EdgeManifestPublisher {
   }
 
   /**
-   * Reads back every shard of the public head that this run did not write. It runs after the head is out, and a storage
-   * error only counts the rest as unverified, because this must never fail or hold up a withdrawal.
+   * Reads back every shard of the public head, also those this run wrote: a store that says a write succeeded can still
+   * hold a cut object. It runs after the head is out, and a storage error only counts the rest as unverified, because
+   * this must never fail or hold up a withdrawal.
    */
-  private async checkShards({ shards, uploaded }: Landed, warnings: EdgeWarnings): Promise<void> {
-    const waiting = distinct(shards).filter((s) => !uploaded.has(s.sha256));
+  private async checkShards(shards: readonly EdgeShardObject[], warnings: EdgeWarnings): Promise<void> {
+    const waiting = distinct(shards);
     let failed = 0;
     while (waiting.length > 0) {
       const results = await Promise.allSettled(waiting.splice(0, BATCH).map((shard) => this.repairShard(shard)));
@@ -386,7 +397,7 @@ function describe(
   head: EdgeHeadPayload,
   shardsUploaded: number,
   warnings: EdgeWarnings,
-): Omit<EdgePublishResult, "status"> {
+): Omit<EdgePublishResult, "status" | "publicationMs"> {
   return {
     generation: head.generation,
     ledgerEpoch: head.ledger_epoch,

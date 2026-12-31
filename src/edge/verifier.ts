@@ -19,6 +19,7 @@ export const EDGE_MAX_REUSE_S = 60;
 /** How far ahead of the clock `issued_at` may be. Expiry gets no allowance. */
 export const EDGE_MAX_CLOCK_SKEW_S = 120;
 export const EDGE_MAX_SHARD_BITS = 8;
+const ENVELOPE_MEMBERS: readonly string[] = ["protected", "payload", "signature"];
 const MAX_HEAD_BYTES = 128 * 1024;
 const MAX_SHARD_BYTES = 4 * 1024 * 1024;
 
@@ -69,6 +70,11 @@ export interface EdgeShard {
    * it has no hashes: that is what tells a player its ref can be checked here.
    */
   withdrawn_refs: Record<string, Record<string, string[]>>;
+  /**
+   * For the publisher only: restrictions with no name under a newer ref key. Their editions are in
+   * `unavailable_editions` too, so a player has nothing to do here. Left out when there are none.
+   */
+  unresolved_refs?: Record<string, Record<string, string[]>>;
 }
 
 export type EdgeUnavailableReason =
@@ -118,7 +124,12 @@ export interface EdgeSeenHead {
 /** If either method throws, the verdict is `unavailable`. */
 export interface EdgeRollbackStore {
   load(): EdgeSeenHead | null | Promise<EdgeSeenHead | null>;
-  save(seen: EdgeSeenHead): void | Promise<void>;
+  /**
+   * A save never lowers the stored mark: other tabs write to the same place, and their saves can arrive in any order.
+   * So read what is stored, take `newestSeen(stored, seen, keys)` and write that, as one step that nothing can come
+   * between. `keys` are the pinned ones. A stored mark made with any other key does not count and is replaced.
+   */
+  save(seen: EdgeSeenHead, keys: EdgePinnedKeys): void | Promise<void>;
 }
 
 /** The answer of the live entitlement check for one personalised card, read from the ledger's primary. */
@@ -172,6 +183,8 @@ export async function openEdgeHead(
   if (bytes.length > MAX_HEAD_BYTES) return fail("malformed");
   const envelope = parseJson(bytes);
   if (!isObject(envelope)) return fail("malformed");
+  // JWS also has an unsigned `header` and a list of `signatures`. Nothing here reads them, so nobody may add them.
+  if (Object.keys(envelope).some((member) => !ENVELOPE_MEMBERS.includes(member))) return fail("malformed");
   if (envelope["signature"] === undefined || envelope["signature"] === "") return fail("unsigned");
   const { protected: header64, payload: payload64, signature: signature64 } = envelope;
   if (typeof header64 !== "string" || typeof payload64 !== "string" || typeof signature64 !== "string") {
@@ -297,11 +310,11 @@ export interface VerifiedEdgeCard {
   /** Hex SHA-256 of the signed payload. With the generation and the ledger sequence, this names the head. */
   digest: string;
   shard: EdgeShard;
-  /** Device clock. */
+  /** Device clock when the head's response arrived. */
   verifiedAtMs: number;
   /** The same moment on `elapsedMs`. */
   verifiedAtElapsedMs: number;
-  /** How far the device clock was behind the server's. Never negative. */
+  /** How far the device clock was behind at that moment, as far as any response has shown. Never negative. */
   clockOffsetMs: number;
 }
 
@@ -360,52 +373,76 @@ export async function replayCard(card: VerifiedEdgeCard, options: ReplayCardOpti
 
 const unavailable = (reason: EdgeUnavailableReason): EdgeVerdict => ({ status: "unavailable", reason });
 
+/** When a response arrived. The three are read in one step, so that a clock change cannot come between them. */
+interface Arrival {
+  /** Device clock. */
+  clockMs: number;
+  timerMs: number;
+  /** The latest time it can be: the device clock, the response's `Date`, or an earlier arrival plus the time since. */
+  latestMs: number;
+}
+
+/** The clock can be set back and the timer can stop while the device sleeps, so the larger one counts. */
+const sinceMs = (at: Pick<Arrival, "clockMs" | "timerMs">, clockMs: number, timerMs: number): number =>
+  Math.max(clockMs - at.clockMs, timerMs - at.timerMs);
+
 /** Null when a newer head was accepted while this one was in use. */
 async function checkOnce(options: CheckCardOptions): Promise<CheckCardResult | null> {
   const now = options.now ?? Date.now;
   const seen = await loadSeen(options.rollback, options.keys);
   const base = options.baseUrl.replace(/\/+$/, "");
-  let clockOffsetMs = 0;
-  const get = async (path: string, cache: RequestCache, maxBytes: number): Promise<Uint8Array | null> => {
-    const got = await getBytes(`${base}/${path}`, cache, maxBytes, options);
-    if (got && got.dateMs - now() > clockOffsetMs) clockOffsetMs = got.dateMs - now();
-    return got?.bytes ?? null;
+  const latest = (at: Arrival): number => at.latestMs + sinceMs(at, now(), elapsed(options));
+  let last: Arrival | null = null;
+  const get = async (path: string, cache: RequestCache, maxBytes: number) => {
+    const got = await getBytes(`${base}/${path}`, cache, maxBytes, options, last);
+    if (got) last = got.at;
+    return got;
   };
   const freshTime = () => `?fresh=t${Math.floor(now() / 10_000)}`;
 
-  const getHead = async (query: string): Promise<Result<OpenedEdgeHead>> => {
-    const bytes = await get(`${EDGE_HEAD_KEY}${query}`, "no-cache", MAX_HEAD_BYTES);
-    if (!bytes) return fail("network");
-    const read = await openEdgeHead(bytes, options.keys);
+  const getHead = async (query: string): Promise<Result<OpenedEdgeHead & { at: Arrival }>> => {
+    const got = await get(`${EDGE_HEAD_KEY}${query}`, "no-cache", MAX_HEAD_BYTES);
+    if (!got) return fail("network");
+    const read = await openEdgeHead(got.bytes, options.keys);
     if (!read.ok) return read;
-    const checked = checkHead(read.value, { keys: options.keys, nowMs: now() + clockOffsetMs, seen });
+    const checked = checkHead(read.value, { keys: options.keys, nowMs: latest(got.at), seen });
     // A head that this clock refuses still proves that older ones are out of date.
     if (checked.ok || checked.reason === "not_yet_valid" || checked.reason === "expired") {
       await saveSeen(options.rollback, seenHead(read.value), options.keys);
     }
-    return checked;
+    return checked.ok ? { ok: true, value: { ...checked.value, at: got.at } } : checked;
   };
   let opened = await getHead("");
   if (!opened.ok && opened.reason === "rolled_back") opened = await getHead(`?fresh=g${seen?.generation ?? 0}`);
   else if (!opened.ok && opened.reason === "expired") opened = await getHead(freshTime());
   if (!opened.ok) return { verdict: unavailable(opened.reason) };
-  const { head, digest } = opened.value;
-  const verifiedAtMs = now();
-  const verifiedAtElapsedMs = elapsed(options);
+  const { head, digest, at } = opened.value;
 
   const sha = head.shards[await edgeShardIndex(options.editionId, head.shard_bits)];
   if (sha === undefined) return { verdict: unavailable("malformed") };
+  let clockOffsetMs = at.latestMs - at.clockMs;
   const getShard = async (query: string): Promise<Result<EdgeShard>> => {
-    const bytes = await get(`${edgeShardKey(sha)}${query}`, "default", MAX_SHARD_BYTES);
-    return bytes ? verifyEdgeShard(bytes, sha) : fail("network");
+    const got = await get(`${edgeShardKey(sha)}${query}`, "default", MAX_SHARD_BYTES);
+    if (!got) return fail("network");
+    // Its `Date` can show that the clock was further behind than the head's response did.
+    const behindMs = got.at.latestMs - (at.clockMs + sinceMs(at, got.at.clockMs, got.at.timerMs));
+    clockOffsetMs = Math.max(clockOffsetMs, behindMs);
+    return verifyEdgeShard(got.bytes, sha);
   };
   let shard = await getShard("");
   // Shards are cached for a year, so a damaged copy would outlive its repair in the bucket.
   if (!shard.ok && shard.reason === "shard_mismatch") shard = await getShard(freshTime());
   if (!shard.ok) return { verdict: unavailable(shard.reason) };
 
-  const { editionId } = options;
-  const card = { editionId, head, digest, shard: shard.value, verifiedAtMs, verifiedAtElapsedMs, clockOffsetMs };
+  const card: VerifiedEdgeCard = {
+    editionId: options.editionId,
+    head,
+    digest,
+    shard: shard.value,
+    verifiedAtMs: at.clockMs,
+    verifiedAtElapsedMs: at.timerMs,
+    clockOffsetMs,
+  };
   const verdict = await decide(card, options);
   return verdict && { verdict, card };
 }
@@ -430,9 +467,9 @@ async function standing(
 ): Promise<"current" | "overtaken" | EdgeUnavailableReason> {
   const seen = await loadSeen(options.rollback, options.keys);
   // After the wait for the store, not before it.
-  const clockAge = (options.now ?? Date.now)() - card.verifiedAtMs;
-  // The clock can be set back and the timer can stop while the device sleeps, so the larger one counts.
-  const age = Math.max(clockAge, elapsed(options) - card.verifiedAtElapsedMs);
+  const clockMs = (options.now ?? Date.now)();
+  const clockAge = clockMs - card.verifiedAtMs;
+  const age = sinceMs({ clockMs: card.verifiedAtMs, timerMs: card.verifiedAtElapsedMs }, clockMs, elapsed(options));
   if (!(card.verifiedAtMs + age + card.clockOffsetMs < Date.parse(card.head.expires_at))) return "expired";
   // A negative clock age means the clock was set back since, so nothing it says is certain.
   if (!(clockAge >= 0 && age <= Math.min(card.head.max_stale_s, EDGE_MAX_REUSE_S) * 1000)) return "stale";
@@ -536,8 +573,8 @@ export function memoryRollbackStore(): EdgeRollbackStore {
   let memory: EdgeSeenHead | null = null;
   return {
     load: () => memory,
-    save: (seen) => {
-      memory = seen;
+    save: (seen, keys) => {
+      memory = newestSeen(memory, seen, keys);
     },
   };
 }
@@ -551,18 +588,20 @@ export function storageRollbackStore(
   storage: () => Pick<Storage, "getItem" | "setItem">,
   key = "rapt.edge.seen.v2",
 ): EdgeRollbackStore {
+  const load = (): EdgeSeenHead | null => {
+    try {
+      const value: unknown = JSON.parse(storage().getItem(key) ?? "null");
+      return isSeenHead(value) ? value : null;
+    } catch {
+      return null;
+    }
+  };
   return {
-    load: () => {
+    load,
+    save: (seen, keys) => {
       try {
-        const value: unknown = JSON.parse(storage().getItem(key) ?? "null");
-        return isSeenHead(value) ? value : null;
-      } catch {
-        return null;
-      }
-    },
-    save: (seen) => {
-      try {
-        storage().setItem(key, JSON.stringify(seen));
+        // Read and written without a wait in between, so a save from another tab is not undone.
+        storage().setItem(key, JSON.stringify(newestSeen(load(), seen, keys)));
       } catch {
         // Blocked or full: the copy in memory still protects this page.
       }
@@ -583,39 +622,63 @@ const seenHead = ({ head, kid, digest }: OpenedEdgeHead): EdgeSeenHead => ({
   digest,
 });
 
-function isNewer(seen: EdgeSeenHead, than: EdgeSeenHead | null | undefined, keys: EdgePinnedKeys): boolean {
-  return (
-    !than ||
-    !has(keys, than.kid) ||
-    (than.generation < seen.generation && than.ledgerEpoch <= seen.ledgerEpoch && than.ledgerSeq <= seen.ledgerSeq)
-  );
+/**
+ * The high-water mark of two: the higher of each number. The key and the digest are those of the higher generation, or of
+ * `a` when both have the same one. A mark made with a key that is not pinned does not count.
+ */
+export function newestSeen(a: EdgeSeenHead | null, b: EdgeSeenHead, keys: EdgePinnedKeys): EdgeSeenHead;
+export function newestSeen(a: EdgeSeenHead | null, b: EdgeSeenHead | null, keys: EdgePinnedKeys): EdgeSeenHead | null;
+export function newestSeen(a: EdgeSeenHead | null, b: EdgeSeenHead | null, keys: EdgePinnedKeys): EdgeSeenHead | null {
+  if (!a || !has(keys, a.kid)) return b;
+  if (!b || !has(keys, b.kid)) return a;
+  return {
+    ...(b.generation > a.generation ? b : a),
+    ledgerEpoch: Math.max(a.ledgerEpoch, b.ledgerEpoch),
+    ledgerSeq: Math.max(a.ledgerSeq, b.ledgerSeq),
+  };
 }
 
+const sameSeen = (a: EdgeSeenHead | null, b: EdgeSeenHead): boolean =>
+  a?.kid === b.kid &&
+  a.digest === b.digest &&
+  a.generation === b.generation &&
+  a.ledgerEpoch === b.ledgerEpoch &&
+  a.ledgerSeq === b.ledgerSeq;
+
+/** What is stored, or null when it is damaged. */
 async function loadStored(store: EdgeRollbackStore): Promise<EdgeSeenHead | null> {
+  let stored: EdgeSeenHead | null;
   try {
-    return await store.load();
+    stored = await store.load();
   } catch {
     throw STORAGE_FAILED;
   }
+  return isSeenHead(stored) ? stored : null;
 }
 
+/** Raises this page's mark. It never goes down, whatever the store says later. */
+function remember(store: EdgeRollbackStore, seen: EdgeSeenHead | null, keys: EdgePinnedKeys): EdgeSeenHead | null {
+  const mark = newestSeen(marks.get(store) ?? null, seen, keys);
+  if (mark) marks.set(store, mark);
+  return mark;
+}
+
+/** The mark of this page and of every other one that shares the store. */
 async function loadSeen(store: EdgeRollbackStore, keys: EdgePinnedKeys): Promise<EdgeSeenHead | null> {
-  const stored = await loadStored(store);
-  const mark = marks.get(store);
-  return mark && has(keys, mark.kid) && isNewer(mark, stored, keys) ? mark : stored;
+  return remember(store, await loadStored(store), keys);
 }
 
 const saving = new WeakMap<EdgeRollbackStore, Promise<void>>();
 
-/** Load and save are two steps, so saves to one store run one after another. Two tabs can still interleave. */
+/** Load and save are two steps, so saves to one store object run one after another. The store covers other tabs. */
 function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead, keys: EdgePinnedKeys): Promise<void> {
-  if (isNewer(seen, marks.get(store), keys)) marks.set(store, seen);
+  remember(store, seen, keys);
   const save = async (): Promise<void> => {
     const stored = await loadStored(store);
-    const mark = marks.get(store) ?? seen;
-    if (!isNewer(mark, stored, keys)) return;
+    const mark = remember(store, stored, keys);
+    if (!mark || sameSeen(stored, mark)) return;
     try {
-      await store.save(mark);
+      await store.save(mark, keys);
     } catch {
       throw STORAGE_FAILED;
     }
@@ -625,13 +688,14 @@ function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead, keys: EdgePinned
   return done;
 }
 
-/** `dateMs` is NaN when the response has no readable `Date`: cross-origin, the server must expose that header. */
+/** Cross-origin, a response has a readable `Date` only if the server exposes that header. */
 async function getBytes(
   url: string,
   cache: RequestCache,
   maxBytes: number,
   options: CheckCardOptions,
-): Promise<{ bytes: Uint8Array; dateMs: number } | null> {
+  earlier: Arrival | null,
+): Promise<{ bytes: Uint8Array; at: Arrival } | null> {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), options.timeoutMs ?? 4000);
   try {
@@ -641,9 +705,17 @@ async function getBytes(
       referrerPolicy: "no-referrer",
       signal: abort.signal,
     });
+    // Before the next `await`: whatever happens to the clock from here on, this moment is known.
+    const clockMs = (options.now ?? Date.now)();
+    const timerMs = elapsed(options);
+    const latestMs = Math.max(
+      clockMs,
+      Date.parse(res.headers.get("date") ?? "") || clockMs,
+      earlier ? earlier.latestMs + sinceMs(earlier, clockMs, timerMs) : clockMs,
+    );
     if (res.status !== 200) return null;
     const bytes = new Uint8Array(await res.arrayBuffer());
-    return bytes.length <= maxBytes ? { bytes, dateMs: Date.parse(res.headers.get("date") ?? "") } : null;
+    return bytes.length <= maxBytes ? { bytes, at: { clockMs, timerMs, latestMs } } : null;
   } catch {
     return null;
   } finally {
@@ -769,7 +841,11 @@ function isShard(s: Record<string, unknown>): s is Record<string, unknown> & Edg
     Object.values(s["editions"]).every(isEdition) &&
     isStringArray(s["withdrawn_editions"]) &&
     isStringArray(s["unavailable_editions"]) &&
-    isObject(s["withdrawn_refs"]) &&
-    Object.values(s["withdrawn_refs"]).every((byEdition) => isObject(byEdition) && Object.values(byEdition).every(isStringArray))
+    isRefHashes(s["withdrawn_refs"]) &&
+    (s["unresolved_refs"] === undefined || isRefHashes(s["unresolved_refs"]))
   );
+}
+
+function isRefHashes(value: unknown): value is Record<string, Record<string, string[]>> {
+  return isObject(value) && Object.values(value).every((e) => isObject(e) && Object.values(e).every(isStringArray));
 }

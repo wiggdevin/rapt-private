@@ -9,6 +9,43 @@ import { presignUrl } from "./sigv4.js";
 export const UPLOAD_GRANT_MAX_SECONDS = 120;
 export const MAX_MEDIA_READ_SECONDS = 300;
 
+export interface DeletionHorizonLimits {
+  /** The longest job that may still write. */
+  maxJobRuntimeSeconds: number;
+  /** The longest that one upload may take. */
+  maxUploadTransferSeconds: number;
+  clockSkewSeconds: number;
+}
+
+/**
+ * How long a deletion must wait after the order left ACTIVE before its second sweep: the longest life of an upload URL,
+ * plus the longest job, plus the longest upload, plus the clock difference between the parties.
+ *
+ * The store checks a signed URL when the request STARTS. An upload that began one second before expiry may finish long
+ * after it, so the life of the URL alone is never enough. The first two limits have no default because this module
+ * cannot know them: whoever runs the jobs must also enforce them.
+ */
+export function deletionHorizonSeconds(limits: DeletionHorizonLimits): number {
+  const { maxJobRuntimeSeconds, maxUploadTransferSeconds, clockSkewSeconds } = limits;
+  for (const [name, value] of Object.entries({ maxJobRuntimeSeconds, maxUploadTransferSeconds, clockSkewSeconds })) {
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${name} must be a whole number of seconds`);
+  }
+  if (maxUploadTransferSeconds === 0) throw new Error("maxUploadTransferSeconds must be above zero");
+  return UPLOAD_GRANT_MAX_SECONDS + maxJobRuntimeSeconds + maxUploadTransferSeconds + clockSkewSeconds;
+}
+
+/** What an upload URL relies on: that the deletion fence waits long enough for it. */
+export interface UploadDeletionGuard {
+  /** The `maxGrantHorizonMs` that the fence really runs with. Its own default is five minutes, which is too short. */
+  fenceHorizonMs: number;
+  limits: DeletionHorizonLimits;
+  /**
+   * The longest time between the start time that the fence records and the commit of DELETING. A grant can be minted in
+   * between, and the fence's horizon has already begun by then. Above zero.
+   */
+  transactionDelaySeconds: number;
+}
+
 /** The filenames that `mintRead` serves and `promoteStagedUpload` accepts. */
 export const isMediaFilename = (name: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name);
 
@@ -27,7 +64,9 @@ export type EdgeGrantRefusal =
   | "invalid_filename"
   | "invalid_expiry"
   | "content_type_not_allowed"
-  | "invalid_content_length";
+  | "invalid_content_length"
+  /** The fence would call a deletion final while an upload with this URL can still arrive. A configuration error. */
+  | "deletion_horizon_too_short";
 
 /** The message carries the code only, so it is safe to log. */
 export class EdgeGrantRefusedError extends Error {
@@ -41,6 +80,8 @@ export interface MediaUrlMinterOptions extends R2Location {
   orders: OrderAccessPort;
   /** Largest upload in bytes for each content type. A type that is not listed is refused. */
   maxUploadBytes: Readonly<Record<string, number>>;
+  /** No upload URL is minted unless the fence outlasts it. */
+  deletion: UploadDeletionGuard;
   now?: () => number;
 }
 
@@ -69,6 +110,7 @@ export interface MediaReadUrl {
 export class MediaUrlMinter {
   private readonly host: string;
   private readonly bucket: string;
+  private readonly fenceOutlastsUploads: boolean;
 
   /** `#`, not `private`: it holds the credentials and must stay out of `console.log` and `JSON.stringify`. */
   readonly #options: MediaUrlMinterOptions;
@@ -79,6 +121,10 @@ export class MediaUrlMinter {
     if (!Object.values(options.maxUploadBytes).every(isPositiveInt)) {
       throw new Error("maxUploadBytes must hold positive integers");
     }
+    const { fenceHorizonMs, limits, transactionDelaySeconds } = options.deletion;
+    if (!isPositiveInt(fenceHorizonMs)) throw new Error("fenceHorizonMs must be a positive integer");
+    if (!isPositiveInt(transactionDelaySeconds)) throw new Error("transactionDelaySeconds must be a positive integer");
+    this.fenceOutlastsUploads = fenceHorizonMs >= 1000 * (deletionHorizonSeconds(limits) + transactionDelaySeconds);
     this.host = r2Host(options.accountId);
     this.bucket = assertBucketName(options.bucket);
   }
@@ -92,6 +138,7 @@ export class MediaUrlMinter {
     contentLength: number;
     expiresInSeconds?: number;
   }): Promise<UploadGrant> {
+    if (!this.fenceOutlastsUploads) throw new EdgeGrantRefusedError("deletion_horizon_too_short");
     const { orderId, generation, attempt, contentType, contentLength } = request;
     assertOrderId(orderId);
     if (!isPositiveInt(generation)) throw new EdgeGrantRefusedError("invalid_generation");

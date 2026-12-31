@@ -191,6 +191,13 @@ export function snapshot(over: Partial<LedgerSnapshot> = {}): TestSnapshot {
   };
 }
 
+/** For minters: a fence that waits exactly as long as uploads need. */
+export const DELETION = {
+  fenceHorizonMs: 1_660_000,
+  limits: { maxJobRuntimeSeconds: 900, maxUploadTransferSeconds: 600, clockSkewSeconds: 30 },
+  transactionDelaySeconds: 10,
+};
+
 /** One bucket, one ledger that tests can change, and as many publishers as needed. */
 export function setup() {
   const clock = new Clock();
@@ -218,6 +225,7 @@ export function setup() {
       alert: (alert) => alerts.push(alert),
       trustedKeys: keys,
       now: clock.now,
+      elapsedMs: clock.now,
       sleep: clock.sleep,
       random: () => 0.5,
       ...over,

@@ -8,10 +8,10 @@ import {
   sweepMediaOrphans,
   verifyStagedObject,
 } from "../../src/edge/staging.js";
-import { ACCOUNT, Clock, CREDENTIALS, FakeR2 } from "./support.js";
+import { ACCOUNT, Clock, CREDENTIALS, DELETION, FakeR2 } from "./support.js";
 
 const BUCKET = "media-test";
-const LIMITS = { maxJobRuntimeSeconds: 900, maxUploadTransferSeconds: 600, clockSkewSeconds: 30 };
+const LIMITS = DELETION.limits;
 const NO_COPIES = {
   ai_vendor: "confirmed",
   downloaded_print_composite: "confirmed",
@@ -60,7 +60,7 @@ describe("staged uploads", () => {
     const now = () => new Date(clock.ms);
     bucket = new InMemoryMediaBucket(now);
     orders = new InMemoryDurableDeletionStore();
-    fence = new RaceFreeDeletionFence(bucket, orders, { now, maxGrantHorizonMs: deletionHorizonSeconds(LIMITS) * 1000 });
+    fence = new RaceFreeDeletionFence(bucket, orders, { now, maxGrantHorizonMs: DELETION.fenceHorizonMs });
     await fence.registerActiveOrder("ord-1");
     grant = await new MediaUrlMinter({
       accountId: ACCOUNT,
@@ -68,6 +68,7 @@ describe("staged uploads", () => {
       credentials: CREDENTIALS,
       orders,
       maxUploadBytes: { "image/jpeg": 5000 },
+      deletion: DELETION,
       now: clock.now,
     }).mintUpload({ orderId: "ord-1", generation: 1, attempt: 1, contentType: "image/jpeg", contentLength: 10 });
   });
@@ -154,7 +155,7 @@ describe("staged uploads", () => {
     expect(await promote()).toMatchObject({ promoted: false });
     expect(await files()).toEqual([grant.key]);
 
-    clock.ms = deletedAt + deletionHorizonSeconds(LIMITS) * 1000 - 1;
+    clock.ms = deletedAt + DELETION.fenceHorizonMs - 1;
     await expect(finalize()).rejects.toThrow();
     expect(await files()).toEqual([grant.key]);
     clock.ms += 1;
@@ -166,7 +167,7 @@ describe("staged uploads", () => {
     await fence.registerActiveOrder("ord-2");
     await fence.registerActiveOrder("ord-3");
     await fence.initiateDeletion("ord-1");
-    clock.ms += deletionHorizonSeconds(LIMITS) * 1000;
+    clock.ms += DELETION.fenceHorizonMs;
     await finalize();
     await fence.initiateDeletion("ord-3");
     await bucket.putObject(grant.key, "longer than anyone promised");
@@ -179,7 +180,7 @@ describe("staged uploads", () => {
 
   it.each(["listPrefix", "listVersions", "listMultipartUploads"] as const)("the orphan scan finds what only %s shows", async (list) => {
     await fence.initiateDeletion("ord-1");
-    clock.ms += deletionHorizonSeconds(LIMITS) * 1000;
+    clock.ms += DELETION.fenceHorizonMs;
     await finalize();
     const deleted: string[] = [];
     const none = async (): Promise<string[]> => [];

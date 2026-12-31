@@ -1,5 +1,5 @@
 import { type LedgerReadPort } from "./content.js";
-import { MediaUrlMinter, type OrderAccessPort } from "./presign.js";
+import { MediaUrlMinter, type OrderAccessPort, type UploadDeletionGuard } from "./presign.js";
 import { EdgeManifestPublisher, type EdgePublisherOptions } from "./publisher.js";
 import { R2ObjectStore, type R2Location } from "./r2.js";
 import { createEdgeRefDeriver, type EdgeRefDeriver } from "./refs.js";
@@ -72,9 +72,10 @@ export function createMediaUrlMinterFromEnv(
   env: Env,
   orders: OrderAccessPort,
   maxUploadBytes: Readonly<Record<string, number>>,
+  deletion: UploadDeletionGuard,
 ): MediaUrlMinter {
   const e = requireEnv(env, [...R2_NAMES, "R2_BUCKET_MEDIA"]);
-  return new MediaUrlMinter({ ...r2Location(e, e.R2_BUCKET_MEDIA), orders, maxUploadBytes });
+  return new MediaUrlMinter({ ...r2Location(e, e.R2_BUCKET_MEDIA), orders, maxUploadBytes, deletion });
 }
 
 /** Where players read the manifest. The publisher never does: a cached head must not decide what is published. */

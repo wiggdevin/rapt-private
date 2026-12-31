@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { EdgePublishRefusedError } from "./refusal.js";
-import type { EdgeRefDeriver } from "./refs.js";
+import { isLedgerId, type EdgeRefDeriver } from "./refs.js";
 import { sha256Hex } from "./sigv4.js";
 import { EDGE_MAX_SHARD_BITS, type EdgeEdition, type EdgeShard } from "./verifier.js";
 
@@ -63,14 +63,21 @@ export interface LedgerReadPort {
   readSnapshot(published: LedgerPosition | null): Promise<LedgerSnapshot>;
 }
 
+/** Ref key id, then edition id, to hashes. */
+type RefHashes = Map<string, Map<string, Set<string>>>;
+
 /** What the ledger says, in public terms: no copy ids, no order ids. */
 export interface EdgeContent {
   editions: Map<string, EdgeEdition>;
   withdrawnEditions: Set<string>;
   /** Editions with a restriction that could not be read. */
   unavailableEditions: Set<string>;
-  /** Ref key id, then edition id, to hashes. */
-  withdrawnRefs: Map<string, Map<string, Set<string>>>;
+  withdrawnRefs: RefHashes;
+  /**
+   * Restrictions that a change of ref key left without a name under the new key. A player that holds a new ref cannot
+   * be told about them, so their edition is off for as long as one of them is here.
+   */
+  unresolvedRefs: RefHashes;
 }
 
 export interface EdgeShardObject {
@@ -85,6 +92,7 @@ export type EdgeWarning =
   | "restriction_unmatched"
   | "reinstatement_rejected"
   | "grant_held_back"
+  | "publish_over_budget"
   | "published_shard_restored"
   | "published_shard_unverified"
   | "shard_over_target"
@@ -96,8 +104,8 @@ const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 /** Ids and versions are public, so the alphabet rules out addresses, URLs and free text. */
 const publicId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
 
-/** Copy, order and operation ids: hashed or dropped, never published. No blanks, so a stray space is an error. */
-const ledgerId = z.string().regex(/^[\x21-\x7e]{1,256}$/);
+/** Copy, order and operation ids: hashed or dropped, never published. */
+const ledgerId = z.string().refine(isLedgerId);
 const copySchema = z.object({ copyId: ledgerId, editionId: publicId });
 const orderSchema = z.object({ orderId: ledgerId, editionId: publicId, copyIds: z.array(ledgerId) });
 const committed = { editionId: publicId, opId: ledgerId, commitSeq: count, witnessed: z.literal(true) };
@@ -154,7 +162,7 @@ export function buildEdgeContent(
 ): EdgeContent {
   const withdrawnEditions = new Set<string>();
   const unavailableEditions = new Set<string>();
-  const withdrawnRefs = new Map(refs.map((r) => [r.refKid, new Map<string, Set<string>>()]));
+  const withdrawnRefs: RefHashes = new Map(refs.map((r) => [r.refKid, new Map<string, Set<string>>()]));
 
   const malformed = (row: unknown): void => {
     const id = identifyEdition(row);
@@ -211,7 +219,7 @@ export function buildEdgeContent(
     }
     if (id !== null) seen.add(id);
   }
-  return withdrawalWins({ editions, withdrawnEditions, unavailableEditions, withdrawnRefs });
+  return withdrawalWins({ editions, withdrawnEditions, unavailableEditions, withdrawnRefs, unresolvedRefs: new Map() });
 }
 
 function restrictionRows(rows: unknown): readonly unknown[] {
@@ -219,21 +227,40 @@ function restrictionRows(rows: unknown): readonly unknown[] {
   return rows;
 }
 
+/** The one place that turns an edition off for its unresolved restrictions, so nothing can forget to. */
 function withdrawalWins(content: EdgeContent): EdgeContent {
+  for (const byEdition of content.unresolvedRefs.values()) {
+    for (const id of byEdition.keys()) content.unavailableEditions.add(id);
+  }
   for (const id of [...content.withdrawnEditions, ...content.unavailableEditions]) content.editions.delete(id);
   return content;
 }
 
 const hashOf = (ref: string): string => ref.slice(ref.indexOf(".") + 1);
 
-function addRef(all: EdgeContent["withdrawnRefs"], refKid: string, editionId: string, hash: string): void {
+function addRef(all: RefHashes, refKid: string, editionId: string, hash: string): void {
   const byEdition = all.get(refKid) ?? new Map<string, Set<string>>();
   all.set(refKid, byEdition.set(editionId, (byEdition.get(editionId) ?? new Set<string>()).add(hash)));
+}
+
+const hasRef = (all: RefHashes, refKid: string, editionId: string, hash: string): boolean =>
+  all.get(refKid)?.get(editionId)?.has(hash) ?? false;
+
+type RefPath = [refKid: string, editionId: string, hash: string];
+
+function* eachRef(all: RefHashes): Generator<RefPath> {
+  for (const [refKid, byEdition] of all) {
+    for (const [editionId, hashes] of byEdition) for (const hash of hashes) yield [refKid, editionId, hash];
+  }
 }
 
 /**
  * What was restricted stays restricted, unless the snapshot carries a witnessed reinstatement that is newer than what
  * is published. A row that merely disappeared from the ledger lifts nothing. A deleted order is never lifted.
+ *
+ * Reinstating an edition lifts what was said about the edition itself, never a restriction on one of its copies or
+ * orders. An unresolved one keeps the edition off in every later generation until its row is back, or its copy is
+ * reinstated.
  *
  * At an unchanged ledger position, grants cannot grow either. This covers a withdrawal that is blocking but not yet
  * durable, and stops a stray database edit from granting playback without a ledger entry.
@@ -258,6 +285,7 @@ export function carryRestrictions(
         new Map([...byEdition].map(([id, hashes]) => [id, new Set(hashes)])),
       ]),
     ),
+    unresolvedRefs: new Map(),
   };
   const keep = (from: ReadonlySet<string>, to: Set<string>): void => {
     for (const id of from) {
@@ -273,24 +301,37 @@ export function carryRestrictions(
   const hasRefs = [...published.withdrawnRefs.values()].some((byEdition) => byEdition.size > 0);
   if (hasRefs && shared.length === 0) throw new EdgePublishRefusedError("ref_key_unknown");
   const addsKey = shared.length < refs.length;
-  for (const deriver of shared) {
-    for (const [editionId, hashes] of published.withdrawnRefs.get(deriver.refKid) ?? []) {
-      const liftedHashes = new Set<string>();
-      for (const r of lifted) {
-        if (r.kind !== "copy" || r.editionId !== editionId) continue;
-        if (!hashes.has(hashOf(deriver.deletedCopyMark(r.copyId)))) liftedHashes.add(hashOf(deriver.copyRef(r.copyId)));
-      }
-      for (const hash of hashes) {
-        if (next.withdrawnRefs.get(deriver.refKid)?.get(editionId)?.has(hash) || liftedHashes.has(hash)) continue;
-        addRef(result.withdrawnRefs, deriver.refKid, editionId, hash);
-        warn(warnings, "restriction_kept");
-        if (!addsKey) continue;
-        // No row says which copy this is, so it has no name under the new key. The edition is all we can stop.
-        result.unavailableEditions.add(editionId);
-        warn(warnings, "restriction_unmatched");
-      }
+  const wasRestricted = (deriver: EdgeRefDeriver, editionId: string, ref: string): boolean =>
+    [published.withdrawnRefs, published.unresolvedRefs].some((all) => hasRef(all, deriver.refKid, editionId, hashOf(ref)));
+
+  const liftedRefs: RefHashes = new Map();
+  for (const deriver of refs) {
+    for (const r of lifted) {
+      if (r.kind !== "copy" || wasRestricted(deriver, r.editionId, deriver.deletedCopyMark(r.copyId))) continue;
+      addRef(liftedRefs, deriver.refKid, r.editionId, hashOf(deriver.copyRef(r.copyId)));
     }
   }
+  // A row gives a restriction its name under every key we have, and a reinstatement ends it. Nothing else does.
+  const isResolved = (...ref: RefPath): boolean =>
+    hasRef(next.withdrawnRefs, ...ref) || hasRef(liftedRefs, ...ref);
+
+  for (const ref of eachRef(published.withdrawnRefs)) {
+    // Refs of a retired key are `identity_outdated` for players, so its hashes are of no more use to them.
+    if (!shared.some((r) => r.refKid === ref[0]) || isResolved(...ref)) continue;
+    addRef(result.withdrawnRefs, ...ref);
+    warn(warnings, "restriction_kept");
+    // No row says which copy this is, so it has no name under the new key. The edition is all we can stop.
+    if (addsKey) addRef(result.unresolvedRefs, ...ref);
+  }
+  // Also those of a retired key: without that key nobody can tell whether they are resolved.
+  for (const ref of eachRef(published.unresolvedRefs)) {
+    if (!isResolved(...ref)) addRef(result.unresolvedRefs, ...ref);
+  }
+  const unresolved = [...eachRef(result.unresolvedRefs)];
+  warn(warnings, "restriction_unmatched", unresolved.length);
+  const unresolvedEditions = new Set(unresolved.map(([, editionId]) => editionId));
+  warn(warnings, "reinstatement_rejected", [...unresolvedEditions].filter(editionLifted).length);
+  withdrawalWins(result);
 
   // Someone reinstated this and it stays off, so say so. Unless the ledger itself restricts it again.
   const needed = tooOld.filter((r) => {
@@ -299,11 +340,13 @@ export function carryRestrictions(
       const before = published.withdrawnEditions.has(id) || published.unavailableEditions.has(id);
       return before && !next.withdrawnEditions.has(id) && !next.unavailableEditions.has(id);
     }
-    return shared.some((deriver) => {
-      const has = (content: EdgeContent, ref: string) =>
-        content.withdrawnRefs.get(deriver.refKid)?.get(r.editionId)?.has(hashOf(ref)) ?? false;
+    return refs.some((deriver) => {
       const ref = deriver.copyRef(r.copyId);
-      return has(published, ref) && !has(next, ref) && !has(published, deriver.deletedCopyMark(r.copyId));
+      return (
+        wasRestricted(deriver, r.editionId, ref) &&
+        !hasRef(next.withdrawnRefs, deriver.refKid, r.editionId, hashOf(ref)) &&
+        !wasRestricted(deriver, r.editionId, deriver.deletedCopyMark(r.copyId))
+      );
     });
   });
   warn(warnings, "reinstatement_rejected", needed.length);
@@ -363,6 +406,7 @@ export function mergeShards(shards: readonly EdgeShard[]): EdgeContent {
     withdrawnEditions: new Set(),
     unavailableEditions: new Set(),
     withdrawnRefs: new Map(),
+    unresolvedRefs: new Map(),
   };
   for (const shard of shards) {
     for (const [id, e] of Object.entries(shard.editions)) content.editions.set(id, e);
@@ -374,6 +418,11 @@ export function mergeShards(shards: readonly EdgeShard[]): EdgeContent {
         for (const hash of hashes) addRef(content.withdrawnRefs, kid, id, hash);
       }
     }
+    for (const [kid, byEdition] of Object.entries(shard.unresolved_refs ?? {})) {
+      for (const [id, hashes] of Object.entries(byEdition)) {
+        for (const hash of hashes) addRef(content.unresolvedRefs, kid, id, hash);
+      }
+    }
   }
   return content;
 }
@@ -383,7 +432,7 @@ function shardIdCount(s: EdgeShard): number {
     ...Object.keys(s.editions),
     ...s.withdrawn_editions,
     ...s.unavailable_editions,
-    ...Object.values(s.withdrawn_refs).flatMap((byEdition) => Object.keys(byEdition)),
+    ...[s.withdrawn_refs, s.unresolved_refs ?? {}].flatMap((all) => Object.values(all)).flatMap((e) => Object.keys(e)),
   ]).size;
 }
 
@@ -404,8 +453,9 @@ export function edgeShardsAt(content: EdgeContent, bits: number): Array<EdgeShar
     ...content.editions.keys(),
     ...content.withdrawnEditions,
     ...content.unavailableEditions,
-    ...[...content.withdrawnRefs.values()].flatMap((byEdition) => [...byEdition.keys()]),
+    ...[content.withdrawnRefs, content.unresolvedRefs].flatMap((all) => [...eachRef(all)].map(([, id]) => id)),
   ]);
+  const unresolvedKids = [...content.unresolvedRefs.keys()].sort();
   for (const id of [...ids].sort()) {
     const shard = shards[parseInt(sha256Hex(id).slice(0, 2), 16) >> (8 - bits)];
     if (!shard) throw new Error("Shard index out of range");
@@ -417,6 +467,10 @@ export function edgeShardsAt(content: EdgeContent, bits: number): Array<EdgeShar
       const hashes = byEdition.get(id);
       const target = shard.withdrawn_refs[kid];
       if (hashes?.size && target) target[id] = [...hashes].sort();
+    }
+    for (const kid of unresolvedKids) {
+      const hashes = content.unresolvedRefs.get(kid)?.get(id);
+      if (hashes?.size) ((shard.unresolved_refs ??= {})[kid] ??= {})[id] = [...hashes].sort();
     }
   }
   return shards.map((shard) => {
