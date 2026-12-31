@@ -216,7 +216,7 @@ create constraint trigger staging_upload_grants_commit after insert on public.st
 create trigger media_promotions_access before insert or update on public.media_promotions
   for each row execute function public.rapt_media_eligibility();
 --> statement-breakpoint
-create constraint trigger media_promotions_commit after insert on public.media_promotions
+create constraint trigger media_promotions_commit after insert or update of final_key on public.media_promotions
   deferrable initially deferred for each row when (new.final_key is not null)
   execute function public.rapt_media_eligibility();
 --> statement-breakpoint
@@ -233,8 +233,8 @@ declare
   checked_at timestamptz := clock_timestamp();
 begin
   if tg_op = 'INSERT' then
-    if new.status <> 'queued' or new.run_count <> 0 then
-      perform public.rapt_refuse('mode_b_jobs_start_queued', 'a job starts queued with no runs');
+    if new.status <> 'queued' or new.run_count <> 0 or new.ai_vendor_job_id is not null then
+      perform public.rapt_refuse('mode_b_jobs_start_queued', 'a job starts queued with no runs or vendor id');
     end if;
     new.created_at := checked_at;
     new.updated_at := checked_at;
@@ -306,6 +306,8 @@ begin
     end if;
   elsif old.deleted_at is not null or (to_jsonb(new) - 'deleted_at') <> (to_jsonb(old) - 'deleted_at') then
     perform public.rapt_refuse('registered_media_copies_frozen', 'only the first deletion can be recorded');
+  else
+    new.deleted_at := greatest(clock_timestamp(), old.registered_at);
   end if;
   -- The external identity and a non-null confirmation are permanent under 0001.
   if new.location <> 'internal' and not exists (

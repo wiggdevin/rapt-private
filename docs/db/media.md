@@ -38,11 +38,20 @@ and never frees the ID for reuse. Release remains available even during deletion
 
 ## Job lifecycle
 
-Start `queued` at zero runs. Claim with a live lease and increment `run_count` by one.
-Only the same worker may renew a live lease without shortening it or changing the count.
-After expiry even that worker must claim again. Leaving `running` clears both lease fields.
-A running job may return to the queue or enter QA. QA can move between `qa_flagged`
-and `qa_passed`. Only a pass permits promotion. The vendor job ID is write-once.
+Start `queued` at zero runs with no vendor job ID. Claim with a live lease and
+increment `run_count` by one. Workers must include both `lease_owner` and `run_count`
+in their `WHERE` clause when updating a leased job, because the trigger verifies
+the stored owner rather than caller identity. Only the same worker may renew a live
+lease without shortening it or changing the count. After expiry even that worker must
+claim again. Leaving `running` clears both lease fields. A running job may return to
+the queue or enter QA. QA can move between `qa_flagged` and `qa_passed`. Only a pass
+permits promotion. The vendor job ID is write-once.
+
+Register the external copy (`external_copies` and `registered_media_copies`) before
+calling the AI vendor. If a hold or deletion lands after the vendor accepts a job
+but before `ai_vendor_job_id` is recorded on `mode_b_jobs`, stopping transitions
+freeze that column; record the vendor identifier in the external-copy evidence and
+deletion-incident tracking rather than mutating the stopped job row.
 
 Stopping remains possible after restriction or deletion. A `failed` job can requeue
 only after another eligibility check. PostgreSQL stamps `completed_at` on promotion,
@@ -58,5 +67,6 @@ deleted once. A reference can recur only after its previous row is marked delete
 
 For each external copy, register a unique `external_copy_id` in the existing
 [deletion store](deletion-store.md) first. The link must match the order and kind.
-Setting `deleted_at` requires that exact `external_copies` row's `confirmed_at`.
+Setting `deleted_at` stamps the deletion time (never before `registered_at`) and
+requires that exact `external_copies` row's `confirmed_at`.
 Late discoveries still go through the store's receipt correction process.

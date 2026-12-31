@@ -17,7 +17,8 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
   };
   const change = (id: string, fields: string, c: Client = t.sql) =>
     c.query(`update mode_b_jobs set ${fields} where id = $1`, [id]);
-  const status = (id: string, next: string) => q("update mode_b_jobs set status = $2 where id = $1", [id, next]);
+  const status = (id: string, next: string, c: Client = t.sql) =>
+    c.query("update mode_b_jobs set status = $2 where id = $1", [id, next]);
   const claim = (id: string, duration = "1 minute", c: Client = t.sql) =>
     c.query(`update mode_b_jobs set status = 'running', lease_owner = 'worker', run_count = run_count + 1,
       lease_expires_at = clock_timestamp() + $2::interval where id = $1`, [id, duration]);
@@ -261,6 +262,7 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
     await expectRefused(s.job(1, { staging_key: other.key(1) }), "mode_b_jobs_staging_key_check");
     await expectRefused(s.job(1, { status: "promoted" }), "mode_b_jobs_start_queued");
     await expectRefused(s.job(1, { run_count: 1 }), "mode_b_jobs_start_queued");
+    await expectRefused(s.job(1, { ai_vendor_job_id: "vendor_0" }), "mode_b_jobs_start_queued");
     await expectRefused(s.job(1, { completed_at: new Date() }), "mode_b_jobs_completed_check");
     await expectRefused(s.job(1, { lease_owner: "worker" }), "mode_b_jobs_lease_check");
     await s.job(1);
@@ -279,6 +281,8 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
       await expectRefused(change(id, "status = 'running', run_count = 1"), "mode_b_jobs_lease_check");
       await expectRefused(change(id, "last_error_code = 'free text'"), "mode_b_jobs_error_code_check");
       await expectRefused(change(id, "ai_vendor_job_id = 'a@example.test'"), "mode_b_jobs_ids_check");
+      await claim(id);
+      await change(id, "ai_vendor_job_id = 'vendor_0'");
       await status(id, "failed");
       await status(id, "queued");
       await claim(id, "100 milliseconds");
@@ -290,7 +294,6 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
       await expectRefused(change(id, "lease_owner = 'other'"), "mode_b_jobs_lease_held");
       await expectRefused(change(id, "lease_expires_at = now()"), "mode_b_jobs_lease_held");
       await change(id, renew);
-      await change(id, "ai_vendor_job_id = 'vendor_1'");
       await expectRefused(change(id, "ai_vendor_job_id = null"), "mode_b_jobs_frozen");
       await expectRefused(change(id, "ai_vendor_job_id = 'vendor_2'"), "mode_b_jobs_frozen");
       await expectRefused(status(id, "promoted"), "mode_b_jobs_transition");
@@ -301,7 +304,7 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
       await expectRefused(change(id, "status = status"), "mode_b_jobs_terminal");
       expect((await q(`select run_count, lease_owner, lease_expires_at, completed_at is not null as done,
         updated_at > created_at as touched from mode_b_jobs where id = $1`, [id])).rows)
-        .toEqual([{ run_count: 2, lease_owner: null, lease_expires_at: null, done: true, touched: true }]);
+        .toEqual([{ run_count: 3, lease_owner: null, lease_expires_at: null, done: true, touched: true }]);
     });
   });
 
@@ -332,8 +335,10 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
     await expectRefused(copy({ id: uid("media") }), "registered_media_copies_reference_idx");
     await expectRefused(q("update registered_media_copies set order_item_id = null where id = $1", [id]), "registered_media_copies_frozen");
     await asApp(async () => {
-      const remove = () => q("update registered_media_copies set deleted_at = now() where id = $1", [id]);
+      const remove = () => q("update registered_media_copies set deleted_at = '1999-01-01T00:00:00Z' where id = $1", [id]);
       await remove();
+      const { rows: [stamped] } = await q("select deleted_at >= registered_at as valid from registered_media_copies where id = $1", [id]);
+      expect(stamped.valid).toBe(true);
       await expectRefused(remove(), "registered_media_copies_frozen");
       await expectRefused(q("update registered_media_copies set deleted_at = null where id = $1", [id]), "registered_media_copies_frozen");
       await copy({ id: uid("media") });
@@ -422,10 +427,13 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
     }
   });
 
-  it("rechecks grants, claims and promotions at commit", async () => {
+  it("rechecks grants, claims, promotions and qa_passed -> promoted at commit", async () => {
     const s = await seed();
     const id = await s.queue(1);
-    for (const write of [() => s.grant(2), () => claim(id), () => s.promote()]) {
+    const passed = await s.queue(2);
+    await claim(passed);
+    await status(passed, "qa_passed");
+    for (const write of [() => s.grant(3), () => claim(id), () => s.promote(), () => status(passed, "promoted")]) {
       await q("begin");
       try {
         await write();
@@ -435,6 +443,65 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
         await q("rollback");
       }
     }
+  });
+
+  it("blocks line grants and jobs when an order-bound card is restricted", async () => {
+    const s = await seed(true, 2);
+    const copyId = uid("copy");
+    const batch = uid("batch");
+    const key = uid("key");
+    await insert(t.sql, "edition_pointers", {
+      edition_id: s.edition, design_id: uid("design"), bundle_sha256: sha256(s.edition),
+      bundle_url: "https://cdn.example.test/art", min_shell_version: "1",
+    });
+    await insert(t.sql, "card_batches", { id: batch, edition_id: s.edition, key_id: key, quantity: 1 });
+    await insert(t.sql, "card_entitlements", {
+      ...s.link, order_item_id: null, copy_id: copyId, batch_id: batch, key_id: key,
+      edition_id: s.edition, secret_hmac_hex: sha256(copyId),
+    });
+    const id = await s.queue(1);
+    await q("update card_entitlements set status = 'withdrawn' where copy_id = $1", [copyId]);
+    await expectRefused(s.grant(2), "media_card_ineligible");
+    await expectRefused(claim(id), "media_card_ineligible");
+  });
+
+  it("supports PostgresDeletionStore.registerPromotion on paid orders, replays, restrictions and release immutability", async () => {
+    const harness = await openHarness(t, (db, append) => new PostgresDeletionStore(db, append));
+    try {
+      const { store } = await harness.open();
+      const s = await seed();
+      const req = { orderId: s.order, generation: 1, promotionId: "promo-1", finalKey: `orders/${s.order}/final.png` };
+      expect(await store.registerPromotion(req)).toEqual({ ok: true });
+      expect(await store.registerPromotion(req)).toEqual({ ok: true });
+      await store.releasePromotion(s.order, "released-first");
+      await expectRefused(
+        q("update media_promotions set order_generation = 1, final_key = $2, registered_at = now() where order_id = $1 and promotion_id = 'released-first'",
+          [s.order, `orders/${s.order}/other.png`]),
+        "append_only",
+      );
+      await insert(t.sql, "payment_restrictions", { stripe_charge_id: s.charge, hold: "refund" });
+      // Replay of the already-registered row returns before INSERT.
+      expect(await store.registerPromotion(req)).toEqual({ ok: true });
+      // Fresh promotion after a hold is refused by the new eligibility guard.
+      await expectRefused(
+        store.registerPromotion({ ...req, promotionId: "promo-2", finalKey: `orders/${s.order}/final-2.png` }),
+        ineligible,
+      );
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("freezes ai_vendor_job_id on a failed job through DELETED", async () => {
+    const s = await seed();
+    const id = await s.queue(1);
+    await claim(id);
+    await change(id, "ai_vendor_job_id = 'vendor_keep'");
+    await status(id, "failed");
+    await startDeletion(t.sql, s.order);
+    await asApp(async () => {
+      await expectRefused(change(id, "ai_vendor_job_id = 'vendor_other'"), "mode_b_jobs_frozen");
+    });
   });
 
   it.each(stops)("yields to a concurrent %s in either order", async (_, rule, stop) => {
@@ -453,6 +520,72 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
       await stop(writer, s);
       await writer.query("commit");
       await expectRefused(worker.query("commit"), rule);
+    });
+  });
+
+  it.each(stops)("yields qa_passed -> promoted to a concurrent %s in either order", async (_, rule, stop) => {
+    const s = await seed();
+    await card(s);
+    const id = await s.queue(1);
+    await claim(id);
+    await status(id, "qa_passed");
+    await twoConnections(t, async (worker, writer) => {
+      await worker.query("set local lock_timeout = '250ms'");
+      await stop(writer, s);
+      await expect(status(id, "promoted", worker)).rejects.toMatchObject({ code: "40001" });
+      await writer.query("rollback");
+    });
+    await twoConnections(t, async (worker, writer) => {
+      await writer.query("set local lock_timeout = '250ms'");
+      await status(id, "promoted", worker);
+      await stop(writer, s);
+      await writer.query("commit");
+      await expectRefused(worker.query("commit"), rule);
+    });
+  });
+
+  it("serializes media_promotions inserts against concurrent restriction, order lock at commit, and deletion", async () => {
+    // Concurrent restriction held first -> NOWAIT probe raises 40001 (not deadlock).
+    await twoConnections(t, async (worker, writer) => {
+      const s = await seed();
+      await worker.query("set local lock_timeout = '250ms'");
+      await insert(writer, "payment_restrictions", { stripe_charge_id: s.charge, hold: "refund" });
+      await expect(s.promote(uid("promotion"), worker)).rejects.toMatchObject({ code: "40001" });
+      await writer.query("rollback");
+    });
+    // Concurrent orders lock held first -> NOWAIT probe raises 40001 (not deadlock).
+    await twoConnections(t, async (worker, writer) => {
+      const s = await seed();
+      await worker.query("set local lock_timeout = '250ms'");
+      await writer.query("select 1 from orders where id = $1 for no key update", [s.order]);
+      await expect(s.promote(uid("promotion"), worker)).rejects.toMatchObject({ code: "40001" });
+      await writer.query("rollback");
+    });
+    // Concurrent orders lock taken AFTER insert, before COMMIT -> deferred trigger raises 40001 at COMMIT.
+    await twoConnections(t, async (worker, writer) => {
+      const s = await seed();
+      await worker.query("set local lock_timeout = '250ms'");
+      await s.promote(uid("promotion"), worker);
+      await writer.query("select 1 from orders where id = $1 for no key update", [s.order]);
+      await expect(worker.query("commit")).rejects.toMatchObject({ code: "40001" });
+      await writer.query("rollback");
+    });
+    // media_promotions_active holds order_fences FOR UPDATE -> concurrent deletion waits/fails cleanly.
+    await twoConnections(t, async (worker, writer) => {
+      const s = await seed();
+      await writer.query("set local lock_timeout = '200ms'");
+      await s.promote(uid("promotion"), worker);
+      await expect(startDeletion(writer, s.order)).rejects.toMatchObject({ code: "55P03" });
+      await worker.query("commit");
+    });
+    // Concurrent payment restriction commits -> deferred check refuses promotion.
+    await twoConnections(t, async (worker, writer) => {
+      const s = await seed();
+      await writer.query("set local lock_timeout = '250ms'");
+      await s.promote(uid("promotion"), worker);
+      await insert(writer, "payment_restrictions", { stripe_charge_id: s.charge, hold: "refund" });
+      await writer.query("commit");
+      await expectRefused(worker.query("commit"), ineligible);
     });
   });
 });
