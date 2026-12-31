@@ -79,6 +79,23 @@ export async function acrossPort<T>(call: () => T | Promise<T>): Promise<T> {
   }
 }
 
+/** The same for a call that may hang. The caller stops waiting for it, but cannot stop it. */
+export function callPort<T>(call: () => Promise<T>, timeoutMs: number): Promise<T> {
+  return acrossPort(async () => {
+    // Before the timer, so that a call that ends at the last moment is still in time.
+    const work = call();
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new PortError("call_timeout")), timeoutMs);
+    });
+    try {
+      return await Promise.race([work, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+}
+
 /** The time in milliseconds. */
 export function readClock(clock: Clock): Promise<number> {
   return acrossPort(() => z.number().parse(clock.now().getTime()));

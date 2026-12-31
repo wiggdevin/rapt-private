@@ -187,6 +187,18 @@ function lex(sql: string): Token[] {
   return tokens;
 }
 
+const ESCAPE = /\\(?:([0-7]{1,3})|x([\da-fA-F]{1,2})|u([\da-fA-F]{4})|U([\da-fA-F]{8})|([\s\S]))/g;
+const CONTROL: Record<string, string> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+
+/** What an E'' string holds, so that `\n` between two words separates them. */
+function unescaped(content: string): string {
+  return content.replace(ESCAPE, (_, octal?: string, hex?: string, u4?: string, u8?: string, char = "") => {
+    if (!octal && !hex && !u4 && !u8) return CONTROL[char] ?? char;
+    const code = octal ? parseInt(octal, 8) & 0xff : parseInt((hex ?? u4 ?? u8)!, 16);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : "\ufffd"; // Postgres refuses a larger one
+  });
+}
+
 /** Block comments nest in Postgres. */
 function commentEnd(sql: string, start: number): number {
   const marks = /\/\*|\*\//g;
@@ -256,7 +268,8 @@ function searchableTokens(sql: string, inString = false): string[] {
     }
     if (kind !== "quoted") return [word(token)];
     if (text.startsWith('"')) return inString && /\s/.test(text) ? inside(text.slice(1).replace(/"$/, ""), true) : [text];
-    return inside(text.replace(/^e?'/i, "").replace(/'$/, ""), true);
+    const content = text.replace(/^e?'/i, "").replace(/'$/, "");
+    return inside(/^e/i.test(text) ? unescaped(content) : content, true);
   });
   return [...words, ...comments];
 }
