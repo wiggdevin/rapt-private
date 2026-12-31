@@ -95,9 +95,12 @@ const DAY = 86_400_000;
 const URL_PIECES = ["a", "7", "-", ".", "/", "%20", "&", "=", "?", '"', "<", ">", "'", " ", "\u00e9", "\u4e2d"] as const;
 
 const TRACKING_HOSTS = ["tracking.example.com", "post.example", "192.0.2.7"] as const;
+/** Hosts the generated config does not list, so a link to one is left out. */
+const UNLISTED_HOSTS = ["vendor.example.net", "wwwapps.ups.com"] as const;
 
 /** An https URL off the card paths. Raw characters a URL must encode are left for the renderer to deal with. */
-export const trackingUrl = (s: Source): string => `https://${s.pick(TRACKING_HOSTS)}/t/${s.string(URL_PIECES, 0, 10)}`;
+export const trackingUrl = (s: Source): string =>
+  `https://${s.pick([...TRACKING_HOSTS, ...TRACKING_HOSTS, ...UNLISTED_HOSTS])}/t/${s.string(URL_PIECES, 0, 10)}`;
 
 export const siteUrl = (s: Source): string =>
   `https://${s.pick(["raptcards.com", "www.raptcards.com"])}/${s.pick(["", "help", "orders/1", "support"])}` +
@@ -149,7 +152,7 @@ export function cardShipped(s: Source): CardShippedInput {
     shippedAt: when(s, shipped),
     carrier: s.optional(() => text(s, 80)),
     trackingNumber: s.optional(() => text(s, 80)),
-    trackingUrl: trackingUrl(s),
+    trackingUrl: s.optional(() => trackingUrl(s)),
     estimatedDelivery: s.optional(() => {
       const earliest = shipped + s.int(10) * DAY;
       const latest = s.optional(() => when(s, earliest + s.int(10) * DAY));

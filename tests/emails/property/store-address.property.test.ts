@@ -200,12 +200,15 @@ describe("a link field carries no store address", SUITE, () => {
     );
   });
 
-  it("and a tracking link uses only an allowed host", () => {
+  it("and a tracking link is shown only on an allowed host", () => {
     forAll(
       (s) => `${s.string([..."abcxyz019-"], 1, 8) || "a"}.${s.pick(["com", "example", "example.com", "ups.com"])}`,
       (host) => {
         if (host === "tracking.example.com" || host.startsWith("-")) return;
-        expect(() => tracking.render(`https://${host}/t/1`)).toThrow(EmailValidationError);
+        const email = tracking.render(`https://${host}/t/1`);
+        expect(email.html).not.toContain(`//${host}/`);
+        expect(email.text).not.toContain(`//${host}/`);
+        expect(email.text).not.toContain("Track your package");
       },
       300,
     );

@@ -26,6 +26,7 @@ export const ENCODED_WORD_MESSAGE = "must not contain an encoded mail header wor
  * one way to do that, and gets its own message.
  */
 export function refuseStoreAddress(value: string, ctx: z.RefinementCtx): void {
+  if (LONE_SURROGATE.test(value)) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be well-formed Unicode" });
   if (ENCODED_WORD.test(value)) ctx.addIssue({ code: z.ZodIssueCode.custom, message: ENCODED_WORD_MESSAGE });
   const cardLink = isScanLink(value);
   if (!cardLink && !namesStoreHost(value)) return;
@@ -33,6 +34,14 @@ export function refuseStoreAddress(value: string, ctx: z.RefinementCtx): void {
 }
 
 const CONTROL_CHARACTERS = /[\p{Cc}\u2028\u2029]/u;
+/** Half of a surrogate pair. With the `u` flag a whole pair is one code point and does not match. */
+const LONE_SURROGATE = /\p{Cs}/u;
+/**
+ * `www.` with a host name after it: a letter or digit, or dotted labels of any
+ * characters ending in a suffix. "Awww." at the end of a word or a sentence is
+ * not one.
+ */
+const WWW_HOST = /www\.(?:[\p{L}\p{N}]|(?:[^\s./]+\.)+\p{L}[\p{L}\p{M}])/u;
 /** Bidirectional embedding, override and isolate controls. Ordinary right-to-left text does not need them. */
 const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/;
 /** Characters that draw nothing on their own. */
@@ -49,19 +58,18 @@ const text = (max: number) =>
     .string()
     // Checked before trimming, which would silently remove a leading or trailing one.
     .refine((value) => !CONTROL_CHARACTERS.test(value), { message: "must be a single line without control characters" })
+    .pipe(z.string().trim().min(1).max(max))
+    // A stage of its own, so that an over-long value is refused before the costly checks read it.
     .pipe(
       z
         .string()
-        .trim()
-        .min(1)
-        .max(max)
         .superRefine(refuseStoreAddress)
         .refine((value) => !BIDI_CONTROLS.test(value), { message: "must not contain bidirectional controls" })
         .refine((value) => value.replace(INVISIBLE, "") !== "", { message: "must contain visible characters" })
         .refine(
           (value) => {
             const canonical = canonicalize(value) ?? "";
-            return !canonical.includes("://") && !canonical.includes("www.");
+            return !canonical.includes("://") && !WWW_HOST.test(canonical);
           },
           { message: "must not contain a web address" },
         ),
@@ -163,8 +171,8 @@ const httpsUrlBase = z.string().max(MAX_URL_LENGTH);
 
 /**
  * An absolute https URL without credentials that carries neither a scan link nor
- * the store's address. Used for carrier tracking; the renderer also holds its
- * host to the configured carrier hosts.
+ * the store's address. Used for carrier tracking; the renderer only shows one
+ * whose host is a configured carrier's.
  */
 export const externalHttpsUrl = httpsUrlBase.transform((value, ctx) => checkUrl(value, ctx) ?? z.NEVER);
 
@@ -259,8 +267,11 @@ export const cardShippedSchema = z
     shippedAt: isoTimestamp,
     carrier: text(80).optional(),
     trackingNumber: text(80).optional(),
-    /** Carrier tracking page. The renderer also holds its host to the configured carrier hosts. */
-    trackingUrl: externalHttpsUrl,
+    /**
+     * Carrier tracking page. The renderer leaves the link out of the email unless
+     * its host is a configured carrier's.
+     */
+    trackingUrl: externalHttpsUrl.optional(),
     estimatedDelivery: z
       .object({ earliest: isoTimestamp, latest: isoTimestamp.optional() })
       .strict()
@@ -325,7 +336,7 @@ export const deletionReceiptSchema = z
     receiptId: z
       .string()
       .regex(/^[A-Za-z0-9_.:-]{1,128}$/)
-      .superRefine(refuseStoreAddress),
+      .pipe(z.string().superRefine(refuseStoreAddress)),
     orderGeneration: z.number().int().positive().safe(),
     status: z.enum(["PROVISIONAL", "FINAL"]),
     issuedAt: isoTimestamp,

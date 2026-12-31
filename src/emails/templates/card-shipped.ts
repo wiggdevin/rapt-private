@@ -27,18 +27,30 @@ export function cardShipped(data: CardShippedData, _ctx: TemplateContext): Templ
     paragraph(greeting(data.customerName)),
     paragraph("Your card has been printed and handed to the carrier."),
     details(rows),
-    button("Track your package", data.trackingUrl),
-    link("Or open the tracking page directly", data.trackingUrl),
-    note("Tracking can take up to a day to show the first scan."),
   ];
+  // With no usable link the carrier and tracking number above are what the customer gets.
+  if (data.trackingUrl) {
+    blocks.push(
+      button("Track your package", data.trackingUrl),
+      link("Or open the tracking page directly", data.trackingUrl),
+    );
+  }
+  if (data.trackingUrl || data.trackingNumber) {
+    blocks.push(note("Tracking can take up to a day to show the first scan."));
+  }
+
+  let preheader = "Your card is printed and on its way.";
+  if (data.estimatedDelivery) {
+    preheader = `Printed and on its way. Estimated delivery ${deliveryWindow(data.estimatedDelivery)}.`;
+  } else if (data.trackingUrl) {
+    preheader = "Printed and on its way. Your tracking link is inside.";
+  }
 
   return {
     subject: `Your card has shipped (order ${data.orderId})`,
     fallbackSubject: "Your card has shipped",
     kind: ORDER_MESSAGE_KIND,
-    preheader: data.estimatedDelivery
-      ? `Printed and on its way. Estimated delivery ${deliveryWindow(data.estimatedDelivery)}.`
-      : "Printed and on its way. Your tracking link is inside.",
+    preheader,
     blocks,
     reason: `You are receiving this email because order ${data.orderId} shipped.`,
     idempotencyKey: `card_shipped/${data.orderId}`,

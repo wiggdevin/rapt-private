@@ -54,7 +54,7 @@ export interface EmailSendConfig {
   footerLine?: string;
   /**
    * Hosts a tracking link may use, matched exactly. Replaces the built-in list of
-   * carrier hosts when given.
+   * carrier hosts when given. A link on any other host is left out of the email.
    */
   trackingHosts?: readonly string[];
 }
@@ -169,9 +169,9 @@ const configSchema = z
       message: `must not be on ${SENDING_DOMAIN}, which cannot receive mail`,
     }),
     helpUrl: raptSiteUrl,
-    brandName: z.string().trim().min(1).max(60).superRefine(refuseStoreAddress).default(DEFAULT_BRAND_NAME),
+    brandName: z.string().trim().min(1).max(60).pipe(z.string().superRefine(refuseStoreAddress)).default(DEFAULT_BRAND_NAME),
     siteUrl: raptSiteUrl.default(DEFAULT_SITE_URL),
-    footerLine: z.string().trim().min(1).max(200).superRefine(refuseStoreAddress).optional(),
+    footerLine: z.string().trim().min(1).max(200).pipe(z.string().superRefine(refuseStoreAddress)).optional(),
     trackingHosts: z
       .array(hostname)
       .min(1)
@@ -186,16 +186,10 @@ function parse<S extends z.ZodTypeAny>(schema: S, value: unknown, what: string):
   return result.data as z.output<S>;
 }
 
-/** The tracking link's host must be a known carrier's, on the default port. */
-function assertTrackingHost(trackingUrl: string, allowed: readonly string[]): void {
+/** A known carrier's host, on the default port. */
+function isCarrierLink(trackingUrl: string, allowed: readonly string[]): boolean {
   const url = new URL(trackingUrl);
-  if (url.port === "" && allowed.includes(url.hostname)) return;
-  const issue: z.ZodIssue = {
-    code: z.ZodIssueCode.custom,
-    path: ["trackingUrl"],
-    message: "must be on an allow-listed carrier host",
-  };
-  throw new EmailValidationError("card_shipped data", new z.ZodError([issue]));
+  return url.port === "" && allowed.includes(url.hostname);
 }
 
 function buildContent(
@@ -207,9 +201,10 @@ function buildContent(
     case "order_confirmation":
       return orderConfirmation(parse(orderConfirmationSchema, request.data, "order_confirmation data"), ctx);
     case "card_shipped": {
-      const data = parse(cardShippedSchema, request.data, "card_shipped data");
-      assertTrackingHost(data.trackingUrl, trackingHosts);
-      return cardShipped(data, ctx);
+      const { trackingUrl, ...data } = parse(cardShippedSchema, request.data, "card_shipped data");
+      // A link elsewhere is left out, and the customer still hears that the card shipped.
+      const usable = trackingUrl !== undefined && isCarrierLink(trackingUrl, trackingHosts);
+      return cardShipped(usable ? { ...data, trackingUrl } : data, ctx);
     }
     case "gift_received":
       return giftReceived(parse(giftReceivedSchema, request.data, "gift_received data"), ctx);
@@ -303,7 +298,7 @@ export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig):
     footerLines,
   };
 
-  const displayName = brandName.replace(/[<>"\\,;:@]/g, "").trim();
+  const displayName = brandName.replace(/[<>"\\,;:@]/g, "").trim() || DEFAULT_BRAND_NAME;
   const text = renderLayoutText(layout);
   assertNoScanLink(
     {

@@ -99,7 +99,8 @@ function expectFrame(
   const brand = collapsed(config.brandName ?? "Rapt Cards");
   const subject = collapsed(expected.subject);
   expect(email.subject).toBe(subject.length <= MAX_SUBJECT_LENGTH ? subject : expected.fallback);
-  expect(email.from).toBe(`${brand.replace(/[<>"\\,;:@]/g, "").trim()} <${config.fromAddress}>`);
+  // A brand name made only of punctuation leaves nothing to show, so the default stands in.
+  expect(email.from).toBe(`${brand.replace(/[<>"\\,;:@]/g, "").trim() || "Rapt Cards"} <${config.fromAddress}>`);
   expect(email.replyTo).toBe(config.replyTo);
   expect(read.brand).toBe(brand);
   expect(read.blocks[0]).toEqual({ type: "heading", text: expected.heading });
@@ -161,13 +162,17 @@ describe("what both bodies show matches the input", SUITE, () => {
       const earliest = window && date(window.earliest);
       const latest = window?.latest ? date(window.latest) : undefined;
       const span = latest && latest !== earliest ? `${earliest} to ${latest}` : earliest;
+      const listed = data.trackingUrl && config.trackingHosts?.includes(new URL(data.trackingUrl).hostname);
+      const link = listed ? normalised(data.trackingUrl as string) : undefined;
       expectFrame(rendered, config, {
         subject: `Your card has shipped (order ${data.orderId})`,
         fallback: "Your card has shipped",
         heading: "Your card is on its way",
         preheader: span
           ? `Printed and on its way. Estimated delivery ${span}.`
-          : "Printed and on its way. Your tracking link is inside.",
+          : link
+            ? "Printed and on its way. Your tracking link is inside."
+            : "Your card is printed and on its way.",
         reason: `You are receiving this email because order ${data.orderId} shipped.`,
         kind: ORDER_KIND,
       });
@@ -182,7 +187,8 @@ describe("what both bodies show matches the input", SUITE, () => {
         ]),
       );
       expect(paragraphs(read)).toContain(greeting(data.customerName));
-      expect(read.hrefs).toEqual([normalised(data.trackingUrl), normalised(data.trackingUrl)]);
+      expect(read.hrefs).toEqual(link ? [link, link] : []);
+      expect(rendered.email.text.includes("Track your package:")).toBe(link !== undefined);
     });
   });
 

@@ -22,7 +22,6 @@ import {
 
 const SCAN = "must not contain a card scan link";
 const STORE = "must not name the store's web address";
-const CARRIER = "must be on an allow-listed carrier host";
 
 type Attempt = [field: string, render: (value: string) => unknown];
 
@@ -176,6 +175,123 @@ describe("free text never names the store's hostname", () => {
   });
 });
 
+const CARRIER_AND_NUMBER = { carrier: "Example Post", trackingNumber: "TEST0000000001" };
+
+/** A shipping email that went out with the carrier and number as text and no tracking link at all. */
+function expectSentWithoutLink(email: ReturnType<typeof shipped>): void {
+  const hrefs = [...email.html.matchAll(/href="([^"]*)"/g)].map((match) => match[1]);
+  expect(hrefs.filter((href) => !href?.startsWith("https://raptcards.com"))).toEqual([]);
+  for (const body of [email.html, email.text]) {
+    expect(body).not.toMatch(/Track your package|tracking page|tracking link/i);
+    expect(body).toContain(cardShippedFixture.carrier);
+    expect(body).toContain(cardShippedFixture.trackingNumber);
+  }
+}
+
+describe("a shipping email with no usable tracking link is still sent", () => {
+  const byDefault: EmailSendConfig = { ...TEST_CONFIG, trackingHosts: undefined };
+  const estimates = [undefined, { earliest: "2027-01-18T00:00:00.000Z" }];
+
+  it.each([
+    undefined,
+    "https://vendor.example.net/t/TEST0000000001",
+    "https://wwwapps.ups.com/t/TEST0000000001",
+    "https://tracking.example.com/t/TEST0000000001",
+  ])("sends it for the tracking link %s", (trackingUrl) => {
+    for (const estimatedDelivery of estimates) {
+      const email = shipped({ ...CARRIER_AND_NUMBER, trackingUrl, estimatedDelivery }, byDefault);
+      expectSentWithoutLink(shipped({ trackingUrl, estimatedDelivery }, byDefault));
+      expect(email.text).toContain("Carrier: Example Post");
+      expect(email.text).toContain("Tracking number: TEST0000000001");
+      expect(email.text).toContain("Tracking can take up to a day to show the first scan.");
+      expect(email.html).not.toContain("vendor.example.net");
+    }
+  });
+
+  it("says nothing about tracking when there is neither a link nor a number", () => {
+    const nothing = { trackingUrl: undefined, trackingNumber: undefined, carrier: undefined, estimatedDelivery: undefined };
+    const email = shipped(nothing, byDefault);
+    expect(email.text).not.toMatch(/tracking/i);
+    expect(email.html).toContain("Your card is printed and on its way.");
+  });
+
+  it.each([
+    ["https://raptcards.com/c/TESTCODE", SCAN],
+    ["https://vendor.example.net/r?u=https://raptcards.com/c/TESTCODE", SCAN],
+    ["https://vendor.example.net/r?u=raptcards.com", STORE],
+    ["https://vendor.example.net/raptcards.com", STORE],
+  ])("still refuses %s on a host that is not listed", (trackingUrl, message) => {
+    expect(refusal(() => shipped({ trackingUrl }, byDefault))).toEqual([message]);
+  });
+
+  it.each(["http://www.ups.com/track", "not a link", "", "javascript:alert(1)"])(
+    "still refuses the unusable value %j",
+    (trackingUrl) => {
+      expect(refusal(() => shipped({ trackingUrl }, byDefault))).not.toBeNull();
+    },
+  );
+});
+
+describe("product titles that end a word in www", () => {
+  it.each(["Awww.", "Awww. Happy Birthday!", "Ewww. Gross Card", "Awww.\u{1f60d}", "www."])("accepts %j", (title) => {
+    expect(() => order({ items: [{ description: title, quantity: 1, unitAmountCents: 2400 }], totalCents: 3114 })).not.toThrow();
+    expect(() => gift({ cardName: title, senderName: title })).not.toThrow();
+  });
+
+  it.each([
+    "www.example.com",
+    "see www.example",
+    "Awww.so",
+    "WWW.EXAMPLE.ORG",
+    "\uff57\uff57\uff57\uff0eexample.com",
+    "www\u3002example.com",
+    "www.%65xample.com",
+    "www.\u200bexample.com",
+    "www.\u4f8b\u3048.jp",
+    "www.\u{1f355}.ws",
+    "www.-example.com",
+    "www.\u{1f600}.t.co",
+    "www.\u2603.x.com",
+    "www.\u{1f355}.x1.com",
+    "www.\u2603.s3.amazonaws.com",
+    "www.\u00a9.x.com",
+    "www.\u2603.\u092d\u093e\u0930\u0924",
+    "Visit www.\u{1f49c}.a1.example.com/win",
+  ])("still refuses %j", (value) => {
+    expect(refusal(() => gift({ cardName: value }))).toEqual(["must not contain a web address"]);
+  });
+});
+
+describe("an over-long value is refused before the costly checks read it", () => {
+  const long = "raptcards.com/".repeat(20);
+
+  it.each([
+    ["customer text", () => gift({ senderName: long })],
+    ["brand name", () => gift({}, { ...TEST_CONFIG, brandName: long })],
+    ["footer line", () => gift({}, { ...TEST_CONFIG, footerLine: long })],
+    ["receipt id", () => receipt({ receiptId: long })],
+  ])("reports only the %s limit", (_name, attempt) => {
+    const messages = refusal(attempt);
+    expect(messages).toHaveLength(1);
+    expect(messages).not.toContain(SCAN);
+    expect(messages).not.toContain(STORE);
+  });
+});
+
+describe("text that is not well formed, and a brand name with nothing to show", () => {
+  it.each(["Sam\ud800", "\udc00Sam"])("refuses %j", (value) => {
+    expect(refusal(() => gift({ senderName: value }))).toEqual(["must be well-formed Unicode"]);
+  });
+
+  it("keeps a whole surrogate pair", () => {
+    expect(() => gift({ senderName: "Sam \u{1f49c}" })).not.toThrow();
+  });
+
+  it.each(["@", '<">'])("gives the From name the default brand when %j leaves none", (brandName) => {
+    expect(gift({}, { ...TEST_CONFIG, brandName }).from).toBe(`Rapt Cards <${TEST_CONFIG.fromAddress}>`);
+  });
+});
+
 describe("a link field is held to its allow-list and carries no store address", () => {
   const byDefault: EmailSendConfig = { ...TEST_CONFIG, trackingHosts: undefined };
 
@@ -189,14 +305,15 @@ describe("a link field is held to its allow-list and carries no store address", 
     "https://ups.com/track",
     "https://www.ups.com:8443/track",
     "https://www.ups.com./track",
-  ])("refuses %s when no carrier list is configured", (trackingUrl) => {
-    expect(refusal(() => shipped({ trackingUrl }, byDefault))).toEqual([CARRIER]);
+  ])("leaves a link to %s out when no carrier list is configured", (trackingUrl) => {
+    expectSentWithoutLink(shipped({ trackingUrl }, byDefault));
   });
 
   it("lets the send config replace the carrier list", () => {
     const config = { ...TEST_CONFIG, trackingHosts: ["Parcels.Example.NET"] };
-    expect(() => shipped({ trackingUrl: "https://parcels.example.net/1" }, config)).not.toThrow();
-    expect(refusal(() => shipped({ trackingUrl: "https://www.ups.com/track" }, config))).toEqual([CARRIER]);
+    const listed = shipped({ trackingUrl: "https://parcels.example.net/1" }, config);
+    expect(listed.text).toContain("Track your package: https://parcels.example.net/1");
+    expectSentWithoutLink(shipped({ trackingUrl: "https://www.ups.com/track" }, config));
   });
 
   it.each(["", "https://www.ups.com", "ups", "www.ups.com/track", "*.ups.com"])(

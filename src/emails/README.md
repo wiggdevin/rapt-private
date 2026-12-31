@@ -42,8 +42,9 @@ needs more is refused. If `raptcards.com` appears anywhere in the
 result, accents and other marks ignored, the value is refused, whatever stands
 before or after it.
 
-Free text also may not hold an encoded mail header word (`=?utf-8?b?...`), which a
-mail client would decode in the subject or the From name.
+Free text must be well-formed Unicode. It also may not hold an encoded mail header
+word (`=?utf-8?b?...`), which a mail client would decode in the subject or the
+From name.
 
 So `help@raptcards.com`, `evil-raptcards.com` and `raptcards.community` are
 refused too. That is the price of not guessing where a mail client will start or
@@ -58,6 +59,12 @@ Each link field has a list of hosts it may use:
   built-in list is `tools.usps.com`, `www.ups.com`, `www.fedex.com` and
   `www.dhl.com`. Giving `trackingHosts` replaces that list, so to add a carrier
   pass `[...DEFAULT_TRACKING_HOSTS, "its.host"]`.
+
+A shipping email whose tracking link is missing, or is on a host that is not
+listed, is still sent: the link is left out and the carrier name and tracking
+number are shown as text. A link that carries a card link or names the store is
+refused on any host. A link that is given must be an absolute https URL: when
+there is none, leave `trackingUrl` out rather than pass `null` or an empty string.
 
 No query key, query value or fragment may name the store, read the same way as
 free text, which covers redirect parameters. On another host neither may the path.
@@ -78,7 +85,7 @@ tracking link instead.
 ## Known limits
 
 - Bare domain names other than the store's (`example.com`) are accepted in
-  customer text. `://` and `www.` are not. A mail client may still link a bare
-  domain.
+  customer text. `://` is not, and nor is `www.` followed by a host name. A mail
+  client may still link a bare domain.
 - The store's hostname written with look-alike letters from another script is not
   detected. It is not a working link, and the card is the sender's to share.
