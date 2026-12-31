@@ -214,6 +214,33 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
   });
 
+  it("takes a confirmation that comes after the clean sweep, and finishes the receipt with the next one", async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "late";
+    await store.createActiveOrder(orderId);
+    await store.declareExternalCopies({ orderId, copies: ids(["late-1"]) });
+    await store.beginDeletion({ orderId, horizonMs: 1_000 });
+    await store.recordDurableDeleteOrder(orderId, 2);
+    await store.markDurableDeleteRecorded(orderId);
+    await store.closeExternalCopies({ orderId, copies: [] });
+    const sweep = async (kind: "first" | "second") => {
+      const begun = await store.beginSweep({ orderId, kind });
+      return store.recordSweep({ orderId, seq: begun.ok ? begun.ticket.seq : 0, leftovers: 0 });
+    };
+    await sweep("first");
+    // The second time inside the correction that a copy found after FINAL has opened.
+    for (const copyId of ["late-1", "late-2"]) {
+      await store.declareExternalCopies({ orderId, copies: ids([copyId]) });
+      await clock.advance(5_000);
+      expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "PROVISIONAL" } });
+      await clock.advance(1_000);
+      await store.confirmExternalCopy({ orderId, copyId, confirmedBy: "v", evidenceRef: "e" });
+      expect(await store.getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", externalCopies: { ai_vendor: "confirmed" } });
+      expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
+    }
+    expect(await store.listIncidents(orderId)).toHaveLength(1);
+  });
+
   it("keeps the first answer of the ledger, and stores nothing that is not one", async () => {
     let answer: unknown;
     let asked = 0;
