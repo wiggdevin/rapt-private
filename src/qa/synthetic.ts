@@ -120,6 +120,7 @@ function goodRecord(random: () => number, assetKind: QaMeasurements["assetKind"]
       dominantColorFraction: between(0.05, 0.6),
     },
     print: composite ? { ...PRINT } : null,
+    blurReferenceLongSidePx: composite ? null : 1600,
     regions: { declaredCount: composite ? 3 : 0, faceCount: faces, minSafeMarginIn: composite ? between(0.02, 1) : null, minLaplacianVariance: between(45, 700) },
     vision: {
       status: "ok",
