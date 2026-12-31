@@ -1,6 +1,10 @@
 /** Anything else is refused: a slash in an id would put one order's files inside the prefix that another order's deletion sweeps. */
 export function assertFencedOrderId(orderId: string): void {
-  if (typeof orderId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(orderId)) throw new Error("Invalid order id");
+  if (!isFencedOrderId(orderId)) throw new Error("Invalid order id");
+}
+
+export function isFencedOrderId(orderId: unknown): boolean {
+  return typeof orderId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(orderId);
 }
 
 export function stagingKeyFor(orderId: string, generation: number, attempt: number): string {

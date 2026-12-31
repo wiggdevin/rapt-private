@@ -1,360 +1,412 @@
-export type OrderDeletionState = "ACTIVE" | "DELETING" | "DELETED";
-export type ExternalCopyStatus = "not_applicable" | "outstanding" | "confirmed";
+import { randomUUID } from "node:crypto";
+import type { MediaBucket, StoredMedia, SweepableBucket } from "./bucket.js";
+import { effectiveHorizonMs, resolveHorizonLimits, type DeletionHorizonLimits } from "./horizon.js";
+import {
+  finalPrefixFor,
+  isExactEtag,
+  isFencedOrderId,
+  isFinalFilename,
+  isStagingKeyOf,
+  MEDIA_ROOTS,
+  mediaPrefixesFor,
+  stagingKeyFor,
+} from "./keys.js";
+import type {
+  DeletionReceiptRecord,
+  DurableDeletionStore,
+  ExternalCopyConfirmation,
+  FencedOrderRecord,
+  FenceRefusal,
+  IdRefusal,
+  SweepKind,
+  SweepRefusal,
+  SweepResultRefusal,
+  SweepTicket,
+} from "./ports.js";
 
-export interface FencedOrderRecord {
-  orderId: string;
-  deletionState: OrderDeletionState;
-  orderGeneration: number;
-  inFlightPromotions: number;
-  durableDeleteRecorded: boolean;
-  deletionStartedAtMs?: number;
-  horizonExpiresAtMs?: number;
+export * from "./bucket.js";
+export * from "./horizon.js";
+export { finalPrefixFor, mediaPrefixesFor, stagingKeyFor, stagingPrefixFor, temporaryPrefixFor } from "./keys.js";
+export * from "./memory.js";
+export * from "./memory-bucket.js";
+export * from "./ports.js";
+export { isSendableDeletionReceipt, type SendableDeletionReceipt } from "./receipts.js";
+
+export interface FenceBuckets {
+  /** Where uploads arrive and finished files are kept. */
+  media: MediaBucket;
+  /** Every other bucket that can hold media of an order, such as a backup. One that is missing here is never swept. */
+  others: readonly SweepableBucket[];
 }
 
-export interface ExternalCopiesState {
-  ai_vendor: ExternalCopyStatus;
-  downloaded_print_composite: ExternalCopyStatus;
-  print_vendor: ExternalCopyStatus;
+/** Best effort. The fence never waits for it and never relies on it. */
+export interface DeletionJobCanceller {
+  cancelJobs(orderId: string): Promise<void>;
 }
 
-export interface DeletionReceiptRecord {
-  receiptId: string;
-  orderId: string;
-  orderGeneration: number;
-  status: "PROVISIONAL" | "FINAL";
-  internalPrefixEmptyVerifiedAt: string;
-  horizonSatisfied: boolean;
-  externalCopies: ExternalCopiesState;
-  issuedAt: string;
-  finalizedAt?: string;
+export interface DeletionFenceOptions {
+  /** What the horizon is computed from. See `DEFAULT_DELETION_HORIZON_LIMITS`. */
+  limits?: Partial<DeletionHorizonLimits>;
+  /** Can only lengthen the computed horizon. */
+  maxGrantHorizonMs?: number;
+  jobs?: DeletionJobCanceller;
+  /** Told about a failed cancellation. The deletion goes on without it, also if this throws. */
+  onCancelFailure?: (error: unknown) => void;
+  /** Waits before the release of a promotion is tried again. `failures` counts from 1. For tests. */
+  pauseAfter?: (failures: number) => Promise<void>;
 }
 
-export interface MediaBucketAdapter {
-  putObject(key: string, bytes: string, grantExpiresAtMs?: number): Promise<void>;
-  copyObject(srcKey: string, dstKey: string): Promise<void>;
-  listPrefix(prefix: string): Promise<string[]>;
-  listVersions(prefix: string): Promise<string[]>;
-  listMultipartUploads(prefix: string): Promise<string[]>;
-  deleteAllUnderPrefix(prefix: string): Promise<{ deletedObjects: number; deletedVersions: number; abortedMultiparts: number }>;
-}
+const RELEASE_TRIES = 3;
 
-export interface DurableDeletionStore {
-  getOrder(orderId: string): Promise<FencedOrderRecord | null>;
-  saveOrder(rec: FencedOrderRecord): Promise<void>;
-  /** Atomically patches deletion metadata WITHOUT ever clobbering concurrent inFlightPromotions counter. */
-  patchOrder(
+export type PromotionRefusal =
+  | FenceRefusal
+  | IdRefusal
+  | "wrong_staging_key"
+  | "invalid_filename"
+  | "unverified_source"
+  | "source_changed"
+  | "source_missing";
+export type PromotionResult = { promoted: true } | { promoted: false; reason: PromotionRefusal };
+
+export type DeletionNotReadyCode = SweepRefusal | SweepResultRefusal | "media_remains";
+
+/** The deletion is not finished. Call the same method again: at `retryAtMs` for `horizon_not_passed`. */
+export class DeletionNotReadyError extends Error {
+  constructor(
+    readonly code: DeletionNotReadyCode,
     orderId: string,
-    patch: Partial<Omit<FencedOrderRecord, "orderId" | "inFlightPromotions">>,
-  ): Promise<FencedOrderRecord>;
-  /** Atomically increments inFlightPromotions ONLY IF deletionState === 'ACTIVE' && generation matches (prevents reopening DELETING!). */
-  acquirePromotionSlot(orderId: string, expectedGeneration: number): Promise<{ acquired: boolean; reason?: string }>;
-  /** Atomically decrements inFlightPromotions without ever overwriting deletionState or generation! */
-  releasePromotionSlot(orderId: string): Promise<void>;
-  getReceipt(orderId: string): Promise<DeletionReceiptRecord | null>;
-  saveReceipt(receipt: DeletionReceiptRecord): Promise<void>;
-  /** Records DELETE_ORDER durably through Log A + Witness B before sweeping. */
-  recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void>;
-}
-
-export class InMemoryMediaBucket implements MediaBucketAdapter {
-  private readonly objects = new Map<string, string>();
-  private readonly versions = new Map<string, string[]>();
-  private readonly multiparts = new Set<string>();
-
-  constructor(private readonly now: () => Date = () => new Date()) {}
-
-  async putObject(key: string, bytes: string, grantExpiresAtMs?: number): Promise<void> {
-    if (grantExpiresAtMs !== undefined && this.now().getTime() >= grantExpiresAtMs) {
-      throw new Error(`Storage-enforced upload grant expired for ${key}`);
-    }
-    this.objects.set(key, bytes);
-    const prev = this.versions.get(key) ?? [];
-    prev.push(`v-${prev.length + 1}`);
-    this.versions.set(key, prev);
+    readonly retryAtMs?: number,
+    options?: ErrorOptions,
+  ) {
+    super(`The deletion of order ${orderId} cannot go on yet: ${code}`, options);
+    this.name = "DeletionNotReadyError";
   }
-
-  addMultipartUpload(key: string): void {
-    this.multiparts.add(key);
-  }
-
-  async copyObject(srcKey: string, dstKey: string): Promise<void> {
-    const data = this.objects.get(srcKey);
-    if (data === undefined) throw new Error(`Missing staging object: ${srcKey}`);
-    await this.putObject(dstKey, data);
-  }
-
-  async listPrefix(prefix: string): Promise<string[]> {
-    return [...this.objects.keys()].filter((k) => k.startsWith(prefix)).sort();
-  }
-
-  async listVersions(prefix: string): Promise<string[]> {
-    return [...this.versions.keys()].filter((k) => k.startsWith(prefix)).sort();
-  }
-
-  async listMultipartUploads(prefix: string): Promise<string[]> {
-    return [...this.multiparts].filter((k) => k.startsWith(prefix)).sort();
-  }
-
-  async deleteAllUnderPrefix(prefix: string): Promise<{ deletedObjects: number; deletedVersions: number; abortedMultiparts: number }> {
-    const objs = await this.listPrefix(prefix);
-    for (const k of objs) this.objects.delete(k);
-    const vers = await this.listVersions(prefix);
-    for (const k of vers) this.versions.delete(k);
-    const mps = await this.listMultipartUploads(prefix);
-    for (const k of mps) this.multiparts.delete(k);
-    return { deletedObjects: objs.length, deletedVersions: vers.length, abortedMultiparts: mps.length };
-  }
-}
-
-export class InMemoryDurableDeletionStore implements DurableDeletionStore {
-  private readonly orders = new Map<string, FencedOrderRecord>();
-  private readonly receipts = new Map<string, DeletionReceiptRecord>();
-  public readonly durableDeleteLog: Array<{ orderId: string; orderGeneration: number }> = [];
-
-  async getOrder(orderId: string): Promise<FencedOrderRecord | null> {
-    const o = this.orders.get(orderId);
-    return o ? { ...o } : null;
-  }
-  async saveOrder(rec: FencedOrderRecord): Promise<void> {
-    this.orders.set(rec.orderId, { ...rec });
-  }
-  async patchOrder(
-    orderId: string,
-    patch: Partial<Omit<FencedOrderRecord, "orderId" | "inFlightPromotions">>,
-  ): Promise<FencedOrderRecord> {
-    const rec = this.orders.get(orderId);
-    if (!rec) throw new Error(`Unknown order ${orderId}`);
-    Object.assign(rec, patch);
-    return { ...rec };
-  }
-  async acquirePromotionSlot(orderId: string, expectedGeneration: number): Promise<{ acquired: boolean; reason?: string }> {
-    const rec = this.orders.get(orderId);
-    if (!rec) return { acquired: false, reason: "order_not_found" };
-    if (rec.deletionState !== "ACTIVE") return { acquired: false, reason: `order_state_${rec.deletionState}` };
-    if (rec.orderGeneration !== expectedGeneration) return { acquired: false, reason: "stale_generation" };
-    rec.inFlightPromotions += 1;
-    return { acquired: true };
-  }
-  async releasePromotionSlot(orderId: string): Promise<void> {
-    const rec = this.orders.get(orderId);
-    if (rec) rec.inFlightPromotions = Math.max(0, rec.inFlightPromotions - 1);
-  }
-  async getReceipt(orderId: string): Promise<DeletionReceiptRecord | null> {
-    const r = this.receipts.get(orderId);
-    return r ? { ...r, externalCopies: { ...r.externalCopies } } : null;
-  }
-  async saveReceipt(receipt: DeletionReceiptRecord): Promise<void> {
-    this.receipts.set(receipt.orderId, { ...receipt, externalCopies: { ...receipt.externalCopies } });
-  }
-  async recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void> {
-    this.durableDeleteLog.push({ orderId, orderGeneration });
-  }
-}
-
-export function stagingKeyFor(orderId: string, generation: number, attempt: number): string {
-  return `staging/${orderId}/${generation}/${attempt}`;
-}
-export function finalPrefixFor(orderId: string): string {
-  return `orders/${orderId}/`;
-}
-export function stagingPrefixFor(orderId: string): string {
-  return `staging/${orderId}/`;
 }
 
 /**
- * Race-Free Customer Media Deletion Fence (Astra 6.3 Verified Protocol 3):
- * - Durable state; terminal DELETING/DELETED can NEVER be reset by registerActiveOrder.
- * - Retrying deletion is idempotent (never double-increments generation).
- * - Waits for registered in-flight promotions to drain AND requires the storage upload expiration
- *   horizon (`maxGrantHorizonMs`) to elapse before marking internal deletion complete.
- * - Sweeps objects, object versions, AND multipart uploads twice + checks emptiness.
+ * The store did not confirm the release of a promotion, so it may still hold the second sweep back. Another promotion does
+ * not release it: call `store.releasePromotion(orderId, promotionId)` once the store answers again.
+ */
+export class PromotionReleaseError extends Error {
+  constructor(
+    readonly orderId: string,
+    readonly promotionId: string,
+    /** Whether the file was copied. Null if storage gave no answer. */
+    readonly copied: boolean | null,
+    /** What failed before the release: the registration or the copy. Undefined if neither did. */
+    readonly operationError: unknown,
+    options: ErrorOptions,
+  ) {
+    const copy = copied === null ? "may have been copied" : copied ? "was copied" : "was not copied";
+    super(`The release of promotion ${promotionId} of order ${orderId} failed. The file ${copy}.`, options);
+    this.name = "PromotionReleaseError";
+  }
+}
+
+/** Media turned up after our storage had been proven empty. The finding is recorded. */
+export class OrphanedMediaError extends Error {
+  constructor(
+    orderId: string,
+    /** Whether all of it is gone now. */
+    readonly removed: boolean,
+  ) {
+    super(`Orphaned media found for deleted order ${orderId}`);
+    this.name = "OrphanedMediaError";
+  }
+}
+
+/** Every id in one of the first three lists is an alert. Do not log the ids. */
+export interface FenceOrphanScan {
+  /** DELETED orders that had media again. It is recorded and removed: a limit of the horizon did not hold. */
+  cleaned: string[];
+  /** DELETED orders whose media could not be recorded or removed. Scan again. */
+  failed: string[];
+  /** DELETED orders with media in the first listing and none in the second. Either proves nothing. Scan again. */
+  unclear: string[];
+  /** First path segments that belong to no known order. Never deleted here. */
+  unknownOrders: string[];
+}
+
+/**
+ * Race-free deletion of an order's media: `docs/deletion/fence.md`.
+ *
+ * All state and all time decisions are in the store, one atomic step each. This class only orders those steps and the
+ * storage calls between them, so a crash at any point is repaired by calling the same method again.
  */
 export class RaceFreeDeletionFence {
+  /** Whoever mints upload links must use this same object. */
+  readonly limits: Readonly<DeletionHorizonLimits>;
+  readonly deletionHorizonMs: number;
+  /** Copies, read once. If the caller's objects changed, a promotion could write where no sweep looks. */
+  private readonly media: MediaBucket;
+  private readonly allBuckets: readonly SweepableBucket[];
+  private readonly cancellation: Readonly<Pick<DeletionFenceOptions, "jobs" | "onCancelFailure">>;
+  private readonly pauseAfter: (failures: number) => Promise<void>;
+
   constructor(
-    private readonly bucket: MediaBucketAdapter,
+    { media, others }: FenceBuckets,
     private readonly store: DurableDeletionStore,
-    private readonly options: {
-      now?: () => Date;
-      maxGrantHorizonMs?: number;
-      drainPollMs?: number;
-      maxDrainPolls?: number;
-    } = {},
-  ) {}
-
-  private now(): Date {
-    return (this.options.now ?? (() => new Date()))();
-  }
-
-  private horizonMs(): number {
-    return this.options.maxGrantHorizonMs ?? 5 * 60 * 1000;
+    { limits, maxGrantHorizonMs, pauseAfter, ...cancellation }: DeletionFenceOptions = {},
+  ) {
+    this.limits = resolveHorizonLimits(limits);
+    this.deletionHorizonMs = effectiveHorizonMs(this.limits, maxGrantHorizonMs);
+    this.media = media;
+    this.allBuckets = Object.freeze([media, ...others]);
+    this.cancellation = Object.freeze(cancellation);
+    this.pauseAfter = pauseAfter ?? ((failures) => new Promise((resolve) => setTimeout(resolve, failures * 200)));
   }
 
   async registerActiveOrder(orderId: string): Promise<FencedOrderRecord> {
-    const existing = await this.store.getOrder(orderId);
-    if (existing) {
-      if (existing.deletionState !== "ACTIVE") {
-        throw new Error(`Order ${orderId} is terminal (${existing.deletionState}) and cannot reopen; create a new orderId.`);
-      }
-      return existing;
+    const order = await this.store.createActiveOrder(orderId);
+    if (order.deletionState !== "ACTIVE") {
+      throw new Error(`Order ${orderId} is terminal (${order.deletionState}) and cannot reopen; create a new orderId.`);
     }
-    const rec: FencedOrderRecord = {
-      orderId,
-      deletionState: "ACTIVE",
-      orderGeneration: 1,
-      inFlightPromotions: 0,
-      durableDeleteRecorded: false,
-    };
-    await this.store.saveOrder(rec);
-    return rec;
+    return order;
   }
 
+  /** Permission for one key. Storage must enforce `expiresAtMs`. */
   async issueSingleKeyStagingGrant(
     orderId: string,
     attempt: number,
   ): Promise<{ key: string; generation: number; expiresAtMs: number }> {
-    const rec = await this.store.getOrder(orderId);
-    if (!rec || rec.deletionState !== "ACTIVE") {
-      throw new Error(`Order ${orderId} is not ACTIVE; refusing staging upload grant`);
-    }
-    return {
-      key: stagingKeyFor(orderId, rec.orderGeneration, attempt),
-      generation: rec.orderGeneration,
-      expiresAtMs: this.now().getTime() + this.horizonMs(),
-    };
-  }
-
-  async promoteStagingToFinal(params: {
-    orderId: string;
-    jobGeneration: number;
-    stagingKey: string;
-    finalFilename: string;
-  }): Promise<{ promoted: boolean; reason?: string }> {
-    const slot = await this.store.acquirePromotionSlot(params.orderId, params.jobGeneration);
-    if (!slot.acquired) return { promoted: false, reason: slot.reason };
-    try {
-      await this.bucket.copyObject(params.stagingKey, `${finalPrefixFor(params.orderId)}${params.finalFilename}`);
-      return { promoted: true };
-    } finally {
-      await this.store.releasePromotionSlot(params.orderId);
-    }
-  }
-
-  /** Step 1: Idempotently transition order to terminal DELETING, commit durable DELETE_ORDER (retrying if prior crash), and record horizon. */
-  async initiateDeletion(orderId: string): Promise<FencedOrderRecord> {
-    let rec = await this.store.getOrder(orderId);
-    if (!rec) throw new Error(`Unknown order ${orderId}`);
-    if (rec.deletionState === "ACTIVE") {
-      const startedAt = this.now().getTime();
-      rec = await this.store.patchOrder(orderId, {
-        deletionState: "DELETING",
-        orderGeneration: rec.orderGeneration + 1,
-        deletionStartedAtMs: startedAt,
-        horizonExpiresAtMs: startedAt + this.horizonMs(),
-      });
-    }
-    if (!rec.durableDeleteRecorded) {
-      await this.store.recordDurableDeleteOrder(orderId, rec.orderGeneration);
-      rec = await this.store.patchOrder(orderId, { durableDeleteRecorded: true });
-    }
-    return rec;
+    stagingKeyFor(orderId, 1, attempt); // Throws for a bad id or attempt before the store records a grant for it.
+    const grant = await this.store.authorizeStagingGrant({ orderId, limits: this.limits });
+    if (!grant.ok) throw new Error(`Order ${orderId} is not ACTIVE; refusing staging upload grant (${grant.reason})`);
+    const { generation, expiresAtMs } = grant;
+    return { key: stagingKeyFor(orderId, generation, attempt), generation, expiresAtMs };
   }
 
   /**
-   * Step 2: Drain active promotions, verify expiration horizon elapsed, double-sweep objects/versions/multiparts,
-   * verify complete emptiness, and issue PROVISIONAL or FINAL receipt.
+   * The only way from staging to final. `verifiedEtag` is the ETag of the object that was checked: if the object was
+   * replaced since, storage refuses the copy. Throws `PromotionReleaseError` if the promotion could not be released.
    */
-  async finalizeSweepAndIssueReceipt(params: {
+  async promoteStagingToFinal(request: {
     orderId: string;
-    externalCopies: ExternalCopiesState;
-  }): Promise<DeletionReceiptRecord> {
-    let rec = await this.initiateDeletion(params.orderId);
+    jobGeneration: number;
+    stagingKey: string;
+    verifiedEtag: string;
+    finalFilename: string;
+  }): Promise<PromotionResult> {
+    const { orderId, jobGeneration: generation, stagingKey, verifiedEtag, finalFilename } = request;
+    if (!isStagingKeyOf(stagingKey, orderId, generation)) return { promoted: false, reason: "wrong_staging_key" };
+    if (!isFinalFilename(finalFilename)) return { promoted: false, reason: "invalid_filename" };
+    if (!isExactEtag(verifiedEtag)) return { promoted: false, reason: "unverified_source" };
 
-    // Wait for registered in-flight promotions to drain
-    const maxPolls = this.options.maxDrainPolls ?? 10;
-    const pollMs = this.options.drainPollMs ?? 0;
-    for (let i = 0; i < maxPolls && rec.inFlightPromotions > 0; i++) {
-      if (pollMs > 0) await new Promise((r) => setTimeout(r, pollMs));
-      rec = (await this.store.getOrder(params.orderId)) ?? rec;
+    const finalKey = `${finalPrefixFor(orderId)}${finalFilename}`;
+    const promotionId = randomUUID();
+    let copied: boolean | null = false;
+    let operationError: unknown;
+    // Inside the `try`: if the answer to the registration is lost, it may still have been stored.
+    try {
+      const registered = await this.store.registerPromotion({ orderId, generation, promotionId, finalKey });
+      if (!registered.ok) return { promoted: false, reason: registered.reason };
+      copied = null;
+      const copy = await this.media.copyObject(stagingKey, finalKey, { sourceEtag: verifiedEtag });
+      copied = copy.copied;
+      return copy.copied ? { promoted: true } : { promoted: false, reason: copy.reason };
+    } catch (error) {
+      operationError = error;
+      throw error;
+    } finally {
+      await this.release(orderId, promotionId, copied, operationError);
     }
-    if (rec.inFlightPromotions > 0) {
-      throw new Error(`Order ${params.orderId} still draining ${rec.inFlightPromotions} promotions`);
-    }
-
-    // Require storage-enforced upload grant horizon to have elapsed before final confirmation!
-    const horizonSatisfied =
-      rec.horizonExpiresAtMs !== undefined && this.now().getTime() >= rec.horizonExpiresAtMs;
-    if (!horizonSatisfied) {
-      throw new Error(
-        `Deletion horizon not yet elapsed for ${params.orderId}; cannot issue verified empty receipt before ${rec.horizonExpiresAtMs}`,
-      );
-    }
-
-    // Double sweep: objects, object versions, and aborted multipart uploads under BOTH final and staging prefixes
-    for (let pass = 0; pass < 2; pass++) {
-      await this.bucket.deleteAllUnderPrefix(finalPrefixFor(params.orderId));
-      await this.bucket.deleteAllUnderPrefix(stagingPrefixFor(params.orderId));
-    }
-
-    const leftovers = [
-      ...(await this.bucket.listPrefix(finalPrefixFor(params.orderId))),
-      ...(await this.bucket.listPrefix(stagingPrefixFor(params.orderId))),
-      ...(await this.bucket.listVersions(finalPrefixFor(params.orderId))),
-      ...(await this.bucket.listVersions(stagingPrefixFor(params.orderId))),
-      ...(await this.bucket.listMultipartUploads(finalPrefixFor(params.orderId))),
-      ...(await this.bucket.listMultipartUploads(stagingPrefixFor(params.orderId))),
-    ];
-    if (leftovers.length > 0) {
-      throw new Error(`Deletion verification failed: ${leftovers.length} objects/versions/multiparts remain`);
-    }
-
-    rec = await this.store.patchOrder(params.orderId, { deletionState: "DELETED" });
-
-    const ts = this.now().toISOString();
-    const allExternalCleared =
-      params.externalCopies.ai_vendor !== "outstanding" &&
-      params.externalCopies.downloaded_print_composite !== "outstanding" &&
-      params.externalCopies.print_vendor !== "outstanding";
-
-    const receipt: DeletionReceiptRecord = {
-      receiptId: `del-${params.orderId}-g${rec.orderGeneration}`,
-      orderId: params.orderId,
-      orderGeneration: rec.orderGeneration,
-      status: allExternalCleared ? "FINAL" : "PROVISIONAL",
-      internalPrefixEmptyVerifiedAt: ts,
-      horizonSatisfied: true,
-      externalCopies: { ...params.externalCopies },
-      issuedAt: ts,
-      finalizedAt: allExternalCleared ? ts : undefined,
-    };
-    await this.store.saveReceipt(receipt);
-    return receipt;
   }
 
-  async confirmExternalDeletion(orderId: string, which: keyof ExternalCopiesState): Promise<DeletionReceiptRecord> {
+  /** The same id each time, so it does not matter whether a try that failed was stored. */
+  private async release(orderId: string, promotionId: string, copied: boolean | null, operationError: unknown): Promise<void> {
+    for (let failures = 1; ; failures++) {
+      try {
+        return await this.store.releasePromotion(orderId, promotionId);
+      } catch (cause) {
+        if (failures === RELEASE_TRIES) {
+          throw new PromotionReleaseError(orderId, promotionId, copied, operationError, { cause });
+        }
+      }
+      await this.pauseAfter(failures);
+    }
+  }
+
+  /**
+   * Makes the order terminal, makes DELETE_ORDER durable and runs the first sweep. The PROVISIONAL receipt exists from
+   * the first of those steps. If a later one fails this throws, and calling it again finishes the rest.
+   */
+  async initiateDeletion(orderId: string): Promise<FencedOrderRecord> {
+    const order = await this.store.beginDeletion({ orderId, horizonMs: this.deletionHorizonMs });
+    if (order.deletionState === "DELETING") void this.cancelJobs(orderId);
+    if (!order.durableDeleteRecorded) {
+      await this.store.recordDurableDeleteOrder(orderId, order.orderGeneration);
+      await this.store.markDurableDeleteRecorded(orderId);
+    }
+    if (order.firstSweepDoneAtMs === undefined) {
+      await this.sweep(orderId, "first").catch((error: unknown) => {
+        // Another call finished it in the meantime.
+        if (!(error instanceof DeletionNotReadyError && error.code === "first_sweep_done")) throw error;
+      });
+    }
+    return (await this.store.getOrder(orderId)) ?? order;
+  }
+
+  /**
+   * The second sweep. It finishes a deletion that was initiated and never starts one: an ACTIVE order is refused.
+   *
+   * It needs `closeExternalCopies` of the store first, because only the caller knows which copies exist elsewhere. It
+   * throws `DeletionNotReadyError` until then, until the horizon has passed and every promotion is released, and when
+   * the sweep leaves anything behind. The receipt is FINAL only if no external copy is outstanding.
+   *
+   * If the receipt is already FINAL, this returns it and does not look at storage again. Media that arrives after that is
+   * found by `scanForOrphans`. It makes the receipt PROVISIONAL, and then this is the call that writes the corrected one.
+   * Find the cause first.
+   */
+  async finalizeSweepAndIssueReceipt({ orderId }: { orderId: string }): Promise<DeletionReceiptRecord> {
+    const known = await this.store.getOrder(orderId);
+    if (!known || known.deletionState === "ACTIVE") throw new Error(`Order ${orderId} is not being deleted`);
+    const { deletionState } = await this.initiateDeletion(orderId);
     const receipt = await this.store.getReceipt(orderId);
-    if (!receipt) throw new Error(`No deletion receipt for ${orderId}`);
-    // Re-check internal bucket (objects, versions AND multipart uploads) is STILL empty before promoting PROVISIONAL -> FINAL
-    const stray = [
-      ...(await this.bucket.listPrefix(finalPrefixFor(orderId))),
-      ...(await this.bucket.listPrefix(stagingPrefixFor(orderId))),
-      ...(await this.bucket.listVersions(finalPrefixFor(orderId))),
-      ...(await this.bucket.listVersions(stagingPrefixFor(orderId))),
-      ...(await this.bucket.listMultipartUploads(finalPrefixFor(orderId))),
-      ...(await this.bucket.listMultipartUploads(stagingPrefixFor(orderId))),
-    ];
-    if (stray.length > 0) {
-      throw new Error(`Orphaned internal objects/versions/multiparts found for ${orderId}; refusing FINAL receipt`);
+    if (receipt?.status === "FINAL") return receipt;
+    return deletionState === "DELETED" ? this.checkAgain(orderId) : this.sweep(orderId, "second");
+  }
+
+  /**
+   * Records that one external copy is gone, then checks our own storage again. The last confirmation makes the receipt
+   * FINAL, in whatever order they arrive. If it is already FINAL, storage is not looked at again. Null for an ACTIVE
+   * order: it has no receipt yet.
+   */
+  async confirmExternalDeletion(
+    request: ExternalCopyConfirmation & { orderId: string; copyId: string },
+  ): Promise<DeletionReceiptRecord | null> {
+    const { orderId, copyId, confirmedBy, evidenceRef } = request;
+    await this.store.confirmExternalCopy({ orderId, copyId, confirmedBy, evidenceRef });
+    const order = await this.store.getOrder(orderId);
+    const receipt = await this.store.getReceipt(orderId);
+    // Before the second sweep there is nothing to check again. That sweep will see this confirmation.
+    if (order?.deletionState !== "DELETED" || receipt?.status === "FINAL") return receipt;
+    // Media was found after the end of the deletion. Its corrected receipt is not written as a side effect.
+    if (receipt?.internalPrefixEmptyVerifiedAt === null) return receipt;
+    return this.checkAgain(orderId);
+  }
+
+  /**
+   * The recurring scan behind the two sweeps. It looks at all media in every bucket, and records and removes what belongs
+   * to a DELETED order. An order that is ACTIVE or still DELETING is left alone. It never makes a receipt FINAL.
+   */
+  async scanForOrphans(): Promise<FenceOrphanScan> {
+    const orderIds = new Set<string>();
+    for (const bucket of this.allBuckets) {
+      for (const root of MEDIA_ROOTS) {
+        for await (const { key } of listUnder(bucket, root)) orderIds.add(key.slice(root.length).split("/")[0] ?? "");
+      }
     }
-    receipt.externalCopies[which] = "confirmed";
-    const allCleared =
-      receipt.externalCopies.ai_vendor !== "outstanding" &&
-      receipt.externalCopies.downloaded_print_composite !== "outstanding" &&
-      receipt.externalCopies.print_vendor !== "outstanding";
-    if (allCleared && receipt.status !== "FINAL") {
-      receipt.status = "FINAL";
-      receipt.finalizedAt = this.now().toISOString();
+    const scan: FenceOrphanScan = { cleaned: [], failed: [], unclear: [], unknownOrders: [] };
+    for (const orderId of [...orderIds].sort()) {
+      const found = await this.scanOrder(orderId).catch(() => "failed" as const); // The others still get their turn.
+      if (found) scan[found].push(orderId);
     }
-    await this.store.saveReceipt(receipt);
-    return receipt;
+    return scan;
+  }
+
+  private async scanOrder(orderId: string): Promise<keyof FenceOrphanScan | null> {
+    const order = isFencedOrderId(orderId) ? await this.store.getOrder(orderId) : null;
+    if (!order) return "unknownOrders";
+    if (order.deletionState !== "DELETED") return null;
+    // Listed again, because the order may have become DELETED since the first listing. Then this was no orphan.
+    const ticket = await this.beginSweep(orderId, "second");
+    const found = await this.listOrder(orderId);
+    if (countOf(found) === 0) return "unclear"; // An empty listing that disagrees with another one. Not recorded.
+    return (await this.recordOrphans(orderId, ticket, found)) ? "cleaned" : "failed";
+  }
+
+  /** For an order that was already proven empty: it looks before it removes, so that a finding is never lost. */
+  private async checkAgain(orderId: string, begun?: SweepTicket): Promise<DeletionReceiptRecord> {
+    const ticket = begun ?? (await this.beginSweep(orderId, "second"));
+    const found = await this.listOrder(orderId);
+    if (countOf(found) > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, found));
+    return this.recordClean(orderId, ticket);
+  }
+
+  /** Removes only what it recorded. Anything that came after that stays for the next scan, which records it. */
+  private async recordOrphans(orderId: string, { seq }: SweepTicket, found: readonly FoundMedia[]): Promise<boolean> {
+    await this.store.recordSweep({ orderId, seq, leftovers: countOf(found) });
+    return (await this.empty(orderId, found)).leftovers === 0;
+  }
+
+  /** Removes everything, lists again and records what is left. */
+  private async sweep(orderId: string, kind: SweepKind): Promise<DeletionReceiptRecord> {
+    const ticket = await this.beginSweep(orderId, kind);
+    const found = await this.listOrder(orderId);
+    // Another call can have finished the deletion since this one began. Then what is there came late, or is gone by now.
+    if ((await this.store.getOrder(orderId))?.deletionState === "DELETED") return this.checkAgain(orderId, ticket);
+    const { leftovers, cause } = await this.empty(orderId, found);
+    if (leftovers === 0) return this.recordClean(orderId, ticket);
+    await this.store.recordSweep({ orderId, seq: ticket.seq, leftovers });
+    throw new DeletionNotReadyError("media_remains", orderId, undefined, { cause });
+  }
+
+  private async beginSweep(orderId: string, kind: SweepKind): Promise<SweepTicket> {
+    const decision = await this.store.beginSweep({ orderId, kind });
+    if (decision.ok) return decision.ticket;
+    const waits = decision.reason === "horizon_not_passed" ? await this.store.getOrder(orderId) : null;
+    throw new DeletionNotReadyError(decision.reason, orderId, waits?.horizonExpiresAtMs);
+  }
+
+  private async recordClean(orderId: string, { seq }: SweepTicket): Promise<DeletionReceiptRecord> {
+    const result = await this.store.recordSweep({ orderId, seq, leftovers: 0 });
+    if (!result.ok) throw new DeletionNotReadyError(result.reason, orderId);
+    return result.receipt;
+  }
+
+  /** A bucket that fails does not keep the others. What counts in the end is the listing, not the answers. */
+  private async empty(orderId: string, found: readonly FoundMedia[]): Promise<{ leftovers: number; cause?: unknown }> {
+    let cause: unknown;
+    for (const { bucket, media } of found) {
+      if (media.length > 0) await bucket.removeMedia(media).catch((error: unknown) => (cause ??= error));
+    }
+    return { leftovers: countOf(await this.listOrder(orderId)), cause };
+  }
+
+  /** Each file once per bucket, however often it was listed. */
+  private async listOrder(orderId: string): Promise<FoundMedia[]> {
+    const found: FoundMedia[] = [];
+    for (const bucket of this.allBuckets) {
+      const media = new Map<string, StoredMedia>();
+      for (const prefix of mediaPrefixesFor(orderId)) {
+        for await (const item of listUnder(bucket, prefix)) media.set(JSON.stringify(item), item);
+      }
+      found.push({ bucket, media: [...media.values()] });
+    }
+    return found;
+  }
+
+  private async cancelJobs(orderId: string): Promise<void> {
+    try {
+      await this.cancellation.jobs?.cancelJobs(orderId);
+    } catch (error) {
+      try {
+        this.cancellation.onCancelFailure?.(error);
+      } catch {
+        // Nobody waits for this, so an error here would end the process.
+      }
+    }
+  }
+}
+
+interface FoundMedia {
+  bucket: SweepableBucket;
+  media: StoredMedia[];
+}
+
+function countOf(found: readonly FoundMedia[]): number {
+  return found.reduce((sum, { media }) => sum + media.length, 0);
+}
+
+/**
+ * A key from somewhere else would be another order's file, and the next step may be to remove it. So this checks and
+ * yields its own copy, with the fields always in the same order.
+ */
+async function* listUnder(bucket: SweepableBucket, prefix: string): AsyncIterable<StoredMedia> {
+  for await (const listed of bucket.listMedia(prefix)) {
+    const { kind, key, id = "" } = listed as { kind: StoredMedia["kind"]; key: string; id?: string };
+    const media: StoredMedia = kind === "object" ? { kind, key } : { kind, key, id };
+    if (!media.key.startsWith(prefix)) throw new Error("A bucket listed a key outside the prefix");
+    yield media;
   }
 }
