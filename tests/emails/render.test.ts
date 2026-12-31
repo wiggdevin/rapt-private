@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   InMemoryDurableDeletionStore,
   InMemoryMediaBucket,
+  isSendableDeletionReceipt,
   RaceFreeDeletionFence,
 } from "../../src/deletion/fence.js";
 import {
@@ -676,17 +677,31 @@ describe("receipts produced by the real deletion fence", () => {
     let nowMs = Date.parse("2027-01-20T16:00:00.000Z");
     const now = () => new Date(nowMs);
     const bucket = new InMemoryMediaBucket(now);
-    const store = new InMemoryDurableDeletionStore();
-    const fence = new RaceFreeDeletionFence(bucket, store, { now, maxGrantHorizonMs: 5 * 60 * 1000 });
+    const store = new InMemoryDurableDeletionStore(now);
+    const fence = new RaceFreeDeletionFence(bucket, store, {
+      // A horizon of 5 minutes.
+      limits: {
+        maxTokenLifeSeconds: 60,
+        maxJobRuntimeSeconds: 90,
+        maxUploadTransferSeconds: 120,
+        transactionDelayAllowanceSeconds: 30,
+      },
+    });
+    const confirm = async (copy: "downloaded_print_composite" | "print_vendor") => {
+      const receipt = await fence.confirmExternalDeletion(orderId, copy);
+      if (!isSendableDeletionReceipt(receipt)) throw new Error("The receipt is not sendable");
+      return receipt;
+    };
     const orderId = "ord_fence_1";
 
     await fence.registerActiveOrder(orderId);
     const grant = await fence.issueSingleKeyStagingGrant(orderId, 1);
-    await bucket.putObject(grant.key, "synthetic-bytes", grant.expiresAtMs);
+    const { etag } = await bucket.putObject(grant.key, "synthetic-bytes", grant.expiresAtMs);
     await fence.promoteStagingToFinal({
       orderId,
       jobGeneration: grant.generation,
       stagingKey: grant.key,
+      verifiedEtag: etag,
       finalFilename: "composite.png",
     });
 
@@ -698,9 +713,9 @@ describe("receipts produced by the real deletion fence", () => {
     });
 
     nowMs += 60 * 60 * 1000;
-    const stillProvisional = await fence.confirmExternalDeletion(orderId, "downloaded_print_composite");
+    const stillProvisional = await confirm("downloaded_print_composite");
     nowMs += 60 * 60 * 1000;
-    const final = await fence.confirmExternalDeletion(orderId, "print_vendor");
+    const final = await confirm("print_vendor");
     return { provisional, stillProvisional, final };
   }
 
