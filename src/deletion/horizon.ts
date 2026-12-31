@@ -30,7 +30,7 @@ const MAY_BE_ZERO: ReadonlySet<string> = new Set<keyof DeletionHorizonLimits>([
   "clockSkewSeconds",
 ]);
 
-/** The last millisecond of the year 9999. Later dates get a longer ISO form that receipts and databases refuse. */
+/** The last millisecond of the year 9999. Later dates get a longer ISO form that the receipt email refuses. */
 export const MAX_TIMESTAMP_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 
 /** Missing limits get their default. The result is frozen: a deletion and a link minter may share it. */
