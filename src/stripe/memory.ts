@@ -26,7 +26,14 @@ import type {
   StripeApi,
   WebhookInbox,
 } from "./ports.js";
-import { restrictionOf, samePayment, type HoldKind, type PaymentReference, type Restriction } from "./restrictions.js";
+import {
+  contradicts,
+  restrictionOf,
+  samePayment,
+  type HoldKind,
+  type PaymentReference,
+  type Restriction,
+} from "./restrictions.js";
 
 /** In-memory ports for tests and local development. Nothing here is durable. */
 
@@ -344,9 +351,11 @@ export class InMemoryOrderCommands implements OrderCommands {
       disputes: {},
     };
     state.payment = payment;
-    const waiting = this.aside.filter((entry) => samePayment(entry, command));
-    this.aside = this.aside.filter((entry) => !samePayment(entry, command));
+    const named = this.aside.filter((entry) => samePayment(entry, command));
+    const waiting = named.filter((entry) => !contradicts(entry, command));
+    this.aside = this.aside.filter((entry) => !waiting.includes(entry));
     const leftOut = waiting.filter((entry) => this.record(entry).outcome === "rejected");
+    if (waiting.length < named.length) return withReview("applied", "payment_reference_conflict");
     if (leftOut.length > 0) return withReview("applied", "refund_does_not_fit_payment");
     // Only now that all are in: on the way there, one that failed later can still count as paid out.
     return withReview("applied", this.overRefunded(payment));
@@ -370,6 +379,7 @@ export class InMemoryOrderCommands implements OrderCommands {
       this.aside.push(copy(command));
       return { outcome: "applied" };
     }
+    if (contradicts(command, payment)) return reject("payment_reference_conflict");
     if (!refundFits(command, payment.paid)) return reject("refund_does_not_fit_payment");
     const { occurredAt } = command;
     switch (command.kind) {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   InMemoryRestrictions,
   restrictionOf,
+  contradicts,
   samePayment,
   StripeInboxProcessor,
   toInboxEvent,
@@ -420,6 +421,19 @@ describe("refunds and disputes that name only a charge", () => {
     expect(samePayment(ids("pi_1", "ch_2"), ids("pi_1", "ch_1"))).toBe(true);
     expect(samePayment(ids(null, null), ids(null, null))).toBe(false);
     expect(samePayment(ids(null, "ch_2"), ids("pi_1", "ch_1"))).toBe(false);
+  });
+
+  it("contradict a payment when either id is another one, and not when one is missing", () => {
+    const ids = (paymentIntentId: string | null, chargeId: string | null) => ({ paymentIntentId, chargeId });
+    const payment = ids("pi_1", "ch_1");
+    for (const other of [ids("pi_1", "ch_2"), ids("pi_2", "ch_1"), ids("pi_2", "ch_2"), ids(null, "ch_2")]) {
+      expect(contradicts(other, payment)).toBe(true);
+      expect(contradicts(payment, other)).toBe(true);
+    }
+    for (const other of [payment, ids("pi_1", null), ids(null, "ch_1"), ids(null, null)]) {
+      expect(contradicts(other, payment)).toBe(false);
+      expect(contradicts(payment, other)).toBe(false);
+    }
   });
 });
 
