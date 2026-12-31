@@ -31,6 +31,7 @@ export * from "./memory.js";
 export * from "./memory-bucket.js";
 export * from "./ports.js";
 export { isSendableDeletionReceipt, type SendableDeletionReceipt } from "./receipts.js";
+export * from "./s3-bucket.js";
 
 export interface FenceBuckets {
   /** Where uploads arrive and finished files are kept. */

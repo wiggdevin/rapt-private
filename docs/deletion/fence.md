@@ -4,7 +4,8 @@ Deletes an order's media so that nothing can arrive afterwards, and gives the cu
 
 - Code: [`src/deletion/fence.ts`](../../src/deletion/fence.ts), which also exports the rest of the folder.
 - The database side: [`ports.ts`](../../src/deletion/ports.ts) and [store-contract.md](store-contract.md).
-- The storage side: [`bucket.ts`](../../src/deletion/bucket.ts).
+- The storage side: [`bucket.ts`](../../src/deletion/bucket.ts), and [`s3-bucket.ts`](../../src/deletion/s3-bucket.ts)
+  for R2 and other storage with the S3 API.
 
 It deletes files in our own storage. It tracks the copies outside our storage and does not delete those. Physical cards
 are out of scope.
@@ -93,6 +94,23 @@ them, old versions and delete markers. The listing ends without an error only if
 kind that the provider cannot list is an error, not an empty answer. `removeMedia` gets all of an order's media at once,
 tries every item, and throws at the end if one could not be removed. Two listings that disagree prove nothing, and an
 empty one does not win.
+
+### `S3MediaBucket`
+
+```ts
+const media = new S3MediaBucket({ host: `${accountId}.r2.cloudflarestorage.com`, region: "auto", bucket, credentials });
+```
+
+- **R2 keeps no versions** and cannot list them. There it lists objects and unfinished multipart uploads.
+- **Every other host** is asked for versions, delete markers and unfinished multipart uploads. A host that refuses one of
+  these requests cannot be swept, and the deletion stays unfinished.
+- **The key needs** permission to list objects and uploads, to delete, to abort uploads, and to copy in the media bucket.
+  Where versions are kept, also to list and delete versions.
+- **A lock wins.** An object that a retention rule protects stays, and the receipt stays PROVISIONAL. Sweep again when the
+  lock has ended.
+- **It never repeats a request.** An error ends the step, and a repeat of the step goes on. Its errors hold the operation,
+  the status and a known error code, never a key.
+- **It was tested against a server written from the documentation, not against real storage.**
 
 ## Media that turns up later
 
