@@ -538,6 +538,43 @@ describeWithDatabase("pooled client", (t) => {
     }
   });
 
+  it("gives the caller's function nothing of the query, and leaves connections alone without one", async () => {
+    const calls: unknown[][] = [];
+    const watched = t.open({ max: 1, onQuery: (...args: unknown[]) => void calls.push(args) });
+    const plain = t.open({ max: 1 });
+    const connects = (database: PlaneCDatabase) => (Reflect.get(database, "pool") as pg.Pool).listenerCount("connect");
+    try {
+      await watched.db.execute(sql`select ${"private"}::text`);
+      expect(calls).toEqual([[], [], []]);
+      expect([connects(watched), connects(plain)]).toEqual([1, 0]);
+    } finally {
+      await Promise.all([watched.close(1_000), plain.close(1_000)]);
+    }
+  });
+
+  it("stays usable when the caller's function throws, at any query", async () => {
+    let queries = 0;
+    let failAt = 0;
+    const onQuery = () => {
+      if (++queries === failAt) throw new Error("not for the caller");
+    };
+    const fragile = t.open({ max: 1, waitTimeoutMs: 1_000, onQuery });
+    await t.sql.query("create table fragile (n integer)");
+    try {
+      // At BEGIN, at the statement, and at COMMIT.
+      for (const at of [1, 2, 3]) {
+        [queries, failAt] = [0, at];
+        const failed = fragile.db.execute(sql`insert into fragile values (${at})`);
+        await expect(failed).rejects.toBeInstanceOf(at === 3 ? CommitOutcomeUnknownError : PlaneCDatabaseError);
+        failAt = 0;
+        expect((await fragile.db.execute(sql`select n from fragile`)).rows).toEqual([]);
+        expect((await fragile.health()).ok).toBe(true);
+      }
+    } finally {
+      await fragile.close(1_000);
+    }
+  });
+
   it("reports an unreachable server as unhealthy rather than throwing", async () => {
     const dead = new PlaneCDatabase({ host: "127.0.0.1", port: 1, user: "u", database: "d" }, { max: 1 });
     expect((await dead.health()).ok).toBe(false);
