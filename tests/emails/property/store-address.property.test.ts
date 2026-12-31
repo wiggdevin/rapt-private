@@ -125,6 +125,42 @@ describe("free text never names the store", SUITE, () => {
     }
   });
 
+  it("with a numeric reference that has no semicolon, before a letter that is no digit as written", () => {
+    // Folding or decoding the letter first would make it part of the number.
+    const after = (ch: string): string[] => [
+      // The full width form, an accented letter, an unseen character first, and escapes.
+      ...spellings(ch),
+      `${ch}\u0327`.normalize("NFC"),
+      `\u200b${ch}`,
+      `\u00ad${ch}`,
+      percentEncode(ch, 1),
+      percentEncode(ch, 2),
+    ].filter((form) => !/^[0-9a-f]/i.test(form));
+    const chars = [...HOST];
+    for (let at = 0; at < chars.length - 1; at++) {
+      const point = (chars[at] as string).codePointAt(0) as number;
+      for (const reference of [`&#x${point.toString(16)}`, `&#X${point.toString(16).toUpperCase()}`, `&#${point}`]) {
+        for (const next of after(chars[at + 1] as string)) {
+          const value = `${HOST.slice(0, at)}${reference}${next}${HOST.slice(at + 2)}`;
+          expect(namesStoreHost(value), JSON.stringify(value)).toBe(true);
+        }
+      }
+    }
+    const layered = [
+      "raptcards&#x2e\uff43om",
+      "raptcards&#x2e%63om",
+      "raptcards&amp;#x2e\u200bcom",
+      "raptcards&amp;#x2e%63om",
+      "rapt&#x63\u00e1rds.com",
+      // The reference itself is percent encoded, once with an upper case X.
+      "raptcards%26%23x2e\uff43om",
+      "raptcards%26%23%582e\uff43om",
+    ];
+    for (const value of layered) {
+      for (const field of TEXT_FIELDS) expectRefused(field, value);
+    }
+  });
+
   it("when reading a reference sooner than needed would hide the name", () => {
     const bare = BARE_SPELLINGS.split(" ");
     const letterOf = (name: string): string =>
