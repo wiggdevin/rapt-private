@@ -2,7 +2,7 @@
 
 `drizzle/0003_sign_in_tables.sql` adds seven tables: `auth_users`, `auth_passkeys`, `auth_sessions`,
 `auth_enrollment_invites`, `auth_verifications`, `auth_rate_limits` and `auth_accounts` (always empty;
-the sign-in library asks for it). The code that uses them is a later slice. `auth_users` is of class
+the sign-in library asks for it). See the [sign-in core](auth-core.md) for setup and recovery. `auth_users` is of class
 `keep_rows`, the others are `deletable`. The application cannot change a person's `id` or `created_at`.
 
 ## A passkey belongs to one invite
@@ -73,8 +73,8 @@ Its `registration.afterVerification` hook gets the credential id before the pass
   the new invite, in one transaction. Disabling a person needs the same lock and cancels theirs too. With the
   lock first, an invite they were just issuing is either cancelled or refused.
 - **First owner.** This runs as the owner of the tables, over `DATABASE_DIRECT_URL`, never in the application.
-  The first owner row closes the set-up. A lapsed first invite may be replaced only while the audit log has no
-  `auth.enroll_passkey` row for that owner. The database does not check these two.
+  The first owner row closes the set-up. Only the same enabled owner can replace a lapsed first invite,
+  before enrollment or recovery. The core handles these checks.
 - **Sessions outlive a change of role and the disabling of a person.** The code has to end them, or check the
   person at every request.
 - Deleting a used invite leaves its passkey. Revoking access means deleting the passkey, which ends its sessions.
@@ -82,24 +82,20 @@ Its `registration.afterVerification` hook gets the credential id before the pass
 
 ## Settings of the sign-in library
 
-Read from the source of `better-auth` and `@better-auth/passkey` 1.7.32, not run against these tables. No
-version is pinned in `package.json` yet; the sign-in PR does that. These tables need:
+The core pins `better-auth` and `@better-auth/passkey` to 1.7.32.
 
-- the names of the tables and columns mapped to the library's models;
-- `role` as an additional field of the user, not accepted from a request;
-- `passkey_id` as an additional field of the session. The library creates a session without it, so a hook has
-  to set it;
-- `verification.storeIdentifier` set to hash identifiers;
-- a rate-limit store of its own: `auth_rate_limits` is not the library's model;
-- ids in the form the tables take: a letter or a digit first, then letters, digits, `-` and `_`, up to 128
-  characters in all. The library's default ids fit.
+- The Drizzle adapter maps the library's models to the table and column names.
+- The server sets `role` on users and `passkey_id` on sessions. The session creation hook looks up
+  the signing passkey for the authenticated user.
+- `verification.storeIdentifier` hashes challenge identifiers.
+- The HTTP layer must use the separate `auth_rate_limits` counters.
+- Generated IDs start with a letter or digit and use only letters, digits, `-` and `_` up to 128 characters.
 
-Open for the sign-in PR: the library stores `auth_sessions.token` as it is, not as a digest. That PR has to
-decide whether this stays.
+The library stores the raw session token in `auth_sessions.token`. Treat it as a secret.
 
 ## Personal data
 
-Nothing deletes these rows by itself. The clean-up job is a later slice.
+Schedule `pruneExpiredAuthRows` to clean up expired rows and idle sessions.
 
 | Table | Holds | Keep until |
 |---|---|---|
