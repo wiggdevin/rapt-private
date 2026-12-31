@@ -29,3 +29,18 @@ the renderer's input type, or throws if the record is not sendable.
   and card scan links are not. A mail client may still link a bare domain.
 - A card link disguised with look-alike letters from another script is not
   detected. It is not a working link, and the card is the sender's to share.
+
+## What is deliberately refused
+
+The detector checks the link's path on its own, and then also resolves the whole
+remainder of the link as if it were one path. The second check catches a path
+split by an encoded `?` or `#`. It also means that a link which names the store's
+hostname and later, anywhere in the same link, holds a sequence that resolves to
+`/c/...` or `/e/...` is refused, even when that sequence sits in a query string or
+a fragment and the link is not a scan link.
+
+This fails closed: it can block an email, never leak a card. A real carrier link
+would need both the store's hostname and a `/../c/` or `/../e/` sequence to hit
+it. If an operator sees a tracking link refused for this reason, send the
+carrier's plain tracking link instead, without the query string or fragment that
+carries the store address.

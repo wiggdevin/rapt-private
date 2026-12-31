@@ -1491,3 +1491,29 @@ describe("fifth review regressions", () => {
     validationError(order("https://raptcards.com/orders/ord_test_1001#/c/TESTCODE"));
   });
 });
+
+describe("deliberately refused: scan-like sequences after a store hostname", () => {
+  const shipped = (rest: string) => () =>
+    renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl: `https://${rest}` } });
+
+  it.each([
+    "raptcards.com/help?view=main/../c/TESTCODE",
+    "raptcards.com/help#preview/../e/TESTCODE",
+    "raptcards.com/help?next=https://tracking.example.com/../../c/TESTCODE",
+    "raptcards.com/help#https://tracking.example.com/../../e/TESTCODE",
+    "tracking.example.com/r?next=https://raptcards.com/help#/../c/TESTCODE",
+    "tracking.example.com/r?next=https://raptcards.com/help#/../e/TESTCODE",
+  ])("fails closed on https://%s, though it is not a scan link", (rest) => {
+    expect(isScanLink(`https://${rest}`)).toBe(true);
+    validationError(shipped(rest));
+  });
+
+  it.each([
+    "tracking.example.com/r?next=https://raptcards.com/help",
+    "tracking.example.com/r#/../c/TESTCODE",
+    "tracking.example.com/r?next=https://raptcards.com/help#/c/TESTCODE",
+  ])("still allows https://%s", (rest) => {
+    expect(isScanLink(`https://${rest}`)).toBe(false);
+    expect(shipped(rest)).not.toThrow();
+  });
+});
