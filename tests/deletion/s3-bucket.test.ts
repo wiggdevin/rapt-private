@@ -390,8 +390,65 @@ describe("removing", () => {
   ])("rejects an invalid Deleted acknowledgement (%#)", async fields => {
     const { s3, connect } = open(VERSIONED);
     s3.answerNext(() => xml("DeleteResult", "<Deleted>" + fields + "</Deleted>"));
-    const request = connect({ keyPrefix: "p/" }).removeMedia([{ kind: "version", key: "a", id: "v" }]);
+    const item: StoredMedia = fields.includes("<VersionId>")
+      ? { kind: "version", key: "a", id: "v" } : { kind: "object", key: "a" };
+    const request = connect({ keyPrefix: "p/" }).removeMedia([item]);
     await expect(request).rejects.toEqual(failure("remove", 200, "UnusableReply"));
+  });
+
+  it("rejects a first-batch acknowledgement for the last of 1,001 versions of the same key", async () => {
+    const { bucket, s3 } = open(VERSIONED);
+    for (let i = 0; i < 1_001; i++) s3.put("a");
+    const versions = await listed(bucket);
+    expect(versions).toHaveLength(1_001);
+    const firstId = s3.entries.at(-1)!.id;
+    const lastId = s3.entries[0]!.id;
+    s3.answerNext(() => xml("DeleteResult", "<Deleted><Key>a</Key>" + tag("VersionId", firstId) + "</Deleted>"), 1);
+    await expect(bucket.removeMedia(versions)).rejects.toEqual(failure("remove", 200, "UnusableReply"));
+    expect(s3.entries.map(item => item.id)).toEqual([lastId]);
+  });
+
+  it.each([
+    ["object", "<VersionId>null</VersionId>"],
+    ["object", "<DeleteMarker>true</DeleteMarker>"],
+    ["object", "<DeleteMarkerVersionId>v</DeleteMarkerVersionId>"],
+    ["version", ""],
+    ["delete_marker", "<DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>v</DeleteMarkerVersionId>"],
+    ["version", "<VersionId>other</VersionId>"],
+    ["delete_marker", "<VersionId>other</VersionId>"],
+    ["version", "<VersionId>v</VersionId><DeleteMarkerVersionId>other</DeleteMarkerVersionId>"],
+    ["delete_marker", "<VersionId>v</VersionId><DeleteMarkerVersionId>other</DeleteMarkerVersionId>"],
+    ["version", "<VersionId>v</VersionId><DeleteMarker>true</DeleteMarker>"],
+    ["delete_marker", "<VersionId>v</VersionId><DeleteMarker>false</DeleteMarker>"],
+  ] as const)("rejects mismatched %s acknowledgements (%#)", async (kind, fields) => {
+    const { bucket, s3 } = open(kind === "object" ? R2 : VERSIONED);
+    s3.answerNext(() => xml("DeleteResult", "<Deleted><Key>a</Key>" + fields + "</Deleted>"));
+    const item: StoredMedia = kind === "object" ? { kind, key: "a" } : { kind, key: "a", id: "v" };
+    await expect(bucket.removeMedia([item])).rejects.toEqual(failure("remove", 200, "UnusableReply"));
+  });
+
+  it("matches each key and version as a pair regardless of reply order", async () => {
+    const { bucket, s3 } = open(VERSIONED);
+    const items = ["a", "b"].map(key => ({ kind: "version" as const, key, id: key + "-id" }));
+    const ack = (key: string, id: string) => "<Deleted>" + tag("Key", key) + tag("VersionId", id) + "</Deleted>";
+    const a = ack("a", "a-id");
+    const b = ack("b", "b-id");
+    s3.answerNext(() => xml("DeleteResult", b + a));
+    await bucket.removeMedia(items);
+    for (const fields of [ack("a", "b-id"), a + a]) {
+      s3.answerNext(() => xml("DeleteResult", fields));
+      await expect(bucket.removeMedia(items)).rejects.toEqual(failure("remove", 200, "UnusableReply"));
+    }
+  });
+
+  it("accepts each plain key only once, with no version or new marker", async () => {
+    const { bucket, s3 } = open(R2);
+    const ack = "<Deleted><Key>a</Key><DeleteMarker>false</DeleteMarker></Deleted>";
+    const plain = [{ kind: "object", key: "a" }] as const;
+    s3.answerNext(() => xml("DeleteResult", ack));
+    await bucket.removeMedia(plain);
+    s3.answerNext(() => xml("DeleteResult", ack + ack));
+    await expect(bucket.removeMedia(plain)).rejects.toEqual(failure("remove", 200, "UnusableReply"));
   });
 
   it("allows the documented fields for a key in this batch", async () => {
@@ -410,6 +467,15 @@ describe("removing", () => {
     s3.answerNext(() => reply);
     await expect(bucket.removeMedia(items)).rejects.toBeInstanceOf(BucketError);
     expect(s3.uploads).toHaveLength(1);
+  });
+
+  it("ignores error codes next to stray text in abort and batch replies", async () => {
+    const { bucket, s3 } = open(R2);
+    s3.answerNext(() => xml("Error", "<Code>NoSuchUpload</Code>failed", 404));
+    const abort = bucket.removeMedia([{ kind: "multipart_upload", key: "a", id: "1" }]);
+    await expect(abort).rejects.toEqual(failure("abort", 404, "Unknown"));
+    s3.answerNext(() => xml("DeleteResult", "<Error>failed<Code>AccessDenied</Code></Error>"));
+    await expect(bucket.removeMedia([{ kind: "object", key: "a" }])).rejects.toEqual(failure("remove", 200, "Unknown"));
   });
 
   it("does not accept nested errors as proof of a missing upload", async () => {
@@ -486,6 +552,9 @@ describe("a copy", () => {
     ["a contradictory 412", () => xml("CopyObjectResult", '<ETag>"a"</ETag>', 412), 412, "Unknown"],
     ["an unrelated 412", () => error(412, "AccessDenied"), 412, "AccessDenied"],
     ["an empty 412", () => new Response(null, { status: 412 }), 412, "Unknown"],
+    ["stray text in a 412", () => xml("Error", "failed<Code>PreconditionFailed</Code>", 412), 412, "Unknown"],
+    ["non-XML whitespace", () => xml("Error", "&#160;<Code>NoSuchKey</Code>", 404), 404, "Unknown"],
+    ["stray text in a 404", () => xml("Error", "<Code>NoSuchKey</Code>failed", 404), 404, "Unknown"],
     ["a malformed 404", () => new Response("<Error><Code>NoSuchKey</Code>", { status: 404 }), 404, "Unknown"],
     ["a result without an ETag", () => xml("CopyObjectResult", ""), 200, "UnusableReply"],
     ["a missing bucket", () => error(404, "NoSuchBucket"), 404, "NoSuchBucket"],
@@ -604,6 +673,33 @@ describe("the bucket", () => {
     };
     await expect(listed(connect({ fetch: silent, timeoutMs: 5 }))).rejects.toEqual(failure("list", null, "NetworkError"));
     expect(sent).toEqual([expect.objectContaining({ redirect: "error" })]);
+  });
+
+  it("rejects a 204 batch but lets the fence prove removal by listing again in the same sweep", async () => {
+    const { s3, connect } = open(VERSIONED);
+    let deletes = 0;
+    const bucket = connect({ fetch: async (input, init) => {
+      const reply = await s3.fetch(input, init);
+      if (init?.method !== "POST" || reply.status !== 200) return reply;
+      deletes++;
+      return new Response(null, { status: 204 });
+    } });
+    s3.put("a");
+    await expect(bucket.removeMedia(await listed(bucket))).rejects.toEqual(failure("remove", 204, "Unknown"));
+    expect(s3.entries).toEqual([]);
+
+    let now = NOW_MS;
+    const store = new InMemoryDeletionStore(() => new Date(now));
+    const fence = new RaceFreeDeletionFence({ media: open(R2).bucket, others: [bucket] }, store);
+    const orderId = "ord-1";
+    await fence.registerActiveOrder(orderId);
+    await fence.initiateDeletion(orderId);
+    await store.closeExternalCopies({ orderId, copies: [] });
+    s3.put("orders/ord-1/late.jpg");
+    now += fence.deletionHorizonMs;
+    expect(await fence.finalizeSweepAndIssueReceipt({ orderId })).toMatchObject({ status: "FINAL" });
+    expect(deletes).toBe(2);
+    expect(s3.entries).toEqual([]);
   });
 
   it("carries a whole deletion on R2 and a backup that keeps versions", async () => {

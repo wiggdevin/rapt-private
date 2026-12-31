@@ -130,8 +130,10 @@ Grant list, delete and multipart abort permissions on each bucket, including ver
 primary bucket also needs permission to copy with a source ETag condition. The adapter checks listing structure,
 echoed request fields, object counts when supplied, key prefixes and repeated continuation markers. An unavailable
 listing or a failed check stops the sweep. The adapter never falls back to a narrower listing.
-It tries all delete batches and aborts before reporting the first error. If retention prevents deletion, retry
-the sweep after retention ends. A copy may still finish after a timeout.
+The adapter requests quiet deletes. Each returned `Deleted` entry must match one key and version in that batch
+and can acknowledge the item only once. A plain object has no version or new delete marker. The adapter tries
+all batches and aborts before reporting the first error. If retention prevents deletion, retry the sweep after
+retention ends. A copy may still finish after a timeout.
 
 Use stable Node.js 22.23+ on the 22 line or 24.17+ on the 24 line. Requests use identity encoding, reject
 redirects and have a 60-second default deadline including the body. Each response is limited to 16 MiB and each
@@ -182,8 +184,12 @@ Check `isSendableDeletionReceipt(receipt)` before `toDeletionReceiptInput`: the 
   the boundary from the last returned item. Before the live drill, check how the provider paginates a known set
   of fixtures and record whether any items are skipped. Keep raw keys, IDs and tokens out of the report.
 - **B2 batch deletes.** The [B2 Delete Objects example](https://www.backblaze.com/apidocs/s3-delete-objects)
-  shows HTTP 204 alongside an XML body. The actual response remains unverified. The adapter requires HTTP 200
-  with a readable `DeleteResult` and fails the sweep on 204.
+  shows HTTP 204 alongside an XML body. Its example request omits version IDs and the reply reports new
+  delete markers. The adapter supplies version IDs on B2 to remove specific versions and markers permanently.
+  The actual response remains unverified. The adapter requires HTTP 200
+  with a readable `DeleteResult`. A 204 fails that batch and `removeMedia` reports an error after trying the
+  remaining items. The fence lists every bucket again. A complete, empty listing can still prove removal in
+  the same sweep. If media remains, a later sweep can retry.
 - **Listings that lag behind.** The fence believes a complete listing. If storage answers with an old state, only the
   orphan scan finds the rest.
 - **A clock that jumps while a process runs.** `clockSkewSeconds` covers a steady difference between clocks, not a jump

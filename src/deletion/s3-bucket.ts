@@ -228,12 +228,13 @@ export class S3MediaBucket implements MediaBucket {
   }
 
   private async removeBatch(batch: readonly StoredMedia[]): Promise<void> {
-    const keys = new Set<string>();
+    const pending = new Map<string, StoredMedia["kind"]>();
     const reply = await this.request("remove", null, [["delete", ""]], () => {
       const objects = batch.map(item => {
         const key = this.#keyPrefix + item.key;
-        keys.add(key);
-        const version = item.kind === "object" ? "" : `<VersionId>${escapeXml(item.id)}</VersionId>`;
+        const id = item.kind === "object" ? null : item.id;
+        pending.set(JSON.stringify([key, id]), item.kind);
+        const version = id === null ? "" : `<VersionId>${escapeXml(id)}</VersionId>`;
         return `<Object><Key>${escapeXml(key)}</Key>${version}</Object>`;
       });
       const body = `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet>${objects.join("")}</Delete>`;
@@ -245,16 +246,22 @@ export class S3MediaBucket implements MediaBucket {
       for (const entry of result.children) {
         if (entry.name === "Error") continue;
         if (entry.name !== "Deleted" || entry.text.trim()) throw new Error();
-        const fields = new Set(["Key", "VersionId", "DeleteMarker", "DeleteMarkerVersionId"]);
+        const fields = new Map<string, string>();
         for (const { name, children, text } of entry.children) {
-          if (!fields.delete(name) || children.length || !text) throw new Error();
-          if (name === "DeleteMarker" && text !== "true" && text !== "false") throw new Error();
+          if (!["Key", "VersionId", "DeleteMarker", "DeleteMarkerVersionId"].includes(name) ||
+              fields.has(name) || children.length || !text) throw new Error();
+          fields.set(name, text);
         }
-        if (!keys.has(textOf(entry, "Key"))) throw new Error();
+        const version = fields.get("VersionId") ?? null;
+        const pair = JSON.stringify([textOf(entry, "Key"), version]);
+        const kind = pending.get(pair);
+        if (!kind || (fields.get("DeleteMarkerVersionId") ?? version) !== version) throw new Error();
+        if (fields.has("DeleteMarker") && fields.get("DeleteMarker") !== String(kind === "delete_marker")) throw new Error();
+        pending.delete(pair);
       }
       return childrenOf(result, "Error");
     });
-    if (failed) throw new BucketError("remove", 200, knownCode(childrenOf(failed, "Code")[0]?.text));
+    if (failed) throw new BucketError("remove", 200, errorCode(failed));
   }
 
   /** A part that is still being uploaded can outlive this. The next listing shows it, and the horizon outlasts it. */
@@ -271,7 +278,7 @@ export class S3MediaBucket implements MediaBucket {
     if (reply.status !== 200) throw new BucketError(operation, reply.status, codeOf(reply));
     try {
       const element = parseXml(reply.body ?? "");
-      if (element.name === "Error") throw new BucketError(operation, 200, codeOf(reply));
+      if (element.name === "Error") throw new BucketError(operation, 200, errorCode(element));
       if (element.name !== root) throw new Error("Unexpected reply");
       return pick(element);
     } catch (error) {
@@ -348,15 +355,13 @@ async function completeBody(response: Response, signal: AbortSignal) {
 }
 
 function codeOf({ body }: Reply): string {
-  try {
-    const root = parseXml(body ?? "");
-    if (root.name === "Error" && !root.children.some(c => c.name === "Error" || c.children.length)) {
-      return knownCode(textOf(root, "Code"));
-    }
-  } catch { /* An unreadable error cannot establish absence. */ }
-  return "Unknown";
+  try { return errorCode(parseXml(body ?? "")); }
+  catch { return "Unknown"; }
 }
 
-function knownCode(code: string | undefined): string {
+function errorCode(root: XmlElement): string {
+  if (root.name !== "Error" || /[^\t\n\r ]/.test(root.text) || root.children.some(c => c.name === "Error" || c.children.length)) return "Unknown";
+  const codes = childrenOf(root, "Code");
+  const code = codes.length === 1 ? codes[0]?.text : undefined;
   return code !== undefined && PROVIDER_CODES.has(code) ? code : "Unknown";
 }
