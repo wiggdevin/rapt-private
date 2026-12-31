@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { IsoTimeSchema } from "../iso-time.js";
 import type { QaReasonCode } from "./reasons.js";
 import type { QaRaster } from "./decode.js";
 import {
@@ -153,8 +154,6 @@ export interface QaOrderStatePort {
 export type QaExceptionStatus = "open" | "claimed" | "resolved";
 export type QaResolution = "approve" | "reject" | "request_reupload";
 
-const time = z.string().datetime();
-
 /**
  * One row of `qa_exceptions`: the decision it belongs to plus the review state. Strict and complete,
  * because this row alone can release a card: a reviewer may only have resolved what they had claimed,
@@ -168,13 +167,13 @@ export const QaExceptionRecordSchema = z
     decision: QaDecisionRecordSchema,
     status: z.enum(["open", "claimed", "resolved"]),
     claimedBy: QaOpaqueIdSchema.nullable(),
-    claimedAt: time.nullable(),
+    claimedAt: IsoTimeSchema.nullable(),
     /** After this moment anyone may claim it, so an abandoned claim cannot strand an order. */
-    claimExpiresAt: time.nullable(),
+    claimExpiresAt: IsoTimeSchema.nullable(),
     resolution: z.enum(["approve", "reject", "request_reupload"]).nullable(),
     resolvedBy: QaOpaqueIdSchema.nullable(),
-    resolvedAt: time.nullable(),
-    createdAt: time,
+    resolvedAt: IsoTimeSchema.nullable(),
+    createdAt: IsoTimeSchema,
   })
   .strict()
   .superRefine((row, ctx) => {

@@ -41,6 +41,20 @@ async function decode(bytes: Uint8Array, over: Partial<typeof decodeLimits> = {}
   const result = await decodeQaImage(bytes, inspected.header, { ...decodeLimits, ...over });
   return result.ok ? "ok" : result.fault;
 }
+/**
+ * A decode with a limit of 37 ms, during which `ms` pass before its worker can answer. Real time does not promise that:
+ * when the process is held up, the finished image can be waiting before the timer gets its turn.
+ */
+function decodeWhile(ms: number, bytes: Uint8Array): Promise<string> {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const answer = decode(bytes, { decodeTimeoutMs: 37 });
+    vi.advanceTimersByTime(ms);
+    return answer;
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 describe("header inspection", () => {
   it("reads format and size of PNG and JPEG", () => {
@@ -181,9 +195,10 @@ describe("decoding", () => {
 
   it("answers only after the worker thread has ended, on success and on a timeout", async () => {
     const terminate = Worker.prototype.terminate;
+    const realSetTimeout = setTimeout;
     let ended = 0;
     vi.spyOn(Worker.prototype, "terminate").mockImplementation(async function (this: Worker) {
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await new Promise((resolve) => realSetTimeout(resolve, 30));
       const code = await terminate.call(this);
       ended++;
       return code;
@@ -191,7 +206,7 @@ describe("decoding", () => {
     try {
       expect(await decode(png)).toBe("ok");
       expect(ended).toBe(1);
-      expect(await decode(toJpeg(mosaic(1200, 900)), { decodeTimeoutMs: 1 })).toBe("decode_timeout");
+      expect(await decodeWhile(37, png)).toBe("decode_timeout");
       expect(ended).toBe(2);
       vi.mocked(Worker.prototype.terminate).mockRejectedValueOnce(new Error("already gone"));
       expect(await decode(png)).toBe("ok");
@@ -201,7 +216,8 @@ describe("decoding", () => {
   });
 
   it("stops at the time and memory limits", async () => {
-    expect(await decode(toJpeg(mosaic(1200, 900)), { decodeTimeoutMs: 1 })).toBe("decode_timeout");
+    expect(await decodeWhile(36, png)).toBe("ok");
+    expect(await decodeWhile(37, png)).toBe("decode_timeout");
     expect(await decode(toJpeg(mosaic(1200, 900)), { maxDecodeMemoryMb: 5 })).toBe("decode_resource_limit");
   });
 });

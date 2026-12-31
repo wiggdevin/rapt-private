@@ -1,0 +1,69 @@
+# Migrations
+
+`src/db/migrate.ts` applies SQL files to Postgres, forward only. It reads a folder with one file per
+migration, `0000_<name>.sql`, and `meta/_journal.json`, which gives their order:
+
+```json
+{ "entries": [{ "idx": 0, "tag": "0000_<name>" }] }
+```
+
+There is no such folder yet. The first migration brings it, as `drizzle/`, together with an npm command
+that builds the project and runs `dist/db/migrate.js`. That program connects with `DATABASE_DIRECT_URL`.
+
+Never edit a migration that has been applied anywhere. The runner stores each file's SHA-256 and
+refuses to run if one changed.
+
+## Tests
+
+`npm test` runs the database tests against the server in `DATABASE_URL`. That has to be a local one:
+every suite creates a database of its own there and drops it afterwards. Without `DATABASE_URL` they
+are reported as skipped; in CI that is an error.
+
+## How the runner behaves
+
+- It takes a transaction-level advisory lock, so parallel deploys take turns.
+- Each file commits together with its checksum row in `rapt_migrations.applied`. A failure rolls
+  that file back completely, with one exception: values taken from or set on a sequence stay
+  (`nextval`, `setval`), so do not reset sequences in a migration. Statements that cannot run in a
+  transaction, such as `CREATE INDEX CONCURRENTLY`, are not supported.
+- It refuses a changed checksum, a changed order, and a database that is ahead of the checkout.
+- It refuses files that could destroy data, before it runs any of them. The rule refuses by word and
+  permits by exact sequence, so what it does not know is refused:
+  - `DROP` passes only as `DROP CONSTRAINT`, as `DROP` with `TRIGGER`, `FUNCTION`, `PROCEDURE`, `INDEX`,
+    `VIEW`, `POLICY` or `RULE` as a statement of its own, and as `ALTER [COLUMN] <name> DROP` with
+    `NOT NULL`, `DEFAULT`, `IDENTITY` or `EXPRESSION`. `CASCADE` after it is always refused. To drop a
+    constraint and add one `ON DELETE CASCADE`, write two statements.
+  - `TRUNCATE` passes only as a trigger event or a privilege. `DELETE FROM` and `THEN DELETE` are refused.
+  - `REFRESH MATERIALIZED VIEW ... WITH NO DATA` and `ALTER COLUMN ... TYPE ... USING` are refused, the
+    second also when it would lose nothing.
+  - A quoted name is never read as a keyword. Quote or rename a column called `drop` or `truncate`.
+  - Strings and `DO` bodies are searched too, because `EXECUTE` could run the string. Reword it. The body
+    of a `CREATE FUNCTION` is not searched when it is written as `AS $$ ... $$`.
+  - Escapes in strings are decoded roughly, so a harmless file that spells such words with escapes may be
+    refused. Write them out.
+- It refuses files that begin, commit or roll back a transaction, before it runs any of them. Such a
+  file could be applied in part, or recorded without being applied. `ROLLBACK TO` a savepoint counts.
+  `BEGIN ATOMIC` function bodies are refused too; write the body as a string (`AS $$ ... $$`).
+- A `COMMIT` inside a `DO` block is not found by that check. It is sent, Postgres refuses it (SQLSTATE
+  2D000), and the whole file is rolled back.
+- When COMMIT is not confirmed, for example because the connection is lost, the message says that the
+  result is unknown. Run it again: the next run reads the history and applies the file only if it is
+  missing.
+- It waits up to 5 minutes for another runner and at most 10 seconds for a table lock. After a timeout,
+  run it again. That limits the waiting for a lock, not the holding: a lock that was taken lasts until
+  the file commits, so keep files that lock busy tables short. One statement may take 15 minutes, and a
+  pause inside the transaction 1 minute. Do not raise these limits inside a migration file.
+- Errors show the SQLSTATE and constraint name, never row values. A code of your own is
+  shown when it is five capital letters and digits with at least one digit, such as `Z1234`. Any other
+  code, such as `PTEST`, is shown as unknown. Warnings are printed as the server sent them and can quote
+  values, so do not raise a warning with row values.
+
+## Undoing a bad migration
+
+There is no down migration. Write a new one that fixes the problem and ship it.
+
+1. Deploy the previous application version if the new one is failing. This works when each
+   migration only adds things, so add first and remove later.
+2. Write the forward fix, test it from empty and on a copy with the bad migration applied, and ship it.
+3. To retire a column, stop writing it, then stop reading it, and leave it in place. Removing data
+   is a manual decision with a backup, outside this runner.

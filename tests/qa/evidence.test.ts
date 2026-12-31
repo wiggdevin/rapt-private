@@ -37,6 +37,14 @@ describe("approval cannot be switched on without evidence", () => {
     expect(qaAssetDisposition(decisionFor(1), null, policy)).toBe("needs_reevaluation");
   });
 
+  it("an approval time may leave out the seconds", () => {
+    const policy = (approvedAt: string) => ({ enabled: true, evidence: [{ ...evidence, approvedAt }] });
+    expect(QaApprovalPolicySchema.parse(policy("2026-12-31T10:00Z"))).toEqual(policy("2026-12-31T10:00Z"));
+    for (const time of ["2026-12-31T10Z", "2026-12-31T10:00", "2026-12-31T10:00+01:00", "2026-12-31"]) {
+      expect(QaApprovalPolicySchema.safeParse(policy(time)).success, time).toBe(false);
+    }
+  });
+
   it("the same record with 299 proofs and no miss is enough", () => {
     expect(QaApprovalPolicySchema.safeParse({ enabled: true, evidence: [evidence] }).success).toBe(true);
     expect(QaApprovalPolicySchema.safeParse({ enabled: true, evidence: [{ ...evidence, badProofs: 473, falseApproved: 1 }] }).success).toBe(true);
