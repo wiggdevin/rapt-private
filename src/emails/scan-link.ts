@@ -228,10 +228,13 @@ export function normalise(value: string, bare = USUAL_BARE_NAMES): string | null
 }
 
 /**
- * The text with its escapes read as it was written: nothing folded away, and every
- * reference there is to read before the next percent decoding. HTML ends a numeric reference with no semicolon at its last ASCII
- * digit, so a full width, accented, unseen or percent-encoded letter after it is
- * not part of the number, though it would be once folded or decoded.
+ * The text with its escapes read as it was written: lower-cased but not otherwise
+ * folded, and every reference there is to read before the next percent decoding,
+ * for up to 11 steps. `namesStoreHost` then applies the usual five rounds. HTML
+ * ends a numeric reference with no semicolon at its last digit, decimal or
+ * hexadecimal as the reference is, so a full width, accented, unseen or
+ * percent-encoded letter after it is not part of the number, though it would be
+ * once folded or decoded.
  */
 function readAsWritten(value: string, bare: ReadonlySet<string>): string {
   let current = value.toLowerCase();

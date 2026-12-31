@@ -121,6 +121,17 @@ describeWithDatabase("shared rules", (t) => {
     await denied("select nextval('audit_log_id_seq')");
   });
 
+  it("the one row policy of each table is for rapt_app only", async () => {
+    const { rows } = await q("select tablename::text as name, roles::text[] as roles from pg_policies where schemaname = 'public' order by tablename");
+    expect(rows).toEqual(tableNames.map((name) => ({ name, roles: ["rapt_app"] })));
+  });
+
+  it("rapt_app has its three time limits in a migrated database", async () => {
+    const { rows } = await q(`select unnest(setconfig) as setting from pg_db_role_setting
+      where setdatabase = (select oid from pg_database where datname = current_database()) and setrole = 'rapt_app'::regrole order by 1`);
+    expect(rows.map(({ setting }) => setting)).toEqual(["idle_in_transaction_session_timeout=10s", "lock_timeout=5s", "statement_timeout=10s"]);
+  });
+
   it("closes every table and opens it to rapt_app by its class", async () => {
     const tables = await q("select relname as name, relrowsecurity as rls from pg_class where relnamespace = 'public'::regnamespace and relkind = 'r' order by 1");
     expect(tables.rows).toEqual(tableNames.map((name) => ({ name, rls: true })));
