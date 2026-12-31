@@ -891,7 +891,7 @@ CREATE INDEX "print_jobs_status_idx" ON "print_jobs" USING btree ("status","upda
 CREATE UNIQUE INDEX "mode_b_jobs_attempt_idx" ON "mode_b_jobs" USING btree ("order_id","order_generation","attempt");--> statement-breakpoint
 CREATE INDEX "mode_b_jobs_queue_idx" ON "mode_b_jobs" USING btree ("priority","available_at") WHERE status = 'queued';--> statement-breakpoint
 CREATE INDEX "mode_b_jobs_lease_idx" ON "mode_b_jobs" USING btree ("lease_expires_at") WHERE status = 'running';--> statement-breakpoint
-CREATE UNIQUE INDEX "registered_media_copies_reference_idx" ON "registered_media_copies" USING btree ("order_id","location","reference");--> statement-breakpoint
+CREATE UNIQUE INDEX "registered_media_copies_reference_idx" ON "registered_media_copies" USING btree ("order_id","location","reference") WHERE deleted_at is null;--> statement-breakpoint
 CREATE INDEX "registered_media_copies_item_idx" ON "registered_media_copies" USING btree ("order_item_id");--> statement-breakpoint
 CREATE INDEX "registered_media_copies_live_idx" ON "registered_media_copies" USING btree ("order_id") WHERE deleted_at is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "staging_upload_grants_key_idx" ON "staging_upload_grants" USING btree ("object_key");--> statement-breakpoint

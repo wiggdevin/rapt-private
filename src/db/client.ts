@@ -4,6 +4,7 @@ import pg from "pg";
 import { connectionConfigFromEnv, poolMaxFromEnv, type Env } from "./config.js";
 import {
   CommitOutcomeUnknownError,
+  DatabaseBusyError,
   DatabaseUsageError,
   isRetryableTransactionError,
   PlaneCDatabaseError,
@@ -69,6 +70,13 @@ const insideTransaction = new AsyncLocalStorage<{ database: PlaneCDatabase; ende
 
 type Query = (...args: unknown[]) => Promise<unknown>;
 
+/** One checkout. A `broken` connection is closed instead of going back to the pool. */
+interface Checkout {
+  readonly client: pg.PoolClient;
+  broken: boolean;
+}
+const noAnswer = () => new PlaneCDatabaseError({ sqlState: null, constraint: null, table: null });
+
 function drizzleOn(query: Query): PlaneCQueryable {
   const db = drizzle({ query } as unknown as pg.PoolClient, { schema });
   Object.defineProperty(db, "transaction", {
@@ -112,7 +120,9 @@ export class PlaneCDatabase {
   private readonly pool: pg.Pool;
   private readonly gate: AdmissionGate;
   private readonly timeouts: { statement: number; lock: number };
-  private readonly checkedOut = new Set<pg.PoolClient>();
+  /** Every connection in use, with the function that cuts it off. */
+  private readonly checkedOut = new Map<pg.PoolClient, () => void>();
+  private cutOff = false;
   private closing: Promise<{ drained: boolean }> | null = null;
 
   constructor(connection: pg.ClientConfig, options: PlaneCDatabaseOptions = {}) {
@@ -153,35 +163,50 @@ export class PlaneCDatabase {
   /** One statement on its own connection. */
   private single(...args: unknown[]): Promise<unknown> {
     return this.gate.run(() =>
-      this.withClient(async (client, discard) => {
+      this.withClient(async (checkout) => {
         try {
-          return await (client.query as Query)(...args);
+          return await (checkout.client.query as Query)(...args);
         } catch (error) {
           // After a client-side timeout the statement may still be running on that connection, and
           // after a FATAL reply Postgres is about to close it.
-          if (!(error instanceof pg.DatabaseError) || error.severity === "FATAL") discard();
+          if (!(error instanceof pg.DatabaseError) || error.severity === "FATAL") checkout.broken = true;
           throw error;
         }
       }),
     );
   }
 
-  /** Checks a connection out, where `close` can cut it off. `discard` closes it instead of reusing it. */
-  private async withClient<T>(use: (client: pg.PoolClient, discard: () => void) => Promise<T>): Promise<T> {
-    const client = await this.pool.connect();
-    this.checkedOut.add(client);
-    let broken = false;
-    const discard = () => {
-      broken = true;
-    };
+  /** Checks a connection out, where `close` can cut it off. */
+  private async withClient<T>(use: (checkout: Checkout) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect().catch((error: unknown) => {
+      throw sanitizeQueryError(error);
+    });
+    const checkout: Checkout = { client, broken: false };
     // A checked-out client that loses its connection emits 'error', which would crash the process.
-    client.on("error", discard);
+    const onError = () => {
+      checkout.broken = true;
+    };
+    client.on("error", onError);
+    const release = () => {
+      if (!this.checkedOut.delete(client)) return; // already cut off
+      client.off("error", onError);
+      client.release(checkout.broken);
+    };
+    this.checkedOut.set(client, () => {
+      checkout.broken = true;
+      // Closing the socket makes a pending query fail. Releasing here as well means that `close`
+      // does not wait for work that is busy with something other than the database.
+      (client as unknown as { connection: { stream: { destroy(): void } } }).connection.stream.destroy();
+      release();
+    });
     try {
-      return await use(client, discard);
+      if (this.cutOff) {
+        checkout.broken = true; // it was still connecting when `close` ran out of patience
+        throw new DatabaseBusyError("shutting_down");
+      }
+      return await use(checkout);
     } finally {
-      client.off("error", discard);
-      this.checkedOut.delete(client);
-      client.release(broken);
+      release();
     }
   }
 
@@ -204,9 +229,6 @@ export class PlaneCDatabase {
           await new Promise((r) => setTimeout(r, Math.random() * 25 * 2 ** attempt)); // slot is free while waiting
           continue;
         }
-        // BEGIN and COMMIT do not go through Drizzle, and pg's own error can quote row values.
-        const info = safeDbError(error);
-        if (info.sqlState !== null && !(error instanceof PlaneCDatabaseError)) throw new PlaneCDatabaseError(info);
         throw error;
       }
     }
@@ -218,14 +240,19 @@ export class PlaneCDatabase {
       throw new DatabaseUsageError("unknown isolation level");
     }
     const statementTimeout = Math.min(options.statementTimeoutMs ?? Infinity, this.timeouts.statement);
-    return this.withClient(async (client, discard) => {
+    return this.withClient(async (checkout) => {
+      const { client } = checkout;
       const current = { database: this as PlaneCDatabase, ended: false };
       try {
-        await client.query(`begin isolation level ${isolation}${options.readOnly ? " read only" : ""}`);
-        await client.query(
-          "select set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true), set_config('idle_in_transaction_session_timeout', $3, true)",
-          [String(statementTimeout), String(this.timeouts.lock), String(statementTimeout)],
-        );
+        try {
+          await client.query(`begin isolation level ${isolation}${options.readOnly ? " read only" : ""}`);
+          await client.query(
+            "select set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true), set_config('idle_in_transaction_session_timeout', $3, true)",
+            [String(statementTimeout), String(this.timeouts.lock), String(statementTimeout)],
+          );
+        } catch (error) {
+          throw sanitizeQueryError(error);
+        }
         const tx = drizzleOn((...args) =>
           // The connection goes on to serve someone else, so a late statement must never reach it.
           current.ended
@@ -234,24 +261,30 @@ export class PlaneCDatabase {
         ) as PlaneCTransaction;
         const result = await insideTransaction.run(current, () => work(tx));
         current.ended = true;
-        await this.commit(client);
+        await this.commit(checkout);
         return result;
       } catch (error) {
         current.ended = true;
-        if (error instanceof CommitOutcomeUnknownError) discard();
-        else await client.query("rollback").catch(discard);
+        if (error instanceof CommitOutcomeUnknownError) checkout.broken = true;
+        else {
+          await client.query("rollback").catch(() => {
+            checkout.broken = true;
+          });
+        }
         throw error;
       }
     });
   }
 
-  private async commit(client: pg.PoolClient): Promise<void> {
+  private async commit(checkout: Checkout): Promise<void> {
+    // Lost before COMMIT was sent, for example while the callback did something slow: rolled back.
+    if (checkout.broken) throw noAnswer();
     let result: pg.QueryResult;
     try {
-      result = await client.query("commit");
+      result = await checkout.client.query("commit");
     } catch (error) {
       // A server reply (deferred constraint, serialization failure) means it definitely rolled back.
-      if (error instanceof pg.DatabaseError && !/^(08|57P)/.test(error.code ?? "")) throw error;
+      if (error instanceof pg.DatabaseError && !/^(08|57P)/.test(error.code ?? "")) throw sanitizeQueryError(error);
       throw new CommitOutcomeUnknownError();
     }
     // If `work` swallowed a failed statement, Postgres answers COMMIT with ROLLBACK and no error.
@@ -287,7 +320,8 @@ export class PlaneCDatabase {
 
   /**
    * Refuses new work, lets running and queued work finish for up to `graceMs`, then closes every
-   * connection. `drained: false` means work was cut off and Postgres rolled it back. Idempotent.
+   * connection. `drained: false` means work was cut off. Transactions were rolled back; a single
+   * statement that was already running may still have finished. Idempotent.
    */
   close(graceMs = 10_000): Promise<{ drained: boolean }> {
     this.closing ??= (async () => {
@@ -300,11 +334,9 @@ export class PlaneCDatabase {
       ]);
       clearTimeout(timer);
       if (!drained) {
+        this.cutOff = true;
         this.gate.rejectWaiting();
-        for (const client of this.checkedOut) {
-          // Closing the socket makes the pending query fail, which releases the client.
-          (client as unknown as { connection: { stream: { destroy(): void } } }).connection.stream.destroy();
-        }
+        for (const cut of [...this.checkedOut.values()]) cut();
       }
       await this.pool.end();
       return { drained };

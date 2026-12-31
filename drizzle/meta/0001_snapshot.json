@@ -1,6 +1,6 @@
 {
-  "id": "ec1e248b-b168-4f00-9d18-4b0234fe9c3c",
-  "prevId": "04cde1ed-c92f-4fed-94df-50efba5ff0f0",
+  "id": "71992e3c-af8c-4e32-b357-b10859054e48",
+  "prevId": "6216ad98-fd87-42a7-808d-b27e1a7a11cc",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4392,6 +4392,7 @@
           "isUnique": true,
           "with": {},
           "method": "btree",
+          "where": "deleted_at is null",
           "concurrently": false
         },
         "registered_media_copies_item_idx": {

@@ -1,5 +1,5 @@
 {
-  "id": "04cde1ed-c92f-4fed-94df-50efba5ff0f0",
+  "id": "6216ad98-fd87-42a7-808d-b27e1a7a11cc",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -4390,6 +4390,7 @@
             }
           ],
           "isUnique": true,
+          "where": "deleted_at is null",
           "concurrently": false,
           "method": "btree",
           "with": {}

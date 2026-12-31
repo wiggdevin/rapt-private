@@ -147,8 +147,9 @@ create trigger orders_purge_personal_data after update of deletion_state on orde
   execute function rapt_orders_purge_personal_data();
 --> statement-breakpoint
 
--- Rows that may only be created for an ACTIVE order. FOR SHARE makes a concurrent deletion wait
--- for this insert, or this insert see the deletion.
+-- Rows that may only be created for an ACTIVE order. The lock makes a concurrent deletion wait for
+-- this insert, or this insert see the deletion. It is not FOR SHARE: registering an external copy
+-- later in the same transaction needs the stronger lock, and two such upgrades would deadlock.
 create function rapt_require_active_order() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 declare
@@ -156,7 +157,7 @@ declare
   current_generation integer;
 begin
   select deletion_state, order_generation into current_state, current_generation
-    from orders where id = new.order_id for share;
+    from orders where id = new.order_id for no key update;
   if current_state is distinct from 'ACTIVE' then
     perform rapt_refuse('order_must_be_active',
       format('%s refused: the order is %s', tg_table_name, coalesce(current_state, 'unknown')));
@@ -189,8 +190,8 @@ create trigger registered_media_copies_active before insert on registered_media_
 create function rapt_media_copy_guard() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
-  if (new.id, new.order_id, new.order_generation, new.location, new.reference)
-     is distinct from (old.id, old.order_id, old.order_generation, old.location, old.reference) then
+  if (new.id, new.order_id, new.order_generation, new.location, new.reference, new.registered_at)
+     is distinct from (old.id, old.order_id, old.order_generation, old.location, old.reference, old.registered_at) then
     perform rapt_refuse('registered_media_copies_frozen', 'a registered copy cannot be re-pointed');
   end if;
   if old.deleted_at is not null and new.deleted_at is distinct from old.deleted_at then
@@ -393,8 +394,8 @@ declare
   current_state text;
 begin
   if tg_op = 'INSERT' then
-    if new.status <> 'queued' then
-      perform rapt_refuse('print_jobs_start_queued', 'a print job starts as queued');
+    if new.status <> 'queued' or new.attempts <> 0 then
+      perform rapt_refuse('print_jobs_start_queued', 'a print job starts as queued, with no attempts');
     end if;
     return new;
   end if;
@@ -414,12 +415,20 @@ begin
   if old.status in ('accepted', 'in_production') and new.status in ('queued', 'submitting') then
     perform rapt_refuse('print_jobs_terminal', 'the vendor already has this job; cancel it and create a new one');
   end if;
+  -- After a timeout the vendor may have the job. Back in the queue its lines could change under the
+  -- same idempotency key, and an acceptance that arrives after a deletion began would be refused.
+  if old.status = 'submitting' and new.status = 'queued' then
+    perform rapt_refuse('print_jobs_no_requeue', 'the vendor may have this job; retry it from submitting');
+  end if;
+  if new.attempts < old.attempts or (old.status = 'queued' and new.status = 'submitting' and new.attempts = old.attempts) then
+    perform rapt_refuse('print_jobs_attempts', 'each submission raises attempts, and it never goes down');
+  end if;
   -- Every attempt to hand the job to the vendor. Status updates and cancellation stay possible
   -- after a deletion has begun.
   if (old.status = 'queued' and new.status not in ('queued', 'cancelled', 'failed'))
      or (new.status = 'submitting' and new.attempts > old.attempts) then
     perform rapt_require_read_committed();
-    select deletion_state into current_state from orders where id = new.order_id for share;
+    select deletion_state into current_state from orders where id = new.order_id for no key update;
     if current_state is distinct from 'ACTIVE' then
       perform rapt_refuse('order_must_be_active', format('print submission refused: the order is %s', current_state));
     end if;
@@ -605,14 +614,15 @@ end $$;
 create trigger deletion_external_copies_guard before insert or update on deletion_external_copies
   for each row execute function rapt_deletion_copy_guard();
 --> statement-breakpoint
--- A confirmation covers every copy registered at that place so far.
+-- A confirmation covers the copies registered there before the vendor gave it. If a later one
+-- exists, it stays live and the check at COMMIT refuses the confirmation.
 create function rapt_deletion_copy_confirmed() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
   update registered_media_copies c set deleted_at = new.confirmed_at
     from deletion_receipts r
     where r.receipt_id = new.receipt_id and c.order_id = r.order_id
-      and c.location = new.copy_kind and c.deleted_at is null;
+      and c.location = new.copy_kind and c.deleted_at is null and c.registered_at <= new.confirmed_at;
   return null;
 end $$;
 --> statement-breakpoint
@@ -627,6 +637,7 @@ language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
   perform rapt_require_read_committed();
   perform 1 from orders where id = new.order_id for no key update;
+  new.registered_at := clock_timestamp(); -- after the lock, so it can be compared with a confirmation
   return new;
 end $$;
 --> statement-breakpoint
@@ -754,7 +765,9 @@ create trigger customers_guard before update on customers
 create function rapt_customers_cancel_email() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
-  update email_outbox set status = 'canceled' where customer_id = new.id and status in ('pending', 'sending');
+  update email_outbox set status = 'canceled'
+    where (customer_id = new.id or order_id in (select id from orders where customer_id = new.id))
+      and status in ('pending', 'sending');
   return null;
 end $$;
 --> statement-breakpoint

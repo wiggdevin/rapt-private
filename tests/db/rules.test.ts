@@ -255,6 +255,51 @@ describeWithDatabase("schema rules", (t) => {
       expect((await state(receiptId)).line).toBe("outstanding");
     });
 
+    it("reopens when an asset the vendor said was gone turns up again under the same id", async () => {
+      const { orderId, receiptId } = await issued();
+      const asset = copy(orderId);
+      await insert(t.sql, "registered_media_copies", asset);
+      await refuseInsert("registered_media_copies_reference_idx", "registered_media_copies", { ...asset, id: uid("copy") });
+      await confirm(receiptId);
+      await insert(t.sql, "registered_media_copies", { ...asset, id: uid("copy") });
+      expect(await state(receiptId)).toEqual({ receipt: "PROVISIONAL", final: false, line: "outstanding" });
+    });
+
+    it("does not let a confirmation cover a copy found after the vendor gave it", async () => {
+      const { orderId, receiptId } = await issued();
+      // A backdated registration is stamped with the real time, so it cannot slip under one either.
+      await insert(t.sql, "registered_media_copies", copy(orderId, "ai_vendor", { registered_at: new Date(0) }));
+      const confirmAt = async (when: string) => {
+        await q("begin");
+        await q(`update deletion_external_copies set status = 'confirmed', confirmed_at = ${when} where receipt_id = $1 and copy_kind = 'ai_vendor'`, [receiptId]);
+        await q("update deletion_receipts set status = 'FINAL', finalized_at = now() where receipt_id = $1", [receiptId]);
+        await q("commit");
+      };
+      await expectRefused(confirmAt("now() - interval '1 minute'"), "deletion_external_copies_registered");
+      await q("rollback");
+      expect(await state(receiptId)).toEqual({ receipt: "PROVISIONAL", final: false, line: "outstanding" });
+      await confirmAt("now()");
+      expect((await state(receiptId)).receipt).toBe("FINAL");
+    });
+
+    it("lets two transactions each register an internal and a vendor copy without a deadlock", async () => {
+      const { orderId } = await seedOrder(t.sql);
+      const second = new pg.Client(t.connection());
+      await second.connect();
+      try {
+        const both = async (client: Pick<typeof t.sql, "query">) => {
+          await client.query("begin");
+          await insert(client, "registered_media_copies", copy(orderId, "internal", { reference: `orders/${orderId}/${uid("k")}` }));
+          await new Promise((r) => setTimeout(r, 50));
+          await insert(client, "registered_media_copies", copy(orderId));
+          await client.query("commit");
+        };
+        await Promise.all([both(t.sql), both(second)]);
+      } finally {
+        await second.end();
+      }
+    });
+
     it.each(["receipt", "copy"])("never leaves a FINAL receipt beside a live copy when both commit at once (%s first)", async (first) => {
       const second = new pg.Client(t.connection());
       await second.connect();
@@ -357,11 +402,15 @@ describeWithDatabase("schema rules", (t) => {
     });
 
     it("erases a customer's personal data without losing the order", async () => {
-      const { customerId } = await seedOrder(t.sql);
+      const { customerId, orderId } = await seedOrder(t.sql);
       await insert(t.sql, "email_outbox", { id: uid("em"), template_name: "order_confirmation", idempotency_key: customerId, customer_id: customerId, recipient_email: "a@example.test" });
+      // This one names only the order.
+      const byOrder = uid("em");
+      await insert(t.sql, "email_outbox", { id: byOrder, template_name: "order_shipped", idempotency_key: byOrder, order_id: orderId, recipient_email: "a@example.test" });
       await refuse("customers_erasure_check", "update customers set erased_at = now() where id = $1", [customerId]);
       await q("update customers set erased_at = now(), email = null, name = null where id = $1", [customerId]);
       expect((await q("select status, recipient_email from email_outbox where customer_id = $1", [customerId])).rows).toEqual([{ status: "canceled", recipient_email: null }]);
+      expect((await q("select status, recipient_email from email_outbox where id = $1", [byOrder])).rows).toEqual([{ status: "canceled", recipient_email: null }]);
       await refuse("customers_erasure_final", "update customers set erased_at = null, email = 'a@example.test' where id = $1", [customerId]);
     });
   });
@@ -501,9 +550,23 @@ describeWithDatabase("schema rules", (t) => {
       await q("update print_jobs set status = 'accepted', vendor_order_id = $2 where id = $1", [sent.jobId, uid("v")]);
     });
 
+    it("never puts a job the vendor may have back in the queue, and still accepts a late answer", async () => {
+      const { orderId, jobId } = await queued();
+      await refuse("print_jobs_attempts", "update print_jobs set status = 'submitting' where id = $1", [jobId]);
+      await q(submit, [jobId]);
+      await refuse("print_jobs_no_requeue", "update print_jobs set status = 'queued' where id = $1", [jobId]);
+      await q("update print_jobs set next_attempt_at = now() + interval '1 minute', last_error_code = 'timeout' where id = $1", [jobId]);
+      await q(submit, [jobId]);
+      await refuse("print_jobs_attempts", "update print_jobs set attempts = 0 where id = $1", [jobId]);
+      await startDeletion(t.sql, orderId);
+      await q("update print_jobs set status = 'accepted', vendor_order_id = $2 where id = $1", [jobId, uid("v")]);
+      await q("update print_jobs set status = 'shipped', shipped_at = now() where id = $1", [jobId]);
+    });
+
     it("needs a queued start and at least one line, and freezes the lines on submission", async () => {
       const { orderId } = await seedOrder(t.sql);
       await refuseInsert("print_jobs_start_queued", "print_jobs", job(orderId, { status: "accepted", vendor_order_id: "v" }));
+      await refuseInsert("print_jobs_start_queued", "print_jobs", job(orderId, { attempts: 1 }));
       const empty = job(orderId);
       await insert(t.sql, "print_jobs", empty);
       await refuse("print_jobs_need_items", submit, [empty.id]);

@@ -1,3 +1,4 @@
+import net from "node:net";
 import { inspect } from "node:util";
 import { eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
@@ -209,6 +210,74 @@ describeWithDatabase("pooled client", (t) => {
     expect(await single.close(50)).toEqual({ drained: false });
     expect(Date.now() - again).toBeLessThan(3_000);
     expect(await cutToo).toBeInstanceOf(Error);
+  });
+
+  it("closes on time while a callback is busy elsewhere, and calls that a rollback", async () => {
+    await t.sql.query("create table busy (n integer); grant all on busy to rapt_app");
+    const pooled = t.open({ max: 2 });
+    const insertThen = (wait: Promise<unknown>) =>
+      pooled.withTransaction(async (tx) => {
+        await tx.execute(sql`insert into busy values (1)`);
+        await wait;
+      }).then(() => null, (e: unknown) => e);
+    void insertThen(new Promise(() => {})); // never settles
+    const slow = insertThen(sleep(600));
+    await sleep(100);
+    const started = Date.now();
+    expect(await pooled.close(50)).toEqual({ drained: false });
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(await slow).toBeInstanceOf(PlaneCDatabaseError); // definite: COMMIT was never sent
+    expect((await t.sql.query("select 1 from busy")).rowCount).toBe(0);
+  });
+
+  it("does not start work on a connection that opens after the cut-off", async () => {
+    await t.sql.query("create table opened_late (n integer); grant all on opened_late to rapt_app");
+    const { port, host } = t.connection();
+    const proxy = net.createServer((from) => {
+      from.on("error", () => {});
+      setTimeout(() => {
+        const to = net.connect(Number(port ?? 5432), String(host));
+        to.on("error", () => {});
+        from.pipe(to).pipe(from);
+      }, 300);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const { PlaneCDatabase } = await import("../../src/db/client.js");
+    const pooled = new PlaneCDatabase({ ...t.connection(), host: "127.0.0.1", port: (proxy.address() as net.AddressInfo).port }, { max: 1 });
+    const outcome = pooled.db.execute(sql`insert into opened_late values (1)`).then(() => null, (e: unknown) => e);
+    await sleep(50);
+    expect(await pooled.close(50)).toEqual({ drained: false });
+    expect(await outcome).toBeInstanceOf(DatabaseBusyError);
+    expect((await t.sql.query("select 1 from opened_late")).rowCount).toBe(0);
+    proxy.close();
+  });
+
+  it("calls a connection lost before COMMIT a rollback, not an unknown outcome", async () => {
+    await t.sql.query("create table idle_too_long (n integer); grant all on idle_too_long to rapt_app");
+    const outcome = await t.database
+      .withTransaction(
+        async (tx) => {
+          await tx.execute(sql`insert into idle_too_long values (1)`);
+          await sleep(300);
+        },
+        { statementTimeoutMs: 50 },
+      )
+      .catch((e: unknown) => e);
+    expect(outcome).toBeInstanceOf(PlaneCDatabaseError);
+    expect((await t.sql.query("select 1 from idle_too_long")).rowCount).toBe(0);
+  });
+
+  it("passes the callback's own errors through, even with a database error as the cause", async () => {
+    class OutOfStock extends Error {}
+    const own = await t.database
+      .withTransaction((tx) => tx.execute(sql`select 1/0`).then(() => {}, (cause: unknown) => Promise.reject(new OutOfStock("none left", { cause }))))
+      .catch((e: unknown) => e);
+    expect(own).toBeInstanceOf(OutOfStock);
+    const { PlaneCDatabase } = await import("../../src/db/client.js");
+    const dead = new PlaneCDatabase({ host: "127.0.0.1", port: 1, user: "u", database: "d" }, { max: 1 });
+    await expect(dead.withTransaction(async () => 1)).rejects.toBeInstanceOf(PlaneCDatabaseError);
+    await expect(dead.db.execute(sql`select 1`)).rejects.toBeInstanceOf(PlaneCDatabaseError);
+    await dead.close();
   });
 
   it("keeps bound values out of errors from single statements too", async () => {

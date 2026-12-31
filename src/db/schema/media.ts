@@ -68,7 +68,8 @@ export const registeredMediaCopies = pgTable(
     deletedAt: tstz("deleted_at"),
   },
   (t) => [
-    uniqueIndex("registered_media_copies_reference_idx").on(t.orderId, t.location, t.reference),
+    // Live rows only: an asset the vendor said was deleted can turn up again under the same id.
+    uniqueIndex("registered_media_copies_reference_idx").on(t.orderId, t.location, t.reference).where(sql`deleted_at is null`),
     index("registered_media_copies_item_idx").on(t.orderItemId),
     foreignKey({
       name: "registered_media_copies_item_fk",

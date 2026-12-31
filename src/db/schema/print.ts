@@ -5,7 +5,7 @@ import { orderItems, orders } from "./orders.js";
 
 const VENDORS = ["prodigi", "truesense", "cardly", "local_la"] as const;
 
-/** One submission to one vendor. Leaves `queued` only while the order is ACTIVE (trigger). The address is read from `order_recipients`, never copied here. */
+/** One submission to one vendor. Leaves `queued` only while the order is ACTIVE, and never returns to it (triggers). The address is read from `order_recipients`, never copied here. */
 export const printJobs = pgTable(
   "print_jobs",
   {
