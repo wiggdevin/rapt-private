@@ -1,0 +1,157 @@
+import { expect } from "vitest";
+import { resolveHorizonLimits } from "../../src/deletion/horizon.js";
+import {
+  checksOf,
+  HORIZON_MS,
+  LIMITS,
+  newOrder,
+  preparedOrder,
+  type Step,
+  type StoreCase,
+  type StoreCheck,
+} from "./store-kit.js";
+
+/** Far shorter than any grant needs. */
+const SHORT_MS = 3_000;
+const refused = (reason: string) => ({ ok: false, reason });
+
+const create: Step = (order) => order.create();
+const begin: Step = (order) => order.begin();
+const print: Step = (order) => order.print();
+
+const CASES: readonly StoreCase[] = [
+  {
+    name: "createActiveOrder during another creation and deletion",
+    prepare: [],
+    call: create,
+    meanwhile: [create, begin],
+  },
+  {
+    name: "authorizeStagingGrant during the start of a deletion",
+    prepare: [create],
+    call: (order) => order.grant(),
+    meanwhile: [(order) => order.begin(SHORT_MS)],
+  },
+  {
+    name: "beginDeletion during another one with a longer horizon",
+    prepare: [create, print],
+    call: begin,
+    meanwhile: [(order) => order.begin(2 * HORIZON_MS), (order) => order.advance(5)],
+  },
+  {
+    name: "beginDeletion during the last authorizations",
+    prepare: [create],
+    call: (order) => order.begin(SHORT_MS),
+    meanwhile: [(order) => order.grant(), (order) => order.promote(), print],
+  },
+];
+
+const RULES: readonly StoreCheck[] = [
+  {
+    name: "an order starts ACTIVE at generation 1, and is created once",
+    async run(fixture) {
+      const { order, other } = newOrder(fixture);
+      const active = {
+        orderId: order.orderId,
+        deletionState: "ACTIVE",
+        orderGeneration: 1,
+        inFlightPromotions: 0,
+        durableDeleteRecorded: false,
+      };
+      expect(await order.create()).toEqual(active);
+      await order.promote();
+      expect(await other.create()).toEqual({ ...active, inFlightPromotions: 1 });
+      await order.begin();
+      expect(await order.create()).toEqual(await other.order());
+      await expect(fixture.store.createActiveOrder("a/b")).rejects.toThrow();
+    },
+  },
+  {
+    name: "an unknown order is refused, and nothing is kept for it",
+    async run(fixture) {
+      const { order } = newOrder(fixture);
+      expect(await order.order()).toBeNull();
+      expect(await order.receipt()).toBeNull();
+      for (const list of [order.grants, order.promotions, order.sweeps, order.revisions, order.incidents]) {
+        expect(await list()).toEqual([]);
+      }
+      for (const call of [order.grant, order.promote, order.print]) {
+        expect(await call()).toEqual(refused("order_not_found"));
+      }
+      await order.release();
+      const throwing = [
+        order.copies,
+        () => order.declare([]),
+        order.close,
+        order.confirm,
+        order.begin,
+        order.mark,
+        () => order.ticket("first"),
+        () => fixture.store.recordSweep({ orderId: order.orderId, seq: 1, leftovers: 0 }),
+      ];
+      for (const call of throwing) await expect(call()).rejects.toThrow();
+      expect(await order.order()).toBeNull();
+      await order.create();
+      expect(await order.promote()).toEqual({ ok: true });
+    },
+  },
+  {
+    name: "a grant keeps its expiry and its limits, and every call adds one",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create]);
+      const expiresAtMs = fixture.clock.nowMs() + LIMITS.maxTokenLifeSeconds * 1000;
+      expect(await order.grant()).toEqual({ ok: true, generation: 1, expiresAtMs });
+      await order.grant();
+      expect(await other.grants()).toEqual(Array(2).fill({ generation: 1, expiresAtMs, limits: LIMITS }));
+      await expect(order.grant({ ...LIMITS, maxTokenLifeSeconds: 0 })).rejects.toThrow();
+      expect(await other.grants()).toHaveLength(2);
+    },
+  },
+  {
+    name: "the horizon waits for every grant under its own limits, however old it is and whatever the clock did",
+    async run(fixture) {
+      const { order } = await preparedOrder(fixture, [create]);
+      await order.grant(resolveHorizonLimits({ maxJobRuntimeSeconds: 5_000 }));
+      await order.grant();
+      const startMs = fixture.clock.nowMs();
+      expect((await order.begin(SHORT_MS)).horizonExpiresAtMs).toBe(startMs + 5_760_000);
+
+      const { order: late } = await preparedOrder(fixture, [create]);
+      await late.grant();
+      await fixture.clock.advance(-60_000);
+      expect((await late.begin(SHORT_MS)).horizonExpiresAtMs).toBe(startMs + HORIZON_MS);
+
+      const { order: old } = await preparedOrder(fixture, [create]);
+      await old.grant();
+      await fixture.clock.advance(HORIZON_MS);
+      expect((await old.begin(SHORT_MS)).horizonExpiresAtMs).toBe(fixture.clock.nowMs() + HORIZON_MS);
+    },
+  },
+  {
+    name: "a deletion starts once, and only a later end of its horizon has an effect",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create]);
+      const startMs = fixture.clock.nowMs();
+      const deleting = {
+        orderId: order.orderId,
+        deletionState: "DELETING",
+        orderGeneration: 2,
+        inFlightPromotions: 0,
+        durableDeleteRecorded: false,
+        deletionStartedAtMs: startMs,
+        horizonExpiresAtMs: startMs + HORIZON_MS,
+      };
+      expect(await order.begin()).toEqual(deleting);
+      await fixture.clock.advance(1_000);
+      expect(await order.begin()).toEqual(deleting);
+      expect(await order.begin(1)).toEqual(deleting);
+      const longer = { ...deleting, horizonExpiresAtMs: startMs + HORIZON_MS + 1 };
+      expect(await order.begin(HORIZON_MS + 1)).toEqual(longer);
+      expect(await other.order()).toEqual(longer);
+      expect(await order.revisions()).toHaveLength(1);
+    },
+  },
+];
+
+/** The order, its upload grants and the start of its deletion. */
+export const ORDER_CHECKS: readonly StoreCheck[] = [...RULES, ...CASES.flatMap(checksOf)];
