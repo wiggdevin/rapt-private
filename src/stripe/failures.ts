@@ -2,11 +2,11 @@ import { z } from "zod";
 import type { Clock } from "./ports.js";
 
 export type StripeApiErrorKind =
-  /** The key was used before with different parameters. */
+  /** Stripe reported an idempotency conflict. Check the original request before retrying. */
   | "idempotency_mismatch"
-  /** Stripe read the request and refused it, so nothing was created. Sending it again will not help. */
+  /** Stripe explicitly refused the request. Only this kind can rule out an open checkout session. */
   | "rejected"
-  /** The outcome is not known: no answer, a rate limit, a 409, a refused key or a server error. Safe to repeat. */
+  /** The outcome is unknown. Repeat checkout only for the same order under the same key. */
   | "unavailable";
 
 export class StripeApiError extends Error {

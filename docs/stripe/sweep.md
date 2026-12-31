@@ -78,7 +78,8 @@ fixed codes. The listed events hold the buyer's name, email and address: never l
 
 Create `StripeEventsApi` with `createStripeEventsApi({ apiKey, livemode })`, using the sweep’s mode
 and its own restricted key. Its only method, `listEvents`, reads up to 8 MiB per page. It uses the
-same deadline and [failure rules](README.md) as `StripeApi` and makes one attempt per call.
+same deadline and [failure rules](README.md) as `StripeApi`. Each page calls `fetch` once, and Node’s
+`fetch` can resend once after HTTP 421. A local failure building the request gives `port_failed`.
 The sweep reads Stripe’s reply over TLS. There is no webhook signature to check.
 
 - **Give it a key of its own,** separate from the one for checkout, with read access only: `event_read`,

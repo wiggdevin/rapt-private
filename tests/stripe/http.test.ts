@@ -1,11 +1,15 @@
 import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as checkoutRequests from "../../src/stripe/checkout.js";
+import * as sweepRequests from "../../src/stripe/sweep.js";
 import {
   buildCheckoutSessionRequest,
   buildListEventsRequest,
   buildPaymentIntentRequest,
   CHECKOUT_WINDOW_SECONDS,
+  CheckoutError,
   CheckoutService,
+  StripeEventSweep,
   InMemoryOrderCommands,
   InMemoryRestrictions,
   ManualClock,
@@ -18,7 +22,9 @@ import {
   type StripeApiErrorKind,
   type StripeHttpRequest,
 } from "../../src/stripe/index.js";
-import { BUYER_EMAIL, CHARGE_ID, CHECKOUT_CONFIG, order, ORDER_ID, PAYMENT_ID, session, START, START_SECONDS, TOTAL } from "./support.js";
+import {
+  BUYER_EMAIL, CHARGE_ID, CHECKOUT_CONFIG, harness, order, ORDER_ID, PAYMENT_ID, session, START, START_SECONDS, stripeEvent, TOTAL,
+} from "./support.js";
 
 const key = (kind: string, mode: string) => [kind, mode, "x".repeat(28)].join("_");
 const apiKey = key("sk", "test");
@@ -67,7 +73,18 @@ function checkRequest([address, init]: Parameters<typeof fetch>, request: Stripe
   expect([...sent]).toEqual([...new Headers(request.headers)]);
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+function checkoutWith(send: typeof fetch) {
+  const clock = new ManualClock(START);
+  const orders = new InMemoryOrderCommands(new InMemoryRestrictions());
+  orders.addOrder(order());
+  const stripe = createStripeApi({ ...config, fetch: send });
+  return { clock, orders, checkout: new CheckoutService({ clock, orders, config: CHECKOUT_CONFIG, stripe }) };
+}
 
 describe("Stripe HTTP clients", () => {
   it("keeps the two ports separate and uses the existing wire contracts", async () => {
@@ -102,22 +119,30 @@ describe("Stripe HTTP clients", () => {
   });
 
   it("can recover a session after the window for new sessions closes", async () => {
-    const clock = new ManualClock(START);
-    const orders = new InMemoryOrderCommands(new InMemoryRestrictions());
-    orders.addOrder(order());
     const send = vi.fn<typeof fetch>()
       .mockRejectedValueOnce(new Error(detail))
       .mockResolvedValueOnce(Response.json({ url }))
       .mockResolvedValueOnce(Response.json({ ...reply, expires_at: START_SECONDS + CHECKOUT_WINDOW_SECONDS }));
-    const stripe = createStripeApi({ ...config, fetch: send });
-    const checkout = new CheckoutService({ clock, orders, config: CHECKOUT_CONFIG, stripe });
+    const { checkout, clock, orders } = checkoutWith(send);
     await failed(checkout.start(ORDER_ID));
     clock.advance((CHECKOUT_WINDOW_SECONDS - 60) * 1000);
-    await failed(checkout.start(ORDER_ID));
+    await expect(checkout.start(ORDER_ID)).rejects.toMatchObject({ name: "CheckoutError", code: "session_mismatch" });
     expect((await checkout.start(ORDER_ID)).sessionId).toBe(reply.id);
     expect(send).toHaveBeenCalledTimes(3);
     const saved = (await orders.getCheckoutOrder(ORDER_ID))!.checkout!;
     for (const call of send.mock.calls) checkRequest(call, buildCheckoutSessionRequest(saved.request, idempotencyKey), apiKey);
+  });
+
+  it("closes the window only for a definite refusal after a lost response", async () => {
+    const send = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error(detail))
+      .mockResolvedValueOnce(Response.json({ error: { type: "api_error" } }, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ error: { type: "invalid_request_error" } }, { status: 400 }));
+    const { checkout, clock } = checkoutWith(send);
+    await failed(checkout.start(ORDER_ID));
+    clock.advance((CHECKOUT_WINDOW_SECONDS - 60) * 1000);
+    await failed(checkout.start(ORDER_ID));
+    await expect(checkout.start(ORDER_ID)).rejects.toMatchObject({ name: "CheckoutError", code: "checkout_window_closed" });
   });
 
   it("refuses invalid settings before sending anything", () => {
@@ -155,10 +180,25 @@ describe("Stripe HTTP clients", () => {
 
   it.each([
     [400, "idempotency_error", "idempotency_mismatch"],
+    [422, "idempotency_error", "idempotency_mismatch"],
     [400, "invalid_request_error", "rejected"],
+    [400, "card_error", "rejected"],
+    [402, "invalid_request_error", "rejected"],
     [402, "card_error", "rejected"],
     [404, "invalid_request_error", "rejected"],
-    [422, "another_error", "rejected"],
+    [404, "card_error", "rejected"],
+    [400, "api_error", "unavailable"],
+    [400, "rate_limit_error", "unavailable"],
+    [400, "another_error", "unavailable"],
+    [400, "invalid_Request_error", "unavailable"],
+    [400, "card_error2", "unavailable"],
+    [402, "api_error", "unavailable"],
+    [404, "rate_limit_error", "unavailable"],
+    [408, "invalid_request_error", "unavailable"],
+    [421, "invalid_request_error", "unavailable"],
+    [422, "card_error", "unavailable"],
+    [424, "invalid_request_error", "unavailable"],
+    [499, "card_error", "unavailable"],
   ] as const)("maps HTTP %i and %s to %s", async (status, type, expected) => {
     const send = async () => Response.json({ error: { type, message: detail } }, { status, headers });
     await failed(createStripeApi({ ...config, fetch: send }).createCheckoutSession(params, idempotencyKey), expected, requestId);
@@ -183,13 +223,45 @@ describe("Stripe HTTP clients", () => {
   });
 
   it.each([200, 400])("keeps the outcome unknown for an unreadable HTTP %i", async status => {
-    for (const body of ["", detail, "null", "{}", JSON.stringify({ error: { message: detail } }),
+    for (const body of ["", detail,
       Buffer.concat([Buffer.from('{"error":{"type":"card_error","message":"'), Buffer.from([255]), Buffer.from('"}}')]),
       new ReadableStream({ start(controller) { controller.error(new Error(detail)); } }),
     ]) {
       const send = async () => new Response(body, { status, headers });
       await failed(createStripeApi({ ...config, fetch: send }).createCheckoutSession(params, idempotencyKey), "unavailable", requestId);
     }
+  });
+
+  it.each([null, {}, { error: { message: detail } }, { ...reply, url: detail }])(
+    "distinguishes unusable session JSON from a malformed error reply (%#)", async body => {
+      const send = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json(body, { headers }))
+        .mockResolvedValueOnce(Response.json(body, { status: 400, headers }));
+      const stripe = createStripeApi({ ...config, fetch: send });
+      const error = await stripe.createCheckoutSession(params, idempotencyKey).catch(reason => reason);
+      expect(error).toBeInstanceOf(CheckoutError);
+      expect(error).toMatchObject({ message: "session_mismatch", code: "session_mismatch" });
+      expect(error.cause).toBeUndefined();
+      checkPrivate(error);
+      await failed(stripe.createCheckoutSession(params, idempotencyKey), "unavailable", requestId);
+    });
+
+  it("only reports a session mismatch from the checkout parser itself", async () => {
+    const mismatch = new CheckoutError("session_mismatch", detail);
+    const send = vi.fn<typeof fetch>().mockRejectedValueOnce(mismatch).mockImplementation(async () => Response.json(reply));
+    const stripe = createStripeApi({ ...config, fetch: send });
+    await failed(stripe.createCheckoutSession(params, idempotencyKey));
+    vi.spyOn(checkoutRequests, "parsePaymentIntentCharge").mockImplementation(() => { throw mismatch; });
+    await failed(stripe.getChargeId(PAYMENT_ID));
+    vi.spyOn(checkoutRequests, "parseCheckoutSessionResponse")
+      .mockImplementationOnce(() => { throw new CheckoutError("invalid_order", detail); })
+      .mockImplementationOnce(() => { throw mismatch; });
+    await failed(stripe.createCheckoutSession(params, idempotencyKey));
+    const error = await stripe.createCheckoutSession(params, idempotencyKey).catch(reason => reason);
+    expect(error).not.toBe(mismatch);
+    expect(error).toBeInstanceOf(CheckoutError);
+    expect(error.message).toBe("session_mismatch");
+    checkPrivate(error);
   });
 
   it("refuses a missing charge or unusable event page and keeps errors from the transport private", async () => {
@@ -199,12 +271,107 @@ describe("Stripe HTTP clients", () => {
     const forged = Object.assign(new StripeApiError("rejected", requestId), { extra: detail });
     const stripe = createStripeApi({ ...config, fetch: async () => { throw forged; } });
     await failed(stripe.createCheckoutSession(params, idempotencyKey));
-    await failed(stripe.getChargeId(".."));
-    await failed(stripe.createCheckoutSession({ ...params, get lines(): never { throw new Error(detail); } }, idempotencyKey));
+  });
+
+  it("reports a fixed local error before fetch for invalid inputs or an unexpected origin", async () => {
+    const send = vi.fn<typeof fetch>();
+    const stripe = createStripeApi({ ...config, fetch: send });
+    vi.spyOn(sweepRequests, "buildListEventsRequest").mockReturnValue({ ...buildListEventsRequest(page), url: "https://other.invalid/" });
+    const events = createStripeEventsApi({ ...config, apiKey: readKey, fetch: send });
+    for (const work of [
+      () => stripe.getChargeId(".."),
+      () => stripe.createCheckoutSession({ ...params, get lines(): never { throw new Error(detail); } }, idempotencyKey),
+      () => events.listEvents(page),
+    ]) {
+      const error = await work().catch(reason => reason);
+      expect(error.constructor).toBe(Error);
+      expect(error.message).toBe("Cannot build Stripe request");
+      expect(error.cause).toBeUndefined();
+      checkPrivate(error);
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("classifies local request failures at checkout, in the processor and in the sweep", async () => {
+    const send = vi.fn<typeof fetch>();
+    const broken = (): never => { throw Object.assign(new StripeApiError("rejected"), { cause: detail }); };
+    vi.spyOn(checkoutRequests, "buildCheckoutSessionRequest").mockImplementation(broken);
+    vi.spyOn(checkoutRequests, "buildPaymentIntentRequest").mockImplementation(broken);
+    vi.spyOn(sweepRequests, "buildListEventsRequest").mockImplementation(broken);
+    await failed(checkoutWith(send).checkout.start(ORDER_ID));
+    const h = harness({ wrapStripe: () => createStripeApi({ ...config, fetch: send }) });
+    const event = stripeEvent("checkout.session.completed", session());
+    await h.deliver(event);
+    expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1 });
+    expect(h.inbox.get(event.id)?.note).toBe("port_failed");
+    const stripe = createStripeEventsApi({ ...config, apiKey: readKey, fetch: send });
+    const sweep = new StripeEventSweep({ livemode: false, clock: h.clock, inbox: h.inbox, stripe });
+    await expect(sweep.run()).rejects.toMatchObject({ failures: ["port_failed"] });
+    expect(send).not.toHaveBeenCalled();
   });
 });
 
 describe("Stripe response limits", () => {
+  it("aborts after eight seconds by default", async () => {
+    vi.useFakeTimers();
+    const send = vi.fn<typeof fetch>(() => new Promise(() => {}));
+    const result = failed(createStripeApi({ ...config, fetch: send }).getChargeId(PAYMENT_ID));
+    const signal = send.mock.calls[0]![1]!.signal!;
+    await vi.advanceTimersByTimeAsync(7_999);
+    expect(signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal.aborted).toBe(true);
+    await result;
+  });
+
+  it("clears the timer on both success and failure", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ latest_charge: CHARGE_ID }))
+      .mockResolvedValueOnce(Response.json({ error: { type: "card_error" } }, { status: 402 }))
+      .mockRejectedValueOnce(new Error(detail));
+    const stripe = createStripeApi({ ...config, fetch: send });
+    expect(await stripe.getChargeId(PAYMENT_ID)).toBe(CHARGE_ID);
+    expect(vi.getTimerCount()).toBe(0);
+    await failed(stripe.getChargeId(PAYMENT_ID), "rejected");
+    expect(vi.getTimerCount()).toBe(0);
+    await failed(stripe.getChargeId(PAYMENT_ID));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("discards a redirected 200 even if the session looks valid", async () => {
+    const response = Response.json(reply, { headers });
+    Object.defineProperty(response, "redirected", { value: true });
+    const stripe = createStripeApi({ ...config, fetch: async () => response });
+    await failed(stripe.createCheckoutSession(params, idempotencyKey));
+  });
+
+  it.each([401, 503])("cancels the unread body on HTTP %i", async status => {
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream({ cancel }), { status, headers });
+    const stripe = createStripeApi({ ...config, fetch: async () => response });
+    await failed(stripe.createCheckoutSession(params, idempotencyKey), "unavailable", requestId);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it.each([200, 400])("refuses HTTP %i ready exactly at the deadline before the timer fires", async status => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        const json = status === 200 ? reply : { error: { type: "invalid_request_error" } };
+        controller.enqueue(Buffer.from(JSON.stringify(json)));
+      },
+      pull(controller) {
+        now = 100;
+        controller.close();
+      },
+    }, { highWaterMark: 0 }), { status, headers });
+    const stripe = createStripeApi({ ...config, fetch: async () => response, timeoutMs: 100 });
+    await failed(stripe.createCheckoutSession(params, idempotencyKey), "unavailable", requestId);
+    expect(now).toBe(100);
+  });
+
   it("stops waiting for headers, aborts the request and discards a late reply", async () => {
     vi.useFakeTimers();
     let answer!: (response: Response) => void;

@@ -324,11 +324,16 @@ pending restriction covers the time until then.
 or fail weeks later. Decide how long to wait. Starting it belongs to the adapter.
 
 **`StripeApi`** comes from `createStripeApi({ apiKey, livemode })`. Use the checkout config’s `livemode`.
-The client checks the key’s mode, sends one request to `https://api.stripe.com` and refuses redirects.
-The default `timeoutMs` is 8,000 including the body, with a 1 MiB reply limit. Timeouts, connection
-failures, unreadable replies, 401, 403, 409, 429 and 5xx mean `unavailable` regardless of error type.
-For remaining 4xx replies, `idempotency_error` means `idempotency_mismatch` and other Stripe errors mean
-`rejected`. A `StripeApiError` can include a validated `requestId`. Retry through `start()` for the same order.
+The client checks the key’s mode, calls `fetch` once against `https://api.stripe.com` and refuses redirects.
+Node’s `fetch` can resend once after HTTP 421 with the same idempotency key. The POST body may be
+missing on that attempt. Retry checkout through `start()` for the same order. The default `timeoutMs`
+is 8,000 including the body, with a 1 MiB reply limit. Timeouts, connection failures, unreadable replies,
+401, 403, 409, 429 and 5xx mean `unavailable` regardless of error type. On other 4xx replies,
+`idempotency_error` means `idempotency_mismatch`. Only 400, 402 or 404 with `invalid_request_error` or
+`card_error` means `rejected`. All other 4xx replies mean `unavailable`. A readable 200 with an unusable
+checkout session raises `session_mismatch`. If the request cannot be built, the processor and sweep report
+`port_failed` and `start()` reports `unavailable`. A wrapper around the client can read the validated
+`requestId` on `StripeApiError` when present. The services discard it.
 
 ## Interface changes
 

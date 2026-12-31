@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   buildCheckoutSessionRequest,
   buildPaymentIntentRequest,
+  CheckoutError,
   parseCheckoutSessionResponse,
   parsePaymentIntentCharge,
   type StripeHttpRequest,
@@ -20,7 +21,29 @@ export interface StripeHttpOptions extends Pick<CheckoutConfig, "livemode"> {
 }
 
 const MiB = 1024 * 1024;
-const ErrorReply = z.object({ error: z.object({ type: z.string().regex(/^[a-z_]{1,64}$/) }) });
+const ErrorReply = z.object({ error: z.object({ type: z.string() }) });
+
+function prepare(build: () => StripeHttpRequest): StripeHttpRequest {
+  try {
+    const { url, method, headers, body } = build();
+    if (new URL(url).origin === "https://api.stripe.com") return { url, method, headers, body };
+  } catch {
+    // The original error may contain the request.
+  }
+  throw new Error("Cannot build Stripe request");
+}
+
+/** Only a definite refusal can tell checkout that it is safe to open another order. */
+function clientFailure(status: number, json: unknown): StripeApiErrorKind {
+  const { error: { type } } = ErrorReply.parse(json);
+  if (type === "idempotency_error") return "idempotency_mismatch";
+  if ([400, 402, 404].includes(status) && (type === "invalid_request_error" || type === "card_error")) {
+    return "rejected";
+  }
+  return "unavailable";
+}
+
+type Failure = StripeApiErrorKind | "session_mismatch";
 
 /** A byte limit on the decoded stream, independent of compression and Content-Length. */
 async function readJson(response: Response, maxBytes: number, signal: AbortSignal, until: number): Promise<unknown> {
@@ -65,14 +88,13 @@ function transport(options: StripeHttpOptions, events: boolean) {
   }
 
   return async function call<T>(build: () => StripeHttpRequest, parse: (body: unknown) => T): Promise<T> {
+    const { url, method, headers, body } = prepare(build);
     const controller = new AbortController();
     const { signal } = controller;
     const until = performance.now() + timeoutMs;
     let requestId: string | null = null;
 
-    async function exchange(): Promise<{ value: T } | { kind: StripeApiErrorKind }> {
-      const { url, method, headers, body } = build();
-      if (new URL(url).origin !== "https://api.stripe.com") throw new Error();
+    async function exchange(): Promise<{ value: T } | { kind: Failure }> {
       const response = await send(url, {
         method, body, signal, redirect: "error", credentials: "omit", cache: "no-store",
         headers: { ...headers, Authorization: `Bearer ${apiKey}` },
@@ -86,9 +108,15 @@ function transport(options: StripeHttpOptions, events: boolean) {
         throw new Error();
       }
       const json = await readJson(response, events ? 8 * MiB : MiB, signal, until);
-      if (status === 200) return { value: parse(json) };
-      const { error } = ErrorReply.parse(json);
-      return { kind: error.type === "idempotency_error" ? "idempotency_mismatch" : "rejected" };
+      if (clientError) return { kind: clientFailure(status, json) };
+      try {
+        return { value: parse(json) };
+      } catch (error) {
+        if (parse === parseCheckoutSessionResponse && error instanceof CheckoutError && error.code === "session_mismatch") {
+          return { kind: "session_mismatch" };
+        }
+        return { kind: "unavailable" };
+      }
     }
 
     // Also stop waiting for a transport or stream that ignores cancellation.
@@ -99,7 +127,7 @@ function transport(options: StripeHttpOptions, events: boolean) {
         controller.abort();
       }, timeoutMs);
     });
-    let kind: StripeApiErrorKind = "unavailable";
+    let kind: Failure = "unavailable";
     try {
       const result = await Promise.race([exchange(), deadline]);
       if (performance.now() < until) {
@@ -111,6 +139,7 @@ function transport(options: StripeHttpOptions, events: boolean) {
     } finally {
       clearTimeout(timer);
     }
+    if (kind === "session_mismatch") throw new CheckoutError("session_mismatch");
     throw new StripeApiError(kind, requestId);
   };
 }
