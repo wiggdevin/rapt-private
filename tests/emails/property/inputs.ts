@@ -217,6 +217,28 @@ export function deletionReceipt(s: Source): DeletionReceiptInput {
       currency: s.pick(["USD", "usd"]),
       destination: s.optional(() => destination(s)),
     })),
+    // Revision 1 is always PROVISIONAL.
+    revision: s.optional(() => (final ? 2 : 1) + s.int(1000)),
+  };
+}
+
+/** A receipt that replaces an earlier FINAL one. It carries no refund. */
+export function correctedDeletionReceipt(s: Source): DeletionReceiptInput {
+  const { refund: _refund, revision: _revision, ...data } = deletionReceipt(s);
+  const correctsRevision = 2 + s.int(1000);
+  // A new FINAL has a PROVISIONAL revision between it and the one it corrects.
+  const final = data.status === "FINAL";
+  const verified = Date.parse(data.internalPrefixEmptyVerifiedAt);
+  // A new FINAL is verified after the correction opened. An open one is opened
+  // after the earlier verification and no later than it is issued.
+  const opened = final
+    ? verified - s.int(1000) * 60_000
+    : verified + s.int((Date.parse(data.issuedAt) - verified) / 60_000) * 60_000;
+  return {
+    ...data,
+    revision: correctsRevision + (final ? 2 : 1) + s.int(1000),
+    correctsRevision,
+    correctionOpenedAt: when(s, opened),
   };
 }
 

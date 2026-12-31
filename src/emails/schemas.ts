@@ -353,6 +353,8 @@ export const giftReceivedSchema = z
   })
   .strict();
 
+const revisionNumber = z.number().int().positive().safe();
+
 const externalCopyStatus = z.enum(["not_applicable", "outstanding", "confirmed"]);
 
 const externalCopies = z
@@ -421,9 +423,92 @@ export const deletionReceiptSchema = z
     finalizedAt: isoTimestamp.optional(),
     externalCopies,
     refund: refundDetails.optional(),
+    /**
+     * Number of this receipt revision, shown in the email when given. With
+     * `correctsRevision`, `issuedAt` is when this revision was made, not when the
+     * receipt was first issued: on a FINAL one, pass `finalizedAt`.
+     */
+    revision: revisionNumber.optional(),
+    /**
+     * Set on every revision that follows a FINAL one because another copy was
+     * found: the number of that FINAL revision. It turns the email into a
+     * correction, which renders only if the send config allows it.
+     */
+    correctsRevision: revisionNumber.optional(),
+    /**
+     * Required with `correctsRevision` and refused without it: when the correction
+     * was opened, which is when the superseding PROVISIONAL revision was recorded.
+     * The dispatcher takes it from the revision history. Not shown in the email.
+     */
+    correctionOpenedAt: isoTimestamp.optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
+    // Revision 1 is written when deletion starts, so it can only be PROVISIONAL.
+    if (value.status === "FINAL" && value.revision === 1) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["revision"], message: "revision 1 is always PROVISIONAL" });
+    }
+    if (value.correctsRevision === undefined) {
+      if (value.correctionOpenedAt !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctionOpenedAt"],
+          message: "must be absent without correctsRevision",
+        });
+      }
+    } else {
+      if (value.correctsRevision < 2) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctsRevision"],
+          message: "must be at least 2, because revision 1 is never FINAL",
+        });
+      }
+      if (value.correctionOpenedAt === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctionOpenedAt"],
+          message: "required with correctsRevision",
+        });
+      } else {
+        // A correction's own times cannot come from before it was opened. An open
+        // correction still carries the earlier verification, so only a new FINAL
+        // is held to a new one.
+        const fields =
+          value.status === "FINAL"
+            ? (["issuedAt", "internalPrefixEmptyVerifiedAt", "finalizedAt"] as const)
+            : (["issuedAt"] as const);
+        for (const field of fields) {
+          const time = value[field];
+          if (time !== undefined && !notBefore(time, value.correctionOpenedAt)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [field],
+              message: "must not be earlier than correctionOpenedAt",
+            });
+          }
+        }
+      }
+      if (value.revision === undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["revision"], message: "required with correctsRevision" });
+      } else if (value.correctsRevision >= value.revision) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctsRevision"],
+          message: "must be lower than revision",
+        });
+      } else if (value.status === "FINAL" && value.revision - value.correctsRevision < 2) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctsRevision"],
+          message: "a corrected FINAL follows a PROVISIONAL revision, so it is at least two revisions later",
+        });
+      }
+      // The earlier receipt stated the refund. Repeating it here would read as a second one.
+      if (value.refund !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["refund"], message: "must be absent on a correction" });
+      }
+    }
     const outstanding = Object.values(value.externalCopies).includes("outstanding");
     if (value.status === "FINAL" && outstanding) {
       ctx.addIssue({
