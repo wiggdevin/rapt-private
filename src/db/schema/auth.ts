@@ -11,7 +11,7 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import { createdAtColumn, hex64, oneOf, tstz } from "./columns.js";
+import { createdAtColumn, hex64, oneOf, opaqueId, tstz, usableTimes } from "./columns.js";
 
 /**
  * Tables for better-auth and its passkey plugin. Written only by src/auth.
@@ -40,6 +40,8 @@ export const authUsers = pgTable(
     unique("auth_users_id_kind_key").on(t.id, t.principalKind),
     check("auth_users_role_check", oneOf("role", ["owner", "operator", "agent"])),
     check("auth_users_email_lowercase_check", sql`email = lower(email)`),
+    check("auth_users_id_check", opaqueId("id")),
+    check("auth_users_times_check", usableTimes("disabled_at", "created_at", "updated_at")),
   ],
 );
 
@@ -64,6 +66,9 @@ export const authPasskeys = pgTable(
     index("auth_passkeys_user_idx").on(t.userId),
     unique("auth_passkeys_id_user_key").on(t.id, t.userId),
     check("auth_passkeys_human_only_check", sql`user_kind = 'human'`),
+    check("auth_passkeys_id_check", opaqueId("id")),
+    check("auth_passkeys_key_check", sql`credential_id <> '' and public_key <> '' and counter >= 0`),
+    check("auth_passkeys_times_check", usableTimes("created_at")),
     foreignKey({
       name: "auth_passkeys_human_user_fk",
       columns: [t.userId, t.userKind],
@@ -100,6 +105,7 @@ export const authSessions = pgTable(
     }).onDelete("cascade"),
     index("auth_sessions_expires_idx").on(t.expiresAt),
     check("auth_sessions_human_only_check", sql`user_kind = 'human'`),
+    check("auth_sessions_times_check", usableTimes("expires_at", "last_seen_at", "created_at", "updated_at")),
     foreignKey({
       name: "auth_sessions_human_user_fk",
       columns: [t.userId, t.userKind],
@@ -132,6 +138,7 @@ export const authAccounts = pgTable(
     index("auth_accounts_user_idx").on(t.userId),
     uniqueIndex("auth_accounts_provider_idx").on(t.providerId, t.accountId),
     check("auth_accounts_no_password_check", sql`password is null and provider_id <> 'credential'`),
+    check("auth_accounts_times_check", usableTimes("access_token_expires_at", "refresh_token_expires_at", "created_at", "updated_at")),
   ],
 );
 
@@ -149,6 +156,7 @@ export const authVerifications = pgTable(
   (t) => [
     index("auth_verifications_identifier_idx").on(t.identifier),
     index("auth_verifications_expires_idx").on(t.expiresAt),
+    check("auth_verifications_times_check", usableTimes("expires_at", "created_at", "updated_at")),
   ],
 );
 
@@ -160,7 +168,11 @@ export const authRateLimits = pgTable(
     count: integer("count").notNull(),
     windowEndsAt: tstz("window_ends_at").notNull(),
   },
-  (t) => [index("auth_rate_limits_window_idx").on(t.windowEndsAt), check("auth_rate_limits_count_check", sql`count >= 1`)],
+  (t) => [
+    index("auth_rate_limits_window_idx").on(t.windowEndsAt),
+    check("auth_rate_limits_count_check", sql`count >= 1`),
+    check("auth_rate_limits_times_check", usableTimes("window_ends_at")),
+  ],
 );
 
 /**
@@ -198,6 +210,9 @@ export const authEnrollmentInvites = pgTable(
     check("auth_enrollment_invites_spent_check", sql`(consumed_at is null) = (credential_id is null)`),
     check("auth_enrollment_invites_enrolled_check", sql`enrolled_at is null or (consumed_at is not null and cancelled_at is null)`),
     check("auth_enrollment_invites_human_only_check", sql`user_kind = 'human'`),
+    check("auth_enrollment_invites_id_check", opaqueId("id")),
+    check("auth_enrollment_invites_credential_check", sql`credential_id <> ''`),
+    check("auth_enrollment_invites_times_check", usableTimes("created_at", "expires_at", "consumed_at", "cancelled_at", "enrolled_at")),
     foreignKey({
       name: "auth_enrollment_invites_human_user_fk",
       columns: [t.userId, t.userKind],
