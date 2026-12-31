@@ -53,23 +53,8 @@ const FREE_TEXT: Attempt[] = [
   ["cardName", (v) => gift({ cardName: v })],
   ["receipt customerName", (v) => receipt({ customerName: v })],
   [
-    "refund destination",
-    (v) => receipt({ refund: { amountCents: 100, paidCents: 100, currency: "USD", destination: v } }),
-  ],
-  [
     "refund_issued customerName",
     (v) => renderEmail({ template: "refund_issued", data: { ...refundIssuedFixture, customerName: v } }, TEST_CONFIG),
-  ],
-  [
-    "refund_issued destination",
-    (v) =>
-      renderEmail(
-        {
-          template: "refund_issued",
-          data: { ...refundIssuedFixture, refund: { ...refundIssuedFixture.refund, destination: v } },
-        },
-        TEST_CONFIG,
-      ),
   ],
   [
     "order_cancelled customerName",
@@ -170,7 +155,11 @@ describe("free text never names the store's hostname", () => {
 
   it("refuses a hostname split over two lines of operator text", () => {
     for (const value of ["rapt\ncards.com", "raptcards\t.com", "raptcards.\r\ncom"]) {
-      expect(lettingThrough(FREE_TEXT.slice(-2), value)).toEqual([]);
+      expect(namesStoreHost(value)).toBe(true);
+      // Operator text is one line, like customer text, so this is refused before the address is looked for.
+      for (const [, render] of FREE_TEXT.slice(-2)) {
+        expect(refusal(() => render(value))).toEqual(["must be a single line without control characters"]);
+      }
     }
   });
 
@@ -478,8 +467,8 @@ describe("a link field is held to its allow-list and carries no store address", 
     "https://raptcards.com/help#contact",
     "https://raptcards.com/order-status/?session_id=cs_test_1",
     "https://raptcards.com/help?lang=e",
-  ])("still allows %s on our own host", (helpUrl) => {
-    expect(isScanLink(helpUrl)).toBe(false);
-    expect(() => gift({}, { ...TEST_CONFIG, helpUrl })).not.toThrow();
+  ])("still allows %s on our own host", (siteUrl) => {
+    expect(isScanLink(siteUrl)).toBe(false);
+    expect(() => gift({}, { ...TEST_CONFIG, siteUrl })).not.toThrow();
   });
 });

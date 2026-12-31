@@ -6,7 +6,7 @@ Hi Sample Buyer,
 
 Your card needs to be printed again or checked by hand before it can ship.
 
-You do not need to do anything. We will email you again when your card ships.
+You do not need to do anything.
 
 Order number: ord_test_1001
 

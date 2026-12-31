@@ -16,11 +16,11 @@ export function cardDelivered(data: CardDeliveredData, ctx: TemplateContext): Te
   if (data.deliveredAt) rows.push(["Delivered on", formatDate(data.deliveredAt)]);
 
   return {
-    subject: `Your ${ctx.brandName} order ${data.orderId} was delivered`,
-    fallbackSubject: "Your card was delivered",
+    subject: `The carrier reports delivery of your ${ctx.brandName} order ${data.orderId}`,
+    fallbackSubject: "The carrier reports delivery",
     preheader: "How to scan the card and start the show.",
     blocks: [
-      heading("Your card was delivered"),
+      heading("The carrier reports delivery"),
       paragraph(greeting(data.customerName)),
       paragraph("The carrier reports that your order was delivered. Here is how to bring the card to life."),
       details(rows),

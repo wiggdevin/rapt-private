@@ -52,11 +52,6 @@ export const TEXT_FIELDS: readonly Field[] = [
   { name: "gift cardName", max: 120, render: (v) => gift({ cardName: v }) },
   { name: "receipt customerName", max: 120, render: (v) => receipt({ customerName: v }) },
   {
-    name: "receipt refund destination",
-    max: 80,
-    render: (v) => receipt({ refund: { amountCents: 100, paidCents: 100, currency: "USD", destination: v } }),
-  },
-  {
     name: "final receipt customerName",
     max: 120,
     render: (v) => send({ template: "deletion_receipt", data: { ...finalReceiptFixture, customerName: v } }),
@@ -65,15 +60,6 @@ export const TEXT_FIELDS: readonly Field[] = [
     name: "refund issued customerName",
     max: 120,
     render: (v) => send({ template: "refund_issued", data: { ...refundIssuedFixture, customerName: v } }),
-  },
-  {
-    name: "refund issued destination",
-    max: 80,
-    render: (v) =>
-      send({
-        template: "refund_issued",
-        data: { ...refundIssuedFixture, refund: { ...refundIssuedFixture.refund, destination: v } },
-      }),
   },
   {
     name: "order cancelled customerName",

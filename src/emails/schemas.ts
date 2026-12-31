@@ -47,6 +47,30 @@ const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/;
 /** Characters that draw nothing on their own. */
 const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{White_Space}\p{Cc}\p{Cf}\p{M}\u2800]/gu;
 
+/** Whether anything is left to see once every character that draws nothing is gone. */
+export const showsSomething = (value: string): boolean => value.replace(INVISIBLE, "") !== "";
+
+/** One trimmed line of at most `max` units. */
+const oneLine = (max: number) =>
+  z
+    .string()
+    // Checked before trimming, which would silently remove a leading or trailing one.
+    .refine((value) => !CONTROL_CHARACTERS.test(value), { message: "must be a single line without control characters" })
+    .pipe(z.string().trim().min(1).max(max));
+
+/** What anything printed in an email must pass, whoever wrote it. */
+const displayable = z
+  .string()
+  .superRefine(refuseStoreAddress)
+  .refine((value) => !BIDI_CONTROLS.test(value), { message: "must not contain bidirectional controls" })
+  .refine(showsSomething, { message: "must contain visible characters" });
+
+/**
+ * Wording from the send config that is printed in the email and its headers.
+ * Unlike customer text it may carry a web address of the operator's own.
+ */
+export const operatorText = (max: number) => oneLine(max).pipe(displayable);
+
 /**
  * Single-line, customer-controlled text that will be printed in an email.
  * It cannot name the store's address or carry a web address, a forged extra line
@@ -54,25 +78,16 @@ const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{White_Space}\p{Cc}\p{Cf}\
  * accepted.
  */
 const text = (max: number) =>
-  z
-    .string()
-    // Checked before trimming, which would silently remove a leading or trailing one.
-    .refine((value) => !CONTROL_CHARACTERS.test(value), { message: "must be a single line without control characters" })
-    .pipe(z.string().trim().min(1).max(max))
+  oneLine(max)
     // A stage of its own, so that an over-long value is refused before the costly checks read it.
     .pipe(
-      z
-        .string()
-        .superRefine(refuseStoreAddress)
-        .refine((value) => !BIDI_CONTROLS.test(value), { message: "must not contain bidirectional controls" })
-        .refine((value) => value.replace(INVISIBLE, "") !== "", { message: "must contain visible characters" })
-        .refine(
-          (value) => {
-            const canonical = canonicalize(value) ?? "";
-            return !canonical.includes("://") && !WWW_HOST.test(canonical);
-          },
-          { message: "must not contain a web address" },
-        ),
+      displayable.refine(
+        (value) => {
+          const canonical = canonicalize(value) ?? "";
+          return !canonical.includes("://") && !WWW_HOST.test(canonical);
+        },
+        { message: "must not contain a web address" },
+      ),
     );
 
 /** Hosts that count as "ours" for links back to the site. */
@@ -188,6 +203,20 @@ export const raptSiteUrl = httpsUrlBase.transform((value, ctx) => {
     return z.NEVER;
   }
   return safe;
+});
+
+/** The paths the "get help" link may open. */
+export const HELP_PATHS: readonly string[] = ["/help", "/help/"];
+
+/**
+ * The "get help" link from the send config. It takes no query and no fragment:
+ * nothing tells a card code apart from any other value, so no parameter is safe.
+ */
+export const helpPageUrl = raptSiteUrl.transform((safe, ctx) => {
+  const { hostname } = new URL(safe);
+  if (HELP_PATHS.some((path) => safe === `https://${hostname}${path}`)) return safe;
+  ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be the help page, with no query or fragment" });
+  return z.NEVER;
 });
 
 /** Ids appear in tags and idempotency keys, so the alphabet is strict. */
@@ -334,14 +363,34 @@ const externalCopies = z
   })
   .strict();
 
+/** Card brands a refund can name, spelled as the payment provider spells them. */
+export const CARD_BRANDS = [
+  "amex",
+  "cartes_bancaires",
+  "diners",
+  "discover",
+  "eftpos_au",
+  "jcb",
+  "mastercard",
+  "unionpay",
+  "visa",
+] as const;
+
+const refundDestination = z
+  .object({ brand: z.enum(CARD_BRANDS), last4: z.string().regex(/^[0-9]{4}$/) })
+  .strict();
+
 const refundDetails = z
   .object({
     amountCents: positiveMinorUnits,
     /** What the order record says was paid. A refund can never be more. */
     paidCents: positiveMinorUnits,
     currency,
-    /** How the refund reaches the customer, for example "Visa ending 4242". */
-    destination: text(80).optional(),
+    /**
+     * The card the money goes back to. Leave it out for any other method or for a
+     * brand not listed: the email then says the original payment method.
+     */
+    destination: refundDestination.optional(),
   })
   .strict()
   .refine((refund) => refund.amountCents <= refund.paidCents, {
@@ -525,6 +574,7 @@ export type DeletionReceiptInput = Omit<z.input<typeof deletionReceiptSchema>, "
   horizonSatisfied: true;
 };
 
+export type RefundDestination = z.output<typeof refundDestination>;
 export type OrderConfirmationData = z.output<typeof orderConfirmationSchema>;
 export type CardShippedData = z.output<typeof cardShippedSchema>;
 export type GiftReceivedData = z.output<typeof giftReceivedSchema>;

@@ -2,7 +2,7 @@ import { details, heading, note, paragraph } from "../blocks.js";
 import type { EmailBlock } from "../blocks.js";
 import { formatDateTime, formatMoney } from "../format.js";
 import type { DeletionReceiptData } from "../schemas.js";
-import { COPY_LABELS, COPY_ORDER, listOf } from "./copy.js";
+import { COPY_LABELS, COPY_ORDER, listOf, refundTarget } from "./copy.js";
 import type { ExternalCopyKey } from "./copy.js";
 import { ORDER_MESSAGE_KIND, greeting } from "./types.js";
 import type { TemplateContent, TemplateContext } from "./types.js";
@@ -31,9 +31,8 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
 
   if (data.refund) {
     const amount = formatMoney(data.refund.amountCents, data.refund.currency);
-    const to = data.refund.destination ? ` to ${data.refund.destination}` : " to your original payment method";
     blocks.push(
-      paragraph(`We refunded ${amount}${to}. Refunds usually take 5 to 10 business days to appear on your statement.`),
+      paragraph(`We refunded ${amount} to ${refundTarget(data.refund.destination)}. Refunds usually take 5 to 10 business days to appear on your statement.`),
     );
   }
 

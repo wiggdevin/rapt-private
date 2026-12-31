@@ -16,7 +16,7 @@ export function printDelayed(data: PrintDelayedData, ctx: TemplateContext): Temp
       heading("Your card is taking longer"),
       paragraph(greeting(data.customerName)),
       paragraph("Your card needs to be printed again or checked by hand before it can ship."),
-      paragraph("You do not need to do anything. We will email you again when your card ships."),
+      paragraph("You do not need to do anything."),
       details([["Order number", data.orderId]]),
     ],
     reason: `You are receiving this email because you placed order ${data.orderId}.`,

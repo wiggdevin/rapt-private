@@ -38,10 +38,6 @@ const FREE_TEXT: Attempt[] = [
   ["senderName", (v) => gift({ senderName: v })],
   ["cardName", (v) => gift({ cardName: v })],
   ["receipt customerName", (v) => receipt({ customerName: v })],
-  [
-    "refund destination",
-    (v) => receipt({ refund: { amountCents: 100, paidCents: 100, currency: "USD", destination: v } }),
-  ],
   ["brandName", (v) => gift({}, { ...TEST_CONFIG, brandName: v })],
   ["footerLine", (v) => gift({}, { ...TEST_CONFIG, footerLine: v })],
 ];
