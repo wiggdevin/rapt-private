@@ -578,4 +578,4 @@ describeWithDatabase("migration runner", (t) => {
     const next = extra(files.length, "create table later (id text);", "later");
     expect((await migrate({ migrations: [...files, next] })).applied).toEqual([next.tag]);
   });
-});
+}, { migrate: false });

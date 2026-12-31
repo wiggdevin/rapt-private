@@ -205,7 +205,9 @@ export class R2ObjectStore implements EdgeObjectStore, ObjectInfoPort {
     try {
       return await (this.#options.fetch ?? fetch)(`https://${this.host}${encodeS3Path(path)}`, {
         method,
-        headers: { ...headers, authorization },
+        // Compression can weaken the ETag and hide the stored length. Proxies can rewrite
+        // Accept-Encoding, so leave it unsigned and still require strong validators on reads.
+        headers: { ...headers, authorization, "accept-encoding": "identity" },
         redirect: "error",
         signal: AbortSignal.timeout(this.#options.timeoutMs ?? 10_000),
         ...(method === "PUT" ? { body: body as Uint8Array<ArrayBuffer> } : {}),
