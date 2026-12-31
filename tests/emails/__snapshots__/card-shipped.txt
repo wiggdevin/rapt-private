@@ -1,0 +1,26 @@
+Rapt Cards
+
+YOUR CARD IS ON ITS WAY
+
+Hi Sample Buyer,
+
+Your card has been printed and handed to the carrier.
+
+Order number: ord_test_1001
+Shipped on: January 12, 2027
+Carrier: Example Post
+Tracking number: TEST0000000001
+Estimated delivery: January 15, 2027 to January 18, 2027
+Shipping to: Sample Buyer, 123 Example Street, Springfield, EX 00000
+
+Track your package: https://tracking.example.com/t/TEST0000000001
+
+Or open the tracking page directly: https://tracking.example.com/t/TEST0000000001
+
+Tracking can take up to a day to show the first scan.
+
+--
+You are receiving this email because order ord_test_1001 shipped.
+This is a service message about your order, not marketing.
+Questions? Email help@example.com.
+Rapt Cards · https://raptcards.com/
