@@ -127,8 +127,11 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async releasePromotion(orderId: string, promotionId: string): Promise<void> {
+    assertReference(promotionId, "promotion id");
     const row = this.rows.get(orderId);
-    if (row?.promotions.delete(promotionId)) row.releasedPromotionIds.add(promotionId);
+    if (!row) return;
+    row.releasedPromotionIds.add(promotionId);
+    row.promotions.delete(promotionId);
   }
 
   async listPromotions(orderId: string): Promise<PromotionRecord[]> {
@@ -157,7 +160,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     copies: readonly ExternalCopyId[];
   }): Promise<ExternalCopyList> {
     const { orderId, copies: givenCopies } = request;
-    const copies = [...givenCopies].map(plainCopyId);
+    const copies = plainCopyIds(givenCopies);
     const nowMs = this.nowMs();
     const row = this.mustFind(orderId);
     this.assertDeclarable(orderId, copies);
@@ -170,7 +173,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     copies: readonly ExternalCopyId[];
   }): Promise<ExternalCopyList> {
     const { orderId, copies: givenCopies } = request;
-    const copies = [...givenCopies].map(plainCopyId);
+    const copies = plainCopyIds(givenCopies);
     const nowMs = this.nowMs();
     const row = this.mustFind(orderId);
     if (row.order.deletionState === "ACTIVE") throw new Error(`Order ${orderId} is not being deleted`);
@@ -404,6 +407,19 @@ function plainCopyId({ copyId, kind }: ExternalCopyId): ExternalCopyId {
   assertReference(copyId, "external copy id");
   if (!EXTERNAL_COPY_KINDS.includes(kind)) throw new Error("Unknown kind of external copy");
   return { copyId, kind };
+}
+
+/** Reads the length once, and copies each entry before it reads the next: two entries may be one object that changes. */
+function plainCopyIds(given: readonly ExternalCopyId[]): ExternalCopyId[] {
+  if (!Array.isArray(given)) throw new Error("The external copies are not a list");
+  const { length } = given;
+  const copies: ExternalCopyId[] = [];
+  for (let index = 0; index < length; index++) {
+    const entry: ExternalCopyId | undefined = given[index];
+    if (!entry) throw new Error("An external copy is missing from the list");
+    copies.push(plainCopyId(entry));
+  }
+  return copies;
 }
 
 function orderOf(row: OrderRow): FencedOrderRecord {
