@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -621,7 +622,7 @@ describe("deletion drill as a child process", () => {
       { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
     writeFileSync(join(dir, "package.json"), '{"type":"module"}');
     writeFileSync(join(dir, "network.js"), `
-      import { existsSync, readFileSync, writeFileSync } from "node:fs";
+      import { closeSync, existsSync, readFileSync, writeFileSync } from "node:fs";
       import { deserialize, serialize } from "node:v8";
       import pg from "pg";
       import { FakeS3 } from "./fake-s3.js";
@@ -649,7 +650,9 @@ describe("deletion drill as a child process", () => {
         }
         if (statement.includes("create table if not exists drill_deletion_runs")) {
           // Observe the DDL session itself, without counting the test probe as a drill query.
-          return query.call(this, "select 1 from pg_locks where pid = pg_backend_pid() and locktype = 'advisory' and granted")
+          return query.call(this, \`select 1 from pg_locks
+            where pid = pg_backend_pid() and locktype = 'advisory' and granted and mode = 'ExclusiveLock'
+              and objsubid = 1 and ((classid::bigint << 32) | objid::bigint) = hashtextextended('drill_deletion_runs', 0)\`)
             .then(({ rowCount }) => {
               writeFileSync("ddl-lock", String(rowCount));
               return query.apply(this, args);
@@ -662,10 +665,14 @@ describe("deletion drill as a child process", () => {
       if (existsSync("objects")) Object.assign(s3, deserialize(readFileSync("objects")));
       if (fixture.extra) {
         s3.put("${ARTWORK}.extra");
-        s3.startUpload("${ARTWORK}.a");
+        for (const suffix of ["a", "b", "c"]) s3.startUpload("${ARTWORK}." + suffix);
       }
       globalThis.fetch = async (url, init) => {
         if (process.env.DRILL_FAULT) {
+          if (process.env.DRILL_FAULT === "closed") queueMicrotask(() => {
+            closeSync(2);
+            throw new Error("fixture detail");
+          });
           if (process.env.DRILL_FAULT === "exception") queueMicrotask(() => { throw new Error("fixture detail"); });
           if (process.env.DRILL_FAULT === "rejection") void Promise.reject(new Error("fixture detail"));
           await new Promise(resolve => setTimeout(resolve, 100));
@@ -687,8 +694,9 @@ describe("deletion drill as a child process", () => {
     ts.createProgram([entry], { ...compiler, outDir: join(dir, "dist"), noCheck: true }).emit();
   }, 60_000);
   afterAll(() => rmSync(dir, { recursive: true }));
+  const args = ["--import", "./network.js", "dist/drills/deletion.js"];
   const start = (over: object | string, env: NodeJS.ProcessEnv = ENV) =>
-    spawnSync(process.execPath, ["--import", "./network.js", "dist/drills/deletion.js"], {
+    spawnSync(process.execPath, args, {
       cwd: dir,
       env, timeout: 60_000,
       input: typeof over === "string" ? over : JSON.stringify({ orderId: "ord-1", generation: 1, ...over }),
@@ -708,6 +716,24 @@ describe("deletion drill as a child process", () => {
       status: 1, stdout: "", stderr: `Deletion drill failed: ${message}\n`,
     });
   });
+
+  it("exits with status 1 even when stderr is closed", () => {
+    expect(start({ op: "cleanup" }, { ...ENV, DRILL_FAULT: "closed" }))
+      .toMatchObject({ status: 1, stdout: "", stderr: "" });
+  });
+
+  it("enforces the deadline while stdin is still open", async () => {
+    const child = spawn(process.execPath, args, {
+      cwd: dir, env: { ...ENV, DRILL_FAULT: "deadline" }, timeout: 5_000,
+    });
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    const [status, signal] = await once(child, "close");
+    expect({ status, signal, stdout, stderr }).toEqual({
+      status: 1, signal: null, stdout: "", stderr: "Deletion drill failed: Out of time\n",
+    });
+  }, 10_000);
 
   it("writes nothing to stdout after an error and requires job-local PostgreSQL", () => {
     const failed = (message: string) => ({ status: 1, stdout: "", stderr: `Deletion drill failed: ${message}\n` });
@@ -757,10 +783,17 @@ describe("deletion drill as a child process", () => {
       expect(proof.objects_and_versions_absent).toBe(true);
       expect(success(DELETE).result).toEqual(proof);
       expect((await test.sql.query("select listing from drill_deletion_runs")).rows).toEqual([
-        { listing: { objects: 2, uploads: 1, objectPages: 4, uploadPages: 3 } },
+        { listing: { objects: 2, uploads: 3, objectPages: 4, uploadPages: 5 } },
       ]);
       for (let i = 0; i < 2; i++) expect(success(cleanup).result).toEqual({});
-      const large = child({ ...prepare, orderId: "large" }, {}, { RAPT_STORE_PREFIX: PREFIX + "x".repeat(65_536) + "/" });
+      // The prefix occurs once in the URL. Keep the order IDs the same length as ord-1.
+      const padding = 65_536 - Buffer.byteLength(JSON.stringify(retry)) - 1;
+      const sized = (orderId: string, extra: number) => child({ ...prepare, orderId }, {}, {
+        RAPT_STORE_PREFIX: PREFIX + "x".repeat(padding + extra) + "/",
+      });
+      const limit = sized("limit", 0);
+      expect({ status: limit.status, bytes: Buffer.byteLength(limit.stdout) }).toEqual({ status: 0, bytes: 65_536 });
+      const large = sized("large", 1);
       expect({ status: large.status, bytes: large.stdout.length, stderr: large.stderr })
         .toEqual({ status: 1, bytes: 0, stderr: "Deletion drill failed: Answer too large\n" });
       const failed = child({ ...prepare, orderId: "unfinished" }, { fail: true });

@@ -12,6 +12,7 @@ export interface SweepableBucket {
    * Everything under the prefix that this bucket still stores: objects, multipart uploads that were started and not
    * finished, and, if the bucket keeps versions, every version and every delete marker.
    *
+   * Read every page of unfinished multipart uploads before starting the object or version listing.
    * It ends without an error only when every page of every kind was read. A page that fails, or a kind that the provider
    * cannot list, is an error and never an empty list.
    */
