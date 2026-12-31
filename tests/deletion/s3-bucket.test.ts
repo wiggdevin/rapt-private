@@ -48,6 +48,33 @@ describe("a listing", () => {
     );
   });
 
+  it.each([R2, VERSIONED])("includes a transfer completed between upload pages on $host", async server => {
+    const { s3, connect } = open({ ...server, pageSize: 1 });
+    for (const key of ["a", "b", "c"]) s3.startUpload(key);
+    const bucket = connect({ fetch: async (input, init) => {
+      const response = await s3.fetch(input, init);
+      if (s3.requests.length === 1) {
+        s3.uploads = s3.uploads.filter(upload => upload.key !== "b");
+        s3.put("b");
+      }
+      return response;
+    } });
+    expect((await listed(bucket)).map(({ kind, key }) => [kind, key])).toEqual([
+      ["multipart_upload", "a"], ["multipart_upload", "c"], [server.keepsVersions ? "version" : "object", "b"],
+    ]);
+    expect(s3.requests[1]).toContain("upload-id-marker=");
+  });
+
+  it("propagates an R2 object listing error after yielding an upload", async () => {
+    const { s3, bucket } = open(R2);
+    s3.startUpload("a");
+    s3.answerNext(() => error(503, "SlowDown"), 1);
+    const entries = bucket.listMedia("")[Symbol.asyncIterator]();
+    expect((await entries.next()).value).toMatchObject({ kind: "multipart_upload", key: "a" });
+    await expect(entries.next()).rejects.toEqual(failure("list", 503, "SlowDown"));
+    expect(s3.requests[1]).toContain("list-type=2");
+  });
+
   it("has the objects and the unfinished uploads on R2, and never asks for versions there", async () => {
     const { s3, bucket } = open(R2);
     s3.put(ODD);

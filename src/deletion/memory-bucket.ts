@@ -54,13 +54,13 @@ export class InMemoryMediaBucket implements MediaBucket {
   }
 
   async *listMedia(prefix: string): AsyncIterable<StoredMedia> {
+    for (const [id, key] of [...this.uploads]) {
+      if (key.startsWith(prefix)) yield { kind: "multipart_upload", key, id };
+    }
     for (const [key, versions] of [...this.versions]) {
       if (!key.startsWith(prefix)) continue;
       if (!this.options.keepsVersions) yield { kind: "object", key };
       else for (const { id, bytes } of [...versions]) yield { kind: bytes === null ? "delete_marker" : "version", key, id };
-    }
-    for (const [id, key] of [...this.uploads]) {
-      if (key.startsWith(prefix)) yield { kind: "multipart_upload", key, id };
     }
   }
 
