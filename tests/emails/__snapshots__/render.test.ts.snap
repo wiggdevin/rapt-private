@@ -6,7 +6,7 @@ exports[`transactional email snapshots > card-delivered renders stable HTML and 
   "html": undefined,
   "idempotencyKey": "card_delivered/ord_test_1001",
   "replyTo": "help@example.com",
-  "subject": "The carrier reports delivery of your Rapt Cards order ord_test_1001",
+  "subject": "The carrier reports delivery: order ord_test_1001",
   "tags": [
     {
       "name": "template",

@@ -417,7 +417,7 @@ describe("what both bodies show matches the input", SUITE, () => {
       const rendered = render({ request: { template: "card_delivered", data }, config });
       const { read } = rendered;
       expectFrame(rendered, config, {
-        subject: `The carrier reports delivery of your ${brandOf(config)} order ${data.orderId}`,
+        subject: `The carrier reports delivery: order ${data.orderId}`,
         fallback: "The carrier reports delivery",
         heading: "The carrier reports delivery",
         preheader: "How to scan the card and start the show.",
