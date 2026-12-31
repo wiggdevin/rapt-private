@@ -18,6 +18,15 @@ that let a worker die at every step open one per step, so make it quick: truncat
 creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in about a minute, and
 the slowest case in 10 to 20 seconds.
 
+**A case never hangs.** If nothing happens for 10 seconds, neither a step nor the end of a call, it fails and
+names the calls that did not end. That is as long as the processor waits for one call. If a single statement
+takes longer on your database, pass another limit: `run(openStore, { deadlineMs: 30_000 })`. When a case is
+over, every worker that it held up goes on and gets an error at its next step, so that `close` can end.
+
+**Two workers at once.** The kit holds one up at a step and gives the other its turn, until that one is
+through or makes no more steps because it waits for the first. What counts as no more steps goes by the
+pace that the second one showed when nobody was in its way. So a slow database only takes longer.
+
 ## What the store has to offer
 
 | Member | On Postgres |
@@ -50,7 +59,9 @@ async function query(client: PoolClient, text: string, values?: unknown[]) {
 An adapter that never calls it fails, so the cases cannot pass by accident.
 
 **"Not yet" is a fair answer.** An adapter may throw where it would have to wait for another worker, and the
-kit then tries again, as Stripe and the processor do. Only a withdrawal may not be put off by a payment.
+kit then tries again, as Stripe and the processor do. That goes for deliveries and claims too, also for a
+delivery that has stored its event by then. Only a withdrawal may not wait or be put off, neither by a
+payment nor by a may-play read.
 
 ## What it checks
 
@@ -63,9 +74,10 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
   payment, none, or another type moves nothing, before the handover or after it, and holds no other card.
   Only if the stored event names no payment does a later delivery decide, and then its restriction stays,
   also once the event is finished. An event that is not stored cannot be repaired.
-- **Claiming.** Lanes, due times, order, limits, leases and retry delays. Two workers never get one
-  event. A worker that lost its lease can change nothing, not even after the event has moved on. An event
-  is never given up, however often it fails.
+- **Claiming.** Lanes, due times, order, limits, leases and retry delays. A claim may hand out fewer events
+  than its limit, but none only if nothing is due. Two workers never get one event. A worker that lost its
+  lease can change nothing, not even after the event has moved on. An event is never given up, however often
+  it fails.
 - **Restricting.** Any one id is enough, and a missing id matches nothing. A refund that has the intent of
   one payment and the charge of another holds both cards. Every event holds on its own, for as long as it
   takes. A withdrawal is never turned away, and says so if it failed. A dispute that was won or a refund
@@ -93,13 +105,15 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
   by another id. So the locks on the payment intent, on the charge and on the order all have to be there.
 - **Crashing.** A payment, a refund and a dispute are stored as the intake does it, and the real
   processor works them off. At every step in turn the process dies, or that one statement fails. What
-  Stripe saw no 2xx for is delivered again, and nothing is lost or done twice.
+  Stripe saw no 2xx for is delivered again. In the end every event is finished, the card is off, each
+  restriction is there once, and the refund is in the books. If the dispute is in the books cannot be seen.
 
 ## What it does not check
 
 - **What is in the books.** The ports have no way to read them, so the kit only sees that a refund counts
-  towards the sum. Disputes, the totals of `charge.refunded` and `getCheckoutOrder` are tested in
-  `tests/stripe` on the in-memory ports only. The Postgres adapter needs its own tests for them.
+  towards the sum. An adapter that loses the bookkeeping of a dispute passes, in a crash too. Disputes, the
+  totals of `charge.refunded` and `getCheckoutOrder` are tested in `tests/stripe` on the in-memory ports
+  only. The Postgres adapter needs its own tests for them.
 - **Two later deliveries that name different payments, for an event that was stored without one.** The
   first one counts, and the kit checks that it stays. It does not say if the card of the second goes off
   too. With one restriction for each event it does not. Stripe does not send one id for two payments.

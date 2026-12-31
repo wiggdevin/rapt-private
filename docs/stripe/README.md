@@ -278,12 +278,15 @@ These parts of it do not fit yet. Seen at its commit `e4ea318`:
 | There | Needed |
 |---|---|
 | `payment_restrictions.stripe_payment_intent_id` cannot be null, and there is no charge id | Both ids, as above. `rapt_order_block_reason` has to look by charge as well |
-| `payment_restrictions` has no event id. It is unique on intent, `kind` and `provider_ref` | The event id, unique. One refund has several events, and the handover looks for the restriction of its own |
+| `payment_restrictions` has no event id. It is unique on intent, `kind` and `provider_ref` | The event id, unique where there is one. One refund has several events, and the handover looks for the restriction of its own |
 | `kind` is `refund` or `dispute` | `inquiry` too, or the review queue cannot put inquiries first |
 | An order cannot go from `payment_failed` to `paid` | If a `mark_paid` still comes for it, let it through, as `InMemoryOrderCommands` does, or reject the command with a review reason, so that a person sees the money |
 | `refunds_within_payment` refuses a refund that takes the sum above the payment | Relax it for refunds that Stripe reported, or keep such a refund in the table for the ones set aside. Return the review |
 | `refunds_transition` lets a succeeded refund change no more | Allow `failed`, `canceled` and `requires_action` after `succeeded`. A bank can send a refund back [for up to 30 days](https://docs.stripe.com/refunds) |
 | `disputes_transition` lets a decided dispute change no more | Take the newer status, or in the same second the one that `disputeSupersedes` picks |
+| An order can have several succeeded payments, because a customer can be charged twice | One payment that counts for the order, set once by `mark_paid`. `mayPlayOrPrint`, `rapt_order_block_reason` and the order's books go by that one alone. A second payment gets `paid_by_another_payment`. If you keep a row for it, its refund must not take the card off |
+| `refunds` and `disputes` have no time from Stripe, only `created_at` and `updated_at` | When Stripe created the event that the status comes from (`occurredAt`). `refundSupersedes` and `disputeSupersedes` compare it. Without it an older event that comes late wins |
+| The triggers `refunds_restrict` and `disputes_restrict` write restrictions without an event id | None of that for what Stripe reports: `withdraw_playback` has written the restriction of the event before its row comes in. A refund that we ask for ourselves has no event yet, so its restriction has no event id. `ensurePending` and `moveToAccounting` must not take it for the one of an event |
 
 A trigger that refuses what Stripe has reported makes `apply` fail. The event is then retried for ever, and
 nobody is asked.
