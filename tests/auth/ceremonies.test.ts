@@ -146,6 +146,48 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
     expect((await owner.send("GET", "/session")).status).toBe(200);
   });
 
+  const enrolledOwner = async () => {
+    const { userId, invite, browser } = await person("owner");
+    await browser.enroll(invite);
+    await browser.signIn();
+    const passkeyId: string = (await test.sql.query("select id from auth_passkeys where user_id = $1", [userId])).rows[0].id;
+    return { userId, passkeyId, principal: await browser.principal(auth) };
+  };
+
+  it("cancels the invites a removed owner had issued", async () => {
+    for (const remove of ["disable", "revoke"] as const) {
+      const other = await enrolledOwner();
+      const planted = await createEnrollmentInvite(test.database, other.principal, ownerPrincipal.userId);
+      if (remove === "disable") await disableUser(test.database, ownerPrincipal, other.userId);
+      else await revokePasskey(test.database, ownerPrincipal, other.passkeyId);
+      expect((await new Browser(auth.handler).enroll(planted)).body, remove).toEqual({ error: "invite_invalid" });
+    }
+  });
+
+  it("lets only one of two owners removing each other succeed", async () => {
+    const [a, b] = [await enrolledOwner(), await enrolledOwner()];
+    const results = await Promise.allSettled([disableUser(test.database, a.principal, b.userId), disableUser(test.database, b.principal, a.userId)]);
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const loser = results[0]!.status === "rejected" ? a : b;
+    // Their old principal is worth nothing any more, whatever they try.
+    await expect(createEnrollmentInvite(test.database, loser.principal, loser.userId)).rejects.toMatchObject({ reason: "account_disabled" });
+  });
+
+  it("never removes the last owner passkey, also when it belongs to the owner doing the removing", async () => {
+    // Left over by the tests above: every other owner is put out of the way for a moment.
+    const keep = await enrolledOwner();
+    const last = await enrolledOwner();
+    await test.sql.query("create temp table parked as select id from auth_users where role = 'owner' and disabled_at is null and id <> all($1)", [[keep.userId, last.userId]]);
+    await test.sql.query("update auth_users set disabled_at = now() where id in (select id from parked)");
+    try {
+      await test.sql.query("delete from auth_passkeys where user_id = $1", [keep.userId]);
+      await expect(disableUser(test.database, keep.principal, last.userId)).rejects.toThrow(/last owner passkey/);
+      await expect(revokePasskey(test.database, last.principal, last.passkeyId)).rejects.toThrow(/last owner passkey/);
+    } finally {
+      await test.sql.query("update auth_users set disabled_at = null where id in (select id from parked)");
+    }
+  });
+
   it("leaves no session when the passkey is removed while it is signing in", async () => {
     const { userId, invite, browser } = await person();
     await browser.enroll(invite);

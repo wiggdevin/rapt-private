@@ -4,7 +4,7 @@ import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "../db/client.js";
 import { newId } from "../db/ids.js";
 import { authEnrollmentInvites, authPasskeys, authSessions, authUsers, consumedApprovals, publicationApprovals } from "../db/schema.js";
-import type { ConsoleRole, HumanPrincipal } from "./principal.js";
+import { AccessDeniedError, type ConsoleRole, type HumanPrincipal } from "./principal.js";
 
 const INVITE_MINUTES = 30;
 
@@ -78,7 +78,7 @@ export async function consumeInvite(db: PlaneCQueryable, token: string, userId: 
  */
 export function bootstrapFirstOwner(database: PlaneCDatabase, owner: { name: string; email: string }): Promise<EnrollmentInvite> {
   return database.withTransaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('rapt.auth.bootstrap'))`);
+    await lockPeople(tx);
     const enrolled = await tx
       .select({ id: authPasskeys.id })
       .from(authPasskeys)
@@ -97,9 +97,39 @@ export function bootstrapFirstOwner(database: PlaneCDatabase, owner: { name: str
   });
 }
 
-function assertOwner(actor: HumanPrincipal): void {
+/** Changes to people take turns, so that two owners removing each other cannot both succeed. */
+const lockPeople = (tx: PlaneCTransaction) => tx.execute(sql`select pg_advisory_xact_lock(hashtext('rapt.auth.bootstrap'))`);
+
+/** Runs `work` for an owner, checking again under the lock that they still are one. */
+function asOwner<T>(database: PlaneCDatabase, actor: HumanPrincipal, work: (tx: PlaneCTransaction) => Promise<T>): Promise<T> {
   if (actor.role !== "owner") throw new Error("Only an owner can manage users");
+  return database.withTransaction(async (tx) => {
+    await lockPeople(tx);
+    const [current] = await tx.select({ role: authUsers.role, disabledAt: authUsers.disabledAt }).from(authUsers).where(eq(authUsers.id, actor.userId));
+    if (!current || current.disabledAt !== null) throw new AccessDeniedError("account_disabled");
+    if (current.role !== "owner") throw new AccessDeniedError("role_not_allowed");
+    return work(tx);
+  });
 }
+
+/** There is no way in without an owner passkey, so the last one stays. */
+async function requireOwnerPasskeyLeft(tx: PlaneCTransaction): Promise<void> {
+  const [left] = await tx
+    .select({ id: authPasskeys.id })
+    .from(authPasskeys)
+    .innerJoin(authUsers, eq(authUsers.id, authPasskeys.userId))
+    .where(and(eq(authUsers.role, "owner"), isNull(authUsers.disabledAt)))
+    .limit(1);
+  if (!left) throw new Error("This is the last owner passkey; enrol another one first");
+}
+
+/** Spends the open invites a person has issued: whoever was using their session may hold the tokens. */
+const cancelInvitesFrom = (tx: PlaneCTransaction, userId: string) =>
+  tx
+    .update(authEnrollmentInvites)
+    .set({ consumedAt: sql`now()` })
+    .where(and(eq(authEnrollmentInvites.createdBy, userId), isNull(authEnrollmentInvites.consumedAt)));
+
 const auditActor = (actor: HumanPrincipal) => ({ id: actor.userId, kind: "human" as const, role: actor.role });
 
 /** Adds a person. They cannot sign in until they use an invite. */
@@ -113,8 +143,7 @@ export function createAgentIdentity(database: PlaneCDatabase, actor: HumanPrinci
 }
 
 function createUser(database: PlaneCDatabase, actor: HumanPrincipal, user: { name: string; email: string; role: ConsoleRole | "agent" }): Promise<string> {
-  assertOwner(actor);
-  return database.withTransaction(async (tx) => {
+  return asOwner(database, actor, async (tx) => {
     const id = newId("usr");
     await tx.insert(authUsers).values({ id, name: user.name, email: user.email.trim().toLowerCase(), role: user.role });
     await writeAudit(tx, { actor: auditActor(actor), action: "auth.create_user", outcome: "allowed", target: { type: "user", id }, details: { role: user.role } });
@@ -124,8 +153,7 @@ function createUser(database: PlaneCDatabase, actor: HumanPrincipal, user: { nam
 
 /** Invite for a new person, or for a second passkey on an existing account. */
 export function createEnrollmentInvite(database: PlaneCDatabase, actor: HumanPrincipal, userId: string): Promise<EnrollmentInvite> {
-  assertOwner(actor);
-  return database.withTransaction(async (tx) => {
+  return asOwner(database, actor, async (tx) => {
     const invite = await issueInvite(tx, userId, actor.userId);
     await writeAudit(tx, { actor: auditActor(actor), action: "auth.create_invite", outcome: "allowed", target: { type: "user", id: userId } });
     return invite;
@@ -150,17 +178,18 @@ async function withdrawUnspentApprovals(tx: PlaneCTransaction, actor: HumanPrinc
 }
 
 /**
- * Ends every session, removes every passkey and open invite, and withdraws the person's unspent
- * approvals. Takes effect on the next request.
+ * Ends every session, removes every passkey, cancels open invites to and from the person, and
+ * withdraws their unspent approvals. Takes effect on the next request.
  */
 export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, userId: string): Promise<void> {
-  assertOwner(actor);
   if (actor.userId === userId) throw new Error("An owner cannot disable their own account");
-  return database.withTransaction(async (tx) => {
+  return asOwner(database, actor, async (tx) => {
     await tx.update(authUsers).set({ disabledAt: sql`now()` }).where(eq(authUsers.id, userId));
     await tx.delete(authSessions).where(eq(authSessions.userId, userId));
     await tx.delete(authPasskeys).where(eq(authPasskeys.userId, userId));
     await tx.delete(authEnrollmentInvites).where(eq(authEnrollmentInvites.userId, userId));
+    await cancelInvitesFrom(tx, userId);
+    await requireOwnerPasskeyLeft(tx);
     const withdrawn = await withdrawUnspentApprovals(tx, actor, userId);
     await writeAudit(tx, {
       actor: auditActor(actor),
@@ -173,23 +202,15 @@ export function disableUser(database: PlaneCDatabase, actor: HumanPrincipal, use
 }
 
 /**
- * Removes a lost or stolen passkey, ends its owner's sessions and withdraws the unspent approvals
- * it signed. Refuses to remove the last owner
- * passkey, which would lock everyone out.
+ * Removes a lost or stolen passkey, ends its owner's sessions, cancels the invites they issued and
+ * withdraws the unspent approvals it signed. Refuses to remove the last owner passkey.
  */
 export function revokePasskey(database: PlaneCDatabase, actor: HumanPrincipal, passkeyId: string): Promise<void> {
-  assertOwner(actor);
-  return database.withTransaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('rapt.auth.bootstrap'))`);
+  return asOwner(database, actor, async (tx) => {
     const [removed] = await tx.delete(authPasskeys).where(eq(authPasskeys.id, passkeyId)).returning({ userId: authPasskeys.userId, credentialId: authPasskeys.credentialID });
     if (!removed) throw new Error("No such passkey");
-    const [left] = await tx
-      .select({ id: authPasskeys.id })
-      .from(authPasskeys)
-      .innerJoin(authUsers, eq(authUsers.id, authPasskeys.userId))
-      .where(and(eq(authUsers.role, "owner"), isNull(authUsers.disabledAt)))
-      .limit(1);
-    if (!left) throw new Error("This is the last owner passkey; enrol another one first");
+    await requireOwnerPasskeyLeft(tx);
+    await cancelInvitesFrom(tx, removed.userId);
     await tx.delete(authSessions).where(eq(authSessions.userId, removed.userId));
     const withdrawn = await withdrawUnspentApprovals(tx, actor, removed.userId, removed.credentialId);
     await writeAudit(tx, {
