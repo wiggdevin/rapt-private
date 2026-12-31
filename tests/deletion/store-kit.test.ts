@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { InMemoryDeletionStore } from "../../src/deletion/memory.js";
 import type {
@@ -176,10 +177,10 @@ class OtherCorrectStore extends TwoLogStore {
   private refusals = 0;
 
   /** The first ticket is 999,999, and every later one has a lower number. */
-  protected otherNumber(seq: number): number {
+  protected otherNumber(seq: number, _orderId: string): number {
     return 1_000_000 - seq;
   }
-  protected ownNumber(seq: number): number {
+  protected ownNumber(seq: number, _orderId: string): number {
     return 1_000_000 - seq;
   }
 
@@ -193,15 +194,16 @@ class OtherCorrectStore extends TwoLogStore {
   }
   override async listSweeps(orderId: string) {
     const sweeps = await super.listSweeps(orderId);
-    return this.inAnyOrder(sweeps.map((sweep) => ({ ...sweep, seq: this.otherNumber(sweep.seq) })));
+    return this.inAnyOrder(sweeps.map((sweep) => ({ ...sweep, seq: this.otherNumber(sweep.seq, orderId) })));
   }
   override async beginSweep(request: Parameters<DurableDeletionStore["beginSweep"]>[0]) {
+    const { orderId } = request;
     const decision = await super.beginSweep(request);
     if (!decision.ok) return decision;
-    return { ok: true as const, ticket: { ...decision.ticket, seq: this.otherNumber(decision.ticket.seq) } };
+    return { ok: true as const, ticket: { ...decision.ticket, seq: this.otherNumber(decision.ticket.seq, orderId) } };
   }
   override async recordSweep(request: Parameters<DurableDeletionStore["recordSweep"]>[0]) {
-    const decision = await super.recordSweep({ ...request, seq: this.ownNumber(request.seq) });
+    const decision = await super.recordSweep({ ...request, seq: this.ownNumber(request.seq, request.orderId) });
     return decision.ok ? { ok: true as const, receipt: asWrittenElsewhere(decision.receipt) } : decision;
   }
   override async getReceipt(orderId: string) {
@@ -270,8 +272,22 @@ class HighNumbersStore extends OtherCorrectStore {
   }
 }
 
+/** Correct as well. Every ticket number names the partition of its order, and a wrong one is refused without a look. */
+class PartitionedStore extends OtherCorrectStore {
+  protected override otherNumber = (seq: number, orderId: string) => partitionOf(orderId) + seq;
+  protected override ownNumber = (seq: number, orderId: string) => seq - partitionOf(orderId);
+
+  override async recordSweep(request: RecordSweep) {
+    const seq = this.ownNumber(request.seq, request.orderId);
+    if (seq <= 0 || seq >= 1_000) throw new Error("This ticket is not one of this order");
+    return super.recordSweep(request);
+  }
+}
+const partitionOf = (orderId: string) => createHash("sha256").update(orderId).digest().readUInt32BE() * 1_000;
+
 describeDeletionStore("Another correct store", inMemory((now, points) => new OtherCorrectStore(now, points)), CHECKS);
 describeDeletionStore("A store with high numbers", inMemory((now, points) => new HighNumbersStore(now, points)), CHECKS);
+describeDeletionStore("A store with partitions", inMemory((now, points) => new PartitionedStore(now, points)), CHECKS);
 
 /** Stores that do in two steps what has to be one. Between the two they wait, as a second statement would. */
 class FaultyStore extends TwoLogStore {
@@ -682,6 +698,10 @@ const FAULTY_STORES: Record<string, Fault> = {
   "compares a clean sweep with two confirmations only, of the first and the last copy": ignoringConfirmations((all) =>
     all.slice(1, -1),
   ),
+  "forgets a copy as old as the deletion once a later one is known": statingOnly((copies, { order }) => {
+    const isLater = copies.some(({ registeredAtMs }) => registeredAtMs > order.deletionStartedAtMs!);
+    return isLater ? copies.filter(({ registeredAtMs }) => registeredAtMs !== order.deletionStartedAtMs) : copies;
+  }),
   "also records that it accepted a sweep that it refused": {
     store: class extends FaultyStore {
       override async recordSweep(request: RecordSweep) {

@@ -212,8 +212,9 @@ async function throwsInEveryMethod(fixture: DeletionStoreFixture, realId: string
     }
     expect([await order.look(), await order.logs()]).toEqual(before);
   }
-  // With a ticket that the store gave, because it may refuse a number that no ticket can have without looking for it.
-  const { order: unknown } = newOrder(fixture, newOrderId(), tickets);
+  // This order is created and swept on the way, so `record` names a ticket of its own. A store may refuse a number that
+  // cannot belong to the order without looking for it.
+  const { order: unknown } = newOrder(fixture);
   for (const [name, call] of Object.entries(everyMethodOf(unknown))) {
     const lookups = fixture.lookups();
     await call().catch(() => undefined);
@@ -477,6 +478,13 @@ const RULES: readonly StoreCheck[] = [
         "one allowed before the deletion": ({ c1, c2 }) => [
           (o) => o.print("c1", c1),
           tick,
+          begin,
+          tick,
+          (o) => o.declare(["c2"], c2),
+        ],
+        // The copy is as old as the deletion itself, to the millisecond.
+        "one allowed at the time of the deletion": ({ c1, c2 }) => [
+          (o) => o.print("c1", c1),
           begin,
           tick,
           (o) => o.declare(["c2"], c2),
