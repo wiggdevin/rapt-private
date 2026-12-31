@@ -113,16 +113,21 @@ export class RaceFreeDeletionFence {
   /** Whoever mints upload links must use this same object. */
   readonly limits: Readonly<DeletionHorizonLimits>;
   readonly deletionHorizonMs: number;
+  /** Copies, read once. If the caller's objects changed, a promotion could write where no sweep looks. */
+  private readonly media: MediaBucket;
   private readonly allBuckets: readonly SweepableBucket[];
+  private readonly cancellation: Readonly<Pick<DeletionFenceOptions, "jobs" | "onCancelFailure">>;
 
   constructor(
-    private readonly buckets: FenceBuckets,
+    { media, others }: FenceBuckets,
     private readonly store: DurableDeletionStore,
-    private readonly options: DeletionFenceOptions = {},
+    { limits, maxGrantHorizonMs, ...cancellation }: DeletionFenceOptions = {},
   ) {
-    this.limits = resolveHorizonLimits(options.limits);
-    this.deletionHorizonMs = effectiveHorizonMs(this.limits, options.maxGrantHorizonMs);
-    this.allBuckets = [buckets.media, ...buckets.others];
+    this.limits = resolveHorizonLimits(limits);
+    this.deletionHorizonMs = effectiveHorizonMs(this.limits, maxGrantHorizonMs);
+    this.media = media;
+    this.allBuckets = Object.freeze([media, ...others]);
+    this.cancellation = Object.freeze(cancellation);
   }
 
   async registerActiveOrder(orderId: string): Promise<FencedOrderRecord> {
@@ -167,7 +172,7 @@ export class RaceFreeDeletionFence {
     try {
       const registered = await this.store.registerPromotion({ orderId, generation, promotionId, finalKey });
       if (!registered.ok) return { promoted: false, reason: registered.reason };
-      const copy = await this.buckets.media.copyObject(stagingKey, finalKey, { sourceEtag: verifiedEtag });
+      const copy = await this.media.copyObject(stagingKey, finalKey, { sourceEtag: verifiedEtag });
       return copy.copied ? { promoted: true } : { promoted: false, reason: copy.reason };
     } finally {
       await this.store.releasePromotion(orderId, promotionId);
@@ -201,7 +206,9 @@ export class RaceFreeDeletionFence {
    * throws `DeletionNotReadyError` until then, until the horizon has passed and every promotion is released, and when
    * the sweep leaves anything behind. The receipt is FINAL only if no external copy is outstanding.
    *
-   * After media was found for a DELETED order, this is the call that writes the corrected receipt. Find the cause first.
+   * If the receipt is already FINAL, this returns it and does not look at storage again. Media that arrives after that is
+   * found by `scanForOrphans`. It makes the receipt PROVISIONAL, and then this is the call that writes the corrected one.
+   * Find the cause first.
    */
   async finalizeSweepAndIssueReceipt({ orderId }: { orderId: string }): Promise<DeletionReceiptRecord> {
     const known = await this.store.getOrder(orderId);
@@ -214,7 +221,8 @@ export class RaceFreeDeletionFence {
 
   /**
    * Records that one external copy is gone, then checks our own storage again. The last confirmation makes the receipt
-   * FINAL, in whatever order they arrive. Null for an ACTIVE order: it has no receipt yet.
+   * FINAL, in whatever order they arrive. If it is already FINAL, storage is not looked at again. Null for an ACTIVE
+   * order: it has no receipt yet.
    */
   async confirmExternalDeletion(
     request: ExternalCopyConfirmation & { orderId: string; copyId: string },
@@ -318,10 +326,10 @@ export class RaceFreeDeletionFence {
 
   private async cancelJobs(orderId: string): Promise<void> {
     try {
-      await this.options.jobs?.cancelJobs(orderId);
+      await this.cancellation.jobs?.cancelJobs(orderId);
     } catch (error) {
       try {
-        this.options.onCancelFailure?.(error);
+        this.cancellation.onCancelFailure?.(error);
       } catch {
         // Nobody waits for this, so an error here would end the process.
       }

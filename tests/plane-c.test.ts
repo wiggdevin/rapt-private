@@ -201,9 +201,10 @@ describe("rapt-private Hardened Plane C Core", () => {
     const promoRes = await promotePromise;
     expect(promoRes.promoted).toBe(true);
 
-    // Order MUST STILL be DELETING (never clobbered back to ACTIVE!) and no promotion stays registered
+    // Order MUST STILL be DELETING (never clobbered back to ACTIVE!) and inFlightPromotions === 0
     const afterRace = await store.getOrder("ord-race");
     expect(afterRace?.deletionState).toBe("DELETING");
+    expect(afterRace?.inFlightPromotions).toBe(0);
     expect(await store.listPromotions("ord-race")).toEqual([]);
     expect(afterRace?.durableDeleteRecorded).toBe(false);
 
