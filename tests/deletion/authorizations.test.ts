@@ -11,11 +11,22 @@ const SHORT_HORIZON_MS = 3_000;
 const CONFIRMATION = { confirmedBy: "vendor-1", evidenceRef: "ticket-1" };
 
 let nowMs: number;
+let clockReads: number;
+/** Runs once, while the store reads the clock. */
+let duringNextClockRead: (() => void) | undefined;
 let store: InMemoryDeletionStore;
 
 beforeEach(async () => {
   nowMs = 0;
-  store = new InMemoryDeletionStore(() => new Date(nowMs));
+  clockReads = 0;
+  duringNextClockRead = undefined;
+  store = new InMemoryDeletionStore(() => {
+    clockReads++;
+    const callback = duringNextClockRead;
+    duringNextClockRead = undefined;
+    callback?.();
+    return new Date(nowMs);
+  });
   await store.createActiveOrder(ORDER);
 });
 
@@ -126,6 +137,24 @@ describe("upload grants and the horizon", () => {
     expect((await begin(SHORT_HORIZON_MS)).horizonExpiresAtMs).toBe(10_000_000 + HORIZON_MS);
   });
 
+  it.each([
+    ["first", [5_000, 0]],
+    ["last", [0, 5_000]],
+  ])("waits for the longest job of two grants that expire together, given %s", async (_, jobs) => {
+    for (const maxJobRuntimeSeconds of jobs) await grant(resolveHorizonLimits({ maxJobRuntimeSeconds }));
+    // 120 + 5,000 + 600 + 30 + 10 seconds.
+    expect((await begin(SHORT_HORIZON_MS)).horizonExpiresAtMs).toBe(5_760_000);
+    expect(await store.listStagingGrants(ORDER)).toHaveLength(2);
+  });
+
+  it("keeps the limits as they were when the grant was given", async () => {
+    const limits = { ...LIMITS };
+    await grant(limits);
+    limits.maxJobRuntimeSeconds = 0;
+    expect((await store.listStagingGrants(ORDER))[0]?.limits).toEqual(LIMITS);
+    expect((await begin(SHORT_HORIZON_MS)).horizonExpiresAtMs).toBe(HORIZON_MS);
+  });
+
   it("waits for a grant that expires late because the clock went back after it", async () => {
     nowMs = 2_000_000;
     await grant();
@@ -177,6 +206,45 @@ describe("promotions", () => {
     expect(await promote("p1", "orders/ord_1/b.png")).toEqual({ ok: false, reason: "id_already_used" });
     expect(await promote("p2", undefined, 2)).toEqual({ ok: false, reason: "stale_generation" });
     await expect(promote("a b")).rejects.toThrow("Invalid promotion id");
+  });
+
+  it("never get a released id again, so that a repeated release cannot remove another one", async () => {
+    await promote();
+    await store.releasePromotion(ORDER, "p1");
+    const refused = { ok: false, reason: "id_already_used" };
+    expect(await promote("p1", "orders/ord_1/b.png")).toEqual(refused);
+    expect(await promote()).toEqual(refused);
+    expect(await store.listPromotions(ORDER)).toEqual([]);
+
+    await store.createActiveOrder("ord_2");
+    const elsewhere = { orderId: "ord_2", generation: 1, promotionId: "p1", finalKey: "orders/ord_2/a.png" };
+    expect(await store.registerPromotion(elsewhere)).toEqual({ ok: true });
+  });
+
+  it("leave an id free that was released without being registered", async () => {
+    await store.releasePromotion(ORDER, "p1");
+    expect(await promote()).toEqual({ ok: true });
+  });
+
+  it.each([
+    "orders/ord_2/a.png",
+    "orders/ord_12/a.png",
+    "orders/ord_1/",
+    "orders/ord_1/../ord_2/a.png",
+    "orders/ord_1/b/a.png",
+    "staging/ord_1/1/1",
+    "a.png",
+    "",
+    undefined,
+    null,
+    ["orders/ord_1/a.png"],
+    new String("orders/ord_1/a.png"),
+    { toString: () => "orders/ord_1/a.png", startsWith: () => true, slice: () => "a.png" },
+  ])("refuse %j as the final key", async (finalKey) => {
+    await store.createActiveOrder("ord_2");
+    const request = { orderId: ORDER, generation: 1, promotionId: "p1", finalKey: finalKey as string };
+    await expect(store.registerPromotion(request)).rejects.toThrow("The final key is not one of this order");
+    expect(await store.listPromotions(ORDER)).toEqual([]);
   });
 
   it("stay registered through the start of a deletion, and can then be released", async () => {
@@ -252,6 +320,7 @@ describe("external copies", () => {
     expect(await send("c1", "print_vendor", ORDER, 2)).toEqual({ ok: false, reason: "stale_generation" });
     await expect(send("c1", "elsewhere" as ExternalCopyKind)).rejects.toThrow("Unknown kind");
     await expect(send("a copy")).rejects.toThrow("Invalid external copy id");
+    await expect(send("")).rejects.toThrow("Invalid external copy id");
     await send("c1");
     await expect(confirm("c1", { ...CONFIRMATION, confirmedBy: "Some One" })).rejects.toThrow("Invalid confirmer");
     await expect(confirm("c1", { ...CONFIRMATION, evidenceRef: "" })).rejects.toThrow("Invalid evidence reference");
@@ -276,6 +345,7 @@ describe("copies that are declared later", () => {
     ["an id of another kind", { copyId: "own", kind: "ai_vendor" }],
     ["an id twice with two kinds", { copyId: "print-1", kind: "ai_vendor" }],
     ["an invalid id", { copyId: "a b", kind: "ai_vendor" }],
+    ["an empty id", { copyId: "", kind: "ai_vendor" }],
     ["an unknown kind", { copyId: "c9", kind: "elsewhere" as ExternalCopyKind }],
   ] satisfies Array<[string, ExternalCopyId]>)("change nothing if one of them has %s", async (_, bad) => {
     await store.createActiveOrder("ord_2");
@@ -367,6 +437,216 @@ describe("a call that races the start of a deletion", () => {
       }
     },
   );
+});
+
+describe("promotions and external copies need the exact generation", () => {
+  it.each([undefined, null, 0, 2, NaN, "1", [1]])("%j is refused", async (given) => {
+    const generation = given as number;
+    const stale = { ok: false, reason: "stale_generation" };
+    const promotion = { orderId: ORDER, promotionId: "p1", finalKey: "orders/ord_1/a.png" };
+    const copy = { orderId: ORDER, copyId: "c1", kind: "ai_vendor" } as const;
+    expect(await store.registerPromotion({ ...promotion, generation })).toEqual(stale);
+    expect(await store.authorizeExternalCopy({ ...copy, generation })).toEqual(stale);
+    expect(await store.registerPromotion(promotion as typeof promotion & { generation: number })).toEqual(stale);
+    expect(await store.authorizeExternalCopy(copy as typeof copy & { generation: number })).toEqual(stale);
+    expect(await store.listPromotions(ORDER)).toEqual([]);
+    expect(await copyIds()).toEqual([]);
+  });
+});
+
+/** The clock belongs to the caller too, so it can call the store while a method runs. */
+describe("a call made while another one reads the clock comes first", () => {
+  const deleting = { ok: false, reason: "order_state_DELETING" };
+
+  it.each([
+    ["grant", () => grant()],
+    ["promotion", () => promote()],
+    ["external copy", () => send("c1")],
+  ])("a deletion refuses the %s", async (_, call) => {
+    duringNextClockRead = () => void begin(SHORT_HORIZON_MS);
+    expect(await call()).toEqual(deleting);
+    expect(await everything()).toMatchObject({
+      order: { deletionState: "DELETING", inFlightPromotions: 0, horizonExpiresAtMs: SHORT_HORIZON_MS },
+      grants: [],
+      externalCopies: { copies: [] },
+    });
+  });
+
+  it("a promotion under the same id", async () => {
+    duringNextClockRead = () => void promote("p1", "orders/ord_1/b.png");
+    expect(await promote()).toEqual({ ok: false, reason: "id_already_used" });
+    expect((await store.listPromotions(ORDER)).map((p) => p.finalKey)).toEqual(["orders/ord_1/b.png"]);
+  });
+
+  it("an external copy under the same id", async () => {
+    await begin();
+    duringNextClockRead = () => void declare([{ copyId: "c1", kind: "ai_vendor" }]);
+    await expect(declare([{ copyId: "c1", kind: "print_vendor" }])).rejects.toThrow("already used");
+    duringNextClockRead = () => void declare([{ copyId: "c2", kind: "ai_vendor" }]);
+    await expect(close([{ copyId: "c2", kind: "print_vendor" }])).rejects.toThrow("already used");
+    expect(await store.listExternalCopies(ORDER)).toEqual({
+      copies: [
+        { copyId: "c1", kind: "ai_vendor", registeredAtMs: 0 },
+        { copyId: "c2", kind: "ai_vendor", registeredAtMs: 0 },
+      ],
+      closedAtMs: null,
+    });
+  });
+
+  it("a confirmation and a closing time", async () => {
+    await send("c1");
+    await begin();
+    duringNextClockRead = () => {
+      void confirm("c1", { confirmedBy: "vendor-2", evidenceRef: "ticket-2" });
+      nowMs = 1_000;
+    };
+    expect((await confirm("c1")).confirmation).toEqual({
+      confirmedBy: "vendor-2",
+      evidenceRef: "ticket-2",
+      recordedAtMs: 0,
+    });
+    duringNextClockRead = () => {
+      void close();
+      nowMs = 2_000;
+    };
+    expect((await close()).closedAtMs).toBe(1_000);
+  });
+
+  it("a grant, and a deletion with a longer horizon", async () => {
+    duringNextClockRead = () => {
+      void grant();
+      void begin(HORIZON_MS + 1);
+    };
+    expect(await begin(SHORT_HORIZON_MS)).toMatchObject({ orderGeneration: 2, horizonExpiresAtMs: HORIZON_MS + 1 });
+  });
+});
+
+/** `value` with every field and list entry readable once. `onRead` runs at each read. */
+function readableOnce<T extends object>(value: T, onRead: (name: string) => void = () => {}): T {
+  const once = Array.isArray(value) ? [] : {};
+  for (const [name, field] of Object.entries(value)) {
+    let reads = 0;
+    Object.defineProperty(once, name, {
+      enumerable: true,
+      get: () => {
+        if (++reads > 1) throw new Error(`${name} was read twice`);
+        onRead(name);
+        return typeof field === "object" ? readableOnce(field, onRead) : field;
+      },
+    });
+  }
+  return once as T;
+}
+
+describe("what the caller hands in is read once, before the state", () => {
+  const copies: ExternalCopyId[] = [
+    { copyId: "c1", kind: "ai_vendor" },
+    { copyId: "c2", kind: "print_vendor" },
+  ];
+  type Read = <T extends object>(request: T) => T;
+  const active: Record<string, (read: Read) => Promise<unknown>> = {
+    authorizeStagingGrant: (read) => store.authorizeStagingGrant(read({ orderId: ORDER, limits: { ...LIMITS } })),
+    registerPromotion: (read) =>
+      store.registerPromotion(
+        read({ orderId: ORDER, generation: 1, promotionId: "p1", finalKey: "orders/ord_1/a.png" }),
+      ),
+    authorizeExternalCopy: (read) =>
+      store.authorizeExternalCopy(read({ orderId: ORDER, generation: 1, copyId: "c1", kind: "ai_vendor" })),
+  };
+  const others: Record<string, (read: Read) => Promise<unknown>> = {
+    declareExternalCopies: (read) => store.declareExternalCopies(read({ orderId: ORDER, copies })),
+    closeExternalCopies: (read) => store.closeExternalCopies(read({ orderId: ORDER, copies })),
+    confirmExternalCopy: (read) =>
+      store.confirmExternalCopy(read({ orderId: ORDER, copyId: "sent", ...CONFIRMATION })),
+    beginDeletion: (read) => store.beginDeletion(read({ orderId: ORDER, horizonMs: HORIZON_MS + 1 })),
+  };
+
+  it.each(Object.entries({ ...active, ...others }))("%s, and so is the clock, also in a repeat", async (name, call) => {
+    await send("sent");
+    if (name === "closeExternalCopies") await begin();
+    const before = await everything();
+    clockReads = 0;
+    await call((request) => readableOnce(request));
+    expect(await everything()).not.toEqual(before);
+    await call((request) => readableOnce(request));
+    expect(clockReads).toBe(2);
+  });
+
+  it.each(Object.entries(active))("%s is refused if reading any field starts the deletion", async (_, call) => {
+    const names: string[] = [];
+    await call((request) => readableOnce(request, (name) => names.push(name)));
+    expect(names.length).toBeGreaterThan(1);
+    for (const [index, name] of names.entries()) {
+      store = new InMemoryDeletionStore(() => new Date(nowMs));
+      await store.createActiveOrder(ORDER);
+      let read = 0;
+      const decision = call((request) => readableOnce(request, () => void (read++ === index && begin())));
+      expect(await decision, name).toEqual({ ok: false, reason: "order_state_DELETING" });
+    }
+  });
+
+  it("an id that changes cannot hide a copy behind another one", async () => {
+    await send("x");
+    let reads = 0;
+    const kind: ExternalCopyKind = "ai_vendor";
+    const changing = {
+      kind,
+      get copyId() {
+        return reads++ === 0 ? "x" : "y";
+      },
+    };
+    await expect(declare([changing])).rejects.toThrow("already used");
+    reads = 0;
+    const request = Object.defineProperties({ orderId: ORDER, generation: 1 }, Object.getOwnPropertyDescriptors(changing));
+    expect(await store.authorizeExternalCopy(request as typeof request & ExternalCopyId)).toEqual({
+      ok: false,
+      reason: "id_already_used",
+    });
+    expect(await copyIds()).toEqual(["x"]);
+  });
+
+  it("a list that changes cannot bring in a copy that was not checked", async () => {
+    await store.createActiveOrder("ord_2");
+    await send("taken", "print_vendor", "ord_2");
+    await begin();
+    for (const call of ["declareExternalCopies", "closeExternalCopies"] as const) {
+      let reads = 0;
+      const changing = {
+        orderId: ORDER,
+        get copies() {
+          return reads++ === 0 ? copies : [{ copyId: "taken", kind: "ai_vendor" as const }];
+        },
+      };
+      await store[call](changing);
+      expect(await copyIds()).toEqual(["c1", "c2"]);
+    }
+  });
+
+  it("a list with an entry that cannot be read is refused as a whole", async () => {
+    await begin();
+    const before = await everything();
+    const broken = Object.defineProperty([...copies], 1, {
+      get: () => {
+        throw new Error("unreadable");
+      },
+    });
+    await expect(declare(broken)).rejects.toThrow("unreadable");
+    await expect(close(broken)).rejects.toThrow("unreadable");
+    await expect(declare({} as ExternalCopyId[])).rejects.toThrow(TypeError);
+    await expect(close({} as ExternalCopyId[])).rejects.toThrow(TypeError);
+    expect(await everything()).toEqual(before);
+  });
+
+  it("a horizon that starts another deletion while it is read cannot shorten that one", async () => {
+    const request = {
+      orderId: ORDER,
+      get horizonMs() {
+        void begin(90_000);
+        return SHORT_HORIZON_MS;
+      },
+    };
+    expect((await store.beginDeletion(request)).horizonExpiresAtMs).toBe(90_000);
+  });
 });
 
 describe("bad times and limits", () => {

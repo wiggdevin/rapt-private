@@ -16,11 +16,19 @@ const NO_COPIES = {
 };
 
 let nowMs: number;
+/** Runs once, while the store reads the clock. */
+let duringNextClockRead: (() => void) | undefined;
 let store: InMemoryDeletionStore;
 
 beforeEach(async () => {
   nowMs = START_MS;
-  store = new InMemoryDeletionStore(() => new Date(nowMs));
+  duringNextClockRead = undefined;
+  store = new InMemoryDeletionStore(() => {
+    const callback = duringNextClockRead;
+    duringNextClockRead = undefined;
+    callback?.();
+    return new Date(nowMs);
+  });
   await store.createActiveOrder(ORDER);
 });
 
@@ -329,6 +337,55 @@ describe("a clean and a dirty sweep at the same time", () => {
     const newer = await ticket("second");
     await record(old, 1);
     expect(await record(newer)).toEqual({ ok: false, reason: "older_than_a_finding" });
+  });
+});
+
+describe("a call made while a sweep call reads the clock or its input comes first", () => {
+  it("a result for the same ticket", async () => {
+    await readyForSecondSweep();
+    const seq = await ticket("second");
+    duringNextClockRead = () => void record(seq, 2);
+    expect(await record(seq)).toEqual({ ok: false, reason: "ticket_already_used" });
+    expect((await store.listSweeps(ORDER)).at(-1)?.result?.leftovers).toBe(2);
+    expect(await status()).toBe("PROVISIONAL");
+  });
+
+  it("a longer horizon", async () => {
+    await readyForSecondSweep();
+    const before = await store.listSweeps(ORDER);
+    duringNextClockRead = () => void begin(HORIZON_MS + 1);
+    expect(await tryTicket("second")).toEqual({ ok: false, reason: "horizon_not_passed" });
+    expect(await store.listSweeps(ORDER)).toEqual(before);
+  });
+
+  it("a finding reported while the number of leftovers is read", async () => {
+    await readyForSecondSweep();
+    const [clean, dirty] = [await ticket("second"), await ticket("second")];
+    let reads = 0;
+    const request = {
+      orderId: ORDER,
+      seq: clean,
+      get leftovers() {
+        if (reads++ === 0) void record(dirty, 1);
+        return 0;
+      },
+    };
+    expect(await store.recordSweep(request)).toEqual({ ok: false, reason: "older_than_a_finding" });
+    expect(reads).toBe(1);
+  });
+
+  it("a kind that changes or does not exist gives no wrong ticket", async () => {
+    await begin();
+    let reads = 0;
+    const changing = {
+      orderId: ORDER,
+      get kind(): SweepKind {
+        return reads++ === 0 ? "first" : "second";
+      },
+    };
+    expect(await store.beginSweep(changing)).toMatchObject({ ok: true, ticket: { kind: "first" } });
+    await expect(tryTicket("third" as SweepKind)).rejects.toThrow("Unknown kind of sweep");
+    expect(await store.listSweeps(ORDER)).toHaveLength(1);
   });
 });
 
