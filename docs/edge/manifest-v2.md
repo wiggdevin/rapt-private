@@ -403,7 +403,7 @@ and writes its successor.
 | Attacker forges a manifest | ES256 with pinned keys. `alg: none`, other algorithms, another `typ`, any `crit` and any extra envelope member are refused |
 | Someone changes the signature into its valid twin | The head keeps its name, so nothing changes |
 | Attacker replays an old signed head | `expires_at`, and the device remembers the highest generation and ledger position it has seen |
-| CDN serves a stale head after a withdrawal | Same, plus one retry that bypasses the cache |
+| CDN serves a stale head after a withdrawal | Same, plus one retry under a different cache key |
 | Attacker or fault swaps a shard | The head pins its hash. The next heartbeat repairs it |
 | Two publishers race | Compare-and-swap on the head, fresh ledger read on every attempt |
 | Publisher reads a lagging replica, a cached answer or a restored backup | Nothing is signed, and the old head runs out |
