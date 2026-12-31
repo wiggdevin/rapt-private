@@ -6,7 +6,7 @@ import { and, eq } from "drizzle-orm";
 import type { PlaneCDatabase } from "../db/client.js";
 import { newId } from "../db/ids.js";
 import { authAccounts, authPasskeys, authSessions, authUsers, authVerifications } from "../db/schema.js";
-import type { AuthConfig } from "./config.js";
+import { checkIdleMinutes, type AuthConfig } from "./config.js";
 import { consumeInvite, findInviteUser } from "./enrollment.js";
 import { useSession } from "./maintenance.js";
 
@@ -110,6 +110,7 @@ export function createBetterAuth(database: PlaneCDatabase, config: AuthConfig) {
 export type BetterAuthInstance = ReturnType<typeof createBetterAuth>;
 
 export function sessionReader(auth: BetterAuthInstance, database: PlaneCDatabase, idleMinutes: number) {
+  checkIdleMinutes(idleMinutes);
   return {
     async read(headers: Headers) {
       const cookie = headers.get("cookie");

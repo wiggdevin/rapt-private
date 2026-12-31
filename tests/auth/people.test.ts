@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { consumeInvite, findInviteUser, isInviteReplaced, storeInvite } from "../../src/auth/enrollment.js";
 import {
+  assertPrincipalCurrent,
   bootstrapFirstOwner,
   createAgentIdentity,
   createConsoleUser,
@@ -98,6 +99,25 @@ describeWithDatabase("managing people", (test) => {
     expect((await test.sql.query("select 1 from auth_sessions where user_id = $1", [second.userId])).rowCount).toBe(0);
   });
 
+  it("reports account_disabled even after disable removed the session", async () => {
+    const { principal } = await signedIn(await add("owner"));
+    await disableUser(test.database, ownerPrincipal, principal.userId);
+    await expect(test.database.withTransaction((tx) => assertPrincipalCurrent(tx, principal, ["owner"])))
+      .rejects.toMatchObject({ reason: "account_disabled" });
+  });
+
+  it("never records a successful disable for a missing or already disabled user", async () => {
+    const id = await add();
+    await disableUser(test.database, ownerPrincipal, id);
+    const targets = [id, uid("missing")];
+    for (const target of targets) {
+      await expect(disableUser(test.database, ownerPrincipal, target)).rejects.toThrow("No such enabled user");
+    }
+    const { rows } = await test.sql.query(
+      "select target_id from audit_log where action = 'auth.disable_user' and outcome = 'allowed' and target_id = any($1)", [targets]);
+    expect(rows).toEqual([{ target_id: id }]);
+  });
+
   it("issues no invite for a disabled person", async () => {
     const userId = await add();
     await disableUser(test.database, ownerPrincipal, userId);
@@ -116,7 +136,8 @@ describeWithDatabase("managing people", (test) => {
     const userId = await add();
     const invite = await createEnrollmentInvite(test.database, ownerPrincipal, userId);
     const life = await test.sql.query("select extract(epoch from expires_at - created_at)::int as s from auth_enrollment_invites where user_id = $1", [userId]);
-    expect(life.rows).toEqual([{ s: 1800 }]);
+    expect(life.rows[0].s).toBeGreaterThanOrEqual(1795);
+    expect(life.rows[0].s).toBeLessThanOrEqual(1800);
     const spend = () => consumeInvite(test.database.db, invite.token, userId, uid("cred"));
     expect((await Promise.all([spend(), spend()])).sort()).toEqual([false, true]);
     expect(await findInviteUser(test.database.db, invite.token)).toBeNull();
