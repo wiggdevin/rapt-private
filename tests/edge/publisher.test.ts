@@ -202,16 +202,34 @@ describe("edge manifest publisher", () => {
     expect(await scan(w, "alpha")).toEqual({ status: "unavailable", reason: "identity_required" });
   });
 
-  it("a shard too large for players is counted and does not stop a withdrawal elsewhere", async () => {
+  it("a shard too large for players stops the publication, and nothing in the bucket changes", async () => {
+    const PLAYS = { status: "active" };
+    await w.publisher().bootstrap({ generation: 1 });
+    const bucket = () => [...w.r2.objects].map(([path, o]) => [path, o.etag, Buffer.from(o.body).toString()]);
+    const before = bucket();
+    const sent = w.r2.requests.length;
     const withdrawnCopies = Array.from({ length: 230_000 }, (_, i) => ({ copyId: `c${i}`, editionId: "alpha" }));
-    w.ledger.current = snapshot({ withdrawnCopies, withdrawnEditionIds: ["beta"] });
-    expect((await w.publisher().bootstrap({ generation: 1 })).warnings).toEqual({
-      shard_over_target: 1,
-      shard_refused_by_players: 1,
-    });
-    expect(await scan(w, "alpha")).toMatchObject({ status: "unavailable" });
-    expect(await scan(w, "beta")).toEqual({ status: "withdrawn", scope: "edition" });
-  }, 30_000); // Hashes 230,000 ids, which takes seconds on a CI runner.
+    w.ledger.current = snapshot({ seq: 11, withdrawnCopies, withdrawnEditionIds: ["beta"] });
+    await expect(w.publisher().publishNow({ epoch: 1, seq: 11 })).rejects.toMatchObject({ code: "shard_too_large" });
+    // Withdrawing the edition as well is not enough while its copies are listed.
+    w.ledger.current = snapshot({ seq: 11, withdrawnCopies, withdrawnEditionIds: ["alpha", "beta"] });
+    await expect(w.publisher().publish()).rejects.toMatchObject({ code: "shard_too_large" });
+    expect(w.alerts).toEqual([1, 2].map(() => ({ code: "shard_too_large", count: 1 })));
+    expect(new Set(w.r2.requests.slice(sent).map((r) => r.method))).toEqual(new Set(["GET"])); // Nothing was written.
+    expect(bucket()).toEqual(before);
+
+    // The old generation is live, so the withdrawal of `beta` is not public either. Then every card stops.
+    expect((await head(w)).generation).toBe(1);
+    expect(await scan(w, "beta")).toMatchObject(PLAYS);
+    w.clock.ms += 600_000;
+    for (const id of ["alpha", "beta"]) expect(await scan(w, id)).toEqual({ status: "unavailable", reason: "expired" });
+
+    // The way out in docs/edge/manifest-v2.md: the edition is withdrawn and its copies are not listed.
+    w.ledger.current = snapshot({ seq: 12, withdrawnEditionIds: ["alpha", "beta"] });
+    expect(await w.publisher().publish()).toMatchObject({ status: "published", generation: 2, warnings: {} });
+    for (const id of ["alpha", "beta"]) expect(await scan(w, id)).toEqual(WITHDRAWN);
+    expect(await scan(w, "alpha", copy("c7"))).toMatchObject({ status: "withdrawn" });
+  }, 30_000); // Hashes 230,000 ids twice, which takes seconds on a CI runner.
 
   /** 32 shards, so that the check needs several batches. */
   const spread = () => Array.from({ length: 1400 }, (_, i) => edition(`e-${i}`));
@@ -345,15 +363,6 @@ describe("edge manifest publisher", () => {
     expect(w.alerts).toEqual([{ code: "published_shard_unreadable", count: 1 }]);
     expect((await head(w)).generation).toBe(1);
   });
-
-  it("keeps the restrictions of a published shard that is too big for players", async () => {
-    const withdrawnCopies = Array.from({ length: 230_000 }, (_, i) => ({ copyId: `c${i}`, editionId: "alpha" }));
-    w.ledger.current = snapshot({ withdrawnCopies, withdrawnEditionIds: ["beta"] });
-    await w.publisher().bootstrap({ generation: 1 });
-    w.ledger.current = snapshot({ seq: 11 });
-    expect((await w.publisher().publish()).warnings).toMatchObject({ restriction_kept: 230_001 });
-    expect(await scan(w, "beta")).toEqual(WITHDRAWN);
-  }, 30_000);
 
   it("recognises its own write when the reply was lost", async () => {
     await w.publisher().bootstrap({ generation: 1 });
