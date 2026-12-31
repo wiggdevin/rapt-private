@@ -246,7 +246,9 @@ On each attempt:
 2. Read one ledger snapshot, after the head. **Only a fresh read is signed**: from the primary, at most 10 s away from
    this server's clock, and not behind the head in epoch or sequence.
 3. Build the shards. Read every published shard that would change, and carry its restrictions over.
-4. PUT the new shards with `If-None-Match: *`. On a 412, read the object back and replace it if the bytes are wrong.
+4. PUT the new shards with `If-None-Match: *`. On a 412, read the object back and replace it if the bytes are wrong. Ask
+   for the size of every shard that is used again, with a HEAD, and upload it if it is gone or has another size. **If any
+   of this cannot be completed, the head does not move.**
 5. Sign the head with generation + 1 and PUT it with `If-Match: <etag from step 1>`.
 6. On 412, 429, 5xx or a lost reply: wait with jitter, then start again at step 1.
 
@@ -254,9 +256,13 @@ Step 5 is why two publishers cannot move the head backwards. The loser gets 412,
 it retries, so it cannot repeat its old view. If the reply to its own successful PUT was lost, it recognises its head by
 the digest of the payload.
 
+To try this against a real bucket, under a prefix of its own: [drill.md](drill.md).
+
 After the head is out, **every shard it names is read back and its digest checked**: the ones just written, the old ones,
-and also when nothing had to be published. A lost, cut or altered shard is replaced and reported. A storage error here never fails the publish, but it is
-reported too, and the other shards are still checked. After eight errors it stops and counts the rest as unverified. The cost is one GET per shard and heartbeat: one a minute now, at most 256.
+and also when nothing had to be published. This finds altered bytes of the right size. A lost, cut or altered shard is
+replaced and reported. A storage error here never fails the publish, but it is reported too, and the other shards are
+still checked. After eight errors it stops and counts the rest as unverified. The cost is one GET per shard and
+heartbeat: one a minute now, at most 256.
 
 ### Restrictions stay
 
@@ -311,7 +317,7 @@ Reinstating the edition does not lift it, also not when the row is gone. To turn
 | `restriction_unreadable` | See above | Repair the row at once |
 | `published_shard_unreadable` | A shard that must change is gone or damaged, so nobody knows what was restricted in it | See below |
 | `ref_key_unknown` | There is no ref key at all, or the published refs were made with one we do not have | Set the key. Pass the old one in `previousRefs` |
-| `shard_too_large` | One edition needs a shard above 4 MiB, which players refuse. It stops **every** publication, also of withdrawals elsewhere | At once: see "One manifest or shards" |
+| `shard_too_large` | A shard is too large (above 4 MiB, which players refuse) and cannot be split further. It stops **every** publication, also of withdrawals elsewhere | At once: see "One manifest or shards" |
 | `pointer_missing` | No head object | First launch or lost object: `bootstrap({ generation })` |
 | `pointer_exists` | `bootstrap` was called although a head exists | Call `publish()` |
 | `pointer_untrusted` | The head's signature does not verify | Something else wrote it. Investigate before deleting it |
@@ -394,14 +400,17 @@ withdrawn copies of one edition make a shard of 48 KB: `shard_over_target`, slow
 at about 20,000 withdrawn copies in one edition.
 
 The hard limit is 4 MiB (`EDGE_MAX_SHARD_BYTES`, the same constant in builder and player), about 220,000 withdrawn
-copies of one edition, or half of that while `previousRefs` holds one old key. A larger shard is not built: the
-publication is refused with `shard_too_large` and the old head stays until it expires. Then **every** card is
-"temporarily unavailable", so act within 10 minutes. Withdrawing the edition does not help on its own, because its copies
-are still listed. Withdraw the edition **and** leave the copies that are not public yet out of the ledger's answer. The
+copies, or half of that while `previousRefs` holds one old key. They are usually of one edition, but two editions can
+share a shard even at 256 shards, and then they count together. A shard that is too large and cannot be split further is
+not built: the publication is refused with `shard_too_large` and the old head stays until it expires. Then **every**
+card is "temporarily unavailable", so act within 10 minutes. Withdrawing the edition does not help on its own, because
+its copies are still listed. Withdraw the edition **and** leave the copies that are not public yet out of the ledger's answer. The
 edition's withdrawal covers them. Do not reinstate it before the format has changed and those copies are listed again.
+This includes the copies of deleted orders: after a reinstatement, a copy whose hash was not published has no protection,
+even when the hash of its order is listed. Restore the copy list of every deleted order first.
 
-A heartbeat is one PUT, one GET of the head and one GET of every shard. A publication also reads each shard that changes
-and writes its successor.
+A heartbeat is one PUT and one GET of the head, and one HEAD and one GET of every shard. A publication also reads each
+shard that changes and writes its successor.
 
 ## Threat cases
 
@@ -500,7 +509,8 @@ If you write a store of your own:
      it is how `reinstatement_rejected` can report one that came too late. `witnessed` is true only for a dual-witnessed
      commit. Raise the sequence when the witness confirms, and use that number as `commitSeq`.
    - `deletedOrders`: orders in **DELETING** as well as DELETED. `DELETING` can last for hours.
-   - `deletedOrders[].copyIds`: all copies of that order. An empty list means it had none.
+   - `deletedOrders[].copyIds`: all copies of that order. An empty list means it had none. The hash of the order does not
+     cover a copy that is missing here.
 2. Raise the ledger sequence with every change that grants something. A grant without a new sequence is held back.
 3. Call `publishNow(position)` after each commit that changes entitlement, and `publish()` from a job every 60 s.
 4. Implement the live entitlement check for personalised media. It answers

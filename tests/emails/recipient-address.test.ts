@@ -82,6 +82,15 @@ describe("recipient addresses", () => {
     expect(isRecipientAddress(whole(58))).toBe(false);
   });
 
+  it("holds a punycode ending to its shape and length", () => {
+    const takes = (ending: string): boolean => isRecipientAddress(`buyer@example.${ending}`);
+    for (const ending of ["xn--a", "xn--a-b", "xn--p1ai", `xn--${"a".repeat(59)}`]) expect(takes(ending), ending).toBe(true);
+    const refused = ["xn--", "xn--a-", "xn---", "xn-a", `xn--${"a".repeat(60)}`];
+    for (const ending of refused) expect(takes(ending), ending).toBe(false);
+    // An ending is not a domain on its own.
+    expect(isRecipientAddress("buyer@xn--p1ai")).toBe(false);
+  });
+
   it("leaves the configured sender and reply addresses to their own check", () => {
     const config = { ...TEST_CONFIG, replyTo: "Help.Desk@Example.com", fromAddress: "Orders@send.raptcards.com" };
     expect(() => renderEmail({ template: "order_confirmation", data: orderConfirmationFixture }, config)).not.toThrow();
