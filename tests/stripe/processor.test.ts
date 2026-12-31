@@ -122,6 +122,17 @@ describe("payments", () => {
     expect(paid.orders.orderStatus(ORDER_ID)).toBe("paid");
   });
 
+  it("takes a delayed payment that goes through after it was reported as failed", async () => {
+    const h = harness();
+    await h.deliver(asyncFailed());
+    await h.processor.drain();
+    expect(h.orders.orderStatus(ORDER_ID)).toBe("payment_failed");
+    await h.deliver(asyncSucceeded());
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, needsReview: [] });
+    expect(h.orders.orderStatus(ORDER_ID)).toBe("paid");
+    expect(await h.playable()).toBe(true);
+  });
+
   it.each([
     ["amount_mismatch", { amount_total: TOTAL.amountMinor - 1 }],
     ["amount_mismatch", { amount_total: TOTAL.amountMinor + 1 }],
@@ -251,6 +262,17 @@ describe("payments", () => {
     expect(h.orders.applied).toEqual([]);
   });
 
+  it("does not reopen a closed order over a late failure of its own payment", async () => {
+    const h = harness();
+    h.orders.closeOrder(ORDER_ID);
+    await h.deliver(asyncFailed());
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, needsReview: [] });
+    expect(h.orders.orderStatus(ORDER_ID)).toBe("closed");
+    await h.deliver(asyncSucceeded());
+    expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "order_closed" }]);
+    expect(await h.playable()).toBe(false);
+  });
+
   it("drops a failed payment for an order that was closed before it had a session", async () => {
     const answers: CommandResult[] = [];
     const h = harness({
@@ -358,6 +380,22 @@ describe("one payment, one order", () => {
     expect(await h.playable("ord_200")).toBe(false);
   });
 
+  it("does not let another order's session pay an order whose payment failed", async () => {
+    const h = twoOrders();
+    await h.deliver(asyncFailed());
+    await h.processor.drain();
+    const wrong = forOrder(ORDER_ID, { id: "cs_test_200", payment_intent: "pi_200" });
+    await h.deliver(wrong);
+    expect((await h.processor.drain()).needsReview).toEqual([
+      { eventId: wrong.id, reason: "order_bound_to_another_session", hold: null },
+    ]);
+    expect(h.orders.orderStatus(ORDER_ID)).toBe("payment_failed");
+    // The other order can still be paid on it.
+    await h.deliver(forOrder("ord_200", { id: "cs_test_200", payment_intent: "pi_200" }));
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, needsReview: [] });
+    expect([await h.playable(ORDER_ID), await h.playable("ord_200")]).toEqual([false, true]);
+  });
+
   it("keeps to the session that checkout opened, in both directions", async () => {
     const h = twoOrders(false);
     await h.deliver(forOrder("ord_200"));
@@ -378,6 +416,22 @@ describe("one payment, one order", () => {
     expect(await openPage(orders, "ord_200", "cs_a")).toBe(false);
     expect(await openPage(orders, ORDER_ID, "cs_b")).toBe(false);
     expect(await openPage(orders, "ord_200", "cs_b")).toBe(true);
+  });
+
+  it("does not fail an order over a session that is not its own", async () => {
+    for (const id of ["cs_test_200", "cs_of_nobody"]) {
+      const h = twoOrders();
+      const failure = () =>
+        stripeEvent("checkout.session.async_payment_failed", session({ id, payment_status: "unpaid" }));
+      await h.deliver(failure());
+      expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "order_bound_to_another_session" }]);
+      expect(h.orders.orderStatus(ORDER_ID)).toBe("pending_payment");
+      // A closed order has nothing left to fail, but the session is still not its own.
+      h.orders.closeOrder(ORDER_ID);
+      await h.deliver(failure());
+      expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "order_bound_to_another_session" }]);
+      expect(h.orders.orderStatus(ORDER_ID)).toBe("closed");
+    }
   });
 
   it("does not fail an order over another order's session", async () => {
@@ -890,6 +944,8 @@ describe("crashes and retries", () => {
     };
   }
   const databaseDown = () => Promise.reject(new RangeError("db down"));
+  /** The next turn of the event loop. Node has reported a rejection that nobody handled by then. */
+  const later = () => new Promise<void>((resolve) => setImmediate(resolve));
 
   async function failedDrain(h: Harness): Promise<DrainIncompleteError> {
     const error: unknown = await h.processor.drain().catch((reason: unknown) => reason);
@@ -929,6 +985,38 @@ describe("crashes and retries", () => {
     for (let index = 0; index < 5; index++) await h.deliver(refunded({ id: `ch_${index}` }));
     expect((await failedDrain(h)).failure).toBe("port_failed");
     expect(h.kinds()).toEqual(Array(5).fill("withdraw_playback"));
+  });
+
+  it("keeps the books of a refund when another of its batch could not be handed over", async () => {
+    const lost = refunded({ id: "ch_200", payment_intent: "pi_200" });
+    const h = harness({
+      wrapInbox: faultyInbox("moveToAccounting", ({ event }) => event?.eventId === lost.id, databaseDown),
+      // The one that works takes longer, so the failure comes first.
+      wrapOrders: intercept((command) =>
+        command.kind === "withdraw_playback" && command.chargeId === CHARGE_ID ? later() : undefined,
+      ),
+    });
+    const kept = refunded();
+    for (const event of [lost, kept]) await h.deliver(event);
+    expect(await failedDrain(h)).toMatchObject({ failure: "port_failed", report: { processed: 1 } });
+    expect(h.inbox.get(kept.id)?.status).toBe("processed");
+    expect(h.inbox.get(lost.id)).toMatchObject({ lane: "restricting", status: "leased" });
+  });
+
+  it("reports bookkeeping that fails while a withdrawal still runs, and leaves no failure unhandled", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    const h = harness({
+      wrapInbox: faultyInbox("claim", ({ lane }) => lane === "accounting", databaseDown),
+      wrapOrders: intercept(async () => {
+        for (let turn = 0; turn < 5; turn++) await later();
+      }),
+    });
+    await h.deliver(refunded());
+    expect((await failedDrain(h)).failure).toBe("port_failed");
+    process.off("unhandledRejection", unhandled);
+    expect(h.kinds()).toEqual(["withdraw_playback"]);
+    expect(unhandled).not.toHaveBeenCalled();
   });
 
   it("finishes refunds when the payment lane cannot reach the inbox", async () => {
