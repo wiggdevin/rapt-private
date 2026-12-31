@@ -107,7 +107,7 @@ describe("qaAssetDisposition", () => {
 
   it("refuses a review row that does not add up", async () => {
     const row = await reviewed(blurry, "approve");
-    const before = new Date(Date.parse(row.claimedAt!) - 1).toISOString();
+    const before = new Date(Date.parse(row.createdAt) - 1).toISOString();
     const damage: [string, Record<string, unknown>][] = [
       ["no resolution", { resolution: null }],
       ["unknown resolution", { resolution: "approved" }],
