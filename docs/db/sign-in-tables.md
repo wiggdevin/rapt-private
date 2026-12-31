@@ -23,8 +23,10 @@ It can be **cancelled** (`cancelled_at`) until it is used. Cancelled and used ar
 | Refuses invites and passkeys for a disabled person | |
 | Fixes a passkey's id, person, credential, public key, `device_type`, `backed_up` and `created_at`, and never lowers its counter | `name`, `transports` and `aaguid` can change |
 
-Checks and locks come before the insert. What is written to other rows comes after it, so an insert that ends
-in `ON CONFLICT` changes no invite and writes no audit row.
+People are locked and checked before the insert. What is written to other rows comes after it, so an insert
+that ends in `ON CONFLICT` changes no invite and writes no audit row. The invite of a passkey is checked in the
+statement that uses it, so also after the insert: without one, the insert is undone. An insert that stores no
+passkey asks for no invite.
 
 Storing an invite or a passkey locks the person's row, so the two run one after the other. An invite locks its
 creator's row too. Both inserts need `READ COMMITTED` and are refused with `read_committed_required` otherwise.
@@ -57,12 +59,14 @@ Its `registration.afterVerification` hook gets the credential id before the pass
 - Spend an invite in one update that sets `consumed_at` and `credential_id`.
   Commit that before the passkey is stored, or lock the person first. Otherwise it can deadlock with a new
   invite for the same person (1).
+- Compute `expires_at` in SQL, or stay a little under 24 hours. The limit counts from the database's clock.
 - Cancel with `cancelled_at = now() where cancelled_at is null and enrolled_at is null`. That reaches spent
   invites as well.
 - Storing an invite cancels the older ones by itself. If the code locks the person first, use
   `for no key update`; `for share` can deadlock with the trigger (2).
 - In cases 1 and 2 PostgreSQL ends one of the two transactions with `40P01`. Nothing of it is stored, and
-  repeating the whole transaction works.
+  the whole transaction can be repeated. The repeat meets the rules above as they are by then: an enrolment
+  that lost to a new invite is refused, and so is a recovery invite when the enrolment won.
 - Recovery locks the person's row, deletes the passkeys, cancels the invites that person issued, then stores
   the new invite, in one transaction. Disabling a person needs the same lock and cancels theirs too. With the
   lock first, an invite they were just issuing is either cancelled or refused.

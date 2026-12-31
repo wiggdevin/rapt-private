@@ -240,7 +240,10 @@ describeWithDatabase("sign-in tables", (t) => {
       await q("alter table audit_log drop constraint no_change");
     }
     expect((await q("select role from auth_users where id = $1", [person])).rows).toEqual([{ role: "agent" }]);
-    // The person stays, under the same id.
+    // The person stays, under the same id and with the time they were added.
+    const { rows } = await q(`select array_agg(attname::text order by attname) as names from pg_attribute
+      where attrelid = 'auth_users'::regclass and attnum > 0 and has_column_privilege('rapt_app', attrelid, attnum, 'update')`);
+    expect(rows[0].names).toEqual(["disabled_at", "email", "email_verified", "image", "name", "role", "updated_at"]);
     await refuse("no_delete", "delete from auth_users where id = $1", [person]);
     for (const denied of [`delete from auth_users where id = '${person}'`, `update auth_users set id = 'other' where id = '${person}'`]) {
       await expect(t.database.db.execute(sql.raw(denied))).rejects.toMatchObject({ sqlState: "42501" });
