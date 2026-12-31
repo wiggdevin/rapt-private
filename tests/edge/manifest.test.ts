@@ -1,0 +1,125 @@
+import { describe, expect, it } from "vitest";
+import {
+  type EdgeEditionEntry,
+  evaluateGenericScan,
+  type SignedEdgeManifest,
+  signEdgeManifest,
+  verifyEdgeManifest,
+} from "../../src/edge/manifest.js";
+
+const KEY = "edge-manifest-test-key";
+const NOW = new Date("2026-12-31T10:01:00Z");
+
+function entry(id: string, change: Partial<EdgeEditionEntry> = {}): EdgeEditionEntry {
+  return {
+    edition_id: id,
+    design_id: "design-1",
+    bundle_sha256: "a".repeat(64),
+    bundle_url: `https://cdn.example.test/${id}.json`,
+    min_shell_version: "1.0.0",
+    generic_public: true,
+    status: "active",
+    publication_rev: 1,
+    release_epoch: 1,
+    updated_at: "2026-12-31T10:00:00Z",
+    ...change,
+  };
+}
+
+function signed(): SignedEdgeManifest {
+  return signEdgeManifest(
+    {
+      manifest_version: 1,
+      ledger_seq: 7,
+      release_epoch: 1,
+      generated_at: "2026-12-31T10:00:00Z",
+      editions: {
+        open: entry("open"),
+        withdrawn: entry("withdrawn", { status: "withdrawn" }),
+        recalled: entry("recalled"),
+        "old-bundle": entry("old-bundle", { bundle_sha256: "b".repeat(64) }),
+        copies: entry("copies", { generic_public: false }),
+      },
+      tombstoned_editions: ["recalled"],
+      tombstoned_bundles: ["b".repeat(64)],
+      signature_kid: "key-1",
+    },
+    KEY,
+  );
+}
+
+const scan = (manifest: SignedEdgeManifest, id: string, options: { now?: Date; minRequiredLedgerSeq?: number } = {}) =>
+  evaluateGenericScan(manifest, id, KEY, { now: NOW, ...options });
+
+/** What a JSON body with a `__proto__` key gives: an own key of that name, which an object literal cannot have. */
+function withOwnProtoKey(manifest: SignedEdgeManifest, id: string): SignedEdgeManifest {
+  const editions = JSON.stringify(manifest.editions).replace(/^\{/, `{"__proto__":${JSON.stringify(entry(id))},`);
+  return { ...manifest, editions: JSON.parse(editions) as SignedEdgeManifest["editions"] };
+}
+
+describe("evaluateGenericScan reads only the checked copy", () => {
+  it("gives the same answers as before for a signed manifest", () => {
+    const manifest = signed();
+    expect(scan(manifest, "open")).toEqual({
+      allowed: true,
+      reason: "active",
+      bundleUrl: "https://cdn.example.test/open.json",
+    });
+    expect(scan(manifest, "withdrawn")).toEqual({ allowed: false, reason: "withdrawn_edition" });
+    expect(scan(manifest, "recalled")).toEqual({ allowed: false, reason: "withdrawn_edition" });
+    expect(scan(manifest, "old-bundle")).toEqual({ allowed: false, reason: "withdrawn_edition" });
+    expect(scan(manifest, "copies")).toEqual({ allowed: false, reason: "requires_copy_check" });
+    expect(scan(manifest, "absent")).toEqual({ allowed: false, reason: "unknown_edition" });
+    expect(scan(manifest, "open", { minRequiredLedgerSeq: 8 })).toEqual({ allowed: false, reason: "stale_manifest" });
+    expect(scan(manifest, "open", { now: new Date("2026-12-31T10:06:00Z") }).reason).toBe("stale_manifest");
+    expect(evaluateGenericScan(manifest, "open", "another key", { now: NOW }).reason).toBe("invalid_signature");
+  });
+
+  it("never allows an entry under `__proto__`, which the signature does not cover", () => {
+    const manifest = withOwnProtoKey(signed(), "added");
+    expect(Object.hasOwn(manifest.editions, "__proto__")).toBe(true);
+    expect(verifyEdgeManifest(manifest, KEY)).toBe(true);
+    expect(scan(manifest, "__proto__")).toEqual({ allowed: false, reason: "unknown_edition" });
+    expect(scan(manifest, "open").allowed).toBe(true);
+  });
+
+  it("never allows an entry that is only inherited", () => {
+    const manifest = signed();
+    const editions = Object.assign(Object.create({ added: entry("added") }), manifest.editions) as typeof manifest.editions;
+    expect(scan({ ...manifest, editions }, "added").allowed).toBe(false);
+  });
+
+  it("refuses an entry added after signing", () => {
+    const manifest = signed();
+    const added = { ...manifest, editions: { ...manifest.editions, added: entry("added") } };
+    expect(scan(added, "added")).toEqual({ allowed: false, reason: "invalid_signature" });
+  });
+
+  it.each<[string, (manifest: SignedEdgeManifest) => SignedEdgeManifest]>([
+    ["the bundle address", (m) => ({ ...m, editions: { ...m.editions, open: entry("open", { bundle_url: "https://other.example.test/" }) } })],
+    ["a status", (m) => ({ ...m, editions: { ...m.editions, withdrawn: entry("withdrawn") } })],
+    ["the withdrawn editions", (m) => ({ ...m, tombstoned_editions: [] })],
+    ["the withdrawn bundles", (m) => ({ ...m, tombstoned_bundles: [] })],
+    ["the time", (m) => ({ ...m, generated_at: "2026-12-31T10:00:59Z" })],
+    ["the ledger position", (m) => ({ ...m, ledger_seq: 8 })],
+  ])("refuses a manifest when %s changed after signing", (_name, change) => {
+    const manifest = change(signed());
+    expect(verifyEdgeManifest(manifest, KEY)).toBe(false);
+    for (const id of Object.keys(manifest.editions)) expect(scan(manifest, id).reason).toBe("invalid_signature");
+  });
+
+  it("reads each field once, so a value cannot differ between the check and the answer", () => {
+    const manifest = signed();
+    let reads = 0;
+    const editions = manifest.editions;
+    Object.defineProperty(manifest, "editions", {
+      enumerable: true,
+      get: () => (reads++ === 0 ? editions : { ...editions, withdrawn: entry("withdrawn") }),
+    });
+    expect(scan(manifest, "withdrawn")).toEqual({ allowed: false, reason: "withdrawn_edition" });
+  });
+
+  it.each(["constructor", "toString", "hasOwnProperty", "__proto__"])("does not know an edition called %s", (id) => {
+    expect(scan(signed(), id)).toEqual({ allowed: false, reason: "unknown_edition" });
+  });
+});
