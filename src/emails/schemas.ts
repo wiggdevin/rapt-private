@@ -18,7 +18,7 @@ const STORE_NAME_MESSAGE = "must not name the store's web address";
  * The start of an encoded word (`=?utf-8?b?...`). A mail client decodes one in a
  * subject or a From name, past every check made here.
  */
-export const ENCODED_WORD = /=\?[^?]*\?[bq]\?/i;
+export const ENCODED_WORD = /=\?[^\s?]+\?[bq]\?/i;
 export const ENCODED_WORD_MESSAGE = "must not contain an encoded mail header word";
 
 /**
@@ -111,13 +111,13 @@ function landsOnCardPage(reference: string, base: URL): boolean {
  * Whether a redirect or a router on our own site could turn a path, query value or
  * fragment into a card page. At each depth of percent-encoding it is read as a
  * path from the site root, and resolved against the link as a browser would
- * resolve a redirect. A value with no slash is not a path.
+ * resolve a redirect. A value with no slash, `?` or `#` is not a path.
  */
 function leadsToCardPage(part: string, base: URL): boolean {
   let current = part;
   for (let depth = 0; depth <= MAX_DECODE_PASSES; depth++) {
     const read = normalise(current);
-    if (read !== null && /[/\\]/.test(read)) {
+    if (read !== null && /[/\\?#]/.test(read)) {
       if (reachesCardPath(read)) return true;
       // Resolved against the link, and against the site root as a router would.
       if (landsOnCardPage(current, base) || landsOnCardPage(current.replace(/^[\s/\\]+/, ""), new URL("/", base))) {
@@ -147,7 +147,9 @@ function linkProblem(raw: string, safe: string): string | null {
   const cardLink = [raw, safe, ...carried].some(
     (part) => isScanLink(part) || (part.startsWith("/") && isScanLink(`${url.origin}${part}`)),
   );
-  const redirects = onStore && [url.pathname, ...carried].some((part) => leadsToCardPage(part, url));
+  // A redirect with no fragment of its own keeps the link's, so `?next=c#...` ends on `/c#...`.
+  const inherited = url.hash === "" ? [] : [...url.searchParams.values()].map((value) => `${value}${url.hash}`);
+  const redirects = onStore && [url.pathname, ...carried, ...inherited].some((part) => leadsToCardPage(part, url));
   if (cardLink || redirects) return SCAN_LINK_MESSAGE;
   const mustNotName = [url.search, url.hash, ...carried, ...(onStore ? [] : [url.pathname])];
   return mustNotName.some(namesStoreHost) ? STORE_NAME_MESSAGE : null;

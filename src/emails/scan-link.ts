@@ -129,28 +129,29 @@ export function normalise(value: string): string | null {
  */
 export function namesStoreHost(value: string): boolean {
   const text = normalise(value);
-  // Accents and other marks are ignored, so one on the last letter cannot hide the name.
+  // Accents and other marks are ignored, so one inside the name cannot hide it.
   return text === null || text.replace(/\p{M}/gu, "").includes(STORE_HOST);
 }
 
 /** First path segments that open a card: the two scan routes and the web player's own. */
 const CARD_SEGMENTS: ReadonlySet<string> = new Set(["c", "e", "watch"]);
 
-const isCardSegment = (segment: string): boolean => CARD_SEGMENTS.has(segment.split(/[?#]/)[0] as string);
-
 /**
  * True when a card segment is ever the first segment of the path: as written, before
  * any later `..` removes it, or once empty and dot segments are resolved. A mail
  * client links the visible text and can stop short of trailing `..` segments.
+ * Each segment is read without a query, fragment or `;` parameter, which a proxy
+ * may strip before routing.
  */
 export function reachesCardPath(path: string): boolean {
   const kept: string[] = [];
-  for (const segment of path.split(/[/\\]/)) {
+  for (const written of path.split(/[/\\]/)) {
+    const segment = written.split(/[?#;]/, 1)[0] as string;
     if (segment === "" || segment === ".") continue;
     if (segment === "..") kept.pop();
     else {
       kept.push(segment);
-      if (kept.length === 1 && isCardSegment(segment)) return true;
+      if (kept.length === 1 && CARD_SEGMENTS.has(segment)) return true;
     }
   }
   return false;
