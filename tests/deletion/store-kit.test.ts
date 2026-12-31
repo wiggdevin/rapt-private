@@ -60,6 +60,9 @@ function inMemory(
     return {
       store,
       other: store,
+      deleteOrderLogs: async (orderId) => [
+        inner.durableDeleteLog.filter((entry) => entry.orderId === orderId).map((entry) => entry.orderGeneration),
+      ],
       clock: {
         nowMs: () => nowMs,
         advance: async (ms) => void (nowMs += ms),
@@ -233,6 +236,8 @@ type Harness = Pick<DeletionStoreFixture, "overlap" | "cut">;
 interface UselessHarness {
   replace(real: Harness): Partial<Harness>;
   checks: string[];
+  /** A case whose call is refused. It writes nothing, so a cut after its commit cannot be told from one before. */
+  except?: string;
   says: RegExp;
 }
 
@@ -259,17 +264,20 @@ const USELESS_HARNESSES: Record<string, UselessHarness> = {
   "never cuts between the commit and the answer": {
     replace: (real) => ({ cut: (call, point) => (point === 1 ? real.cut(call, 1) : call().then(() => false)) }),
     checks: CUTS,
+    except: "beginSweep, the second, during the release of the last promotion",
     says: /^Harness: the call has to be cut before and after its commit/,
   },
 };
 
 describe("the kit refuses a harness that", () => {
-  it.each(Object.entries(USELESS_HARNESSES))("%s", async (_, { replace, checks, says }) => {
+  it.each(Object.entries(USELESS_HARNESSES))("%s", async (_, { replace, checks, except, says }) => {
     const open = async () => {
       const real = await inMemory()();
       return { ...real, ...replace(real) };
     };
-    const affected = CHECKS.filter(({ name }) => checks.some((ending) => name.endsWith(ending)));
+    const affected = CHECKS.filter(
+      ({ name }) => checks.some((ending) => name.endsWith(ending)) && !(except && name.startsWith(except)),
+    );
     expect(affected.length).toBeGreaterThan(0);
     for (const { run } of affected) await expect(runCheck(open, run)).rejects.toThrow(says);
   });

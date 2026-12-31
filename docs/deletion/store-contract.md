@@ -78,12 +78,11 @@ The kit checks these too. `ports.ts` does not state them, or only by example:
   have 1 to 120 letters, digits, `_`, `.`, `:` or `-`. Anything else throws.
 - A generation that is not exactly the current number, such as `null` or the text `"1"`, is refused as
   `stale_generation`. Do not let the database convert it.
-- `listSweeps` returns the sweeps in the order in which they began.
 - `detectedAtMs` of an incident is the real reading of the store's clock, also when the issue time of the receipt is
   held back.
 
-Free to choose: how tickets are numbered, the form of `receiptId`, and the order of all lists except sweeps and receipt
-revisions.
+Free to choose: how tickets are numbered, the form of `receiptId`, the order of all lists except receipt revisions,
+and whether a call with an old generation on an order that is no longer ACTIVE is refused for the one or for the other.
 
 ## On Postgres
 
@@ -117,14 +116,16 @@ commit;
 - **Keep times as whole milliseconds,** and round once, when the clock is read. `timestamptz` has microseconds, and two
   values that look equal in the receipt would not compare as equal.
 - **`recordDurableDeleteOrder` is outside the transaction.** It writes to two logs, and either write can fail alone. It
-  succeeds only when both have the entry, and a repeat adds only what is missing. `markDurableDeleteRecorded` checks
-  both logs before it sets the flag.
+  succeeds only when both have the entry, and a repeat adds only what is missing. If the store reaches the logs through
+  a function that answers only then, it can keep the answer. Hold no connection while that function runs.
+  `markDurableDeleteRecorded` then needs the stored answer for the order's present generation, and does not ask the logs
+  again.
 
 ## The conformance kit
 
 The kit is in `tests/deletion/store-kit*.ts`. It uses the methods of the interface only, and never looks into a store. A
-store is done when every check passes. `store-kit.test.ts` runs the kit against the reference store, and against five
-faulty ones that it must reject.
+store is done when every check passes. `store-kit.test.ts` runs the kit against the reference store and
+against another correct one. It also has five faulty stores and four useless harnesses that the kit must reject.
 
 ```ts
 describeDeletionStore("Postgres", openFixture, [...ORDER_CHECKS, ...COPY_CHECKS, ...SWEEP_CHECKS]);
@@ -133,8 +134,8 @@ describeDeletionStore("Postgres", openFixture, [...ORDER_CHECKS, ...COPY_CHECKS,
 There are two kinds of checks. The first kind states a rule of `ports.ts` with its exact result. The second kind takes
 one write and gives three checks:
 
-- **While it runs, another call comes.** The results and the final state must be those of one of the two orders in which
-  the calls could have come one after the other. The kit gets these from the same store.
+- **While it runs, another call comes.** The results and the final state must be those of one of the possible orders in
+  which the calls could have come one after the other. The kit gets these from the same store.
 - **The connection is lost.** The state is the one before the call or the one after it, and a repeat works.
 - **Another connection reads.** It sees the state before the call or the one after it, and never goes back.
 
@@ -145,15 +146,20 @@ one write and gives three checks:
 | Field | On Postgres |
 |---|---|
 | `store`, `other` | Two stores on the same database, each with its own connection |
-| `clock` | The store's clock, under control of the test. It stands still until `advance` moves it, also backwards. Start it at a present date. Put `clock_timestamp()` behind a function that the test can replace |
-| `overlap` | Runs `call` on the connection of `store` and holds it before its n-th statement, COMMIT included. Then it starts `meanwhile`, and lets `call` go on when `meanwhile` has ended or waits for a lock. `pg_blocking_pids` shows the wait |
-| `cut` | Ends the connection of `call` before its n-th statement. The last point is after COMMIT and before the answer. The next call gets a new connection |
+| `clock` | The store's clock, under control of the test. It stands still until `advance` moves it, also backwards. Put `clock_timestamp()` behind a function that the test can replace |
+| `overlap` | Runs `call` on the connection of `store` and holds it at its n-th pause point. Then it starts `meanwhile`, and lets `call` go on when `meanwhile` has ended or waits for a lock. `pg_blocking_pids` shows the wait |
+| `cut` | Ends the connection of `call` at its n-th pause point. The next call gets a new connection |
 | `deleteOrderLogs` | Reads the entries of `DELETE_ORDER` from each of the two logs itself, not through the store |
 | `dispose` | Closes the connections. The database need not be emptied: every check uses new order ids |
 
-**The pause points are what makes the kit prove something.** If `overlap` runs the two calls one after the other, every
-store passes. So show first that the harness works: give it a store that commits between the lock and the write, and see
-the kit reject it.
+**The pause points are what makes the kit prove something.** Wrap the function through which the store sends its
+statements. There is one point before each statement, BEGIN and COMMIT included, and one more when the last statement
+has been answered and the method has not returned yet. A cut there loses the answer of a call that is committed.
+
+The kit fails with a message that starts with `Harness:` if a call was never held or cut, if the second call did not
+start during the first one, if a cut call still got its answer, or if a write was not cut both before and after its
+commit. It cannot see a point that is missing between two statements. So show first that the harness works: give it a
+store that commits between the lock and the write, and see the kit reject it.
 
 ### What it does not show
 

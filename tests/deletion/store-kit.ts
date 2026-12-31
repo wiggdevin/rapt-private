@@ -32,6 +32,8 @@ export interface DeletionStoreFixture {
    * means that `call` has fewer points, and ended normally.
    */
   cut(call: () => Promise<void>, point: number): Promise<boolean>;
+  /** For each durable log, the generations of the DELETE_ORDER entries it has for this order. Read from the logs. */
+  deleteOrderLogs(orderId: string): Promise<number[][]>;
   dispose?(): Promise<void>;
 }
 
@@ -165,6 +167,7 @@ function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, or
       return send((request) => store.recordSweep(request), { orderId, seq, leftovers });
     },
     advance: (ms: number) => fixture.clock.advance(ms),
+    logs: () => fixture.deleteOrderLogs(orderId),
     /** One read after the other, the order first, in a form that can be compared between orders. */
     look: async () => {
       const seen: Record<string, unknown> = {};
@@ -274,7 +277,9 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
           if (reached) cuts[isWritten ? "afterCommit" : "beforeCommit"]++;
           return reached;
         });
-        if (!cuts.beforeCommit || !cuts.afterCommit) {
+        // A call that is refused writes nothing, so nobody can tell the two apart.
+        const writes = !isSame(once, before);
+        if (!cuts.beforeCommit || (writes && !cuts.afterCommit)) {
           throw new Error(`Harness: the call has to be cut before and after its commit: ${JSON.stringify(cuts)}`);
         }
       },
