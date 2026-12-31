@@ -5,7 +5,7 @@ import type { EdgeWarnings, LedgerActiveEdition, LedgerSnapshot } from "./conten
 import { EdgeManifestPublisher, EdgePublishFailedError } from "./publisher.js";
 import { EdgeStoreError, R2ObjectStore, type EdgeObjectStore } from "./r2.js";
 import { EdgePublishRefusedError } from "./refusal.js";
-import { createEdgeRefDeriver } from "./refs.js";
+import { createEdgeRefDeriver, isLedgerId } from "./refs.js";
 import { createEdgeSigner } from "./signer.js";
 import { checkCard, memoryRollbackStore, type EdgeUnavailableReason } from "./verifier.js";
 
@@ -18,7 +18,7 @@ const text = z.string().min(1).max(512);
 const count = z.number().int().nonnegative();
 
 const cardSchema = z.strictObject({
-  copy_id: text,
+  copy_id: z.string().refine(isLedgerId),
   edition_id: text,
   /** What the ledger says about it. This is what gets published, not what the scan is expected to find. */
   state: z.enum(["allowed", "withdrawn_edition", "withdrawn_copy"]),

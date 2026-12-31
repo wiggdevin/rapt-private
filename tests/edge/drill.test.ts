@@ -172,6 +172,7 @@ describe("edge drill", () => {
     ["generation 0", { generation: 0 }, "generation"],
     ["no cards", { cards: [] }, "cards"],
     ["an unknown state", { cards: [card("copy-1", "alpha", "gone")] }, "cards.0.state"],
+    ["a copy id with a blank", { cards: [card("copy 1", "alpha", "allowed")] }, "cards.0.copy_id"],
     ["a misspelt field", { ledgr: {} }, "request"],
   ])("refuses %s before any request", async (_name, over, field) => {
     expect(await failure(run(over))).toBe(`The request is not valid at: ${field}`);
@@ -194,8 +195,10 @@ describe("edge drill", () => {
   it("names a missing or wrong setting without its value", async () => {
     options.env = { ...ENV, R2_BUCKET_EDGE: " ", R2_ACCESS_KEY_ID: undefined };
     expect(await failure(run())).toBe("Missing environment: R2_ACCESS_KEY_ID, R2_BUCKET_EDGE");
-    options.env = { ...ENV, EDGE_PUBLIC_BASE_URL: "http://edge.example.com" };
-    expect(await failure(run())).toBe("EDGE_PUBLIC_BASE_URL must be a plain https URL");
+    for (const url of ["http://edge.example.com", "https://a:b@edge.example.com", "https://edge.example.com?a=b", "edge"]) {
+      options.env = { ...ENV, EDGE_PUBLIC_BASE_URL: url };
+      expect(await failure(run())).toBe("EDGE_PUBLIC_BASE_URL must be a plain https URL");
+    }
     expect(sent).toEqual([]);
   });
 
