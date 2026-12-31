@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe } from "vitest";
+import { PlaneCDatabase, type PlaneCDatabaseOptions } from "../../src/db/client.js";
 import { connectionConfigFromEnv, isLocalHost } from "../../src/db/config.js";
+import { violatesConstraint } from "../../src/db/errors.js";
 
 const configured = Boolean(process.env["DATABASE_URL"]);
 if (!configured && process.env["CI"]) {
@@ -27,6 +29,7 @@ async function admin(sql: string): Promise<void> {
 
 export class TestDatabase {
   readonly name = `rapt_test_${randomBytes(6).toString("hex")}`;
+  database!: PlaneCDatabase;
   /** The superuser's connection for raw SQL. */
   sql!: pg.Client;
 
@@ -38,8 +41,13 @@ export class TestDatabase {
     await admin(`create database ${this.name} template template0 encoding 'UTF8' lc_collate 'C' lc_ctype 'C'`);
     this.sql = new pg.Client(this.connection());
     await this.sql.connect();
+    this.database = this.open({ max: 5 });
+  }
+  open(options: PlaneCDatabaseOptions): PlaneCDatabase {
+    return new PlaneCDatabase(this.connection(), options);
   }
   async destroy(): Promise<void> {
+    await this.database?.close(1_000);
     await this.sql?.end();
     await admin(`drop database if exists ${this.name} with (force)`);
   }
@@ -57,4 +65,15 @@ export function describeWithDatabase(title: string, body: (test: TestDatabase) =
     afterAll(() => test.destroy(), 60_000);
     body(test);
   });
+}
+
+/** Resolves when `promise` is refused by exactly this constraint or rule; anything else fails. */
+export async function expectRefused(promise: Promise<unknown>, constraint: string): Promise<void> {
+  try {
+    await promise;
+  } catch (error) {
+    if (violatesConstraint(error, constraint)) return;
+    throw error;
+  }
+  throw new Error(`expected ${constraint} to refuse this write, but it succeeded`);
 }
