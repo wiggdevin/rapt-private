@@ -5,7 +5,8 @@ What a `DurableDeletionStore` must do, how to build one on Postgres, and how to 
 The rules for each method are the comments in [`src/deletion/ports.ts`](../../src/deletion/ports.ts). This document does
 not repeat them. It holds what they leave open: how to get an atomic step from a database, what the numbers and
 confirmations given to the store must mean, and how to run the conformance kit.
-[`InMemoryDeletionStore`](../../src/deletion/memory.ts) is the reference. A store on Postgres does not exist yet.
+[`InMemoryDeletionStore`](../../src/deletion/memory.ts) is the reference. `PostgresDeletionStore` keeps the
+same rules on Postgres: [deletion-store.md](../db/deletion-store.md).
 
 ## What the store has to be told
 
