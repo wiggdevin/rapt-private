@@ -475,18 +475,27 @@ describe("a list that does not add up", () => {
     await pay(h);
     const { report } = await incomplete(sweep.run());
     expect(report.replayed.map(({ eventType }) => eventType)).toEqual(["charge.refunded", "refund.updated"]);
+    expect(report.checked).toBe(2);
     expect(await h.playable()).toBe(false);
   });
 
-  it.each<[string, object[]]>([
-    ["a refund", [paid(), refunded()]],
-    ["one of them twice", [otherPayment(1), paid(), paid()].map((event) => ({ ...event, id: "evt_same" }))],
-  ])("stores no payment of a page that has %s among the payments", async (_, payments) => {
-    const { h, sweep } = listing([[[known], false]], [[payments, false]]);
+  it("takes a card off whose refund only comes up among the payments, after its payment was stored", async () => {
+    const [payment, late] = [paid(), refunded()];
+    const { h, sweep } = listing([[[known], false]], [[[payment], true], [[otherPayment(1), late], true], [[paid()], false]]);
     const { failures, report } = await incomplete(sweep.run());
     expect(failures).toEqual(["list_inconsistent"]);
-    expect(report.replayed.map(({ eventId }) => eventId)).toEqual([known.id]);
-    expect(h.inbox.all()).toHaveLength(1);
+    // The other payment of that page is not stored, and there is no page after it.
+    expect(report.replayed.map(({ eventId }) => eventId)).toEqual([known.id, payment.id, late.id]);
+    await h.processor.drain();
+    expect(h.orders.orderStatus(ORDER_ID)).toBe("paid");
+    expect(await h.playable()).toBe(false);
+  });
+
+  it("stores no payment of a page that names one of them twice", async () => {
+    const twice = [otherPayment(1), paid(), paid()].map((event) => ({ ...event, id: "evt_same" }));
+    const { h, sweep } = listing([[[known], false]], [[twice, false]]);
+    expect((await incomplete(sweep.run())).failures).toEqual(["list_inconsistent"]);
+    expect(h.inbox.all().map(({ event }) => event.eventId)).toEqual([known.id]);
   });
 });
 

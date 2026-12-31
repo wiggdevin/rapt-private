@@ -52,7 +52,7 @@ const SweepOptionsSchema = z
     lookbackDays: z.number().int().min(1).max(30).default(3),
     /** Pages of 100 events in one run. */
     maxPages: z.number().int().min(1).max(10_000).default(500),
-    /** A run starts nothing new after this. It can overrun by the call it is waiting for. */
+    /** After this, a run starts on no further page or event. It only finishes the one it is at. */
     maxDurationMs: z.number().int().min(1).max(3_600_000).default(600_000),
     /** Reading one page or storing one event counts as failed if it takes longer. */
     callTimeoutMs: z.number().int().min(1).max(300_000).default(10_000),
@@ -76,13 +76,13 @@ export interface SweepReport {
   /** Events Stripe listed and this run looked at. */
   checked: number;
   /**
-   * Events the inbox did not have, and has now. If it is a refund or dispute, the card is already
-   * off. Each one is a webhook that did not arrive, or that had not arrived yet.
+   * Events the inbox did not have, and has now. The card of a refund or dispute is already off, if we
+   * can match its payment. Each one is a webhook that did not arrive, or that had not arrived yet.
    */
   replayed: { eventId: string; eventType: string; createdAt: number }[];
   /** Of a type we handle, but not in a shape we can read. The webhook answers 500 to the same event. */
   unreadable: { eventId: string; eventType: string | null; fields: string[] }[];
-  /** The inbox did not take these. The next run tries them again. */
+  /** The inbox failed on these. The event can be in, and its restriction not. The next run tries again. */
   notStored: { eventId: string; eventType: string; failure: FailureCode }[];
 }
 
@@ -93,12 +93,12 @@ export type SweepFailure =
   | "event_unreadable"
   /** Stripe's list does not add up, so it can have left events out. See `newPageCheck`. */
   | "list_inconsistent"
-  /** The run used up its pages or its time, so it has not looked at the oldest events. */
+  /** The run used up its pages or its time before it was through. */
   | "limit_reached";
 
 /**
- * Not every event of the period is in the inbox. `report` covers what was done, and `failures` says
- * what went wrong, each once and in the order it came up.
+ * The run did not finish, so events of the period can be missing in the inbox. `report` covers what was
+ * done, and `failures` says what went wrong, each once and in the order it came up.
  */
 export class SweepIncompleteError extends Error {
   override readonly name = "SweepIncompleteError";
@@ -146,9 +146,9 @@ interface Run {
 
 /**
  * Finds webhooks that never arrived. It lists what Stripe has sent lately and stores every event
- * with `storeEvent`, just as the webhook would have done. That leaves an event the inbox knows
- * alone, but for a restriction that was lost. So a missed refund or dispute takes its card off
- * here, before this run ends. The next drain does the rest.
+ * with `storeEvent`, just as the webhook would have done. To an event the inbox knows, that only
+ * adds a restriction that is missing. So a missed refund or dispute takes its card off as soon as
+ * it is stored, if we can match its payment. A drain does the rest.
  *
  * Runs may overlap each other, the webhook and any drain.
  */
@@ -175,10 +175,10 @@ export class StripeEventSweep {
   }
 
   /**
-   * One run over the whole period, newest events first. It returns only if every event Stripe
-   * listed is in the inbox, and throws `SweepIncompleteError` if not. The next run starts over, and
-   * all it needs is the `nextFrom` of that error as `from`. Throws `WrongStripeModeError` if the API
-   * key is for the other mode, and `PortError` if the clock fails before anything was done.
+   * One run over the whole period. It returns only if every event Stripe listed is in the inbox, and
+   * throws `SweepIncompleteError` if not. The next run starts over, and needs the `nextFrom` of that
+   * error as `from`. Throws `WrongStripeModeError` at an event from the other mode, and `PortError`
+   * if the clock fails at the start.
    */
   async run({ from }: { from?: number | null } = {}): Promise<SweepReport> {
     const { lookbackDays, maxPages, maxDurationMs } = this.options;
@@ -227,7 +227,7 @@ export class StripeEventSweep {
       const addsUp = canFollow(page);
       if (!addsUp) failures.add("list_inconsistent");
       // Taking a card off is right whatever else is missing. Turning one on is not.
-      const events = addsUp ? page.events : page.events.filter(({ type }) => isIn(types, type) && !isPayment(type));
+      const events = addsUp ? page.events : page.events.filter(({ type }) => isIn(HANDLED_EVENT_TYPES, type) && !isPayment(type));
       for (const listed of events) {
         if (await outOfTime()) {
           failures.add("limit_reached");

@@ -5,19 +5,20 @@ subscription, or the signing secret was wrong. Then a refunded card would keep p
 Stripe what it has sent lately and stores every event the inbox does not have, just as the webhook would
 have done.
 
-- **A missed refund or dispute has its card off before the run ends.** It writes the same pending
-  restriction. The next drain makes it permanent and does the books.
-- **A missed payment marks its order paid** at the next drain.
-- **Refunds and disputes go first, and payments wait for all of them.** While one refund or dispute of the
-  period is not stored, no missed payment is either. Its order could be the one that was refunded, and its
-  card would come on. A refund or dispute that is made during a run, and whose webhook is lost too, is
-  found by the next run. Until then its card can be on.
+- **When a run finishes, the card of every missed refund or dispute of its period is off,** if it names a
+  payment we can match. The run writes the same pending restriction as the webhook, and a drain makes it
+  permanent.
+- **A missed payment marks its order paid** when a drain works it off, if the order accepts it.
+- **Refunds and disputes are asked for first.** If one of them cannot be read or stored, the run ends
+  without asking for payments. The order of a payment could be the one that was refunded, and its card would
+  come on. A refund or dispute that is made during a run, and whose webhook is lost too, is found by the
+  next run. Until then its card can be on.
 - **A list that does not add up ends the run.** The same event twice, a newer one after an older one, a
   type that was not asked for, or an empty page where there should be events: then others can be missing
-  too, and no payment that comes after is stored. The refunds and disputes on that page still are. If
-  Stripe leaves out an event and nothing shows it, the sweep cannot know.
-- **Doing it again changes nothing.** The inbox knows its events by id. Runs may overlap each other, the
-  webhook and any drain. If the webhook comes in later, it is a duplicate.
+  too. Of that page, only refunds and disputes are stored. Payments of earlier pages stay stored. If Stripe
+  leaves out an event and nothing shows it, the sweep cannot know.
+- **Doing it again stores nothing twice.** The inbox knows its events by id. Runs may overlap each other,
+  the webhook and any drain. If the webhook comes in later, it is a duplicate.
 
 ## Run it every hour
 
@@ -38,16 +39,16 @@ try {
 ```
 
 `run` returns only if every event Stripe listed for the period is in the inbox. Every run starts over from
-the newest event, and what one run missed the next one tries again.
+the newest event.
 
 **After a run that did not finish, you have to give its `nextFrom` to the next one as `from`.** It is where
 that run began to look, in Unix seconds. An hour later, the 3 days no longer reach back that far, and what
 is older by then would never be looked at again. Keep it until a run finishes, also over a restart. If a
 run throws anything else, keep the one you have. `from` can only make the period longer.
 
-A run looks back 3 days, as long as Stripe retries in live mode. It ends after 500 pages of 100 events or
-after 10 minutes, and then fails with `limit_reached`, because it has not seen the oldest events. The
-limits are in `SweepOptions`.
+A run looks back 3 days, as long as Stripe retries in live mode. It reads at most 500 pages of 100 events.
+After 10 minutes it starts on no further page or event, and only finishes the one it is at. If anything is
+left to look at, the run fails with `limit_reached`. The limits are in `SweepOptions`.
 
 After an outage of more than 3 days, run it once with `lookbackDays: 30` and higher limits. Stripe keeps
 events no longer than that. Older refunds and disputes have to be looked up in the Dashboard. The same goes
@@ -57,14 +58,14 @@ if `from` is more than 30 days ago.
 
 | Result | Meaning | What to do |
 |---|---|---|
-| `replayed` has events older than a few minutes | Webhooks are not arriving. For a refund or dispute, the card is off already | Check the endpoint in Stripe: enabled, right URL, right secret, all of `HANDLED_EVENT_TYPES` |
+| `replayed` has events older than a few minutes | Webhooks are not arriving. The card of a refund or dispute is off already, if we can match its payment | Check the endpoint in Stripe: enabled, right URL, right secret, all of `HANDLED_EVENT_TYPES` |
 | `replayed` has only events of the last minutes | Their webhooks may still be on the way | Nothing |
-| `checked: 0` on a shop that sells | The key has no access, or it is for another account | Check the key |
-| `WrongStripeModeError` | A test key in production, or the other way round. Nothing was stored | Change the key |
-| `SweepIncompleteError` with `event_unreadable` | We cannot read an event in `report.unreadable`. **Its card may still be on.** If it is a refund or dispute, missed payments wait until it can be read or is out of the period | Look it up in Stripe by its id, and fix the reader |
-| `SweepIncompleteError` with `limit_reached` | The oldest events were not looked at | Raise the limits. With the same ones, the next run ends at the same place |
-| `SweepIncompleteError` with `list_inconsistent` | Stripe's list does not add up, or our client changes it. Missed payments wait | The next run tries again. If it happens twice in a row, check the client |
-| `SweepIncompleteError` with anything else | Stripe or the inbox failed. `report.notStored` lists the events that the inbox refused. There can be more, because a run stops after five in a row | The next run tries again. Alert if it happens twice in a row |
+| `checked: 0` | A quiet period. If the shop did sell, the key has no access, or is for another account or mode | Check the key |
+| `WrongStripeModeError` | A test key in production, or the other way round. Nothing of the other mode was stored | Change the key |
+| `SweepIncompleteError` with `event_unreadable` | We cannot read an event in `report.unreadable`. **Its card may still be on.** If it is a refund or dispute, missed payments wait until it can be read | Look it up in Stripe by its id, and fix the reader |
+| `SweepIncompleteError` with `limit_reached` | The run used up its pages or its time | Raise the limits |
+| `SweepIncompleteError` with `list_inconsistent` | Stripe's list does not add up, or our client changes it. No payment after that is stored | The next run tries again. If it happens twice in a row, check the client |
+| `SweepIncompleteError` with anything else | Stripe, the inbox or the clock failed. `report.notStored` lists the events that the inbox failed on. The event can be in, and its restriction not. There can be more, because a run stops after five in a row | The next run tries again. Alert if it happens twice in a row |
 
 `failures` can name several of these. The report and the errors hold ids, types, times, field names and
 fixed codes. The listed events hold the buyer's name, email and address: never log one.
