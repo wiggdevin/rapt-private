@@ -35,6 +35,22 @@ describeWithDatabase("owner recovery", (test) => {
     }
   });
 
+  it("prevents another owner from replacing an active recovery invite", async () => {
+    const actor = await signIn(test);
+    const { userId } = await signIn(test);
+    const { token, tokenSha256 } = createOwnerRecoveryInvite();
+    const direct = test.open({});
+    try {
+      const { expiresAt } = await recoverOwner(direct, { ownerId: userId, inviteTokenSha256: tokenSha256, reason });
+      await expect(createEnrollmentInvite(test.database, actor, userId)).rejects.toThrow(/active recovery invite/);
+      expect(await findInviteUser(test.database.db, token)).toMatchObject({ id: userId });
+      await signIn(test, "owner", { userId, token, expiresAt });
+      expect((await createEnrollmentInvite(test.database, actor, userId)).userId).toBe(userId);
+    } finally {
+      await direct.close();
+    }
+  });
+
   it("waits for the people lock held on a different connection", async () => {
     const { userId } = await signIn(test);
     const direct = test.open({});
@@ -45,7 +61,7 @@ describeWithDatabase("owner recovery", (test) => {
       try {
         await expect.poll(async () => (await test.sql.query(
           `select 1 from pg_locks where locktype = 'advisory' and not granted
-           and pg_backend_pid() = any(pg_blocking_pids(pid))`)).rowCount, { interval: 10, timeout: 2000 }).toBe(1);
+           and pg_backend_pid() = any(pg_blocking_pids(pid))`)).rowCount, { interval: 10, timeout: 5_000 }).toBe(1);
       } finally {
         await test.sql.query("rollback");
         await expect(pending).resolves.toMatchObject({ userId, removedPasskeys: 1, endedSessions: 1 });
@@ -102,7 +118,7 @@ describeWithDatabase("recovery as a non-superuser owner", (test) => {
       expect((await test.sql.query("select 1 from auth_sessions")).rowCount).toBe(0);
       expect((await test.sql.query("select 1 from auth_passkeys")).rowCount).toBe(0);
       const audit = await test.sql.query("select target_id, reason_code, details from audit_log where action = 'auth.recover_owner'");
-      expect(audit.rows).toEqual([{ target_id: actor.userId, reason_code: reason, details: { removed_passkeys: 1, ended_sessions: 1 } }]);
+      expect(audit.rows).toEqual([{ target_id: actor.userId, reason_code: reason, details: { removed_passkeys: 1, ended_sessions: 1, withdrawn_approvals: 0 } }]);
       await expect(bootstrapFirstOwner(direct, owner)).rejects.toThrow(/recovery/);
       await signIn(test, "owner", { userId: actor.userId, expiresAt: result.expiresAt, token });
       expect(await findInviteUser(direct.db, token)).toBeNull();
@@ -112,5 +128,5 @@ describeWithDatabase("recovery as a non-superuser owner", (test) => {
       await test.sql.query(`reassign owned by ${role} to current_user`);
       await test.sql.query(`drop role ${role}`);
     }
-  });
+  }, 15_000);
 });

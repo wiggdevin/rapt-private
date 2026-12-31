@@ -2,7 +2,7 @@
 
 The core uses the existing [sign-in tables](sign-in-tables.md). Better Auth and
 `@better-auth/passkey` are pinned to 1.7.32 and `@simplewebauthn/server` to 13.3.3.
-Keep the library router private. The console still needs an HTTP allowlist and a guard.
+Keep the library router private. Mount the [allowlisted HTTP handler and console guard](auth.md).
 
 ## First owner and recovery
 
@@ -19,8 +19,8 @@ Keep the library router private. The console still needs an HTTP allowlist and a
 4. For lost access, the owner runs `createOwnerRecoveryInvite()` locally and
    keeps the token. Pass only its digest to the database operator, who calls
    `recoverOwner` with the owner ID or email, digest and reason code. This ends
-   sessions, removes passkeys, cancels unfinished invites in both directions
-   and issues a replacement. Repeat recovery if that invite expires.
+   sessions, removes passkeys, cancels unfinished invites in both directions,
+   withdraws unspent approvals and issues a replacement. Repeat recovery if that invite expires.
 
 Bootstrap, recovery, disabling a user and revoking a passkey share a transaction
 advisory lock. Registration spends an invite by writing `consumed_at` and the

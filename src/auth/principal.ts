@@ -64,6 +64,8 @@ export interface CurrentPrincipalOptions {
   maxSessionMinutes?: number | null;
   /** Use the configured session idle limit, even for a restriction. */
   idleMinutes?: number;
+  /** Take the deletion lock immediately when signing out, avoiding concurrent lock upgrades. */
+  endingSession?: boolean;
 }
 
 /** For actions that widen access or spend money: sign in again after this long. */
@@ -93,7 +95,7 @@ export async function assertPrincipalCurrent(
   if (!user) throw new AccessDeniedError("not_signed_in");
   if (user.kind !== "human") throw new AccessDeniedError("not_human");
   if (user.disabledAt !== null) throw new AccessDeniedError("account_disabled");
-  // A session ends only by being deleted, so KEY SHARE is enough, and `last_seen_at` can still be written.
+  // Ordinary checks allow activity updates and block deletions. Sign-out itself needs the deletion lock.
   const [session] = await tx
     .select({ fresh: minutes === null ? sql<boolean>`true` : sql<boolean>`${authSessions.createdAt} > clock_timestamp() - make_interval(mins => ${minutes})` })
     .from(authSessions)
@@ -103,8 +105,21 @@ export async function assertPrincipalCurrent(
       gt(authSessions.expiresAt, sql`clock_timestamp()`),
       gt(authSessions.lastSeenAt, sql`clock_timestamp() - make_interval(mins => ${idleMinutes})`),
     ))
-    .for("key share");
+    .for(options.endingSession ? "update" : "key share");
   if (!session) throw new AccessDeniedError("not_signed_in");
   if (!roles.some((role) => role === user.role)) throw new AccessDeniedError("role_not_allowed");
   if (!session.fresh) throw new AccessDeniedError("reauthentication_required");
 }
+
+export type Handler = (request: Request) => Promise<Response>;
+
+/** JSON response that no cache may keep. */
+export function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers },
+  });
+}
+
+export const deniedResponse = (error: AccessDeniedError): Response =>
+  json({ error: error.reason }, error.status, error.reason === "rate_limited" ? { "retry-after": "60" } : {});

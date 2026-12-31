@@ -12,6 +12,7 @@ import { DatabaseUsageError } from "../../src/db/errors.js";
 import { seedUser } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
 import { SoftwareAuthenticator } from "./authenticator.js";
+import { ORIGIN, RP_ID, testConfig } from "./support.js";
 import { signIn } from "./fixtures.js";
 
 describe("runtime limits before any database access", () => {
@@ -26,6 +27,7 @@ describe("runtime limits before any database access", () => {
   it.each([0, -1, 4, 5.5, 61, NaN, Infinity, null, "30"])("rejects idleMinutes = %s", async (value) => {
     const idleMinutes = value as number;
     await expect(assertPrincipalCurrent(tx, actor, ["owner"], { idleMinutes })).rejects.toBeInstanceOf(DatabaseUsageError);
+    expect(() => sessionReader({} as ReturnType<typeof createBetterAuth>, database, idleMinutes)).toThrow(DatabaseUsageError);
     await expect(useSession(database, actor.sessionId, idleMinutes)).rejects.toBeInstanceOf(DatabaseUsageError);
     await expect(pruneExpiredAuthRows(database, idleMinutes)).rejects.toBeInstanceOf(DatabaseUsageError);
   });
@@ -147,5 +149,34 @@ describeWithDatabase("Better Auth adapter", (test) => {
     expect(stored.rows).toEqual([{ passkey_id: key.id, matches: true }]);
     const reader = sessionReader(auth, test.database, 30);
     expect(await reader.read(new Headers({ cookie: cookies(result.headers) }))).toMatchObject({ sessionId: session.id, userId: invite.userId });
+  });
+});
+
+describeWithDatabase("session.create.before", (test) => {
+  it.each(["disabled", "registration"])("rejects session creation for %s", async (scenario) => {
+    const owner = await signIn(test);
+    const userId = await createConsoleUser(test.database, owner, { name: "Person", email: scenario + "@example.test", role: "operator" });
+    const invite = await createEnrollmentInvite(test.database, owner, userId);
+    const auth = createBetterAuth(test.database, testConfig());
+    const device = new SoftwareAuthenticator();
+    const cookies = (headers: Headers) => headers.getSetCookie().map((line) => line.split(";")[0]).join("; ");
+    const headers = new Headers({ origin: ORIGIN, [ENROLLMENT_HEADER]: invite.token });
+    const options = await auth.api.generatePasskeyRegistrationOptions({ headers, returnHeaders: true });
+    headers.set("cookie", cookies(options.headers));
+    const response = device.register({ origin: ORIGIN, rpId: RP_ID, challenge: options.response.challenge });
+    const refused = { status: "FORBIDDEN", body: { message: "account_not_allowed" } };
+    if (scenario === "registration") {
+      await expect(auth.api.verifyPasskeyRegistration({ headers, body: { response, createSession: true } })).rejects.toMatchObject(refused);
+    } else {
+      await auth.api.verifyPasskeyRegistration({ headers, body: { response } });
+      // Keep the key so a valid assertion reaches the session hook.
+      await test.sql.query("update auth_users set disabled_at = now() where id = $1", [userId]);
+      const challenge = await auth.api.generatePasskeyAuthenticationOptions({ headers: new Headers({ origin: ORIGIN }), returnHeaders: true });
+      await expect(auth.api.verifyPasskeyAuthentication({
+        headers: new Headers({ origin: ORIGIN, cookie: cookies(challenge.headers) }),
+        body: { response: device.authenticate({ origin: ORIGIN, rpId: RP_ID, challenge: challenge.response.challenge }) },
+      })).rejects.toMatchObject(refused);
+    }
+    expect((await test.sql.query("select 1 from auth_sessions where user_id = $1", [userId])).rowCount).toBe(0);
   });
 });
