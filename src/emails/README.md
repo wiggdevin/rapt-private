@@ -36,9 +36,10 @@ in the From name) and the footer line.
 
 The value is read as it could be displayed: Unicode compatibility forms and case
 folded, invisible, format and control characters removed, and percent escapes and
-HTML character references (numeric ones, and the named ones that can spell part of
-the address) decoded until nothing changes, at most five rounds. A value that
-needs more is refused. If `raptcards.com` appears anywhere in the
+HTML character references (every numeric one, and every named one in the HTML
+standard that reads as ASCII or as nothing) decoded until nothing changes, at most
+five rounds. A value that needs more is refused. The older names that HTML also
+reads with no semicolon are read both ways, and either reading can refuse. If `raptcards.com` appears anywhere in the
 result, accents and other marks ignored, the value is refused, whatever stands
 before or after it.
 

@@ -62,32 +62,137 @@ const STORE_HOST_AND_PATH = /(?<![\p{L}\p{M}\p{N}-])raptcards\.com\.*(?::\d*)?(?
 const UNSEEN = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}]/gu;
 
 /**
- * Named HTML character references that can spell part of an address or draw
- * nothing. Every numeric reference is read as well, and so are accented letters
- * and the double-struck, script and fraktur alphabets (`&ropf;`, `&ascr;`).
+ * Every named HTML character reference that reads as ASCII or as nothing, listed
+ * under what it reads as once folded, accents and other marks aside. Taken from the
+ * HTML standard's list, with names in lower case. Every numeric reference is read too.
  */
-const NAMED_REFERENCES = new Map<string, string>(
-  Object.entries({
-    amp: "&", num: "#", semi: ";", percnt: "%", period: ".", sol: "/", bsol: "\\", colon: ":", quest: "?",
-    equals: "=", tab: "\t", newline: "\n", nbsp: "\u00a0", shy: "\u00ad", zwj: "\u200d", zwnj: "\u200c",
-    lrm: "\u200e", rlm: "\u200f", zerowidthspace: "\u200b", negativeverythinspace: "\u200b",
-    negativethinspace: "\u200b", negativemediumspace: "\u200b", negativethickspace: "\u200b", nobreak: "\u2060",
-    applyfunction: "\u2061", af: "\u2061", invisibletimes: "\u2062", it: "\u2062", invisiblecomma: "\u2063",
-    ic: "\u2063", complexes: "c", primes: "p", reals: "r", real: "r", re: "r", realine: "r", order: "o",
-    orderof: "o", ordm: "o", ordf: "a", cayleys: "c", mellintrf: "m", phmmat: "m", dd: "d", differentiald: "d",
-    capitaldifferentiald: "d",
-  }),
+const NAMED_READINGS: ReadonlyArray<readonly [reading: string, names: string]> = [
+  [
+    "",
+    "af applyfunction dotdot downbreve ic invisiblecomma invisibletimes it lrm negativemediumspace " +
+    "negativethickspace negativethinspace negativeverythinspace newline nobreak rlm shy tab tdot tripledot " +
+    "zerowidthspace zwj zwnj",
+  ],
+  [
+    " ",
+    "acute breve cedil cedilla dblac diacriticalacute diacriticaldot diacriticaldoubleacute diacriticaltilde die " +
+    "dot doubledot emsp emsp13 emsp14 ensp hairsp macr mediumspace nbsp nonbreakingspace numsp ogon oline overbar " +
+    "puncsp ring strns thinsp thinspace tilde uml verythinspace",
+  ],
+  ["  ", "thickspace"],
+  ["!", "excl"],
+  ["\"", "quot"],
+  ["#", "num"],
+  ["$", "dollar"],
+  ["%", "percnt"],
+  ["&", "amp"],
+  ["'", "apos"],
+  ["(", "lpar"],
+  [")", "rpar"],
+  ["*", "ast midast"],
+  ["+", "plus"],
+  [",", "comma"],
+  [".", "period"],
+  ["..", "nldr"],
+  ["...", "hellip mldr"],
+  ["/", "sol"],
+  ["1", "sup1"],
+  ["2", "sup2"],
+  ["3", "sup3"],
+  [":", "colon"],
+  ["::=", "colone"],
+  [";", "semi"],
+  ["<", "lt nless nlt notless nvlt"],
+  ["=", "bne equals ne notequal"],
+  ["==", "equal"],
+  [">", "gt ngt ngtr notgreater nvgt"],
+  ["?", "quest"],
+  ["@", "commat"],
+  ["[", "lbrack lsqb"],
+  ["\\", "bsol"],
+  ["]", "rbrack rsqb"],
+  ["^", "hat"],
+  ["_", "lowbar underbar"],
+  ["`", "diacriticalgrave grave"],
+  ["a", "aacute abreve acirc afr agrave amacr angst aogon aopf aring ascr atilde auml ordf"],
+  ["b", "bernou bernoullis bfr bopf bscr"],
+  ["c", "cacute cayleys ccaron ccedil ccirc cdot cfr complexes copf cscr"],
+  ["c/o", "incare"],
+  ["d", "capitaldifferentiald dcaron dd dfr differentiald dopf dscr"],
+  ["e", "eacute ecaron ecirc edot ee efr egrave emacr eogon eopf escr euml expectation exponentiale"],
+  ["f", "ffr fopf fouriertrf fscr"],
+  ["ff", "fflig"],
+  ["ffi", "ffilig"],
+  ["ffl", "ffllig"],
+  ["fi", "filig"],
+  ["fj", "fjlig"],
+  ["fl", "fllig"],
+  ["g", "gacute gbreve gcedil gcirc gdot gfr gopf gscr"],
+  ["h", "hamilt hcirc hfr hilbertspace hopf hscr planckh poincareplane quaternions"],
+  [
+    "i",
+    "iacute icirc idot ifr igrave ii im imacr image imaginaryi imagline imagpart imath inodot iogon iopf iscr " +
+    "itilde iuml",
+  ],
+  ["ij", "ijlig"],
+  ["j", "jcirc jfr jopf jscr"],
+  ["k", "kcedil kfr kopf kscr"],
+  ["l", "ell lacute lagran laplacetrf lcaron lcedil lfr lopf lscr"],
+  ["m", "mellintrf mfr mopf mscr phmmat"],
+  ["n", "nacute naturals ncaron ncedil nfr nopf nscr ntilde"],
+  ["no", "numero"],
+  ["o", "oacute ocirc odblac ofr ograve omacr oopf order orderof ordm oscr otilde ouml"],
+  ["p", "pfr popf primes pscr"],
+  ["q", "qfr qopf qscr rationals"],
+  ["r", "racute rcaron rcedil re real realine realpart reals rfr ropf rscr"],
+  ["s", "circleds os sacute scaron scedil scirc sfr sopf sscr"],
+  ["ss", "szlig"],
+  ["t", "tcaron tcedil tfr topf tscr"],
+  ["tm", "trade"],
+  ["u", "uacute ubreve ucirc udblac ufr ugrave umacr uogon uopf uring uscr utilde uuml"],
+  ["v", "vfr vopf vscr"],
+  ["w", "wcirc wfr wopf wscr"],
+  ["x", "xfr xopf xscr"],
+  ["y", "yacute ycirc yfr yopf yscr yuml"],
+  ["z", "integers zacute zcaron zdot zeetrf zfr zopf zscr"],
+  ["{", "lbrace lcub"],
+  ["|", "verbar vert verticalline"],
+  ["}", "rbrace rcub"],
+];
+
+const NAMED_REFERENCES: ReadonlyMap<string, string> = new Map(
+  NAMED_READINGS.flatMap(([reading, names]) => names.split(" ").map((name) => [name, reading] as const)),
 );
 
-const REFERENCE =
-  /&(?:#x0*([0-9a-f]{1,6});?|#0*([0-9]{1,7});?|([a-z])(?:opf|scr|fr|acute|grave|circ|uml|tilde|ring|cedil|caron);|(amp|nbsp|shy);?|([a-z]+);)/g;
+/** Names read with no semicolon after them in every reading. */
+const USUAL_BARE_NAMES: ReadonlySet<string> = new Set(["amp", "nbsp", "shy"]);
+
+/** All the names above that HTML also reads with no semicolon after them. */
+const ALL_BARE_NAMES: ReadonlySet<string> = new Set((
+  "aacute acirc acute agrave amp aring atilde auml ccedil cedil eacute ecirc egrave euml gt iacute icirc igrave " +
+  "iuml lt macr nbsp ntilde oacute ocirc ograve ordf ordm otilde ouml quot shy sup1 sup2 sup3 szlig uacute " +
+  "ucirc ugrave uml uuml yacute yuml"
+).split(" "));
+
+const LONGEST_BARE_NAME = 6;
+
+const REFERENCE = /&(?:#x0*([0-9a-f]{1,6});?|#0*([0-9]{1,7});?|([a-z][a-z0-9]*)(;?))/g;
+
+/** A name as HTML reads it: whole before a semicolon, or else by the longest bare name it starts with. */
+function readNamed(name: string, semicolon: string, bare: ReadonlySet<string>): string | undefined {
+  const whole = semicolon === "" ? undefined : NAMED_REFERENCES.get(name);
+  if (whole !== undefined) return whole;
+  for (let end = Math.min(name.length, LONGEST_BARE_NAME); end > 1; end--) {
+    const start = name.slice(0, end);
+    if (bare.has(start)) return `${NAMED_REFERENCES.get(start)}${name.slice(end)}${semicolon}`;
+  }
+  return undefined;
+}
 
 /** Expects lower case, which `fold` gives. */
-function decodeReferences(value: string): string {
-  return value.replace(REFERENCE, (whole, hex, decimal, letter, legacy, name) => {
-    if (letter !== undefined) return letter;
-    const named = legacy ?? name;
-    if (named !== undefined) return NAMED_REFERENCES.get(named) ?? whole;
+function decodeReferences(value: string, bare: ReadonlySet<string>): string {
+  return value.replace(REFERENCE, (whole, hex, decimal, name, semicolon) => {
+    if (name !== undefined) return readNamed(name, semicolon, bare) ?? whole;
     const point = hex !== undefined ? parseInt(hex, 16) : parseInt(decimal, 10);
     return point <= 0x10ffff ? String.fromCodePoint(point) : "\ufffd";
   });
@@ -112,10 +217,10 @@ function fold(value: string): string {
  * character references decoded until nothing changes. Returns null when five
  * rounds are not enough.
  */
-export function normalise(value: string): string | null {
+export function normalise(value: string, bare = USUAL_BARE_NAMES): string | null {
   let current = fold(value);
   for (let round = 0; round <= MAX_DECODE_PASSES; round++) {
-    const next = fold(decodeReferences(percentDecodeOnce(current)));
+    const next = fold(decodeReferences(percentDecodeOnce(current), bare));
     if (next === current) return current;
     current = next;
   }
@@ -126,11 +231,17 @@ export function normalise(value: string): string | null {
  * True when the text names the store's hostname in any spelling, whatever stands
  * before or after it, or when the text is encoded too deeply to read. This is the
  * rule for free text, which never has a reason to name the store's address.
+ *
+ * The text is read twice, with and without the older names that HTML reads with no
+ * semicolon, and either reading can refuse it. Reading such a name can also hide
+ * the address: `&macraptcards.com` would lose its `r`.
  */
 export function namesStoreHost(value: string): boolean {
-  const text = normalise(value);
-  // Accents and other marks are ignored, so one inside the name cannot hide it.
-  return text === null || text.replace(/\p{M}/gu, "").includes(STORE_HOST);
+  return [USUAL_BARE_NAMES, ALL_BARE_NAMES].some((bare) => {
+    const text = normalise(value, bare);
+    // Accents and other marks are ignored, so one inside the name cannot hide it.
+    return text === null || text.replace(/\p{M}/gu, "").includes(STORE_HOST);
+  });
 }
 
 /** First path segments that open a card: the two scan routes and the web player's own. */
