@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, foreignKey, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
+import { boolean, check, foreignKey, index, integer, pgTable, text, unique, uniqueIndex } from "drizzle-orm/pg-core";
 import { createdAtColumn, currencyCode, filled, oneOf, opaqueId, stripeId, tstz, updatedAtColumn, usableTimes } from "./columns.js";
 import { orderFences } from "./deletion.js";
 import { printInventory } from "./inventory.js";
@@ -102,6 +102,7 @@ export const orderItems = pgTable(
     updatedAt: updatedAtColumn(),
   },
   (t) => [
+    unique("order_items_id_order_edition_key").on(t.id, t.orderId, t.editionId),
     uniqueIndex("order_items_line_idx").on(t.orderId, t.lineNumber),
     index("order_items_sku_idx").on(t.sku, t.editionId),
     foreignKey({
