@@ -50,6 +50,28 @@ export class TestDatabase {
   open(options: PlaneCDatabaseOptions): PlaneCDatabase {
     return new PlaneCDatabase(this.connection(), options);
   }
+  /** Runs `body` with a second raw connection. */
+  async second(body: (client: pg.Client) => Promise<void>): Promise<void> {
+    const client = new pg.Client(this.connection());
+    await client.connect();
+    try {
+      await body(client);
+    } finally {
+      await client.end();
+    }
+  }
+  /** Resolves once `statement`, running on `client`, waits for a lock or has ended, so a race runs in the order the test means. */
+  async waitingOrDone(client: pg.Client, statement: Promise<unknown>): Promise<void> {
+    const pid = (client as unknown as { processID: number }).processID;
+    let done = false;
+    statement.then(() => (done = true), () => (done = true));
+    for (let i = 0; i < 300 && !done; i++) {
+      const { rows } = await this.sql.query("select 1 from pg_stat_activity where pid = $1 and wait_event_type = 'Lock'", [pid]);
+      if (rows.length > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    if (!done) throw new Error("the statement neither waited for a lock nor ended");
+  }
   async destroy(): Promise<void> {
     await this.database?.close(1_000);
     await this.sql?.end();

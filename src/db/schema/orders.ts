@@ -27,7 +27,8 @@ export const customers = pgTable(
 );
 
 /**
- * An order. `status` is the commercial state; `deletion_state` is the separate, terminal media
+ * An order. `status` is the commercial state and moves along a fixed table (trigger): `refunded`,
+ * `canceled` and `payment_failed` never lead back to printing. `deletion_state` is the separate, terminal media
  * deletion fence (ACTIVE -> DELETING -> DELETED, enforced by trigger). A repurchase is always a
  * new order id.
  */
@@ -75,6 +76,7 @@ export const orders = pgTable(
       "orders_status_check",
       oneOf("status", [
         "pending_payment",
+        "payment_failed",
         "paid",
         "generating",
         "qa_flagged",
@@ -85,7 +87,7 @@ export const orders = pgTable(
         "canceled",
       ]),
     ),
-    check("orders_paid_check", sql`status in ('pending_payment', 'canceled') or paid_at is not null`),
+    check("orders_paid_check", sql`status in ('pending_payment', 'payment_failed', 'canceled') or paid_at is not null`),
     check("orders_currency_check", currencyCode("currency")),
     check(
       "orders_money_check",

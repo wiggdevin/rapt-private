@@ -16,7 +16,11 @@ import { authUsers } from "./auth.js";
 import { createdAtColumn, hex64, oneOf, reasonCode, tstz, updatedAtColumn } from "./columns.js";
 import { orderItems, orders } from "./orders.js";
 
-/** Live pointer per edition. Revisions and the epoch only move forward (trigger). */
+/**
+ * Live pointer per edition. Revisions and the epoch only move forward. `pending_durable` and
+ * `withdrawn` both keep the edition off; leaving a restriction needs a row in `reinstatements`
+ * written in the same transaction (trigger).
+ */
 export const editionPointers = pgTable(
   "edition_pointers",
   {
@@ -30,6 +34,8 @@ export const editionPointers = pgTable(
     publicationRev: integer("publication_rev").notNull().default(1),
     rightsRev: integer("rights_rev").notNull().default(1),
     releaseEpoch: integer("release_epoch").notNull().default(1),
+    /** When the latest restriction began. Set by trigger. */
+    restrictedAt: tstz("restricted_at"),
     updatedAt: updatedAtColumn(),
   },
   () => [
@@ -59,7 +65,11 @@ export const cardBatches = pgTable(
   ],
 );
 
-/** One physical card. The printed code is never stored, only a keyed HMAC of it. */
+/**
+ * One physical card. The printed code is never stored, only a keyed HMAC of it. What the card is and
+ * which order it belongs to are fixed at insert. Turning it on follows the same rule as an edition,
+ * and a card with an order also needs one that may play (`rapt_order_block_reason`).
+ */
 export const cardEntitlements = pgTable(
   "card_entitlements",
   {
@@ -67,6 +77,7 @@ export const cardEntitlements = pgTable(
     orderId: text("order_id").references(() => orders.id),
     /** The order line this card fulfils. */
     orderItemId: text("order_item_id"),
+    orderGeneration: integer("order_generation"),
     editionId: text("edition_id")
       .notNull()
       .references(() => editionPointers.editionId),
@@ -75,6 +86,8 @@ export const cardEntitlements = pgTable(
     secretHmacHex: text("secret_hmac_hex").notNull(),
     status: text("status").notNull().default("active"), // active | pending_durable | withdrawn
     personalizedMediaPrefix: text("personalized_media_prefix"),
+    /** When the latest restriction began. Set by trigger. */
+    restrictedAt: tstz("restricted_at"),
     createdAt: createdAtColumn(),
     updatedAt: updatedAtColumn(),
   },
@@ -87,6 +100,7 @@ export const cardEntitlements = pgTable(
       columns: [t.orderItemId, t.orderId],
       foreignColumns: [orderItems.id, orderItems.orderId],
     }),
+    check("card_entitlements_generation_check", sql`(order_id is null) = (order_generation is null)`),
     check("card_entitlements_item_check", sql`order_item_id is null or order_id is not null`),
     index("card_entitlements_edition_idx").on(t.editionId),
     index("card_entitlements_batch_idx").on(t.batchId),
@@ -106,8 +120,41 @@ export const cardEntitlements = pgTable(
 );
 
 /**
+ * An owner's decision to turn a restricted edition or card back on. Append-only. It counts only in the
+ * transaction that writes it and only for a restriction that began earlier (triggers).
+ */
+export const reinstatements = pgTable(
+  "reinstatements",
+  {
+    id: text("id").primaryKey(),
+    subjectKind: text("subject_kind").notNull(), // edition | copy
+    subjectId: text("subject_id").notNull(),
+    decidedBy: text("decided_by").notNull(),
+    decidedByKind: text("decided_by_kind").notNull().default("human"),
+    /** Where the decision is written down, for example a ticket id. */
+    decisionRef: text("decision_ref").notNull(),
+    /** Both set by trigger. */
+    createdAt: createdAtColumn(),
+    transactionId: text("transaction_id").notNull().default(""),
+  },
+  (t) => [
+    index("reinstatements_subject_idx").on(t.subjectKind, t.subjectId, t.createdAt),
+    index("reinstatements_decided_by_idx").on(t.decidedBy),
+    foreignKey({
+      name: "reinstatements_human_owner_fk",
+      columns: [t.decidedBy, t.decidedByKind],
+      foreignColumns: [authUsers.id, authUsers.principalKind],
+    }),
+    check("reinstatements_subject_kind_check", oneOf("subject_kind", ["edition", "copy"])),
+    check("reinstatements_human_only_check", sql`decided_by_kind = 'human'`),
+    check("reinstatements_decision_ref_check", reasonCode("decision_ref")),
+  ],
+);
+
+/**
  * Append-only record of entitlement changes already made durable in the coordinator's log.
- * `seq` is what the signed edge manifest publishes as `ledger_seq`.
+ * `seq` is assigned before commit, so a lower one can still appear after a higher one: its maximum
+ * says nothing about completeness. A publisher uses the coordinator's position (`durable_log_ref`).
  */
 export const ledgerEntries = pgTable(
   "ledger_entries",
@@ -183,7 +230,8 @@ export const publicationApprovals = pgTable(
     expiresAt: tstz("expires_at"),
     /** Set when an approval is withdrawn before use, or its approver or passkey is removed. */
     revokedAt: tstz("revoked_at"),
-    revokedBy: text("revoked_by").references(() => authUsers.id),
+    revokedBy: text("revoked_by"),
+    revokedByKind: text("revoked_by_kind").notNull().default("human"),
   },
   (t) => [
     uniqueIndex("publication_approvals_nonce_idx").on(t.nonce),
@@ -208,6 +256,12 @@ export const publicationApprovals = pgTable(
       columns: [t.approverId, t.approverKind],
       foreignColumns: [authUsers.id, authUsers.principalKind],
     }),
+    foreignKey({
+      name: "publication_approvals_human_revoker_fk",
+      columns: [t.revokedBy, t.revokedByKind],
+      foreignColumns: [authUsers.id, authUsers.principalKind],
+    }),
+    check("publication_approvals_revoker_kind_check", sql`revoked_by_kind = 'human'`),
     check("publication_approvals_status_check", oneOf("status", ["proposed", "approved", "denied", "revoked"])),
     check("publication_approvals_approver_kind_check", sql`approver_kind = 'human'`),
     check("publication_approvals_separation_check", sql`approver_id is null or approver_id <> proposer_id`),

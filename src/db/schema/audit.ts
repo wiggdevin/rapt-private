@@ -2,10 +2,18 @@ import { sql } from "drizzle-orm";
 import { bigint, check, index, jsonb, pgTable, text } from "drizzle-orm/pg-core";
 import { oneOf, reasonCode, tstz } from "./columns.js";
 
+const TARGET_TYPES = [
+  "batch", "card", "contact", "content", "customer", "deletion_receipt", "dispute", "edition", "email", "invite",
+  "media_copy", "mode_b_job", "order", "order_item", "passkey", "payment", "print_job", "publication_approval",
+  "refund", "reinstatement", "reservation", "session", "sku", "upload_grant", "user",
+] as const;
+
 /**
  * Append-only. UPDATE, DELETE and TRUNCATE are refused by trigger for every role, and the
  * application role is not granted them. `occurred_at` is set by the database.
- * Holds ids and codes only: no names, emails, addresses or tokens.
+ * Holds ids and codes only: no names, emails, addresses or tokens. `target_type` is a closed list,
+ * `target_id` has the shape of an id, and `details` takes only the keys and value types listed in
+ * `rapt_typed_refs_ok` (trigger).
  */
 export const auditLog = pgTable(
   "audit_log",
@@ -33,6 +41,8 @@ export const auditLog = pgTable(
     check("audit_log_actor_check", sql`(actor_kind = 'anonymous') = (actor_id is null)`),
     check("audit_log_action_check", sql`action ~ '^[a-z][a-z0-9_]*([.][a-z0-9_]+)+$'`),
     check("audit_log_outcome_check", oneOf("outcome", ["allowed", "denied", "failed"])),
+    check("audit_log_target_type_check", sql`target_type is null or ${oneOf("target_type", TARGET_TYPES)}`),
+    check("audit_log_target_id_check", sql`target_id is null or target_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'`),
     check("audit_log_reason_check", reasonCode("reason_code")),
     check(
       "audit_log_details_check",

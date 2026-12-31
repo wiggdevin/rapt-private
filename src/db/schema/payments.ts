@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
+import { check, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { createdAtColumn, currencyCode, oneOf, reasonCode, tstz, updatedAtColumn } from "./columns.js";
 import { orders } from "./orders.js";
 
@@ -102,25 +102,26 @@ export const disputes = pgTable(
 );
 
 /**
- * Exactly-once webhook handling. The row is inserted in the same transaction as the event's
- * effects (`runStripeEventOnce`), so a row exists if and only if the effects committed. The
- * payload is not stored: it holds customer data and Stripe keeps it.
+ * Append-only. A payment with a row here never prints or plays again (`rapt_order_block_reason`).
+ * Keyed by payment intent and without a foreign key, so a refund or dispute that arrives before its
+ * order or payment is still recorded, and found once they exist. Recording a refund that returns the
+ * whole payment, or any dispute, adds the row by trigger. Nothing removes it.
  */
-export const stripeEvents = pgTable(
-  "stripe_events",
+export const paymentRestrictions = pgTable(
+  "payment_restrictions",
   {
-    eventId: text("event_id").primaryKey(),
-    type: text("type").notNull(),
-    objectId: text("object_id"),
-    livemode: boolean("livemode").notNull(),
-    outcome: text("outcome").notNull().default("processed"), // processed | ignored
-    stripeCreatedAt: tstz("stripe_created_at").notNull(),
-    processedAt: tstz("processed_at").notNull().defaultNow(),
+    id: text("id").primaryKey(),
+    stripePaymentIntentId: text("stripe_payment_intent_id").notNull(),
+    kind: text("kind").notNull(), // refund | dispute
+    /** What caused it: the refund, dispute or event id. Makes a redelivery idempotent. */
+    providerRef: text("provider_ref").notNull(),
+    reasonCode: text("reason_code"),
+    recordedAt: tstz("recorded_at").notNull().defaultNow(),
   },
   (t) => [
-    index("stripe_events_object_idx").on(t.objectId),
-    index("stripe_events_processed_idx").on(t.processedAt),
-    check("stripe_events_id_check", sql`event_id ~ '^evt_[A-Za-z0-9_]{1,250}$'`),
-    check("stripe_events_outcome_check", oneOf("outcome", ["processed", "ignored"])),
+    uniqueIndex("payment_restrictions_source_idx").on(t.stripePaymentIntentId, t.kind, t.providerRef),
+    check("payment_restrictions_kind_check", oneOf("kind", ["refund", "dispute"])),
+    check("payment_restrictions_ids_check", sql`stripe_payment_intent_id ~ '^[A-Za-z0-9_-]{1,255}$' and provider_ref ~ '^[A-Za-z0-9_-]{1,255}$'`),
+    check("payment_restrictions_reason_check", reasonCode("reason_code")),
   ],
 );

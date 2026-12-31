@@ -62,6 +62,7 @@ CREATE TABLE "auth_sessions" (
 	"expires_at" timestamp with time zone NOT NULL,
 	"ip_address" text,
 	"user_agent" text,
+	"last_seen_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "auth_sessions_human_only_check" CHECK (user_kind = 'human')
@@ -156,14 +157,17 @@ CREATE TABLE "card_entitlements" (
 	"copy_id" text PRIMARY KEY NOT NULL,
 	"order_id" text,
 	"order_item_id" text,
+	"order_generation" integer,
 	"edition_id" text NOT NULL,
 	"batch_id" text NOT NULL,
 	"key_id" text NOT NULL,
 	"secret_hmac_hex" text NOT NULL,
 	"status" text DEFAULT 'active' NOT NULL,
 	"personalized_media_prefix" text,
+	"restricted_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "card_entitlements_generation_check" CHECK ((order_id is null) = (order_generation is null)),
 	CONSTRAINT "card_entitlements_item_check" CHECK (order_item_id is null or order_id is not null),
 	CONSTRAINT "card_entitlements_status_check" CHECK ("status" in ('active', 'pending_durable', 'withdrawn')),
 	CONSTRAINT "card_entitlements_hmac_check" CHECK ("secret_hmac_hex" ~ '^[0-9a-f]{64}$'),
@@ -197,6 +201,7 @@ CREATE TABLE "edition_pointers" (
 	"publication_rev" integer DEFAULT 1 NOT NULL,
 	"rights_rev" integer DEFAULT 1 NOT NULL,
 	"release_epoch" integer DEFAULT 1 NOT NULL,
+	"restricted_at" timestamp with time zone,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "edition_pointers_status_check" CHECK ("status" in ('active', 'pending_durable', 'withdrawn')),
 	CONSTRAINT "edition_pointers_bundle_sha256_check" CHECK ("bundle_sha256" ~ '^[0-9a-f]{64}$'),
@@ -241,7 +246,9 @@ CREATE TABLE "publication_approvals" (
 	"expires_at" timestamp with time zone,
 	"revoked_at" timestamp with time zone,
 	"revoked_by" text,
+	"revoked_by_kind" text DEFAULT 'human' NOT NULL,
 	CONSTRAINT "publication_approvals_envelope_key" UNIQUE("approval_id","edition_id","release_epoch","git_sha","deployment_id","env_config_digest","bundle_sha256","release_rev","rights_rev","receipt_id","nonce"),
+	CONSTRAINT "publication_approvals_revoker_kind_check" CHECK (revoked_by_kind = 'human'),
 	CONSTRAINT "publication_approvals_status_check" CHECK ("status" in ('proposed', 'approved', 'denied', 'revoked')),
 	CONSTRAINT "publication_approvals_approver_kind_check" CHECK (approver_kind = 'human'),
 	CONSTRAINT "publication_approvals_separation_check" CHECK (approver_id is null or approver_id <> proposer_id),
@@ -257,6 +264,20 @@ CREATE TABLE "publication_approvals" (
 	CONSTRAINT "publication_approvals_bundle_sha256_check" CHECK ("bundle_sha256" ~ '^[0-9a-f]{64}$'),
 	CONSTRAINT "publication_approvals_revisions_check" CHECK (release_epoch >= 0 and release_rev >= 0 and rights_rev >= 0),
 	CONSTRAINT "publication_approvals_rollback_targets_check" CHECK (jsonb_typeof(pre_signed_rollback_targets) = 'array')
+);
+--> statement-breakpoint
+CREATE TABLE "reinstatements" (
+	"id" text PRIMARY KEY NOT NULL,
+	"subject_kind" text NOT NULL,
+	"subject_id" text NOT NULL,
+	"decided_by" text NOT NULL,
+	"decided_by_kind" text DEFAULT 'human' NOT NULL,
+	"decision_ref" text NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"transaction_id" text DEFAULT '' NOT NULL,
+	CONSTRAINT "reinstatements_subject_kind_check" CHECK ("subject_kind" in ('edition', 'copy')),
+	CONSTRAINT "reinstatements_human_only_check" CHECK (decided_by_kind = 'human'),
+	CONSTRAINT "reinstatements_decision_ref_check" CHECK (("decision_ref" is null or "decision_ref" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
 );
 --> statement-breakpoint
 CREATE TABLE "customers" (
@@ -329,8 +350,8 @@ CREATE TABLE "orders" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "orders_id_check" CHECK ("id" ~ '^[A-Za-z0-9_-]{1,64}$'),
-	CONSTRAINT "orders_status_check" CHECK ("status" in ('pending_payment', 'paid', 'generating', 'qa_flagged', 'printing', 'shipped', 'delivered', 'refunded', 'canceled')),
-	CONSTRAINT "orders_paid_check" CHECK (status in ('pending_payment', 'canceled') or paid_at is not null),
+	CONSTRAINT "orders_status_check" CHECK ("status" in ('pending_payment', 'payment_failed', 'paid', 'generating', 'qa_flagged', 'printing', 'shipped', 'delivered', 'refunded', 'canceled')),
+	CONSTRAINT "orders_paid_check" CHECK (status in ('pending_payment', 'payment_failed', 'canceled') or paid_at is not null),
 	CONSTRAINT "orders_currency_check" CHECK ("currency" ~ '^[A-Z]{3}$'),
 	CONSTRAINT "orders_money_check" CHECK (subtotal_cents >= 0 and discount_cents >= 0 and shipping_cents >= 0 and tax_cents >= 0 and total_cents >= 0 and total_cents = subtotal_cents - discount_cents + shipping_cents + tax_cents),
 	CONSTRAINT "orders_fulfillment_mode_check" CHECK ("fulfillment_mode" in ('ship_to_buyer_blank_envelope', 'direct_gift_mail')),
@@ -357,6 +378,18 @@ CREATE TABLE "disputes" (
 	CONSTRAINT "disputes_status_check" CHECK ("status" in ('warning_needs_response', 'warning_under_review', 'warning_closed', 'needs_response', 'under_review', 'won', 'lost', 'prevented')),
 	CONSTRAINT "disputes_amount_check" CHECK (amount_cents >= 0),
 	CONSTRAINT "disputes_reason_check" CHECK (("reason_code" is null or "reason_code" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
+);
+--> statement-breakpoint
+CREATE TABLE "payment_restrictions" (
+	"id" text PRIMARY KEY NOT NULL,
+	"stripe_payment_intent_id" text NOT NULL,
+	"kind" text NOT NULL,
+	"provider_ref" text NOT NULL,
+	"reason_code" text,
+	"recorded_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "payment_restrictions_kind_check" CHECK ("kind" in ('refund', 'dispute')),
+	CONSTRAINT "payment_restrictions_ids_check" CHECK (stripe_payment_intent_id ~ '^[A-Za-z0-9_-]{1,255}$' and provider_ref ~ '^[A-Za-z0-9_-]{1,255}$'),
+	CONSTRAINT "payment_restrictions_reason_check" CHECK (("reason_code" is null or "reason_code" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
 );
 --> statement-breakpoint
 CREATE TABLE "payments" (
@@ -393,18 +426,6 @@ CREATE TABLE "refunds" (
 	CONSTRAINT "refunds_reason_check" CHECK (("reason_code" is null or "reason_code" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
 );
 --> statement-breakpoint
-CREATE TABLE "stripe_events" (
-	"event_id" text PRIMARY KEY NOT NULL,
-	"type" text NOT NULL,
-	"object_id" text,
-	"livemode" boolean NOT NULL,
-	"outcome" text DEFAULT 'processed' NOT NULL,
-	"stripe_created_at" timestamp with time zone NOT NULL,
-	"processed_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "stripe_events_id_check" CHECK (event_id ~ '^evt_[A-Za-z0-9_]{1,250}$'),
-	CONSTRAINT "stripe_events_outcome_check" CHECK ("outcome" in ('processed', 'ignored'))
-);
---> statement-breakpoint
 CREATE TABLE "print_events" (
 	"id" text PRIMARY KEY NOT NULL,
 	"print_job_id" text NOT NULL,
@@ -432,6 +453,7 @@ CREATE TABLE "print_job_items" (
 CREATE TABLE "print_jobs" (
 	"id" text PRIMARY KEY NOT NULL,
 	"order_id" text NOT NULL,
+	"order_generation" integer NOT NULL,
 	"vendor" text NOT NULL,
 	"vendor_order_id" text,
 	"idempotency_key" text NOT NULL,
@@ -440,6 +462,8 @@ CREATE TABLE "print_jobs" (
 	"cost_cents" integer,
 	"attempts" integer DEFAULT 0 NOT NULL,
 	"next_attempt_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"lease_owner" text,
+	"lease_expires_at" timestamp with time zone,
 	"last_error_code" text,
 	"tracking_number" text,
 	"tracking_url" text,
@@ -454,6 +478,7 @@ CREATE TABLE "print_jobs" (
 	CONSTRAINT "print_jobs_status_check" CHECK ("status" in ('queued', 'submitting', 'accepted', 'in_production', 'shipped', 'delivered', 'cancelled', 'failed')),
 	CONSTRAINT "print_jobs_fulfillment_mode_check" CHECK ("fulfillment_mode" in ('ship_to_buyer_blank_envelope', 'direct_gift_mail')),
 	CONSTRAINT "print_jobs_vendor_order_check" CHECK (status not in ('accepted', 'in_production', 'shipped', 'delivered') or vendor_order_id is not null),
+	CONSTRAINT "print_jobs_lease_check" CHECK ((status = 'submitting') = (lease_owner is not null and lease_expires_at is not null)),
 	CONSTRAINT "print_jobs_counts_check" CHECK (attempts >= 0 and (cost_cents is null or cost_cents >= 0)),
 	CONSTRAINT "print_jobs_error_code_check" CHECK (("last_error_code" is null or "last_error_code" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
 );
@@ -465,7 +490,6 @@ CREATE TABLE "mode_b_jobs" (
 	"attempt" integer DEFAULT 1 NOT NULL,
 	"staging_key" text NOT NULL,
 	"status" text DEFAULT 'queued' NOT NULL,
-	"qa_score" integer,
 	"ai_vendor_job_id" text,
 	"priority" integer DEFAULT 100 NOT NULL,
 	"available_at" timestamp with time zone DEFAULT now() NOT NULL,
@@ -476,11 +500,10 @@ CREATE TABLE "mode_b_jobs" (
 	"completed_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "mode_b_jobs_id_order_key" UNIQUE("id","order_id"),
 	CONSTRAINT "mode_b_jobs_staging_key_check" CHECK (staging_key = 'staging/' || order_id || '/' || order_generation || '/' || attempt),
 	CONSTRAINT "mode_b_jobs_status_check" CHECK ("status" in ('queued', 'running', 'qa_passed', 'qa_flagged', 'promoted', 'cancelled', 'rejected_stale', 'failed')),
 	CONSTRAINT "mode_b_jobs_lease_check" CHECK ((status = 'running') = (lease_owner is not null and lease_expires_at is not null)),
-	CONSTRAINT "mode_b_jobs_numbers_check" CHECK (run_count >= 0 and (qa_score is null or qa_score between 0 and 100)),
+	CONSTRAINT "mode_b_jobs_numbers_check" CHECK (run_count >= 0),
 	CONSTRAINT "mode_b_jobs_error_code_check" CHECK (("last_error_code" is null or "last_error_code" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
 );
 --> statement-breakpoint
@@ -516,6 +539,15 @@ CREATE TABLE "staging_upload_grants" (
 	CONSTRAINT "staging_upload_grants_expiry_check" CHECK (expires_at > issued_at and expires_at <= issued_at + interval '1 hour')
 );
 --> statement-breakpoint
+CREATE TABLE "copy_deletion_confirmations" (
+	"copy_id" text PRIMARY KEY NOT NULL,
+	"confirmed_at" timestamp with time zone NOT NULL,
+	"confirmed_by" text NOT NULL,
+	"evidence_ref" text NOT NULL,
+	"recorded_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "copy_deletion_confirmations_evidence_check" CHECK (("evidence_ref" is null or "evidence_ref" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
+);
+--> statement-breakpoint
 CREATE TABLE "deletion_external_copies" (
 	"receipt_id" text NOT NULL,
 	"copy_kind" text NOT NULL,
@@ -529,6 +561,17 @@ CREATE TABLE "deletion_external_copies" (
 	CONSTRAINT "deletion_external_copies_confirmed_check" CHECK ((status = 'confirmed') = (confirmed_at is not null))
 );
 --> statement-breakpoint
+CREATE TABLE "deletion_receipt_revisions" (
+	"receipt_id" text NOT NULL,
+	"revision" integer NOT NULL,
+	"status" text NOT NULL,
+	"internal_prefix_empty_verified_at" timestamp with time zone NOT NULL,
+	"finalized_at" timestamp with time zone,
+	"lines" jsonb NOT NULL,
+	"recorded_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "deletion_receipt_revisions_receipt_id_revision_pk" PRIMARY KEY("receipt_id","revision")
+);
+--> statement-breakpoint
 CREATE TABLE "deletion_receipts" (
 	"receipt_id" text PRIMARY KEY NOT NULL,
 	"order_id" text NOT NULL,
@@ -539,49 +582,6 @@ CREATE TABLE "deletion_receipts" (
 	"finalized_at" timestamp with time zone,
 	CONSTRAINT "deletion_receipts_status_check" CHECK ("status" in ('PROVISIONAL', 'FINAL')),
 	CONSTRAINT "deletion_receipts_finalized_check" CHECK ((status = 'FINAL') = (finalized_at is not null))
-);
---> statement-breakpoint
-CREATE TABLE "qa_decisions" (
-	"id" text PRIMARY KEY NOT NULL,
-	"mode_b_job_id" text NOT NULL,
-	"order_id" text NOT NULL,
-	"decision" text NOT NULL,
-	"composite_score" integer NOT NULL,
-	"reason_codes" jsonb DEFAULT '[]'::jsonb NOT NULL,
-	"face_visibility_score" real,
-	"crop_alignment_score" real,
-	"qr_readability_score" real,
-	"print_dpi" integer,
-	"safety_pass" boolean NOT NULL,
-	"decided_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "qa_decisions_id_decision_key" UNIQUE("id","decision"),
-	CONSTRAINT "qa_decisions_decision_check" CHECK ("decision" in ('auto_approved', 'escalate_human_exception', 'auto_rejected')),
-	CONSTRAINT "qa_decisions_score_check" CHECK (composite_score between 0 and 100),
-	CONSTRAINT "qa_decisions_reasons_check" CHECK (jsonb_typeof(reason_codes) = 'array' and (decision = 'auto_approved') = (jsonb_array_length(reason_codes) = 0)),
-	CONSTRAINT "qa_decisions_safety_check" CHECK (safety_pass or decision = 'auto_rejected')
-);
---> statement-breakpoint
-CREATE TABLE "qa_exception_queue" (
-	"id" text PRIMARY KEY NOT NULL,
-	"qa_decision_id" text NOT NULL,
-	"decision" text DEFAULT 'escalate_human_exception' NOT NULL,
-	"status" text DEFAULT 'open' NOT NULL,
-	"reviewer_id" text,
-	"reviewer_kind" text DEFAULT 'human' NOT NULL,
-	"claimed_at" timestamp with time zone,
-	"resolution" text,
-	"resolution_note" text,
-	"resolved_at" timestamp with time zone,
-	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
-	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "qa_exception_queue_escalated_only_check" CHECK (decision = 'escalate_human_exception'),
-	CONSTRAINT "qa_exception_queue_reviewer_kind_check" CHECK (reviewer_kind = 'human'),
-	CONSTRAINT "qa_exception_queue_shape_check" CHECK (case status
-        when 'open' then reviewer_id is null and claimed_at is null and resolution is null and resolved_at is null
-        when 'claimed' then reviewer_id is not null and claimed_at is not null and resolution is null and resolved_at is null
-        when 'resolved' then reviewer_id is not null and resolved_at is not null and resolution is not null and resolution in ('approved', 'rejected', 'reupload_requested')
-        else false
-      end)
 );
 --> statement-breakpoint
 CREATE TABLE "email_events" (
@@ -598,7 +598,9 @@ CREATE TABLE "email_outbox" (
 	"template_name" text NOT NULL,
 	"idempotency_key" text NOT NULL,
 	"order_id" text,
+	"order_generation" integer,
 	"customer_id" text,
+	"deletion_receipt_id" text,
 	"recipient_email" text,
 	"template_refs" jsonb DEFAULT '{}'::jsonb NOT NULL,
 	"status" text DEFAULT 'pending' NOT NULL,
@@ -610,6 +612,8 @@ CREATE TABLE "email_outbox" (
 	"sent_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "email_outbox_generation_check" CHECK ((order_id is null) = (order_generation is null)),
+	CONSTRAINT "email_outbox_receipt_check" CHECK ((template_name = 'deletion_receipt') = (deletion_receipt_id is not null) and (deletion_receipt_id is null or order_id is not null)),
 	CONSTRAINT "email_outbox_template_check" CHECK (template_name ~ '^[a-z][a-z0-9_]{1,63}$'),
 	CONSTRAINT "email_outbox_status_check" CHECK ("status" in ('pending', 'sending', 'sent', 'failed', 'suppressed', 'canceled')),
 	CONSTRAINT "email_outbox_recipient_check" CHECK ((status in ('pending', 'sending')) = (recipient_email is not null)),
@@ -763,6 +767,8 @@ CREATE TABLE "audit_log" (
 	CONSTRAINT "audit_log_actor_check" CHECK ((actor_kind = 'anonymous') = (actor_id is null)),
 	CONSTRAINT "audit_log_action_check" CHECK (action ~ '^[a-z][a-z0-9_]*([.][a-z0-9_]+)+$'),
 	CONSTRAINT "audit_log_outcome_check" CHECK ("outcome" in ('allowed', 'denied', 'failed')),
+	CONSTRAINT "audit_log_target_type_check" CHECK (target_type is null or "target_type" in ('batch', 'card', 'contact', 'content', 'customer', 'deletion_receipt', 'dispute', 'edition', 'email', 'invite', 'media_copy', 'mode_b_job', 'order', 'order_item', 'passkey', 'payment', 'print_job', 'publication_approval', 'refund', 'reinstatement', 'reservation', 'session', 'sku', 'upload_grant', 'user')),
+	CONSTRAINT "audit_log_target_id_check" CHECK (target_id is null or target_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'),
 	CONSTRAINT "audit_log_reason_check" CHECK (("reason_code" is null or "reason_code" ~ '^[A-Za-z0-9_.:-]{1,120}$')),
 	CONSTRAINT "audit_log_details_check" CHECK (jsonb_typeof(details) = 'object' and position('@' in details::text) = 0 and length(details::text) <= 4000)
 );
@@ -782,8 +788,9 @@ ALTER TABLE "card_entitlements" ADD CONSTRAINT "card_entitlements_item_fk" FOREI
 ALTER TABLE "card_entitlements" ADD CONSTRAINT "card_entitlements_batch_fk" FOREIGN KEY ("batch_id","edition_id","key_id") REFERENCES "public"."card_batches"("id","edition_id","key_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "consumed_approvals" ADD CONSTRAINT "consumed_approvals_envelope_fk" FOREIGN KEY ("approval_id","edition_id","release_epoch","git_sha","deployment_id","env_config_digest","bundle_sha256","release_rev","rights_rev","receipt_id","nonce") REFERENCES "public"."publication_approvals"("approval_id","edition_id","release_epoch","git_sha","deployment_id","env_config_digest","bundle_sha256","release_rev","rights_rev","receipt_id","nonce") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "publication_approvals" ADD CONSTRAINT "publication_approvals_proposer_id_auth_users_id_fk" FOREIGN KEY ("proposer_id") REFERENCES "public"."auth_users"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "publication_approvals" ADD CONSTRAINT "publication_approvals_revoked_by_auth_users_id_fk" FOREIGN KEY ("revoked_by") REFERENCES "public"."auth_users"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "publication_approvals" ADD CONSTRAINT "publication_approvals_human_approver_fk" FOREIGN KEY ("approver_id","approver_kind") REFERENCES "public"."auth_users"("id","principal_kind") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "publication_approvals" ADD CONSTRAINT "publication_approvals_human_revoker_fk" FOREIGN KEY ("revoked_by","revoked_by_kind") REFERENCES "public"."auth_users"("id","principal_kind") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "reinstatements" ADD CONSTRAINT "reinstatements_human_owner_fk" FOREIGN KEY ("decided_by","decided_by_kind") REFERENCES "public"."auth_users"("id","principal_kind") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "order_items" ADD CONSTRAINT "order_items_order_id_orders_id_fk" FOREIGN KEY ("order_id") REFERENCES "public"."orders"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "order_items" ADD CONSTRAINT "order_items_sku_edition_fk" FOREIGN KEY ("sku","edition_id") REFERENCES "public"."print_inventory"("sku","edition_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "order_recipients" ADD CONSTRAINT "order_recipients_order_id_orders_id_fk" FOREIGN KEY ("order_id") REFERENCES "public"."orders"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -801,13 +808,13 @@ ALTER TABLE "registered_media_copies" ADD CONSTRAINT "registered_media_copies_or
 ALTER TABLE "registered_media_copies" ADD CONSTRAINT "registered_media_copies_item_fk" FOREIGN KEY ("order_item_id","order_id") REFERENCES "public"."order_items"("id","order_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "staging_upload_grants" ADD CONSTRAINT "staging_upload_grants_order_id_orders_id_fk" FOREIGN KEY ("order_id") REFERENCES "public"."orders"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "staging_upload_grants" ADD CONSTRAINT "staging_upload_grants_item_fk" FOREIGN KEY ("order_item_id","order_id") REFERENCES "public"."order_items"("id","order_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "copy_deletion_confirmations" ADD CONSTRAINT "copy_deletion_confirmations_copy_id_registered_media_copies_id_fk" FOREIGN KEY ("copy_id") REFERENCES "public"."registered_media_copies"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "deletion_external_copies" ADD CONSTRAINT "deletion_external_copies_receipt_id_deletion_receipts_receipt_id_fk" FOREIGN KEY ("receipt_id") REFERENCES "public"."deletion_receipts"("receipt_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "deletion_receipt_revisions" ADD CONSTRAINT "deletion_receipt_revisions_receipt_id_deletion_receipts_receipt_id_fk" FOREIGN KEY ("receipt_id") REFERENCES "public"."deletion_receipts"("receipt_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "deletion_receipts" ADD CONSTRAINT "deletion_receipts_order_id_orders_id_fk" FOREIGN KEY ("order_id") REFERENCES "public"."orders"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "qa_decisions" ADD CONSTRAINT "qa_decisions_job_order_fk" FOREIGN KEY ("mode_b_job_id","order_id") REFERENCES "public"."mode_b_jobs"("id","order_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "qa_exception_queue" ADD CONSTRAINT "qa_exception_queue_escalation_fk" FOREIGN KEY ("qa_decision_id","decision") REFERENCES "public"."qa_decisions"("id","decision") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "qa_exception_queue" ADD CONSTRAINT "qa_exception_queue_human_reviewer_fk" FOREIGN KEY ("reviewer_id","reviewer_kind") REFERENCES "public"."auth_users"("id","principal_kind") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "email_outbox" ADD CONSTRAINT "email_outbox_order_id_orders_id_fk" FOREIGN KEY ("order_id") REFERENCES "public"."orders"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "email_outbox" ADD CONSTRAINT "email_outbox_customer_id_customers_id_fk" FOREIGN KEY ("customer_id") REFERENCES "public"."customers"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "email_outbox" ADD CONSTRAINT "email_outbox_deletion_receipt_id_deletion_receipts_receipt_id_fk" FOREIGN KEY ("deletion_receipt_id") REFERENCES "public"."deletion_receipts"("receipt_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "crm_contact_tags" ADD CONSTRAINT "crm_contact_tags_contact_id_crm_contacts_id_fk" FOREIGN KEY ("contact_id") REFERENCES "public"."crm_contacts"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "crm_contact_tags" ADD CONSTRAINT "crm_contact_tags_tag_id_crm_tags_id_fk" FOREIGN KEY ("tag_id") REFERENCES "public"."crm_tags"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "crm_contacts" ADD CONSTRAINT "crm_contacts_customer_id_customers_id_fk" FOREIGN KEY ("customer_id") REFERENCES "public"."customers"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -859,6 +866,8 @@ CREATE UNIQUE INDEX "publication_approvals_nonce_idx" ON "publication_approvals"
 CREATE INDEX "publication_approvals_edition_idx" ON "publication_approvals" USING btree ("edition_id","proposed_at");--> statement-breakpoint
 CREATE INDEX "publication_approvals_approver_idx" ON "publication_approvals" USING btree ("approver_id") WHERE status = 'approved';--> statement-breakpoint
 CREATE INDEX "publication_approvals_open_idx" ON "publication_approvals" USING btree ("proposed_at") WHERE status = 'proposed';--> statement-breakpoint
+CREATE INDEX "reinstatements_subject_idx" ON "reinstatements" USING btree ("subject_kind","subject_id","created_at");--> statement-breakpoint
+CREATE INDEX "reinstatements_decided_by_idx" ON "reinstatements" USING btree ("decided_by");--> statement-breakpoint
 CREATE UNIQUE INDEX "customers_email_idx" ON "customers" USING btree ("email");--> statement-breakpoint
 CREATE UNIQUE INDEX "customers_stripe_customer_idx" ON "customers" USING btree ("stripe_customer_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "order_items_line_idx" ON "order_items" USING btree ("order_id","line_number");--> statement-breakpoint
@@ -872,14 +881,13 @@ CREATE INDEX "orders_photo_expiry_idx" ON "orders" USING btree ("photo_expires_a
 CREATE UNIQUE INDEX "disputes_stripe_dispute_idx" ON "disputes" USING btree ("stripe_dispute_id");--> statement-breakpoint
 CREATE INDEX "disputes_payment_idx" ON "disputes" USING btree ("payment_id");--> statement-breakpoint
 CREATE INDEX "disputes_open_idx" ON "disputes" USING btree ("evidence_due_at") WHERE closed_at is null;--> statement-breakpoint
+CREATE UNIQUE INDEX "payment_restrictions_source_idx" ON "payment_restrictions" USING btree ("stripe_payment_intent_id","kind","provider_ref");--> statement-breakpoint
 CREATE UNIQUE INDEX "payments_intent_idx" ON "payments" USING btree ("stripe_payment_intent_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "payments_charge_idx" ON "payments" USING btree ("stripe_charge_id");--> statement-breakpoint
 CREATE INDEX "payments_order_idx" ON "payments" USING btree ("order_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "refunds_stripe_refund_idx" ON "refunds" USING btree ("stripe_refund_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "refunds_idempotency_idx" ON "refunds" USING btree ("idempotency_key");--> statement-breakpoint
 CREATE INDEX "refunds_payment_idx" ON "refunds" USING btree ("payment_id");--> statement-breakpoint
-CREATE INDEX "stripe_events_object_idx" ON "stripe_events" USING btree ("object_id");--> statement-breakpoint
-CREATE INDEX "stripe_events_processed_idx" ON "stripe_events" USING btree ("processed_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "print_events_vendor_event_idx" ON "print_events" USING btree ("vendor","vendor_event_id");--> statement-breakpoint
 CREATE INDEX "print_events_job_idx" ON "print_events" USING btree ("print_job_id","occurred_at");--> statement-breakpoint
 CREATE INDEX "print_job_items_order_item_idx" ON "print_job_items" USING btree ("order_item_id");--> statement-breakpoint
@@ -893,29 +901,26 @@ CREATE INDEX "mode_b_jobs_queue_idx" ON "mode_b_jobs" USING btree ("priority","a
 CREATE INDEX "mode_b_jobs_lease_idx" ON "mode_b_jobs" USING btree ("lease_expires_at") WHERE status = 'running';--> statement-breakpoint
 CREATE UNIQUE INDEX "registered_media_copies_reference_idx" ON "registered_media_copies" USING btree ("order_id","location","reference") WHERE deleted_at is null;--> statement-breakpoint
 CREATE INDEX "registered_media_copies_item_idx" ON "registered_media_copies" USING btree ("order_item_id");--> statement-breakpoint
+CREATE INDEX "registered_media_copies_location_idx" ON "registered_media_copies" USING btree ("order_id","location");--> statement-breakpoint
 CREATE INDEX "registered_media_copies_live_idx" ON "registered_media_copies" USING btree ("order_id") WHERE deleted_at is null;--> statement-breakpoint
 CREATE UNIQUE INDEX "staging_upload_grants_key_idx" ON "staging_upload_grants" USING btree ("object_key");--> statement-breakpoint
 CREATE INDEX "staging_upload_grants_item_idx" ON "staging_upload_grants" USING btree ("order_item_id");--> statement-breakpoint
 CREATE INDEX "deletion_external_copies_outstanding_idx" ON "deletion_external_copies" USING btree ("copy_kind") WHERE status = 'outstanding';--> statement-breakpoint
 CREATE UNIQUE INDEX "deletion_receipts_order_idx" ON "deletion_receipts" USING btree ("order_id");--> statement-breakpoint
 CREATE INDEX "deletion_receipts_provisional_idx" ON "deletion_receipts" USING btree ("issued_at") WHERE status = 'PROVISIONAL';--> statement-breakpoint
-CREATE UNIQUE INDEX "qa_decisions_job_idx" ON "qa_decisions" USING btree ("mode_b_job_id");--> statement-breakpoint
-CREATE INDEX "qa_decisions_order_idx" ON "qa_decisions" USING btree ("order_id");--> statement-breakpoint
-CREATE INDEX "qa_decisions_decided_idx" ON "qa_decisions" USING btree ("decided_at","decision");--> statement-breakpoint
-CREATE UNIQUE INDEX "qa_exception_queue_decision_idx" ON "qa_exception_queue" USING btree ("qa_decision_id");--> statement-breakpoint
-CREATE INDEX "qa_exception_queue_open_idx" ON "qa_exception_queue" USING btree ("created_at") WHERE status <> 'resolved';--> statement-breakpoint
-CREATE INDEX "qa_exception_queue_reviewer_idx" ON "qa_exception_queue" USING btree ("reviewer_id");--> statement-breakpoint
 CREATE INDEX "email_events_message_idx" ON "email_events" USING btree ("provider_message_id","occurred_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "email_outbox_idempotency_idx" ON "email_outbox" USING btree ("idempotency_key");--> statement-breakpoint
 CREATE UNIQUE INDEX "email_outbox_provider_message_idx" ON "email_outbox" USING btree ("provider_message_id");--> statement-breakpoint
 CREATE INDEX "email_outbox_due_idx" ON "email_outbox" USING btree ("next_attempt_at") WHERE status in ('pending', 'sending');--> statement-breakpoint
 CREATE INDEX "email_outbox_order_idx" ON "email_outbox" USING btree ("order_id");--> statement-breakpoint
 CREATE INDEX "email_outbox_customer_idx" ON "email_outbox" USING btree ("customer_id");--> statement-breakpoint
+CREATE INDEX "email_outbox_receipt_idx" ON "email_outbox" USING btree ("deletion_receipt_id");--> statement-breakpoint
 CREATE INDEX "crm_contact_tags_tag_idx" ON "crm_contact_tags" USING btree ("tag_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "crm_contacts_customer_idx" ON "crm_contacts" USING btree ("customer_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "crm_contacts_email_idx" ON "crm_contacts" USING btree ("email");--> statement-breakpoint
 CREATE INDEX "crm_contacts_owner_idx" ON "crm_contacts" USING btree ("owner_id");--> statement-breakpoint
 CREATE INDEX "crm_contacts_kind_idx" ON "crm_contacts" USING btree ("kind","updated_at");--> statement-breakpoint
+CREATE INDEX "crm_contacts_recent_idx" ON "crm_contacts" USING btree ("updated_at" DESC NULLS LAST,"id" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "crm_interactions_contact_idx" ON "crm_interactions" USING btree ("contact_id","occurred_at");--> statement-breakpoint
 CREATE INDEX "crm_interactions_order_idx" ON "crm_interactions" USING btree ("order_id");--> statement-breakpoint
 CREATE INDEX "crm_notes_contact_idx" ON "crm_notes" USING btree ("contact_id","created_at");--> statement-breakpoint

@@ -14,7 +14,6 @@ export * from "./schema/payments.js";
 export * from "./schema/print.js";
 export * from "./schema/media.js";
 export * from "./schema/deletion.js";
-export * from "./schema/qa.js";
 export * from "./schema/email.js";
 export * from "./schema/crm.js";
 export * from "./schema/content.js";

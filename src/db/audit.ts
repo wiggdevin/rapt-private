@@ -9,8 +9,8 @@ export interface AuditEntry {
   target?: { type: string; id: string };
   reasonCode?: string;
   requestId?: string;
-  /** Ids and codes only. Values containing `@` are refused by the database. */
-  details?: Record<string, string | number | boolean | null>;
+  /** Ids, codes and numbers under the keys `rapt_typed_refs_ok` lists. The database refuses any other key or shape. */
+  details?: Record<string, string | number | boolean>;
 }
 
 /**

@@ -1,19 +1,26 @@
+import { readFileSync } from "node:fs";
 import { expect, it, describe } from "vitest";
 import { eq } from "drizzle-orm";
 import pg from "pg";
 import { getTableConfig, PgTable } from "drizzle-orm/pg-core";
-import { runStripeEventOnce } from "../../src/db/stripe-events.js";
 import { writeAudit } from "../../src/db/audit.js";
 import * as schema from "../../src/db/schema.js";
-import { customers } from "../../src/db/schema.js";
 import {
+  acquireSlot,
+  claimPrintJob,
+  disputeOf,
   envelope,
   finishDeletion,
   insert,
+  mailFor,
+  refundOf,
+  releaseSlot,
+  seedCard,
   seedGrant,
   seedItem,
   seedPasskey,
   seedOrder,
+  seedPrintJob,
   seedSku,
   seedUser,
   sha256,
@@ -61,7 +68,7 @@ describeWithDatabase("schema rules", (t) => {
 
     it("refuses DELETED until the delete is durable, promotions drained, horizon passed and copies gone", async () => {
       const { orderId } = await seedOrder(t.sql);
-      await q("update orders set in_flight_promotions = 1 where id = $1", [orderId]);
+      await acquireSlot(t.sql, orderId);
       const key = await seedGrant(t.sql, orderId);
       await insert(t.sql, "registered_media_copies", { id: uid("copy"), order_id: orderId, order_generation: 1, location: "internal", reference: key });
       await startDeletion(t.sql, orderId, 0);
@@ -69,8 +76,7 @@ describeWithDatabase("schema rules", (t) => {
       await refuse("orders_durable_delete_first", finish, [orderId]);
       await q("update orders set durable_delete_recorded_at = now() where id = $1", [orderId]);
       await refuse("orders_promotions_drained", finish, [orderId]);
-      await refuse("orders_no_promotion_after_delete", "update orders set in_flight_promotions = 2 where id = $1", [orderId]);
-      await q("update orders set in_flight_promotions = 0 where id = $1", [orderId]);
+      await releaseSlot(t.sql, orderId);
       // The live grant pushed the horizon out past the value we asked for.
       await refuse("orders_horizon_elapsed", finish, [orderId]);
       await refuse("orders_horizon_monotonic", "update orders set deletion_horizon_expires_at = now() where id = $1", [orderId]);
@@ -103,7 +109,7 @@ describeWithDatabase("schema rules", (t) => {
       await startDeletion(t.sql, orderId);
       await expectRefused(seedGrant(t.sql, orderId, 2, 1), "order_must_be_active");
       await refuseInsert("order_must_be_active", "mode_b_jobs", { id: uid("job"), order_id: orderId, order_generation: 1, attempt: 1, staging_key: key });
-      await refuseInsert("order_must_be_active", "print_jobs", { id: uid("pj"), order_id: orderId, vendor: "prodigi", idempotency_key: uid("k"), fulfillment_mode: "direct_gift_mail" });
+      await refuseInsert("order_must_be_active", "print_jobs", { id: uid("pj"), order_id: orderId, order_generation: 2, vendor: "prodigi", idempotency_key: uid("k"), fulfillment_mode: "direct_gift_mail" });
       await refuseInsert("order_must_be_active", "registered_media_copies", { id: uid("copy"), order_id: orderId, order_generation: 2, location: "internal", reference: `orders/${orderId}/x` });
       // A copy discovered at a vendor can still be recorded.
       await insert(t.sql, "registered_media_copies", { id: uid("copy"), order_id: orderId, order_generation: 1, location: "print_vendor", reference: "asset" });
@@ -183,6 +189,13 @@ describeWithDatabase("schema rules", (t) => {
       await q(confirm, [receiptId, "downloaded_print_composite"]);
       await q(final, [receiptId]);
       await q("commit");
+      for (const change of ["status = 'PROVISIONAL', finalized_at = null", "finalized_at = now() - interval '1 day'", "internal_prefix_empty_verified_at = now()"]) {
+        await refuse("deletion_receipts_final", `update deletion_receipts set ${change} where receipt_id = $1`, [receiptId]);
+      }
+      for (const change of ["issued_at = now()", "order_generation = 3"]) await refuse("deletion_receipts_frozen", `update deletion_receipts set ${change} where receipt_id = $1`, [receiptId]);
+      for (const change of ["confirmed_at = now() - interval '1 day'", "confirmed_by = 'someone-else'", "evidence_ref = 'other'"]) {
+        await refuse("deletion_external_copies_frozen", `update deletion_external_copies set ${change} where receipt_id = $1 and copy_kind = 'ai_vendor'`, [receiptId]);
+      }
       await refuse("deletion_receipts_final", "update deletion_receipts set status = 'PROVISIONAL', finalized_at = null where receipt_id = $1", [receiptId]);
       await refuse("deletion_external_copies_transition", "update deletion_external_copies set status = 'outstanding' where receipt_id = $1 and copy_kind = 'print_vendor'", [receiptId]);
       await refuse("deletion_external_copies_transition", "update deletion_external_copies set status = 'outstanding', confirmed_at = null where receipt_id = $1 and copy_kind = 'ai_vendor'", [receiptId]);
@@ -225,8 +238,13 @@ describeWithDatabase("schema rules", (t) => {
     const copy = (orderId: string, location = "ai_vendor", overrides: Row = {}): Row => ({ id: uid("copy"), order_id: orderId, order_generation: 1, location, reference: uid("asset"), ...overrides });
     const state = async (receiptId: string, kind = "ai_vendor") =>
       (await q("select r.status as receipt, r.finalized_at is not null as final, c.status as line from deletion_receipts r join deletion_external_copies c using (receipt_id) where receipt_id = $1 and copy_kind = $2", [receiptId, kind])).rows[0];
+    const confirmCopy = (copyId: unknown, overrides: Row = {}) =>
+      insert(t.sql, "copy_deletion_confirmations", { copy_id: copyId, confirmed_at: new Date(), confirmed_by: "operator_1", evidence_ref: "vendor-ticket:1", ...overrides });
+    /** Confirms each copy found there, then the line, then the receipt. */
     const confirm = async (receiptId: string, kind = "ai_vendor") => {
       await q("begin");
+      const { rows } = await q("select c.id from registered_media_copies c join deletion_receipts r using (order_id) where r.receipt_id = $1 and c.location = $2 and c.deleted_at is null", [receiptId, kind]);
+      for (const { id } of rows) await confirmCopy(id);
       await q("update deletion_external_copies set status = 'confirmed', confirmed_at = now() where receipt_id = $1 and copy_kind = $2", [receiptId, kind]);
       await q("update deletion_receipts set status = 'FINAL', finalized_at = now() where receipt_id = $1", [receiptId]);
       await q("commit");
@@ -240,11 +258,46 @@ describeWithDatabase("schema rules", (t) => {
         expect(await state(receiptId)).toEqual({ receipt: "PROVISIONAL", final: false, line: "outstanding" });
         await confirm(receiptId);
         expect(await state(receiptId)).toEqual({ receipt: "FINAL", final: true, line: "confirmed" });
-        // Confirming the line marks every copy registered there.
         expect((await q("select deleted_at is not null as gone from registered_media_copies where id = $1", [found.id])).rows).toEqual([{ gone: true }]);
       }
       const { rows } = await q("select details->>'line_was' as was from audit_log where action = 'deletion_receipt.reopen' and target_id = $1 order by id", [receiptId]);
       expect(rows).toEqual([{ was: "not_applicable" }, { was: "confirmed" }]);
+      // Every earlier version of the receipt, with its evidence, is still there.
+      const revisions = await q("select revision, status, jsonb_path_query_array(lines, '$[*] ? (@.copy_kind == \"ai_vendor\").copies[*].evidence_ref') as evidence from deletion_receipt_revisions where receipt_id = $1 order by revision", [receiptId]);
+      expect(revisions.rows).toEqual([
+        { revision: 1, status: "FINAL", evidence: [] },
+        { revision: 2, status: "PROVISIONAL", evidence: [null] },
+        { revision: 3, status: "FINAL", evidence: ["vendor-ticket:1"] },
+        { revision: 4, status: "PROVISIONAL", evidence: ["vendor-ticket:1", null] },
+        { revision: 5, status: "FINAL", evidence: ["vendor-ticket:1", "vendor-ticket:1"] },
+      ]);
+      await refuse("append_only", "delete from deletion_receipt_revisions where receipt_id = $1", [receiptId]);
+      await expect(t.database.db.insert(schema.deletionReceiptRevisions).values({ receiptId, revision: 9, status: "FINAL", internalPrefixEmptyVerifiedAt: new Date(), lines: [] })).rejects.toMatchObject({ sqlState: "42501" });
+    });
+
+    it("confirms each copy by itself, with evidence and not in the future", async () => {
+      const { orderId, receiptId } = await issued();
+      const [a, b] = [copy(orderId), copy(orderId)];
+      for (const found of [a, b]) await insert(t.sql, "registered_media_copies", found);
+      const line = "update deletion_external_copies set status = 'confirmed', confirmed_at = now() where receipt_id = $1 and copy_kind = 'ai_vendor'";
+      await expectRefused(confirmCopy(a.id, { confirmed_at: new Date(Date.now() + 86_400_000) }), "not_in_the_future");
+      await expect(confirmCopy(a.id, { evidence_ref: null })).rejects.toMatchObject({ code: "23502" });
+      await expectRefused(confirmCopy(a.id, { evidence_ref: "a person's words" }), "copy_deletion_confirmations_evidence_check");
+      await confirmCopy(a.id);
+      await refuse("append_only", "update copy_deletion_confirmations set confirmed_at = now() where copy_id = $1", [a.id]);
+      await refuse("registered_media_copies_confirmation", "update registered_media_copies set deleted_at = now() where id = $1", [b.id]);
+      await refuseInsert("registered_media_copies_confirmation", "registered_media_copies", copy(orderId, "ai_vendor", { deleted_at: new Date() }));
+      await q("begin");
+      await q(line, [receiptId]);
+      await q("update deletion_receipts set status = 'FINAL', finalized_at = now() where receipt_id = $1", [receiptId]);
+      await expectRefused(q("commit"), "deletion_external_copies_registered");
+      expect((await q("select id, deleted_at is not null as gone from registered_media_copies where order_id = $1 order by registered_at", [orderId])).rows).toEqual([{ id: a.id, gone: true }, { id: b.id, gone: false }]);
+      await confirm(receiptId);
+      expect((await state(receiptId)).receipt).toBe("FINAL");
+      const { orderId: live } = await seedOrder(t.sql);
+      const inside = copy(live, "internal", { reference: `orders/${live}/a` });
+      await insert(t.sql, "registered_media_copies", inside);
+      await expectRefused(confirmCopy(inside.id), "copy_confirmations_external_only");
     });
 
     it("works for the application role, and issuing again does nothing", async () => {
@@ -268,17 +321,11 @@ describeWithDatabase("schema rules", (t) => {
     it("does not let a confirmation cover a copy found after the vendor gave it", async () => {
       const { orderId, receiptId } = await issued();
       // A backdated registration is stamped with the real time, so it cannot slip under one either.
-      await insert(t.sql, "registered_media_copies", copy(orderId, "ai_vendor", { registered_at: new Date(0) }));
-      const confirmAt = async (when: string) => {
-        await q("begin");
-        await q(`update deletion_external_copies set status = 'confirmed', confirmed_at = ${when} where receipt_id = $1 and copy_kind = 'ai_vendor'`, [receiptId]);
-        await q("update deletion_receipts set status = 'FINAL', finalized_at = now() where receipt_id = $1", [receiptId]);
-        await q("commit");
-      };
-      await expectRefused(confirmAt("now() - interval '1 minute'"), "deletion_external_copies_registered");
-      await q("rollback");
+      const found = copy(orderId, "ai_vendor", { registered_at: new Date(0) });
+      await insert(t.sql, "registered_media_copies", found);
+      await expectRefused(confirmCopy(found.id, { confirmed_at: new Date(Date.now() - 60_000) }), "copy_confirmations_after_registration");
       expect(await state(receiptId)).toEqual({ receipt: "PROVISIONAL", final: false, line: "outstanding" });
-      await confirmAt("now()");
+      await confirm(receiptId);
       expect((await state(receiptId)).receipt).toBe("FINAL");
     });
 
@@ -350,7 +397,7 @@ describeWithDatabase("schema rules", (t) => {
       const payId = uid("pay");
       await insert(t.sql, "payments", { id: payId, order_id: orderId, stripe_payment_intent_id: uid("pi"), amount_cents: 900, status: "succeeded" });
       const jobId = uid("pj");
-      await insert(t.sql, "print_jobs", { id: jobId, order_id: orderId, vendor: "prodigi", idempotency_key: uid("k"), fulfillment_mode: "direct_gift_mail" });
+      await insert(t.sql, "print_jobs", { id: jobId, order_id: orderId, order_generation: 1, vendor: "prodigi", idempotency_key: uid("k"), fulfillment_mode: "direct_gift_mail" });
       await under(level, "insert into refunds (id, payment_id, idempotency_key, amount_cents) values ($1, $2, $1, 1)", [uid("ref"), payId])();
       await under(level, "insert into print_job_items (print_job_id, order_item_id, order_id, copies) values ($1, $2, $3, 1)", [jobId, itemId, orderId])();
       await under(level, "insert into registered_media_copies (id, order_id, order_generation, location, reference) values ($1, $2, 1, 'ai_vendor', 'x')", [uid("copy"), orderId])();
@@ -371,8 +418,24 @@ describeWithDatabase("schema rules", (t) => {
       await refuseInsert("order_items_sku_edition_fk", "order_items", { id: uid("item"), order_id: orderId, line_number: 1, sku: a.sku, edition_id: b.editionId, quantity: 1, unit_price_cents: 900 });
     });
 
+    it("keeps an order's start, customer and payment time as they were", async () => {
+      await expectRefused(seedOrder(t.sql, { order_generation: 2 }, { unpaid: true }), "orders_start_active");
+      const [a, b] = [await seedOrder(t.sql), await seedOrder(t.sql)];
+      await refuse("orders_identity_frozen", "update orders set customer_id = $2 where id = $1", [a.orderId, b.customerId]);
+      await refuse("orders_paid_at_frozen", "update orders set paid_at = paid_at + interval '1 second' where id = $1", [a.orderId]);
+      await refuse("orders_paid_at_frozen", "update orders set paid_at = null, status = 'canceled' where id = $1", [a.orderId]);
+    });
+
+    it("records a refund as succeeded only with the provider's id", async () => {
+      const { paymentId } = await seedOrder(t.sql);
+      await refuseInsert("refunds_stripe_id_check", "refunds", refundOf(paymentId, 1, { status: "succeeded" }));
+      const refund = refundOf(paymentId, 300);
+      await insert(t.sql, "refunds", refund);
+      await refuse("refunds_frozen", "update refunds set amount_cents = 200 where id = $1", [refund.id]);
+    });
+
     const pay = async (overrides: Row = {}) => {
-      const { orderId } = await seedOrder(t.sql);
+      const { orderId } = await seedOrder(t.sql, {}, { unpaid: true });
       const id = uid("pay");
       await insert(t.sql, "payments", { id, order_id: orderId, stripe_payment_intent_id: uid("pi"), amount_cents: 900, status: "succeeded", ...overrides });
       return { id, orderId };
@@ -406,39 +469,12 @@ describeWithDatabase("schema rules", (t) => {
       await insert(t.sql, "email_outbox", { id: uid("em"), template_name: "order_confirmation", idempotency_key: customerId, customer_id: customerId, recipient_email: "a@example.test" });
       // This one names only the order.
       const byOrder = uid("em");
-      await insert(t.sql, "email_outbox", { id: byOrder, template_name: "order_shipped", idempotency_key: byOrder, order_id: orderId, recipient_email: "a@example.test" });
+      await insert(t.sql, "email_outbox", { id: byOrder, template_name: "order_shipped", idempotency_key: byOrder, order_id: orderId, order_generation: 1, recipient_email: "a@example.test" });
       await refuse("customers_erasure_check", "update customers set erased_at = now() where id = $1", [customerId]);
       await q("update customers set erased_at = now(), email = null, name = null where id = $1", [customerId]);
       expect((await q("select status, recipient_email from email_outbox where customer_id = $1", [customerId])).rows).toEqual([{ status: "canceled", recipient_email: null }]);
       expect((await q("select status, recipient_email from email_outbox where id = $1", [byOrder])).rows).toEqual([{ status: "canceled", recipient_email: null }]);
       await refuse("customers_erasure_final", "update customers set erased_at = null, email = 'a@example.test' where id = $1", [customerId]);
-    });
-  });
-
-  describe("stripe events", () => {
-    const event = () => ({ eventId: uid("evt"), type: "checkout.session.completed", livemode: false, createdAt: new Date() });
-
-    it("applies an event once under 25 concurrent deliveries", async () => {
-      const e = event();
-      let applied = 0;
-      const outcomes = await Promise.all(
-        Array.from({ length: 25 }, () =>
-          runStripeEventOnce(t.database, e, async (tx) => {
-            applied++;
-            await tx.insert(customers).values({ id: `c-${e.eventId}`, email: `${e.eventId}@example.test` });
-          }),
-        ),
-      );
-      expect(applied).toBe(1);
-      expect(outcomes.filter((o) => o === "processed")).toHaveLength(1);
-      expect(outcomes.filter((o) => o === "duplicate")).toHaveLength(24);
-    });
-
-    it("records nothing when the effects fail, so the retry works", async () => {
-      const e = event();
-      await expect(runStripeEventOnce(t.database, e, () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
-      expect(await runStripeEventOnce(t.database, e, async () => {})).toBe("processed");
-      expect(await runStripeEventOnce(t.database, event(), null)).toBe("ignored");
     });
   });
 
@@ -469,6 +505,21 @@ describeWithDatabase("schema rules", (t) => {
       await refuse("inventory_reservations_final", "update inventory_reservations set status = 'released' where id = $1", [sold]);
       await refuse("print_inventory_quantities_derived", "update print_inventory set on_hand_qty = 99 where sku = $1", [sku]);
       await refuse("append_only", "delete from inventory_movements where sku = $1", [sku]);
+    });
+
+    it("takes only movements and holds whose facts agree", async () => {
+      const sku = await stocked(5);
+      for (const wrong of [{ kind: "sold", delta: 1 }, { kind: "received", delta: -1 }]) {
+        await refuseInsert("inventory_movements_delta_check", "inventory_movements", { id: uid("mov"), sku, idempotency_key: uid("k"), ...wrong });
+      }
+      const hold = { id: uid("res"), sku, reference: uid("cart"), quantity: 1 };
+      await refuseInsert("inventory_reservations_settled_check", "inventory_reservations", { ...hold, settled_at: new Date() });
+      await insert(t.sql, "inventory_reservations", hold);
+      await refuse("inventory_reservations_settled_check", "update inventory_reservations set settled_at = now() where id = $1", [hold.id]);
+      await q("update inventory_reservations set status = 'released', settled_at = now() where id = $1", [hold.id]);
+      for (const change of ["settled_at = now() + interval '1 second'", "expires_at = now()", "created_at = now()"]) {
+        await refuse("inventory_reservations_final", `update inventory_reservations set ${change} where id = $1`, [hold.id]);
+      }
     });
 
     it("allows a new hold after a release, and one live hold at a time", async () => {
@@ -505,7 +556,7 @@ describeWithDatabase("schema rules", (t) => {
   });
 
   describe("printing", () => {
-    const job = (orderId: string, overrides: Row = {}): Row => ({ id: uid("pj"), order_id: orderId, vendor: "prodigi", idempotency_key: uid("k"), fulfillment_mode: "direct_gift_mail", ...overrides });
+    const job = (orderId: string, overrides: Row = {}): Row => ({ id: uid("pj"), order_id: orderId, order_generation: 1, vendor: "prodigi", idempotency_key: uid("k"), fulfillment_mode: "direct_gift_mail", ...overrides });
 
     it("cannot print one line twice, at one vendor or across two", async () => {
       const { orderId } = await seedOrder(t.sql);
@@ -536,27 +587,14 @@ describeWithDatabase("schema rules", (t) => {
       await insert(t.sql, "print_job_items", line);
       return { orderId, itemId, jobId: j.id as string, line };
     };
-    const submit = "update print_jobs set status = 'submitting', attempts = attempts + 1 where id = $1";
-
-    it("submits nothing for an order being deleted, and still records what the vendor says", async () => {
-      const waiting = await queued();
-      const sent = await queued();
-      await q(submit, [sent.jobId]);
-      for (const { orderId } of [waiting, sent]) await startDeletion(t.sql, orderId);
-      await refuse("order_must_be_active", submit, [waiting.jobId]);
-      await refuse("order_must_be_active", "update print_jobs set status = 'accepted', vendor_order_id = 'v1' where id = $1", [waiting.jobId]);
-      await refuse("order_must_be_active", submit, [sent.jobId]); // a retry is another submission
-      await q("update print_jobs set status = 'cancelled' where id = $1", [waiting.jobId]);
-      await q("update print_jobs set status = 'accepted', vendor_order_id = $2 where id = $1", [sent.jobId, uid("v")]);
-    });
 
     it("never puts a job the vendor may have back in the queue, and still accepts a late answer", async () => {
       const { orderId, jobId } = await queued();
-      await refuse("print_jobs_attempts", "update print_jobs set status = 'submitting' where id = $1", [jobId]);
-      await q(submit, [jobId]);
+      await refuse("print_jobs_attempts", "update print_jobs set status = 'submitting', lease_owner = 'w', lease_expires_at = now() + interval '1 minute' where id = $1", [jobId]);
+      await claimPrintJob(t.sql, jobId, -1);
       await refuse("print_jobs_no_requeue", "update print_jobs set status = 'queued' where id = $1", [jobId]);
       await q("update print_jobs set next_attempt_at = now() + interval '1 minute', last_error_code = 'timeout' where id = $1", [jobId]);
-      await q(submit, [jobId]);
+      await claimPrintJob(t.sql, jobId);
       await refuse("print_jobs_attempts", "update print_jobs set attempts = 0 where id = $1", [jobId]);
       await startDeletion(t.sql, orderId);
       await q("update print_jobs set status = 'accepted', vendor_order_id = $2 where id = $1", [jobId, uid("v")]);
@@ -569,11 +607,11 @@ describeWithDatabase("schema rules", (t) => {
       await refuseInsert("print_jobs_start_queued", "print_jobs", job(orderId, { attempts: 1 }));
       const empty = job(orderId);
       await insert(t.sql, "print_jobs", empty);
-      await refuse("print_jobs_need_items", submit, [empty.id]);
+      await expectRefused(claimPrintJob(t.sql, String(empty.id)), "print_jobs_need_items");
 
       const { jobId, line } = await queued();
       await q("update print_job_items set copies = 2 where print_job_id = $1", [jobId]);
-      await q(submit, [jobId]);
+      await claimPrintJob(t.sql, jobId);
       await refuse("print_job_items_frozen", "update print_job_items set copies = 1 where print_job_id = $1", [jobId]);
       await refuse("print_job_items_frozen", "delete from print_job_items where print_job_id = $1", [jobId]);
       await refuseInsert("print_job_items_frozen", "print_job_items", { ...line, order_item_id: await seedItem(t.sql, line.order_id, 2) });
@@ -581,6 +619,7 @@ describeWithDatabase("schema rules", (t) => {
 
     it("records a vendor event once, for the vendor that owns the job", async () => {
       const { jobId } = await queued();
+      await claimPrintJob(t.sql, jobId);
       await refuse("print_jobs_vendor_order_check", "update print_jobs set status = 'accepted' where id = $1", [jobId]);
       const event = { id: uid("pe"), print_job_id: jobId, vendor: "prodigi", vendor_event_id: uid("v"), status: "accepted", occurred_at: new Date() };
       await insert(t.sql, "print_events", event);
@@ -600,16 +639,17 @@ describeWithDatabase("schema rules", (t) => {
       await refuseInsert("card_entitlements_batch_fk", "card_entitlements", { ...card, edition_id: b.editionId });
       await insert(t.sql, "card_entitlements", card);
       await refuseInsert("card_entitlements_hmac_idx", "card_entitlements", { ...card, copy_id: uid("copy") });
-      const prefix = "update card_entitlements set order_id = $2, order_item_id = $3, personalized_media_prefix = $4 where copy_id = $1";
       const { orderId } = await seedOrder(t.sql);
       const itemId = await seedItem(t.sql, orderId);
+      const bound = (overrides: Row = {}): Row => ({ ...card, copy_id: uid("copy"), secret_hmac_hex: sha256(uid("h")), order_id: orderId, order_item_id: itemId, order_generation: 1, ...overrides });
       for (const bad of ["orders/other/", `orders/${orderId}`, `orders/${orderId}x/`, `orders/${orderId}/../other/`]) {
-        await refuse("card_entitlements_media_prefix_check", prefix, [card.copy_id, orderId, itemId, bad]);
+        await refuseInsert("card_entitlements_media_prefix_check", "card_entitlements", bound({ personalized_media_prefix: bad }));
       }
-      await refuse("card_entitlements_item_fk", prefix, [card.copy_id, (await seedOrder(t.sql)).orderId, itemId, null]);
-      await refuse("card_entitlements_item_check", prefix, [card.copy_id, null, itemId, null]);
+      await refuseInsert("card_entitlements_item_fk", "card_entitlements", bound({ order_id: (await seedOrder(t.sql)).orderId }));
+      await refuseInsert("card_entitlements_item_check", "card_entitlements", bound({ order_id: null, order_generation: null }));
+      await refuseInsert("card_entitlements_generation_check", "card_entitlements", bound({ order_id: null, order_item_id: null }));
       // Two personalised lines in one order can have different media.
-      await q(prefix, [card.copy_id, orderId, itemId, `orders/${orderId}/${itemId}/`]);
+      await insert(t.sql, "card_entitlements", bound({ personalized_media_prefix: `orders/${orderId}/${itemId}/` }));
     });
 
     it("never moves an edition pointer backwards or swaps a bundle silently", async () => {
@@ -723,67 +763,17 @@ describeWithDatabase("schema rules", (t) => {
     });
   });
 
-  describe("QA", () => {
-    const decide = async (decision: string, reasons: string[]) => {
-      const { orderId } = await seedOrder(t.sql);
-      const key = await seedGrant(t.sql, orderId);
-      const jobId = uid("job");
-      await insert(t.sql, "mode_b_jobs", { id: jobId, order_id: orderId, order_generation: 1, attempt: 1, staging_key: key });
-      const id = uid("qa");
-      await insert(t.sql, "qa_decisions", { id, mode_b_job_id: jobId, order_id: orderId, decision, composite_score: 80, reason_codes: JSON.stringify(reasons), safety_pass: decision !== "auto_rejected" });
-      return id;
-    };
-
-    it("queues exceptions only, and only a human can review one", async () => {
-      const approved = await decide("auto_approved", []);
-      await refuseInsert("qa_exception_queue_escalation_fk", "qa_exception_queue", { id: uid("ex"), qa_decision_id: approved });
-      await refuseInsert("qa_exception_queue_escalated_only_check", "qa_exception_queue", { id: uid("ex"), qa_decision_id: approved, decision: "auto_approved" });
-      await expectRefused(decide("escalate_human_exception", []), "qa_decisions_reasons_check");
-      const escalated = await decide("escalate_human_exception", ["dpi_below_300:250"]);
-      const id = uid("ex");
-      const reviewer = await seedUser(t.sql, "operator");
-      await refuseInsert("qa_exception_queue_start_open", "qa_exception_queue", { id, qa_decision_id: escalated, status: "resolved", reviewer_id: reviewer, resolved_at: new Date(), resolution: "approved" });
-      await insert(t.sql, "qa_exception_queue", { id, qa_decision_id: escalated });
-      const claim = "update qa_exception_queue set status = 'claimed', claimed_at = now(), reviewer_id = $2 where id = $1";
-      await refuse("qa_exception_queue_human_reviewer_fk", claim, [id, await seedUser(t.sql, "agent")]);
-      await q(claim, [id, await seedUser(t.sql, "operator")]);
-      await refuse("qa_exception_queue_shape_check", "update qa_exception_queue set status = 'resolved', resolved_at = now() where id = $1", [id]);
-      await q("update qa_exception_queue set status = 'resolved', resolved_at = now(), resolution = 'approved' where id = $1", [id]);
-      await refuse("no_delete", "delete from qa_exception_queue where id = $1", [id]);
-      await refuse("qa_exception_queue_final", "update qa_exception_queue set resolution = 'rejected' where id = $1", [id]);
-    });
-  });
-
   describe("email, CRM and content", () => {
     it("clears the recipient once an email is final and refuses personal data in refs", async () => {
       const id = uid("em");
       const row = { id, template_name: "order_confirmation", idempotency_key: uid("k"), recipient_email: "a@example.test" };
       await insert(t.sql, "email_outbox", row);
       await refuseInsert("email_outbox_idempotency_idx", "email_outbox", { ...row, id: uid("em") });
-      await refuseInsert("email_outbox_refs_check", "email_outbox", { ...row, id: uid("em"), idempotency_key: uid("k"), template_refs: '{"to":"a@example.test"}' });
+      await refuseInsert("email_outbox_refs_typed", "email_outbox", { ...row, id: uid("em"), idempotency_key: uid("k"), template_refs: '{"to":"a@example.test"}' });
+      await q("update email_outbox set status = 'sending', attempts = 1, lease_expires_at = now() + interval '1 minute' where id = $1", [id]);
       await q("update email_outbox set status = 'sent', sent_at = now() where id = $1", [id]);
       expect((await q("select recipient_email from email_outbox where id = $1", [id])).rows).toEqual([{ recipient_email: null }]);
       await refuse("email_outbox_final", "update email_outbox set status = 'pending', sent_at = null, recipient_email = 'a@example.test' where id = $1", [id]);
-    });
-
-    it("cancels an order's unsent email when the order is DELETED, and accepts new email after it", async () => {
-      const { orderId } = await seedOrder(t.sql);
-      const email = (overrides: Row = {}): Row => ({ id: uid("em"), template_name: "order_shipped", idempotency_key: uid("k"), order_id: orderId, recipient_email: "a@example.test", ...overrides });
-      const [pending, sending, receipt] = [email(), email({ status: "sending" }), email({ template_name: "deletion_receipt" })];
-      await insert(t.sql, "email_outbox", pending);
-      await insert(t.sql, "email_outbox", sending);
-      await startDeletion(t.sql, orderId);
-      await finishDeletion(t.sql, orderId);
-      await insert(t.sql, "email_outbox", receipt);
-      const { rows } = await q("select id, status, recipient_email as to from email_outbox where order_id = $1 order by created_at", [orderId]);
-      expect(rows).toEqual([
-        { id: pending.id, status: "canceled", to: null },
-        { id: sending.id, status: "canceled", to: null },
-        { id: receipt.id, status: "pending", to: "a@example.test" },
-      ]);
-      // The provider had already taken that one: the record may say so.
-      await q("update email_outbox set status = 'sent', sent_at = now() where id = $1", [sending.id]);
-      await refuse("email_outbox_final", "update email_outbox set status = 'pending', recipient_email = 'a@example.test' where id = $1", [pending.id]);
     });
 
     it("keeps one copy of a customer's email and deletes a contact's history with it", async () => {
@@ -794,6 +784,45 @@ describeWithDatabase("schema rules", (t) => {
       await insert(t.sql, "crm_notes", { id: uid("note"), contact_id: contact.id, author_id: await seedUser(t.sql, "operator"), body: "hello" });
       await q("delete from crm_contacts where id = $1", [contact.id]);
       expect((await q("select 1 from crm_notes where contact_id = $1", [contact.id])).rowCount).toBe(0);
+    });
+
+    it("erases everything written about a customer, linked to them or to their address, and lets nothing back in", async () => {
+      const { customerId, orderId } = await seedOrder(t.sql);
+      const email = `${customerId.toLowerCase()}@example.test`;
+      const operator = await seedUser(t.sql, "operator");
+      const [linked, sharing, other] = [uid("con"), uid("con"), uid("con")];
+      await insert(t.sql, "crm_contacts", { id: linked, kind: "customer", display_name: "Jamie Example", company: "Example Co", customer_id: customerId });
+      await insert(t.sql, "crm_contacts", { id: sharing, kind: "press", display_name: "Jamie E.", email });
+      await insert(t.sql, "crm_contacts", { id: other, kind: "press", display_name: "Somebody Else", email: `${other.toLowerCase()}@example.test` });
+      const talk = (contact: string, overrides: Row = {}): Row => ({ id: uid("int"), contact_id: contact, channel: "email", direction: "inbound", summary: "Jamie asked about the gift", occurred_at: new Date(), ...overrides });
+      for (const contact of [linked, sharing, other]) {
+        await insert(t.sql, "crm_interactions", talk(contact));
+        await insert(t.sql, "crm_notes", { id: uid("note"), contact_id: contact, author_id: operator, body: "Jamie likes cats" });
+      }
+      await insert(t.sql, "crm_interactions", talk(other, { order_id: orderId }));
+      await insert(t.sql, "order_recipients", { order_id: orderId, recipient_name: "Jamie", address_line1: "1 Test St", city: "Test", postal_code: "00000", country_code: "US" });
+      const mail = mailFor({ recipient_email: email.toUpperCase(), template_refs: JSON.stringify({ order_id: orderId }) });
+      await insert(t.sql, "email_outbox", mail);
+
+      await refuse("crm_contacts_customer_frozen", "update crm_contacts set customer_id = null where id = $1", [linked]);
+      await q("update customers set erased_at = now(), email = null, name = null where id = $1", [customerId]);
+
+      const erased = { display_name: "Erased contact", company: null, email: null };
+      expect((await q("select display_name, company, email from crm_contacts where id = any($1)", [[linked, sharing]])).rows).toEqual([erased, erased]);
+      expect((await q("select display_name from crm_contacts where id = $1", [other])).rows).toEqual([{ display_name: "Somebody Else" }]);
+      expect((await q("select 1 from crm_notes where contact_id = any($1)", [[linked, sharing]])).rowCount).toBe(0);
+      expect((await q("select summary, count(*)::int as n from crm_interactions where contact_id = any($1) group by 1 order by 1", [[linked, sharing, other]])).rows).toEqual([
+        { summary: "Jamie asked about the gift", n: 1 },
+        { summary: "[erased]", n: 3 },
+      ]);
+      expect((await q("select 1 from order_recipients where order_id = $1", [orderId])).rowCount).toBe(0);
+      expect((await q("select status, recipient_email, template_refs from email_outbox where id = $1", [mail.id])).rows).toEqual([{ status: "canceled", recipient_email: null, template_refs: {} }]);
+
+      await refuse("customer_erased", "update crm_contacts set display_name = 'Jamie' where id = $1", [linked]);
+      await refuseInsert("customer_erased", "crm_contacts", { id: uid("con"), kind: "customer", display_name: "Jamie", customer_id: customerId });
+      await refuseInsert("customer_erased", "crm_notes", { id: uid("note"), contact_id: linked, author_id: operator, body: "Jamie" });
+      await refuseInsert("customer_erased", "crm_interactions", talk(other, { order_id: orderId }));
+      await refuse("customer_erased", "update crm_contacts set customer_id = $2 where id = $1", [other, customerId]);
     });
 
     it("schedules a post only with another human's approval of that exact revision", async () => {
@@ -847,7 +876,15 @@ describeWithDatabase("schema rules", (t) => {
       await q("insert into audit_log (occurred_at, actor_kind, action, outcome) values ('2001-01-01', 'anonymous', 'test.time', 'denied')");
       const { rows } = await q("select occurred_at > now() - interval '1 minute' as recent from audit_log where action = 'test.time'");
       expect(rows).toEqual([{ recent: true }]);
-      await refuse("audit_log_details_check", `insert into audit_log (actor_kind, action, outcome, details) values ('anonymous', 'test.pii', 'denied', '{"e":"a@example.test"}')`);
+      await refuse("audit_log_details_typed", `insert into audit_log (actor_kind, action, outcome, details) values ('anonymous', 'test.pii', 'denied', '{"e":"a@example.test"}')`);
+      for (const details of ['{"order_id":"Jamie Example"}', '{"reason":"Jamie called"}', '{"order_id":"a@example.test"}', '{"count":"3"}', '{"count":{"name":"Jamie"}}', '{"automatic":"yes"}', '["Jamie"]', '{"order_id":null}']) {
+        await refuse("audit_log_details_typed", "insert into audit_log (actor_kind, action, outcome, details) values ('anonymous', 'test.pii', 'denied', $1)", [details]);
+      }
+      await q(`insert into audit_log (actor_kind, action, outcome, details) values ('anonymous', 'test.ok', 'denied', '{"order_id":"ord_1","reason":"stale","count":3,"automatic":true}')`);
+      for (const target of ["a@example.test", "Jamie Example", "1 Test St"]) {
+        await expect(q("insert into audit_log (actor_kind, action, outcome, target_type, target_id) values ('anonymous', 'test.pii', 'denied', 'order', $1)", [target])).rejects.toMatchObject({ code: "23514" });
+      }
+      await expect(q("insert into audit_log (actor_kind, action, outcome, target_type, target_id) values ('anonymous', 'test.pii', 'denied', 'jamie', 'x')")).rejects.toMatchObject({ code: "23514" });
     });
 
     it("protects every table with row security and gives rapt_app no way to rewrite history", async () => {
@@ -856,12 +893,36 @@ describeWithDatabase("schema rules", (t) => {
       const grants = await q("select table_name as t, string_agg(privilege_type, ',' order by privilege_type) as p from information_schema.role_table_grants where grantee = 'rapt_app' and table_schema = 'public' group by 1");
       const by = new Map(grants.rows.map((r: { t: string; p: string }) => [r.t, r.p]));
       expect([...by.keys()].sort()).toEqual(tableNames);
-      for (const t of ["audit_log", "stripe_events", "consumed_approvals", "inventory_movements", "print_events", "qa_decisions", "ledger_entries", "content_revisions", "content_approvals", "email_events", "staging_upload_grants"]) {
+      for (const t of ["audit_log", "consumed_approvals", "inventory_movements", "print_events", "ledger_entries", "content_revisions", "content_approvals", "email_events", "staging_upload_grants", "payment_restrictions", "reinstatements", "copy_deletion_confirmations"]) {
         expect([t, by.get(t)]).toEqual([t, "INSERT,SELECT"]);
       }
-      expect(by.get("orders")).toBe("INSERT,SELECT,UPDATE");
+      expect(by.get("deletion_receipt_revisions")).toBe("SELECT");
+      expect(by.get("payments")).toBe("INSERT,SELECT,UPDATE");
+      // The promotion counter moves only through its two functions.
+      expect(by.get("orders")).toBe("INSERT,SELECT");
+      const columns = await q("select column_name as c from information_schema.columns where table_name = 'orders' and not has_column_privilege('rapt_app', 'public.orders', column_name, 'UPDATE')");
+      expect(columns.rows).toEqual([{ c: "in_flight_promotions" }]);
       const publicGrants = await q("select 1 from information_schema.role_table_grants where grantee = 'PUBLIC' and table_schema = 'public'");
       expect(publicGrants.rowCount).toBe(0);
+    });
+
+    it("leaves a table alone that this project does not own", async () => {
+      const files = ["0000_plane_c_base.sql", "0001_plane_c_rules.sql"].map((f) => readFileSync(new URL(`../../drizzle/${f}`, import.meta.url), "utf8"));
+      const name = `rapt_foreign_${uid("db").toLowerCase()}`;
+      await q(`create database ${name}`);
+      const client = new pg.Client({ ...t.connection(), database: name });
+      await client.connect();
+      try {
+        await client.query("create table somebody_elses (id text primary key, updated_at timestamptz)");
+        for (const file of files) for (const statement of file.split("--> statement-breakpoint")) await client.query(statement);
+        const { rows } = await client.query(`select relrowsecurity as rls,
+          (select count(*)::int from pg_trigger where tgrelid = c.oid) as triggers,
+          has_table_privilege('rapt_app', c.oid, 'select') as readable from pg_class c where relname = 'somebody_elses'`);
+        expect(rows).toEqual([{ rls: false, triggers: 0, readable: false }]);
+      } finally {
+        await client.end();
+        await q(`drop database ${name}`);
+      }
     });
 
     it("lets rapt_app run the triggers it depends on, and nothing destructive", async () => {

@@ -5,7 +5,11 @@ import { orderItems, orders } from "./orders.js";
 
 const VENDORS = ["prodigi", "truesense", "cardly", "local_la"] as const;
 
-/** One submission to one vendor. Leaves `queued` only while the order is ACTIVE, and never returns to it (triggers). The address is read from `order_recipients`, never copied here. */
+/**
+ * One submission to one vendor, for one generation of its order. Every attempt to hand it over is a
+ * claim: it needs an order that may print (`rapt_order_block_reason`), raises `attempts` and holds a
+ * lease (triggers). The address is read from `order_recipients`, never copied here.
+ */
 export const printJobs = pgTable(
   "print_jobs",
   {
@@ -13,6 +17,7 @@ export const printJobs = pgTable(
     orderId: text("order_id")
       .notNull()
       .references(() => orders.id),
+    orderGeneration: integer("order_generation").notNull(),
     vendor: text("vendor").notNull(),
     vendorOrderId: text("vendor_order_id"),
     idempotencyKey: text("idempotency_key").notNull(),
@@ -21,6 +26,9 @@ export const printJobs = pgTable(
     costCents: integer("cost_cents"),
     attempts: integer("attempts").notNull().default(0),
     nextAttemptAt: tstz("next_attempt_at").notNull().defaultNow(),
+    /** Set while `submitting`, cleared by trigger when it ends. Nobody else may retry before it expires. */
+    leaseOwner: text("lease_owner"),
+    leaseExpiresAt: tstz("lease_expires_at"),
     lastErrorCode: text("last_error_code"),
     trackingNumber: text("tracking_number"),
     trackingUrl: text("tracking_url"),
@@ -60,6 +68,7 @@ export const printJobs = pgTable(
       "print_jobs_vendor_order_check",
       sql`status not in ('accepted', 'in_production', 'shipped', 'delivered') or vendor_order_id is not null`,
     ),
+    check("print_jobs_lease_check", sql`(status = 'submitting') = (lease_owner is not null and lease_expires_at is not null)`),
     check("print_jobs_counts_check", sql`attempts >= 0 and (cost_cents is null or cost_cents >= 0)`),
     check("print_jobs_error_code_check", reasonCode("last_error_code")),
   ],

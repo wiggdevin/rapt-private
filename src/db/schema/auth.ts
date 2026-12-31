@@ -84,6 +84,8 @@ export const authSessions = pgTable(
     expiresAt: tstz("expires_at").notNull(),
     ipAddress: text("ip_address"),
     userAgent: text("user_agent"),
+    /** Written at most once a minute. A session unused for too long is refused and removed. */
+    lastSeenAt: tstz("last_seen_at").notNull().defaultNow(),
     createdAt: createdAtColumn(),
     updatedAt: tstz("updated_at").notNull().defaultNow(),
   },

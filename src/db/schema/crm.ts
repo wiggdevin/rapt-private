@@ -7,7 +7,8 @@ import { customers, orders } from "./orders.js";
 /**
  * People and companies we talk to. A contact linked to a customer reads its email from
  * `customers` and may not keep a second copy. Deleting a contact removes its notes, tags and
- * interactions.
+ * interactions. Erasing a customer clears the contact's name, company, notes, tags and summaries
+ * (trigger), and nothing new can be written about them.
  */
 export const crmContacts = pgTable(
   "crm_contacts",
@@ -27,6 +28,7 @@ export const crmContacts = pgTable(
     uniqueIndex("crm_contacts_email_idx").on(t.email),
     index("crm_contacts_owner_idx").on(t.ownerId),
     index("crm_contacts_kind_idx").on(t.kind, t.updatedAt),
+    index("crm_contacts_recent_idx").on(t.updatedAt.desc(), t.id.desc()),
     check("crm_contacts_kind_check", oneOf("kind", ["customer", "retailer", "press", "partner", "other"])),
     check(
       "crm_contacts_email_check",

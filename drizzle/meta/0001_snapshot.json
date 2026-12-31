@@ -1,6 +1,6 @@
 {
-  "id": "71992e3c-af8c-4e32-b357-b10859054e48",
-  "prevId": "6216ad98-fd87-42a7-808d-b27e1a7a11cc",
+  "id": "d2ea81bd-ff55-4058-9ac8-f811dda330d4",
+  "prevId": "839de216-b72e-41d2-9323-c7bb6e9924ba",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -541,6 +541,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "last_seen_at": {
+          "name": "last_seen_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
         },
         "created_at": {
           "name": "created_at",
@@ -1400,6 +1407,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "order_generation": {
+          "name": "order_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
         "edition_id": {
           "name": "edition_id",
           "type": "text",
@@ -1434,6 +1447,12 @@
         "personalized_media_prefix": {
           "name": "personalized_media_prefix",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "restricted_at": {
+          "name": "restricted_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
@@ -1599,6 +1618,10 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
+        "card_entitlements_generation_check": {
+          "name": "card_entitlements_generation_check",
+          "value": "(order_id is null) = (order_generation is null)"
+        },
         "card_entitlements_item_check": {
           "name": "card_entitlements_item_check",
           "value": "order_item_id is null or order_id is not null"
@@ -1828,6 +1851,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": 1
+        },
+        "restricted_at": {
+          "name": "restricted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "updated_at": {
           "name": "updated_at",
@@ -2127,6 +2156,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "revoked_by_kind": {
+          "name": "revoked_by_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'human'"
         }
       },
       "indexes": {
@@ -2213,25 +2249,27 @@
           "onUpdate": "no action",
           "onDelete": "no action"
         },
-        "publication_approvals_revoked_by_auth_users_id_fk": {
-          "name": "publication_approvals_revoked_by_auth_users_id_fk",
-          "tableFrom": "publication_approvals",
-          "columnsFrom": [
-            "revoked_by"
-          ],
-          "tableTo": "auth_users",
-          "columnsTo": [
-            "id"
-          ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
-        },
         "publication_approvals_human_approver_fk": {
           "name": "publication_approvals_human_approver_fk",
           "tableFrom": "publication_approvals",
           "columnsFrom": [
             "approver_id",
             "approver_kind"
+          ],
+          "tableTo": "auth_users",
+          "columnsTo": [
+            "id",
+            "principal_kind"
+          ],
+          "onUpdate": "no action",
+          "onDelete": "no action"
+        },
+        "publication_approvals_human_revoker_fk": {
+          "name": "publication_approvals_human_revoker_fk",
+          "tableFrom": "publication_approvals",
+          "columnsFrom": [
+            "revoked_by",
+            "revoked_by_kind"
           ],
           "tableTo": "auth_users",
           "columnsTo": [
@@ -2264,6 +2302,10 @@
       },
       "policies": {},
       "checkConstraints": {
+        "publication_approvals_revoker_kind_check": {
+          "name": "publication_approvals_revoker_kind_check",
+          "value": "revoked_by_kind = 'human'"
+        },
         "publication_approvals_status_check": {
           "name": "publication_approvals_status_check",
           "value": "\"status\" in ('proposed', 'approved', 'denied', 'revoked')"
@@ -2307,6 +2349,142 @@
         "publication_approvals_rollback_targets_check": {
           "name": "publication_approvals_rollback_targets_check",
           "value": "jsonb_typeof(pre_signed_rollback_targets) = 'array'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.reinstatements": {
+      "name": "reinstatements",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "subject_kind": {
+          "name": "subject_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_id": {
+          "name": "subject_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "decided_by": {
+          "name": "decided_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "decided_by_kind": {
+          "name": "decided_by_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'human'"
+        },
+        "decision_ref": {
+          "name": "decision_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "transaction_id": {
+          "name": "transaction_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        }
+      },
+      "indexes": {
+        "reinstatements_subject_idx": {
+          "name": "reinstatements_subject_idx",
+          "columns": [
+            {
+              "expression": "subject_kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "with": {},
+          "method": "btree",
+          "concurrently": false
+        },
+        "reinstatements_decided_by_idx": {
+          "name": "reinstatements_decided_by_idx",
+          "columns": [
+            {
+              "expression": "decided_by",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "with": {},
+          "method": "btree",
+          "concurrently": false
+        }
+      },
+      "foreignKeys": {
+        "reinstatements_human_owner_fk": {
+          "name": "reinstatements_human_owner_fk",
+          "tableFrom": "reinstatements",
+          "columnsFrom": [
+            "decided_by",
+            "decided_by_kind"
+          ],
+          "tableTo": "auth_users",
+          "columnsTo": [
+            "id",
+            "principal_kind"
+          ],
+          "onUpdate": "no action",
+          "onDelete": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "reinstatements_subject_kind_check": {
+          "name": "reinstatements_subject_kind_check",
+          "value": "\"subject_kind\" in ('edition', 'copy')"
+        },
+        "reinstatements_human_only_check": {
+          "name": "reinstatements_human_only_check",
+          "value": "decided_by_kind = 'human'"
+        },
+        "reinstatements_decision_ref_check": {
+          "name": "reinstatements_decision_ref_check",
+          "value": "(\"decision_ref\" is null or \"decision_ref\" ~ '^[A-Za-z0-9_.:-]{1,120}$')"
         }
       },
       "isRLSEnabled": false
@@ -2962,11 +3140,11 @@
         },
         "orders_status_check": {
           "name": "orders_status_check",
-          "value": "\"status\" in ('pending_payment', 'paid', 'generating', 'qa_flagged', 'printing', 'shipped', 'delivered', 'refunded', 'canceled')"
+          "value": "\"status\" in ('pending_payment', 'payment_failed', 'paid', 'generating', 'qa_flagged', 'printing', 'shipped', 'delivered', 'refunded', 'canceled')"
         },
         "orders_paid_check": {
           "name": "orders_paid_check",
-          "value": "status in ('pending_payment', 'canceled') or paid_at is not null"
+          "value": "status in ('pending_payment', 'payment_failed', 'canceled') or paid_at is not null"
         },
         "orders_currency_check": {
           "name": "orders_currency_check",
@@ -3135,6 +3313,97 @@
         },
         "disputes_reason_check": {
           "name": "disputes_reason_check",
+          "value": "(\"reason_code\" is null or \"reason_code\" ~ '^[A-Za-z0-9_.:-]{1,120}$')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.payment_restrictions": {
+      "name": "payment_restrictions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "stripe_payment_intent_id": {
+          "name": "stripe_payment_intent_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "provider_ref": {
+          "name": "provider_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reason_code": {
+          "name": "reason_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recorded_at": {
+          "name": "recorded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "payment_restrictions_source_idx": {
+          "name": "payment_restrictions_source_idx",
+          "columns": [
+            {
+              "expression": "stripe_payment_intent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "provider_ref",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "with": {},
+          "method": "btree",
+          "concurrently": false
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "payment_restrictions_kind_check": {
+          "name": "payment_restrictions_kind_check",
+          "value": "\"kind\" in ('refund', 'dispute')"
+        },
+        "payment_restrictions_ids_check": {
+          "name": "payment_restrictions_ids_check",
+          "value": "stripe_payment_intent_id ~ '^[A-Za-z0-9_-]{1,255}$' and provider_ref ~ '^[A-Za-z0-9_-]{1,255}$'"
+        },
+        "payment_restrictions_reason_check": {
+          "name": "payment_restrictions_reason_check",
           "value": "(\"reason_code\" is null or \"reason_code\" ~ '^[A-Za-z0-9_.:-]{1,120}$')"
         }
       },
@@ -3446,103 +3715,6 @@
       },
       "isRLSEnabled": false
     },
-    "public.stripe_events": {
-      "name": "stripe_events",
-      "schema": "",
-      "columns": {
-        "event_id": {
-          "name": "event_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "type": {
-          "name": "type",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "object_id": {
-          "name": "object_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "livemode": {
-          "name": "livemode",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "outcome": {
-          "name": "outcome",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'processed'"
-        },
-        "stripe_created_at": {
-          "name": "stripe_created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "processed_at": {
-          "name": "processed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "stripe_events_object_idx": {
-          "name": "stripe_events_object_idx",
-          "columns": [
-            {
-              "expression": "object_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "with": {},
-          "method": "btree",
-          "concurrently": false
-        },
-        "stripe_events_processed_idx": {
-          "name": "stripe_events_processed_idx",
-          "columns": [
-            {
-              "expression": "processed_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "with": {},
-          "method": "btree",
-          "concurrently": false
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "stripe_events_id_check": {
-          "name": "stripe_events_id_check",
-          "value": "event_id ~ '^evt_[A-Za-z0-9_]{1,250}$'"
-        },
-        "stripe_events_outcome_check": {
-          "name": "stripe_events_outcome_check",
-          "value": "\"outcome\" in ('processed', 'ignored')"
-        }
-      },
-      "isRLSEnabled": false
-    },
     "public.print_events": {
       "name": "print_events",
       "schema": "",
@@ -3796,6 +3968,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "order_generation": {
+          "name": "order_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
         "vendor": {
           "name": "vendor",
           "type": "text",
@@ -3846,6 +4024,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "lease_owner": {
+          "name": "lease_owner",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lease_expires_at": {
+          "name": "lease_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "last_error_code": {
           "name": "last_error_code",
@@ -4040,6 +4230,10 @@
           "name": "print_jobs_vendor_order_check",
           "value": "status not in ('accepted', 'in_production', 'shipped', 'delivered') or vendor_order_id is not null"
         },
+        "print_jobs_lease_check": {
+          "name": "print_jobs_lease_check",
+          "value": "(status = 'submitting') = (lease_owner is not null and lease_expires_at is not null)"
+        },
         "print_jobs_counts_check": {
           "name": "print_jobs_counts_check",
           "value": "attempts >= 0 and (cost_cents is null or cost_cents >= 0)"
@@ -4092,12 +4286,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'queued'"
-        },
-        "qa_score": {
-          "name": "qa_score",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
         },
         "ai_vendor_job_id": {
           "name": "ai_vendor_job_id",
@@ -4265,16 +4453,7 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "mode_b_jobs_id_order_key": {
-          "name": "mode_b_jobs_id_order_key",
-          "columns": [
-            "id",
-            "order_id"
-          ],
-          "nullsNotDistinct": false
-        }
-      },
+      "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
         "mode_b_jobs_staging_key_check": {
@@ -4291,7 +4470,7 @@
         },
         "mode_b_jobs_numbers_check": {
           "name": "mode_b_jobs_numbers_check",
-          "value": "run_count >= 0 and (qa_score is null or qa_score between 0 and 100)"
+          "value": "run_count >= 0"
         },
         "mode_b_jobs_error_code_check": {
           "name": "mode_b_jobs_error_code_check",
@@ -4400,6 +4579,27 @@
           "columns": [
             {
               "expression": "order_item_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "with": {},
+          "method": "btree",
+          "concurrently": false
+        },
+        "registered_media_copies_location_idx": {
+          "name": "registered_media_copies_location_idx",
+          "columns": [
+            {
+              "expression": "order_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "location",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -4627,6 +4827,69 @@
       },
       "isRLSEnabled": false
     },
+    "public.copy_deletion_confirmations": {
+      "name": "copy_deletion_confirmations",
+      "schema": "",
+      "columns": {
+        "copy_id": {
+          "name": "copy_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "confirmed_at": {
+          "name": "confirmed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "confirmed_by": {
+          "name": "confirmed_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "evidence_ref": {
+          "name": "evidence_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recorded_at": {
+          "name": "recorded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "copy_deletion_confirmations_copy_id_registered_media_copies_id_fk": {
+          "name": "copy_deletion_confirmations_copy_id_registered_media_copies_id_fk",
+          "tableFrom": "copy_deletion_confirmations",
+          "columnsFrom": [
+            "copy_id"
+          ],
+          "tableTo": "registered_media_copies",
+          "columnsTo": [
+            "id"
+          ],
+          "onUpdate": "no action",
+          "onDelete": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "copy_deletion_confirmations_evidence_check": {
+          "name": "copy_deletion_confirmations_evidence_check",
+          "value": "(\"evidence_ref\" is null or \"evidence_ref\" ~ '^[A-Za-z0-9_.:-]{1,120}$')"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.deletion_external_copies": {
       "name": "deletion_external_copies",
       "schema": "",
@@ -4726,6 +4989,84 @@
           "value": "(status = 'confirmed') = (confirmed_at is not null)"
         }
       },
+      "isRLSEnabled": false
+    },
+    "public.deletion_receipt_revisions": {
+      "name": "deletion_receipt_revisions",
+      "schema": "",
+      "columns": {
+        "receipt_id": {
+          "name": "receipt_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "revision": {
+          "name": "revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "internal_prefix_empty_verified_at": {
+          "name": "internal_prefix_empty_verified_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "finalized_at": {
+          "name": "finalized_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lines": {
+          "name": "lines",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "recorded_at": {
+          "name": "recorded_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "deletion_receipt_revisions_receipt_id_deletion_receipts_receipt_id_fk": {
+          "name": "deletion_receipt_revisions_receipt_id_deletion_receipts_receipt_id_fk",
+          "tableFrom": "deletion_receipt_revisions",
+          "columnsFrom": [
+            "receipt_id"
+          ],
+          "tableTo": "deletion_receipts",
+          "columnsTo": [
+            "receipt_id"
+          ],
+          "onUpdate": "no action",
+          "onDelete": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "deletion_receipt_revisions_receipt_id_revision_pk": {
+          "name": "deletion_receipt_revisions_receipt_id_revision_pk",
+          "columns": [
+            "receipt_id",
+            "revision"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.deletion_receipts": {
@@ -4839,368 +5180,6 @@
       },
       "isRLSEnabled": false
     },
-    "public.qa_decisions": {
-      "name": "qa_decisions",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "mode_b_job_id": {
-          "name": "mode_b_job_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "order_id": {
-          "name": "order_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "decision": {
-          "name": "decision",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "composite_score": {
-          "name": "composite_score",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "reason_codes": {
-          "name": "reason_codes",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "face_visibility_score": {
-          "name": "face_visibility_score",
-          "type": "real",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "crop_alignment_score": {
-          "name": "crop_alignment_score",
-          "type": "real",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "qr_readability_score": {
-          "name": "qr_readability_score",
-          "type": "real",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "print_dpi": {
-          "name": "print_dpi",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "safety_pass": {
-          "name": "safety_pass",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "decided_at": {
-          "name": "decided_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "qa_decisions_job_idx": {
-          "name": "qa_decisions_job_idx",
-          "columns": [
-            {
-              "expression": "mode_b_job_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "with": {},
-          "method": "btree",
-          "concurrently": false
-        },
-        "qa_decisions_order_idx": {
-          "name": "qa_decisions_order_idx",
-          "columns": [
-            {
-              "expression": "order_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "with": {},
-          "method": "btree",
-          "concurrently": false
-        },
-        "qa_decisions_decided_idx": {
-          "name": "qa_decisions_decided_idx",
-          "columns": [
-            {
-              "expression": "decided_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "decision",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "with": {},
-          "method": "btree",
-          "concurrently": false
-        }
-      },
-      "foreignKeys": {
-        "qa_decisions_job_order_fk": {
-          "name": "qa_decisions_job_order_fk",
-          "tableFrom": "qa_decisions",
-          "columnsFrom": [
-            "mode_b_job_id",
-            "order_id"
-          ],
-          "tableTo": "mode_b_jobs",
-          "columnsTo": [
-            "id",
-            "order_id"
-          ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "qa_decisions_id_decision_key": {
-          "name": "qa_decisions_id_decision_key",
-          "columns": [
-            "id",
-            "decision"
-          ],
-          "nullsNotDistinct": false
-        }
-      },
-      "policies": {},
-      "checkConstraints": {
-        "qa_decisions_decision_check": {
-          "name": "qa_decisions_decision_check",
-          "value": "\"decision\" in ('auto_approved', 'escalate_human_exception', 'auto_rejected')"
-        },
-        "qa_decisions_score_check": {
-          "name": "qa_decisions_score_check",
-          "value": "composite_score between 0 and 100"
-        },
-        "qa_decisions_reasons_check": {
-          "name": "qa_decisions_reasons_check",
-          "value": "jsonb_typeof(reason_codes) = 'array' and (decision = 'auto_approved') = (jsonb_array_length(reason_codes) = 0)"
-        },
-        "qa_decisions_safety_check": {
-          "name": "qa_decisions_safety_check",
-          "value": "safety_pass or decision = 'auto_rejected'"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.qa_exception_queue": {
-      "name": "qa_exception_queue",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "qa_decision_id": {
-          "name": "qa_decision_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "decision": {
-          "name": "decision",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'escalate_human_exception'"
-        },
-        "status": {
-          "name": "status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'open'"
-        },
-        "reviewer_id": {
-          "name": "reviewer_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "reviewer_kind": {
-          "name": "reviewer_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'human'"
-        },
-        "claimed_at": {
-          "name": "claimed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "resolution": {
-          "name": "resolution",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "resolution_note": {
-          "name": "resolution_note",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "resolved_at": {
-          "name": "resolved_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "qa_exception_queue_decision_idx": {
-          "name": "qa_exception_queue_decision_idx",
-          "columns": [
-            {
-              "expression": "qa_decision_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "with": {},
-          "method": "btree",
-          "concurrently": false
-        },
-        "qa_exception_queue_open_idx": {
-          "name": "qa_exception_queue_open_idx",
-          "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "with": {},
-          "method": "btree",
-          "where": "status <> 'resolved'",
-          "concurrently": false
-        },
-        "qa_exception_queue_reviewer_idx": {
-          "name": "qa_exception_queue_reviewer_idx",
-          "columns": [
-            {
-              "expression": "reviewer_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "with": {},
-          "method": "btree",
-          "concurrently": false
-        }
-      },
-      "foreignKeys": {
-        "qa_exception_queue_escalation_fk": {
-          "name": "qa_exception_queue_escalation_fk",
-          "tableFrom": "qa_exception_queue",
-          "columnsFrom": [
-            "qa_decision_id",
-            "decision"
-          ],
-          "tableTo": "qa_decisions",
-          "columnsTo": [
-            "id",
-            "decision"
-          ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
-        },
-        "qa_exception_queue_human_reviewer_fk": {
-          "name": "qa_exception_queue_human_reviewer_fk",
-          "tableFrom": "qa_exception_queue",
-          "columnsFrom": [
-            "reviewer_id",
-            "reviewer_kind"
-          ],
-          "tableTo": "auth_users",
-          "columnsTo": [
-            "id",
-            "principal_kind"
-          ],
-          "onUpdate": "no action",
-          "onDelete": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "qa_exception_queue_escalated_only_check": {
-          "name": "qa_exception_queue_escalated_only_check",
-          "value": "decision = 'escalate_human_exception'"
-        },
-        "qa_exception_queue_reviewer_kind_check": {
-          "name": "qa_exception_queue_reviewer_kind_check",
-          "value": "reviewer_kind = 'human'"
-        },
-        "qa_exception_queue_shape_check": {
-          "name": "qa_exception_queue_shape_check",
-          "value": "case status\n        when 'open' then reviewer_id is null and claimed_at is null and resolution is null and resolved_at is null\n        when 'claimed' then reviewer_id is not null and claimed_at is not null and resolution is null and resolved_at is null\n        when 'resolved' then reviewer_id is not null and resolved_at is not null and resolution is not null and resolution in ('approved', 'rejected', 'reupload_requested')\n        else false\n      end"
-        }
-      },
-      "isRLSEnabled": false
-    },
     "public.email_events": {
       "name": "email_events",
       "schema": "",
@@ -5300,8 +5279,20 @@
           "primaryKey": false,
           "notNull": false
         },
+        "order_generation": {
+          "name": "order_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
         "customer_id": {
           "name": "customer_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "deletion_receipt_id": {
+          "name": "deletion_receipt_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -5455,6 +5446,21 @@
           "with": {},
           "method": "btree",
           "concurrently": false
+        },
+        "email_outbox_receipt_idx": {
+          "name": "email_outbox_receipt_idx",
+          "columns": [
+            {
+              "expression": "deletion_receipt_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "with": {},
+          "method": "btree",
+          "concurrently": false
         }
       },
       "foreignKeys": {
@@ -5483,12 +5489,33 @@
           ],
           "onUpdate": "no action",
           "onDelete": "no action"
+        },
+        "email_outbox_deletion_receipt_id_deletion_receipts_receipt_id_fk": {
+          "name": "email_outbox_deletion_receipt_id_deletion_receipts_receipt_id_fk",
+          "tableFrom": "email_outbox",
+          "columnsFrom": [
+            "deletion_receipt_id"
+          ],
+          "tableTo": "deletion_receipts",
+          "columnsTo": [
+            "receipt_id"
+          ],
+          "onUpdate": "no action",
+          "onDelete": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
+        "email_outbox_generation_check": {
+          "name": "email_outbox_generation_check",
+          "value": "(order_id is null) = (order_generation is null)"
+        },
+        "email_outbox_receipt_check": {
+          "name": "email_outbox_receipt_check",
+          "value": "(template_name = 'deletion_receipt') = (deletion_receipt_id is not null) and (deletion_receipt_id is null or order_id is not null)"
+        },
         "email_outbox_template_check": {
           "name": "email_outbox_template_check",
           "value": "template_name ~ '^[a-z][a-z0-9_]{1,63}$'"
@@ -5764,6 +5791,27 @@
               "expression": "updated_at",
               "isExpression": false,
               "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "with": {},
+          "method": "btree",
+          "concurrently": false
+        },
+        "crm_contacts_recent_idx": {
+          "name": "crm_contacts_recent_idx",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
               "nulls": "last"
             }
           ],
@@ -6974,6 +7022,14 @@
         "audit_log_outcome_check": {
           "name": "audit_log_outcome_check",
           "value": "\"outcome\" in ('allowed', 'denied', 'failed')"
+        },
+        "audit_log_target_type_check": {
+          "name": "audit_log_target_type_check",
+          "value": "target_type is null or \"target_type\" in ('batch', 'card', 'contact', 'content', 'customer', 'deletion_receipt', 'dispute', 'edition', 'email', 'invite', 'media_copy', 'mode_b_job', 'order', 'order_item', 'passkey', 'payment', 'print_job', 'publication_approval', 'refund', 'reinstatement', 'reservation', 'session', 'sku', 'upload_grant', 'user')"
+        },
+        "audit_log_target_id_check": {
+          "name": "audit_log_target_id_check",
+          "value": "target_id is null or target_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'"
         },
         "audit_log_reason_check": {
           "name": "audit_log_reason_check",
