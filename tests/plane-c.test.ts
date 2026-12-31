@@ -10,6 +10,13 @@ import { evaluateAutomatedQaGate } from "../src/qa/gate.js";
 import { verifyStripeWebhookSignature } from "../src/stripe/webhooks.js";
 
 const FAKE_SHA = "a".repeat(64);
+/** A horizon of 60 s. */
+const FENCE_LIMITS = {
+  maxTokenLifeSeconds: 30,
+  maxJobRuntimeSeconds: 10,
+  maxUploadTransferSeconds: 15,
+  transactionDelayAllowanceSeconds: 5,
+};
 
 describe("rapt-private Hardened Plane C Core", () => {
   it("normalizes extra DB fields before signing and enforces manifest currency (TTL + minRequiredLedgerSeq)", () => {
@@ -60,12 +67,12 @@ describe("rapt-private Hardened Plane C Core", () => {
     let clockMs = Date.UTC(2027, 0, 10, 12, 0, 0);
     const now = () => new Date(clockMs);
     const bucket = new InMemoryMediaBucket(now);
-    const store = new InMemoryDurableDeletionStore();
-    const fence = new RaceFreeDeletionFence(bucket, store, { now, maxGrantHorizonMs: 60_000 });
+    const store = new InMemoryDurableDeletionStore(now);
+    const fence = new RaceFreeDeletionFence(bucket, store, { limits: FENCE_LIMITS });
 
     await fence.registerActiveOrder("ord-100");
     const grant = await fence.issueSingleKeyStagingGrant("ord-100", 1);
-    await bucket.putObject(grant.key, "rendered-face-clip-bytes", grant.expiresAtMs);
+    const { etag } = await bucket.putObject(grant.key, "rendered-face-clip-bytes", grant.expiresAtMs);
     bucket.addMultipartUpload("staging/ord-100/1/mp-1");
 
     // Refund arrives -> terminal DELETING & durable DELETE_ORDER recorded
@@ -98,6 +105,7 @@ describe("rapt-private Hardened Plane C Core", () => {
           orderId: "ord-100",
           jobGeneration: grant.generation,
           stagingKey: grant.key,
+          verifiedEtag: etag,
           finalFilename: "final.mp4",
         })
       ).promoted,
@@ -157,12 +165,12 @@ describe("rapt-private Hardened Plane C Core", () => {
         return super.recordDurableDeleteOrder(orderId, orderGeneration);
       }
     }
-    const store = new FaultyStore();
-    const fence = new RaceFreeDeletionFence(bucket, store, { now, maxGrantHorizonMs: 60_000 });
+    const store = new FaultyStore(now);
+    const fence = new RaceFreeDeletionFence(bucket, store, { limits: FENCE_LIMITS });
 
     await fence.registerActiveOrder("ord-race");
     const grant = await fence.issueSingleKeyStagingGrant("ord-race", 1);
-    await bucket.putObject(grant.key, "payload", grant.expiresAtMs);
+    const { etag } = await bucket.putObject(grant.key, "payload", grant.expiresAtMs);
 
     // Exact boundary: now === grant.expiresAtMs MUST be rejected!
     clockMs = grant.expiresAtMs;
@@ -172,27 +180,28 @@ describe("rapt-private Hardened Plane C Core", () => {
     clockMs = Date.UTC(2027, 0, 10, 12, 0, 10);
     let releaseCopy!: () => void;
     const origCopy = bucket.copyObject.bind(bucket);
-    bucket.copyObject = async (s, d) => {
+    bucket.copyObject = async (s, d, condition) => {
       await new Promise<void>((r) => {
         releaseCopy = r;
       });
-      return origCopy(s, d);
+      return origCopy(s, d, condition);
     };
 
     const promotePromise = fence.promoteStagingToFinal({
       orderId: "ord-race",
       jobGeneration: grant.generation,
       stagingKey: grant.key,
+      verifiedEtag: etag,
       finalFilename: "final.mp4",
     });
 
-    // Wait a tick so promote has acquired its slot and is paused inside copyObject
+    // Wait a tick so promote has registered its copy and is paused inside copyObject
     await new Promise((r) => setTimeout(r, 5));
 
     // First initiateDeletion transitions ACTIVE -> DELETING, then fails durable log
     await expect(fence.initiateDeletion("ord-race")).rejects.toThrow(/Simulated transient/);
 
-    // Unblock in-flight promotion so it finishes and calls releasePromotionSlot!
+    // Unblock in-flight promotion so it finishes and calls releaseCopy!
     releaseCopy();
     const promoRes = await promotePromise;
     expect(promoRes.promoted).toBe(true);
