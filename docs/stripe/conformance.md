@@ -15,7 +15,8 @@ it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(openStore), 120_000);
 
 `openStore` returns a new, empty `StripeStore`. Every case opens at least one and closes it. The ones
 that let a worker die at every step open one per step, so make it quick: truncate the tables instead of
-creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in 12 seconds.
+creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in half a minute, and
+the slowest case in 12 seconds.
 
 ## What the store has to offer
 
@@ -30,12 +31,13 @@ creating a database. A throwaway adapter on a local Postgres 16 ran the whole li
 
 **`atStep` is what makes the kit worth running.** Await it before every statement goes out and again when
 its reply is in, `begin` and `commit` included. The kit uses it to stop a worker at each of those points
-in turn, to hold it up there, and to look at the store from outside. If it throws, that process died:
-send nothing more, not even `rollback`, close the connection and let the error through.
+in turn, to hold it up there, and to look at the store from outside. If it throws, the connection broke:
+send nothing more on it, not even `rollback`, close it and let the error through. A process that died
+keeps throwing. If only one statement failed, the next call goes through on a new connection.
 
 ```ts
 async function query(client: PoolClient, text: string, values?: unknown[]) {
-  await atStep(); // the process dies before the statement is sent
+  await atStep(); // it breaks before the statement is sent
   const result = await client.query(text, values);
   await atStep(); // it is done, and the reply is lost
   return result;
@@ -51,20 +53,23 @@ An adapter that never calls it fails, so the cases cannot pass by accident.
   dies. A repeat changes nothing, in any state, also when it arrives in the middle of the first one.
   Every field comes back as it went in.
 - **Claiming.** Lanes, due times, order, limits, leases and retry delays. Two workers never get one
-  event. A worker that lost its lease can change nothing, not even after the event has moved on.
-- **Restricting.** Any one id is enough, and a missing id matches nothing. Every event holds on its own. A
-  withdrawal is never turned away. The card is off at every moment of the handover, also for a read that
-  the handover happens in the middle of.
+  event. A worker that lost its lease can change nothing, not even after the event has moved on. An event
+  is never given up, however often it fails.
+- **Restricting.** Any one id is enough, and a missing id matches nothing. Every event holds on its own,
+  for as long as it takes. A withdrawal is never turned away, and says so if it failed. A dispute that was
+  won or a refund that failed does not bring the card back. The card is off at every moment of the
+  handover, also for a read that the handover happens in the middle of. A read that fails is never a yes.
 - **Arriving in any order.** All 24 orders of a payment, two refund events and a lost dispute end the
-  same. A card refunded before it was paid never plays. A withdrawal does not wait for a payment that is
-  held up.
-- **Crashing.** A payment, a refund and a dispute go through intake and processor. The process dies at
-  every step in turn, and the next one finishes the work.
+  same. A card refunded before it was paid never plays. If a payment and a withdrawal meet, the
+  withdrawal does not wait and wins, whichever of them is held up.
+- **Crashing.** A payment, a refund and a dispute are stored as the intake does it, and the real
+  processor works them off. At every step in turn the process dies, or that one statement fails. What
+  Stripe saw no 2xx for is delivered again, and nothing is lost or done twice.
 
 ## What it does not check
 
-- **The books and checkout.** Refund amounts, statuses, prices, and who owns a session. Those are rules of
-  `OrderCommands` with their own tests in `tests/stripe`.
+- **The books and checkout.** Refund amounts, statuses, prices, and who owns a session. The tests of those
+  rules in `tests/stripe` run on the in-memory ports only, so the Postgres adapter needs its own.
 - **The exact millisecond a lease ends.** A database clock does not stand still for a test.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).

@@ -175,7 +175,8 @@ closes. A page may exist all the same. Look for it in the Stripe Dashboard befor
 ## What the database adapter must guarantee
 
 The rules for each method are on the interfaces in `ports.ts`. This table is the contract for building
-them on Postgres. The [conformance kit](conformance.md) tests an adapter against it.
+them on Postgres. The [conformance kit](conformance.md) tests an adapter against the inbox, claim,
+fencing, restriction and eligibility rows, and says what it leaves out.
 
 | Area | Required behavior |
 |---|---|

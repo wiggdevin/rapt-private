@@ -12,8 +12,8 @@ import {
   type ListEventsRequest,
   type StripeEventPage,
   type StripeEventsApi,
+  type SweepFailure,
   type SweepOptions,
-  type SweepPosition,
   type WebhookInbox,
 } from "../../src/stripe/index.js";
 import {
@@ -52,7 +52,10 @@ class FakeStripeEvents implements StripeEventsApi {
     const wanted = this.sent.filter(
       ({ type, created }) => (request.types as readonly string[]).includes(type) && created >= request.createdFrom,
     );
-    const from = request.startingAfter === null ? 0 : wanted.findIndex(({ id }) => id === request.startingAfter) + 1;
+    const after = wanted.findIndex(({ id }) => id === request.startingAfter);
+    // Stripe answers with an error too, if it does not know the id.
+    if (request.startingAfter !== null && after === -1) throw new StripeApiError("rejected");
+    const from = after + 1;
     const body = {
       object: "list",
       data: wanted.slice(from, from + request.limit),
@@ -75,8 +78,22 @@ function setup(options: HarnessOptions & { sweep?: SweepOptions; livemode?: bool
 const paid = (overrides: Record<string, unknown> = {}) =>
   stripeEvent("checkout.session.completed", session(overrides));
 const refunded = (overrides: Record<string, unknown> = {}) => stripeEvent("charge.refunded", charge(overrides));
+/** Neither the charge nor its payment can be read. */
+const UNREADABLE = { id: 7, payment_intent: { email: BUYER_EMAIL } };
 const otherPayment = (index: number) =>
   paid({ id: `cs_other_${index}`, payment_intent: `pi_other_${index}`, metadata: { order_id: `ord_other_${index}` } });
+
+const manyRefunds = (count: number) =>
+  Array.from({ length: count }, (_, index) => refunded({ id: `ch_${index}`, payment_intent: `pi_${index}` }));
+
+/** Fails for the events that `down` picks. */
+const failingInbox =
+  (down: (eventId: string) => boolean, fail = (): Promise<never> => Promise.reject(new Error(BUYER_EMAIL))) =>
+  (inbox: WebhookInbox): WebhookInbox =>
+    Object.assign(Object.create(inbox) as WebhookInbox, {
+      insertIfNew: (...args: Parameters<WebhookInbox["insertIfNew"]>) =>
+        down(args[0].eventId) ? fail() : inbox.insertIfNew(...args),
+    });
 
 async function pay(h: Harness, stripe?: FakeStripeEvents): Promise<StripeEventJson> {
   const event = paid();
@@ -118,7 +135,6 @@ describe("a refund or dispute whose webhook never arrived", () => {
       replayed: [{ eventId: missed.id, eventType: type, createdAt: START_SECONDS }],
       unreadable: [],
       notStored: [],
-      next: null,
     });
     // Nothing has been processed yet.
     expect(h.inbox.get(missed.id)?.status).toBe("waiting");
@@ -162,7 +178,7 @@ describe("what the inbox already has", () => {
     await h.deliver(event);
     await h.processor.drain();
     const before = h.inbox.all();
-    expect(await sweep.run()).toMatchObject({ checked: 2, replayed: [], next: null });
+    expect(await sweep.run()).toMatchObject({ checked: 2, replayed: [] });
     expect(h.inbox.all()).toEqual(before);
     expect(await h.processor.drain()).toMatchObject({ processed: 0 });
     expect(h.kinds()).toEqual(["mark_paid", "withdraw_playback", "record_refund_total"]);
@@ -197,6 +213,32 @@ describe("a missed payment", () => {
     expect((await sweep.run()).replayed).toHaveLength(1);
     await h.processor.drain();
     expect(await h.playable()).toBe(true);
+  });
+
+  it.each<[string, SweepFailure, (refund: StripeEventJson) => Parameters<typeof setup>[0]]>([
+    ["the inbox does not take", "port_failed", ({ id }) => ({ wrapInbox: failingInbox((eventId) => eventId === id) })],
+    ["no page is left for", "limit_reached", () => ({ sweep: { maxPages: 1 } })],
+    ["we cannot read", "event_unreadable", (refund) => {
+      Object.assign(refund.data.object, UNREADABLE);
+      return {};
+    }],
+  ])("waits while there is a refund that %s, so its card stays off", async (_, failure, options) => {
+    const missed = refunded();
+    const { h, stripe, sweep, newSweep } = setup(options(missed));
+    stripe.add(paid(), missed, ...manyRefunds(failure === "limit_reached" ? 100 : 1));
+    const error = await incomplete(sweep.run());
+    expect(error.failures).toEqual([failure]);
+    expect(error.report.replayed.map(({ eventType }) => eventType)).not.toContain("checkout.session.completed");
+    await h.processor.drain();
+    expect(await h.playable()).toBe(false);
+    expect(h.orders.orderStatus(ORDER_ID)).toBe("pending_payment");
+
+    if (failure !== "limit_reached") return;
+    // With room for the refund, the payment goes in behind it.
+    await newSweep({ maxPages: 3 }).run();
+    await h.processor.drain();
+    expect(h.orders.orderStatus(ORDER_ID)).toBe("paid");
+    expect(await h.playable()).toBe(false);
   });
 });
 
@@ -250,97 +292,78 @@ describe("what a run asks Stripe for", () => {
   it("is read back page by page, and refused if it is not a page of events", () => {
     const event = refunded();
     expect(parseEventPage({ object: "list", data: [event], has_more: true })).toEqual({ events: [event], hasMore: true });
-    const broken = [null, {}, { data: [event] }, { data: {}, has_more: false }, { data: [{ id: "ch_1" }], has_more: false }];
-    for (const body of broken) expect(() => parseEventPage(body)).toThrow(StripeApiError);
+    const withId = (id: unknown) => ({ data: [{ ...event, id }], has_more: false });
+    const broken = [null, {}, { data: [event] }, { data: {}, has_more: false }, withId("ch_1"), withId(`evt_${BUYER_EMAIL}`)];
+    // Whatever that was, the events are still unknown, so asking again is right.
+    for (const body of broken) expect(() => parseEventPage(body)).toThrow(new StripeApiError("unavailable"));
   });
 });
 
 describe("the limits of one run", () => {
-  const manyRefunds = (count: number) =>
-    Array.from({ length: count }, (_, index) => refunded({ id: `ch_${index}`, payment_intent: `pi_${index}` }));
-
-  it("looks at every page once, even while new events come in", async () => {
+  it("are far above a busy week, and still there, if nobody sets them", async () => {
     const { stripe, sweep, h } = setup();
-    const events = manyRefunds(250);
-    stripe.add(...events);
-    stripe.before = (page) => {
-      if (page <= 3) stripe.add(refunded({ id: `ch_new_${page}`, payment_intent: `pi_new_${page}` }));
-    };
-    const report = await sweep.run();
-    // The first of the new ones was there before the first page.
-    expect(report).toMatchObject({ checked: 251, next: null });
-    expect(new Set(report.replayed.map(({ eventId }) => eventId)).size).toBe(251);
-    expect(h.inbox.all()).toHaveLength(251);
-    expect((await sweep.run()).replayed).toHaveLength(2);
-  });
-
-  it("stops after its pages and goes on from there", async () => {
-    const { stripe, newSweep, h } = setup();
-    stripe.add(...manyRefunds(250), ...Array.from({ length: 130 }, (_, index) => otherPayment(index)));
-    const sweep = newSweep({ maxPages: 2 });
-    const runs: number[] = [];
-    let next: SweepPosition | null = null;
-    do {
-      const report = await sweep.run(next);
-      runs.push(report.replayed.length);
-      // It survives being stored.
-      next = JSON.parse(JSON.stringify(report.next)) as SweepPosition | null;
-    } while (next);
-    expect(runs).toEqual([200, 150, 30]);
-    expect(h.inbox.all()).toHaveLength(380);
-  });
-
-  it("stops at its page limit even if Stripe always has more", async () => {
-    const { stripe, h, newSweep } = setup();
     let page = 0;
     stripe.listEvents = async () => {
       page += 1;
-      return { events: [refunded({ id: `ch_${page}`, payment_intent: `pi_${page}` })] as never, hasMore: true };
+      return { events: [refunded({ id: `ch_${page}`, payment_intent: `pi_${page}` }) as never], hasMore: true };
     };
-    expect(await newSweep({ maxPages: 7 }).run()).toMatchObject({ checked: 7 });
-    expect(h.inbox.all()).toHaveLength(7);
+    expect((await incomplete(sweep.run())).failures).toEqual(["limit_reached"]);
+    expect(page).toBe(500);
+
+    stripe.listEvents = async () => {
+      h.clock.advance(60_000);
+      return { events: [refunded() as never], hasMore: true };
+    };
+    expect((await incomplete(sweep.run())).report.checked).toBe(9);
   });
 
-  it("does not let a flood of payments keep it from a refund", async () => {
+  it("looks at every page once, even while new events come in", async () => {
+    const { stripe, sweep, h } = setup();
+    stripe.add(...manyRefunds(250), ...Array.from({ length: 130 }, (_, index) => otherPayment(index)));
+    stripe.before = (page) => {
+      if (page <= 5) stripe.add(refunded({ id: `ch_new_${page}`, payment_intent: `pi_new_${page}` }));
+    };
+    const report = await sweep.run();
+    // The first of the new ones was there before the first page.
+    expect(report.checked).toBe(381);
+    expect(new Set(report.replayed.map(({ eventId }) => eventId)).size).toBe(381);
+    expect(h.inbox.all()).toHaveLength(381);
+    expect(stripe.requests.map(({ startingAfter }) => startingAfter === null)).toEqual([true, false, false, true, false]);
+    expect((await sweep.run()).replayed).toHaveLength(4);
+  });
+
+  it("end a run that has used up its pages, and it says so", async () => {
+    const { stripe, h, newSweep } = setup();
+    const events = manyRefunds(250);
+    stripe.add(...events);
+    const error = await incomplete(newSweep({ maxPages: 2 }).run());
+    expect(error.failures).toEqual(["limit_reached"]);
+    expect(error.report).toMatchObject({ checked: 200, unreadable: [], notStored: [] });
+    // It got the newest ones.
+    expect(h.inbox.all().map(({ event }) => event.eventId)).toEqual(events.toReversed().slice(0, 200).map(({ id }) => id));
+  });
+
+  it("do not let a flood of payments keep it from a refund", async () => {
     const { stripe, newSweep, h } = setup();
     await pay(h, stripe);
     const missed = refunded();
     stripe.add(missed, ...Array.from({ length: 300 }, (_, index) => otherPayment(index)));
-    const report = await newSweep({ maxPages: 1 }).run();
+    const { failures, report } = await incomplete(newSweep({ maxPages: 1 }).run());
+    expect(failures).toEqual(["limit_reached"]);
     expect(report.replayed.map(({ eventId }) => eventId)).toEqual([missed.id]);
-    expect(report.next).toEqual({ lane: "standard", after: null });
     expect(await h.playable()).toBe(false);
   });
 
-  it("stops when its time is up, in the middle of a page if need be", async () => {
+  it("end a run whose time is up, in the middle of a page if need be", async () => {
     const { stripe, h, newSweep } = setup({
       wrapInbox: (inbox) => observe(inbox, async () => h.clock.advance(1_000)),
     });
-    const events = manyRefunds(8);
-    stripe.add(...events);
-    const sweep = newSweep({ maxDurationMs: 3_000 });
-    const first = await sweep.run();
-    expect(first).toMatchObject({ checked: 3, next: { lane: "restricting", after: events[5]?.id } });
-    const second = await sweep.run(first.next);
-    expect(second.checked).toBe(3);
-    const third = await sweep.run(second.next);
-    expect(third).toMatchObject({ checked: 2, next: null });
-    expect(h.inbox.all()).toHaveLength(8);
-  });
-
-  it("gets at least one event further, however little time it has", async () => {
-    const { stripe, h, newSweep } = setup();
-    stripe.add(...manyRefunds(3), otherPayment(1));
-    stripe.before = () => h.clock.advance(60_000);
-    const sweep = newSweep({ maxDurationMs: 1 });
-    let next: SweepPosition | null = null;
-    let runs = 0;
-    do {
-      ({ next } = await sweep.run(next));
-      runs += 1;
-    } while (next && runs < 20);
-    expect(h.inbox.all()).toHaveLength(4);
-    expect(runs).toBeLessThan(20);
+    stripe.add(...manyRefunds(8));
+    const error = await incomplete(newSweep({ maxDurationMs: 3_000 }).run());
+    expect(error.failures).toEqual(["limit_reached"]);
+    expect(error.report.checked).toBe(3);
+    expect(h.inbox.all()).toHaveLength(3);
+    expect((await newSweep({ maxDurationMs: 60_000 }).run()).replayed).toHaveLength(5);
   });
 
   it.each([
@@ -348,8 +371,12 @@ describe("the limits of one run", () => {
     ["lookbackDays", { lookbackDays: 31 }],
     ["lookbackDays", { lookbackDays: 1.5 }],
     ["maxPages", { maxPages: 0 }],
+    ["maxPages", { maxPages: 10_001 }],
     ["maxPages", { maxPages: Number.POSITIVE_INFINITY }],
     ["maxDurationMs", { maxDurationMs: 0 }],
+    ["maxDurationMs", { maxDurationMs: 3_600_001 }],
+    ["callTimeoutMs", { callTimeoutMs: 0 }],
+    ["callTimeoutMs", { callTimeoutMs: 300_001 }],
     ["callTimeoutMs", { callTimeoutMs: Number.NaN }],
     ["pages", { pages: 3 } as SweepOptions],
   ])("cannot be switched off with %s", (name, options) => {
@@ -359,96 +386,83 @@ describe("the limits of one run", () => {
 });
 
 describe("when something fails", () => {
-  /** Fails for the events that `down` picks. */
-  const failingInbox =
-    (down: (eventId: string) => boolean, fail = (): Promise<never> => Promise.reject(new Error(BUYER_EMAIL))) =>
-    (inbox: WebhookInbox): WebhookInbox =>
-      Object.assign(Object.create(inbox) as WebhookInbox, {
-        insertIfNew: (...args: Parameters<WebhookInbox["insertIfNew"]>) =>
-          down(args[0].eventId) ? fail() : inbox.insertIfNew(...args),
-      });
-
-  it("stores the rest when the inbox refuses one event, says so, and tries that one again", async () => {
+  it("stores the rest when the inbox refuses one event, says so, and the next run tries that one again", async () => {
     let broken = "";
     const { h, stripe, sweep } = setup({ wrapInbox: failingInbox((id) => id === broken) });
-    const events = [refunded(), refunded(), refunded()] as const;
+    // The one that fails is the last of its page.
+    const events = manyRefunds(150);
     stripe.add(...events);
-    broken = events[1].id;
+    broken = events[50]?.id ?? "";
     const error = await incomplete(sweep.run());
-    expect(error.failure).toBe("port_failed");
+    expect(error.failures).toEqual(["port_failed"]);
     expect(error.report).toMatchObject({
-      checked: 3,
+      checked: 150,
       notStored: [{ eventId: broken, eventType: "charge.refunded", failure: "port_failed" }],
-      next: null,
     });
-    expect(error.report.replayed.map(({ eventId }) => eventId)).toEqual([events[2].id, events[0].id]);
+    expect(error.report.replayed).toHaveLength(149);
+    expect(stripe.requests[1]?.startingAfter).toBe(broken);
     broken = "";
-    expect((await sweep.run()).replayed.map(({ eventId }) => eventId)).toEqual([events[1].id]);
-    expect(h.inbox.all()).toHaveLength(3);
+    expect((await sweep.run()).replayed.map(({ eventId }) => eventId)).toEqual([events[50]?.id]);
+    expect(h.inbox.all()).toHaveLength(150);
   });
 
-  it("gives up when the inbox is down, and goes on from the last event that was stored", async () => {
-    let down = false;
-    let stored = 0;
-    const { h, stripe, sweep } = setup({ wrapInbox: failingInbox(() => down && ++stored > 0) });
-    const events = Array.from({ length: 20 }, () => refunded());
-    stripe.add(...events);
-    stripe.before = () => {
-      down = true;
-    };
-    const first = await incomplete(sweep.run());
-    expect(first.report.notStored).toHaveLength(5);
-    expect(first.report).toMatchObject({ checked: 5, next: { lane: "restricting", after: null } });
-
-    // This time it goes down after two events.
-    down = false;
-    stripe.before = () => undefined;
-    const insert = h.inbox.insertIfNew.bind(h.inbox);
-    let calls = 0;
-    h.inbox.insertIfNew = async (...args) => {
-      calls += 1;
-      if (calls > 2 && calls <= 7) throw new Error();
-      return insert(...args);
-    };
-    const second = await incomplete(sweep.run());
-    expect(second.report.replayed).toHaveLength(2);
-    expect(second.report.next).toEqual({ lane: "restricting", after: events[18]?.id });
-    expect((await sweep.run(second.report.next)).replayed).toHaveLength(18);
+  it("gives up when the inbox is down", async () => {
+    const { stripe, sweep } = setup({ wrapInbox: failingInbox(() => true) });
+    stripe.add(...manyRefunds(20));
+    const { report, failures } = await incomplete(sweep.run());
+    expect(report).toMatchObject({ checked: 5, replayed: [] });
+    expect(report.notStored).toHaveLength(5);
+    expect(failures).toEqual(["port_failed"]);
   });
 
   it("does not take scattered failures for an inbox that is down", async () => {
     let calls = 0;
     const { stripe, sweep } = setup({ wrapInbox: failingInbox(() => ++calls % 5 !== 0) });
-    stripe.add(...Array.from({ length: 20 }, () => refunded()));
+    stripe.add(...manyRefunds(20));
     const { report } = await incomplete(sweep.run());
-    expect(report).toMatchObject({ checked: 20, next: null });
+    expect(report.checked).toBe(20);
     expect(report.notStored).toHaveLength(16);
   });
 
   it.each([
-    ["the first page", 1, 0, null],
-    ["a later page", 2, 100, "last"],
-  ] as const)("keeps what it has when Stripe fails on %s, and goes on from there", async (_, page, stored, after) => {
+    ["the first page", 1, 0],
+    ["a later page", 2, 100],
+  ])("keeps what it has when Stripe fails on %s", async (_, page, stored) => {
     const { h, stripe, sweep } = setup();
-    const events = Array.from({ length: 150 }, (_, index) => refunded({ id: `ch_${index}` }));
-    stripe.add(...events);
+    stripe.add(...manyRefunds(150), paid());
     let down = true;
     stripe.before = (number) => {
       if (down && number === page) throw new StripeApiError("unavailable");
     };
-    const { failure, report } = await incomplete(sweep.run());
-    expect(failure).toBe("stripe_unavailable");
+    expect((await incomplete(sweep.run())).failures).toEqual(["stripe_unavailable"]);
     expect(h.inbox.all()).toHaveLength(stored);
-    expect(report.next).toEqual({ lane: "restricting", after: after && events[50]?.id });
     down = false;
-    expect((await sweep.run(report.next)).replayed).toHaveLength(150 - stored);
+    expect((await sweep.run()).replayed).toHaveLength(151 - stored);
+  });
+
+  it("names everything that went wrong, once each and in order", async () => {
+    let calls = 0;
+    const inbox = failingInbox(
+      () => ++calls <= 3,
+      () => (calls === 1 ? new Promise(() => undefined) : Promise.reject(new Error(BUYER_EMAIL))),
+    );
+    const { stripe, sweep } = setup({ wrapInbox: inbox, sweep: { callTimeoutMs: 10 } });
+    stripe.add(...manyRefunds(98), refunded(UNREADABLE), ...manyRefunds(3));
+    stripe.before = (page) => {
+      if (page === 2) throw new StripeApiError("rejected");
+    };
+    const error = await incomplete(sweep.run());
+    expect(error.failures).toEqual(["call_timeout", "port_failed", "event_unreadable", "stripe_rejected"]);
+    expect(error.message).toBe(
+      "Stripe event sweep did not finish: call_timeout, port_failed, event_unreadable, stripe_rejected",
+    );
   });
 
   it("does not wait forever for Stripe or for the inbox", async () => {
     const never = () => new Promise<never>(() => undefined);
     const hungStripe = setup({ sweep: { callTimeoutMs: 10 } });
     hungStripe.stripe.before = never;
-    expect((await incomplete(hungStripe.sweep.run())).failure).toBe("call_timeout");
+    expect((await incomplete(hungStripe.sweep.run())).failures).toEqual(["call_timeout"]);
 
     const hungInbox = setup({ sweep: { callTimeoutMs: 10 }, wrapInbox: failingInbox(() => true, never) });
     hungInbox.stripe.add(refunded());
@@ -459,29 +473,29 @@ describe("when something fails", () => {
   it("stops at a page that is empty but says there is more", async () => {
     const { stripe, sweep } = setup();
     stripe.listEvents = async () => ({ events: [], hasMore: true });
-    expect((await incomplete(sweep.run())).failure).toBe("stripe_unavailable");
+    expect((await incomplete(sweep.run())).failures).toEqual(["stripe_unavailable"]);
   });
 
   it("reports an event it cannot read, by field and never by value, and goes on", async () => {
     const { h, stripe, sweep } = setup();
-    const unreadable = refunded({ id: 7, payment_intent: { email: BUYER_EMAIL } });
+    const unreadable = Array.from({ length: 6 }, () => refunded(UNREADABLE));
     const nextOne = refunded();
-    stripe.add(nextOne, unreadable);
-    const report = await sweep.run();
-    expect(report.unreadable).toEqual([
-      {
-        eventId: unreadable.id,
-        eventType: "charge.refunded",
-        fields: ["data.object.payment_intent", "data.object.id"],
-      },
-    ]);
+    stripe.add(nextOne, ...unreadable);
+    const { report, failures } = await incomplete(sweep.run());
+    expect(failures).toEqual(["event_unreadable"]);
+    expect(report.unreadable).toHaveLength(6);
+    expect(report.unreadable[5]).toEqual({
+      eventId: unreadable[0]?.id,
+      eventType: "charge.refunded",
+      fields: ["data.object.payment_intent", "data.object.id"],
+    });
     expect(report.replayed.map(({ eventId }) => eventId)).toEqual([nextOne.id]);
     expect(h.inbox.all()).toHaveLength(1);
   });
 
-  it("stores nothing with a key for the other mode", async () => {
-    const { h, stripe, sweep } = setup({ livemode: true });
-    stripe.add(refunded(), paid());
+  it.each([true, false])("stores nothing with a key for the other mode, if livemode is %s", async (livemode) => {
+    const { h, stripe, sweep } = setup({ livemode });
+    stripe.add(...[refunded(), paid()].map((event) => ({ ...event, livemode: !livemode })));
     await expect(sweep.run()).rejects.toThrow(WrongStripeModeError);
     expect(h.inbox.all()).toEqual([]);
   });

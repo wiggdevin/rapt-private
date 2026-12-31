@@ -83,6 +83,47 @@ describe("the in-memory ports", () => {
   it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(inMemoryStore()), 30_000);
 });
 
+/** Not mistakes: the contract allows both, so every case has to pass them. */
+const VARIANTS: [variant: string, Breakage][] = [
+  [
+    "answers not yet when two commands for one payment meet",
+    (parts) => {
+      const locks = parts as Parts & { busy?: boolean };
+      return {
+        orders: {
+          async apply(command: OrderCommand) {
+            // A withdrawal waits for nobody.
+            if (command.kind === "withdraw_playback") return parts.orders.apply(command);
+            if (locks.busy) throw new Error("not yet");
+            locks.busy = true;
+            try {
+              await new Promise((resolve) => setImmediate(resolve));
+              return await parts.orders.apply(command);
+            } finally {
+              locks.busy = false;
+            }
+          },
+        },
+      };
+    },
+  ],
+  [
+    "always returns a review, if only an undefined one",
+    ({ orders }) => ({
+      orders: {
+        async apply(command: OrderCommand) {
+          const result = await orders.apply(command);
+          return result.outcome === "rejected" ? result : { outcome: result.outcome, review: result.review };
+        },
+      },
+    }),
+  ],
+];
+
+describe.each(VARIANTS)("an adapter that %s passes", (_, variant) => {
+  it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(inMemoryStore(variant)), 30_000);
+});
+
 /** Plausible mistakes in an adapter, and the case that has to catch each one. */
 const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
   [
@@ -356,6 +397,34 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     }),
   ],
   [
+    "gives up on an event after eight tries",
+    "an event is never given up",
+    (parts) => ({
+      inbox: {
+        async claim(request: Parameters<typeof parts.inbox.claim>[0]) {
+          for (const { event, attempt } of parts.inbox.all()) {
+            if (attempt >= 8) parts.row(event.eventId).status = "needs_review";
+          }
+          return parts.inbox.claim(request);
+        },
+      },
+    }),
+  ],
+  [
+    "forgets a pending restriction after a day",
+    "an event is never given up",
+    ({ orders, restrictions, clock }) => ({
+      orders: {
+        async mayPlayOrPrint(orderId: string) {
+          const payment = orders.payment(orderId);
+          const old = clock.now().getTime() - START.getTime() > 24 * 60 * 60_000;
+          if (!payment || !old) return orders.mayPlayOrPrint(orderId);
+          return restrictions.holdsOn(payment, "permanent").length === 0;
+        },
+      },
+    }),
+  ],
+  [
     "does not keep why a try failed",
     "an event that failed waits out its delay",
     (parts) => ({
@@ -508,6 +577,37 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     }),
   ],
   [
+    "reports a withdrawal as done although it failed",
+    "a withdrawal that failed says so",
+    ({ orders }, atStep) => ({
+      orders: {
+        async apply(command: OrderCommand): Promise<CommandResult> {
+          try {
+            await atStep();
+            return await orders.apply(command);
+          } catch {
+            return { outcome: "duplicate" };
+          }
+        },
+      },
+    }),
+  ],
+  ...(["won", "warning_closed", "failed", "canceled"] as const).map(
+    (ending): (typeof MISTAKES)[number] => [
+      `turns the card back on when a refund or dispute ends as ${ending}`,
+      "a dispute that was won and a refund that failed",
+      ({ orders, restrictions }) => ({
+        orders: {
+          async apply(command: OrderCommand) {
+            const { permanent } = restrictions as unknown as { permanent: Map<string, Restriction> };
+            if ("status" in command && command.status === ending) permanent.clear();
+            return orders.apply(command);
+          },
+        },
+      }),
+    ],
+  ),
+  [
     "remembers the command before its effect is in",
     "a worker that dies anywhere in the handover",
     ({ orders }, atStep) => {
@@ -562,6 +662,22 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
           const permanent = restrictions.holdsOn(payment, "permanent");
           await atStep();
           return permanent.length + restrictions.holdsOn(payment, "pending").length === 0;
+        },
+      },
+    }),
+  ],
+  [
+    "says yes when it cannot read the restrictions",
+    "a may-play read that fails is never a yes",
+    ({ orders }, atStep) => ({
+      orders: {
+        async mayPlayOrPrint(orderId: string) {
+          try {
+            await atStep();
+            return await orders.mayPlayOrPrint(orderId);
+          } catch {
+            return true;
+          }
         },
       },
     }),
@@ -639,8 +755,49 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     },
   ],
   [
+    "marks the orders it knows as withdrawn first and stores the withdrawal after",
+    "a payment that gets through while the withdrawal is held up",
+    (parts, atStep) => {
+      const marked = parts as Parts & { withdrawn?: boolean };
+      return {
+        orders: {
+          async apply(command: OrderCommand) {
+            if (command.kind === "withdraw_playback") {
+              if (parts.orders.orderStatus("ord_a") === "paid") marked.withdrawn = true;
+              await atStep();
+            }
+            if (command.kind === "mark_paid" && parts.restrictions.holdsOn(command, "permanent").length > 0) {
+              marked.withdrawn = true;
+            }
+            return parts.orders.apply(command);
+          },
+          async mayPlayOrPrint(orderId: string) {
+            const payment = parts.orders.payment(orderId);
+            return !!payment && !marked.withdrawn && parts.restrictions.holdsOn(payment, "pending").length === 0;
+          },
+        },
+      };
+    },
+  ],
+  [
+    "acknowledges an event it could not store",
+    "nothing is lost and nothing happens twice, whichever single statement fails",
+    ({ inbox }, atStep) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          try {
+            await atStep();
+            return await inbox.insertIfNew(event, pending);
+          } catch {
+            return "duplicate";
+          }
+        },
+      },
+    }),
+  ],
+  [
     "finishes an event before its bookkeeping is applied",
-    "nothing is lost and nothing happens twice",
+    "nothing is lost and nothing happens twice, wherever the process dies",
     ({ inbox, orders }, atStep) => ({
       orders: {
         async apply(command: OrderCommand) {
@@ -682,7 +839,7 @@ describe("an adapter that", () => {
       const store = await open();
       return { ...store, worker: () => store.worker() };
     };
-    const names = ["nobody ever sees", "a worker that dies while it stores", "nothing is lost"];
+    const names = ["nobody ever sees", "a worker that dies while it stores", "nothing is lost and nothing happens twice, wherever"];
     for (const name of names) await expect(caseNamed(name).run(silent)).rejects.toThrow(/atStep/);
   });
 });

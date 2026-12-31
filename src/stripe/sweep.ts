@@ -5,7 +5,6 @@ import {
   HANDLED_EVENT_TYPES,
   toInboxEvent,
   UnexpectedEventShapeError,
-  type HandledEvent,
   type HandledEventType,
 } from "./events.js";
 import { CodedFailure, failureCodeOf, StripeApiError, type FailureCode } from "./failures.js";
@@ -16,7 +15,7 @@ import { restrictionOf } from "./restrictions.js";
 /** Stripe's own limit for one page. */
 const PAGE_SIZE = 100;
 const DAY_SECONDS = 24 * 60 * 60;
-/** After this many in a row, the inbox is down and not just one event broken. */
+/** After this many in a row, the inbox is down. It is not one bad event. */
 const GIVE_UP_AFTER_FAILURES = 5;
 
 export interface ListEventsRequest {
@@ -48,9 +47,9 @@ const SweepOptionsSchema = z
     /** How far back to look. Stripe keeps events for 30 days. */
     lookbackDays: z.number().int().min(1).max(30).default(3),
     /** Pages of 100 events in one run. */
-    maxPages: z.number().int().min(1).max(1_000).default(100),
-    /** A run starts nothing new after this. It can overrun by the calls it is waiting for. */
-    maxDurationMs: z.number().int().min(1).max(3_600_000).default(60_000),
+    maxPages: z.number().int().min(1).max(10_000).default(500),
+    /** A run starts nothing new after this. It can overrun by the call it is waiting for. */
+    maxDurationMs: z.number().int().min(1).max(3_600_000).default(600_000),
     /** A call to Stripe or the inbox that takes longer counts as failed. */
     callTimeoutMs: z.number().int().min(1).max(300_000).default(10_000),
   })
@@ -58,21 +57,14 @@ const SweepOptionsSchema = z
 export type SweepOptions = z.input<typeof SweepOptionsSchema>;
 
 /**
- * Refunds and disputes go first. A flood of payments can then never use up a run before they have
- * been seen, and a missed refund is in place before the missed payment it belongs to.
+ * Refunds and disputes go first, and payments only once every one of those is stored. Otherwise a
+ * run could mark an order paid whose refund it has not stored, and turn a refunded card on.
  */
 const isPayment = (type: HandledEventType): boolean => type.startsWith("checkout.session.");
-const PASSES: { lane: HandledEvent["lane"]; types: HandledEventType[] }[] = [
-  { lane: "restricting", types: HANDLED_EVENT_TYPES.filter((type) => !isPayment(type)) },
-  { lane: "standard", types: HANDLED_EVENT_TYPES.filter(isPayment) },
+const PASSES: readonly HandledEventType[][] = [
+  HANDLED_EVENT_TYPES.filter((type) => !isPayment(type)),
+  HANDLED_EVENT_TYPES.filter(isPayment),
 ];
-
-/** Where a run stopped. Plain JSON, so it can be stored. */
-export interface SweepPosition {
-  lane: HandledEvent["lane"];
-  /** The last event that is done with. Null if the lane has not been started. */
-  after: string | null;
-}
 
 export interface SweepReport {
   /** Events Stripe listed and this run looked at. */
@@ -86,18 +78,27 @@ export interface SweepReport {
   unreadable: { eventId: string; eventType: string | null; fields: string[] }[];
   /** The inbox did not take these. The next run tries them again. */
   notStored: { eventId: string; eventType: string; failure: FailureCode }[];
-  /** Pass this to `run` to go on with older events. Null once the whole period has been seen. */
-  next: SweepPosition | null;
 }
 
-/** Stripe or the inbox failed. `report` covers what was done, and `failure` is the first failure. */
+export type SweepFailure =
+  /** Stripe or the inbox failed. */
+  | FailureCode
+  /** `SweepReport.unreadable` has the events. */
+  | "event_unreadable"
+  /** The run used up its pages or its time, so it has not looked at the oldest events. */
+  | "limit_reached";
+
+/**
+ * Not every event of the period is in the inbox. `report` covers what was done, and `failures` says
+ * what went wrong, each once and in the order it came up.
+ */
 export class SweepIncompleteError extends Error {
   override readonly name = "SweepIncompleteError";
   constructor(
     readonly report: SweepReport,
-    readonly failure: FailureCode,
+    readonly failures: readonly SweepFailure[],
   ) {
-    super(`Stripe event sweep did not finish: ${failure}`);
+    super(`Stripe event sweep did not finish: ${failures.join(", ")}`);
   }
 }
 
@@ -111,6 +112,15 @@ async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** One run on its way. */
+interface Run {
+  createdFrom: number;
+  endMs: number;
+  pagesLeft: number;
+  report: SweepReport;
+  failures: Set<SweepFailure>;
 }
 
 /**
@@ -144,64 +154,64 @@ export class StripeEventSweep {
   }
 
   /**
-   * One bounded run, from the newest event back, or on from `report.next` of an earlier run. Every
-   * run gets at least one event further. Throws `SweepIncompleteError` if Stripe or the inbox
-   * failed, and `WrongStripeModeError` if the API key is for the other mode.
+   * One run over the whole period, newest events first. It returns only if every event Stripe
+   * listed is in the inbox, and throws `SweepIncompleteError` if not. The next run starts over, so
+   * there is nothing to remember in between. Throws `WrongStripeModeError` if the API key is for
+   * the other mode.
    */
-  async run(from: SweepPosition | null = null): Promise<SweepReport> {
-    const report: SweepReport = { checked: 0, replayed: [], unreadable: [], notStored: [], next: null };
-    let failure: FailureCode | undefined;
-    try {
-      await this.sweep(from ?? { lane: "restricting", after: null }, report);
-    } catch (error) {
-      if (error instanceof WrongStripeModeError) throw error;
-      failure = failureCodeOf(error);
-    }
-    failure = report.notStored[0]?.failure ?? failure;
-    if (failure !== undefined) throw new SweepIncompleteError(report, failure);
-    return report;
-  }
-
-  private async sweep(from: SweepPosition, report: SweepReport): Promise<void> {
+  async run(): Promise<SweepReport> {
     const { lookbackDays, maxPages, maxDurationMs } = this.options;
     const startMs = this.clock.now().getTime();
-    const createdFrom = Math.floor(startMs / 1000) - lookbackDays * DAY_SECONDS;
-    const outOfTime = (): boolean => this.clock.now().getTime() - startMs >= maxDurationMs;
-    let pages = 0;
-    let failuresInARow = 0;
-
-    for (const { lane, types } of PASSES.slice(PASSES.findIndex((pass) => pass.lane === from.lane))) {
-      let startingAfter = lane === from.lane ? from.after : null;
-      let hasMore = true;
-      report.next = { lane, after: startingAfter };
-      while (hasMore) {
-        if (pages >= maxPages || outOfTime()) return;
-        pages += 1;
-        const page = await this.call(() =>
-          this.stripe.listEvents({ types, createdFrom, startingAfter, limit: PAGE_SIZE }),
-        );
-        for (const listed of page.events) {
-          startingAfter = listed.id;
-          if (await this.replay(listed, report)) {
-            failuresInARow = 0;
-            report.next = { lane, after: listed.id };
-          } else {
-            // `next` stays where it was, so that going on from there tries this one again.
-            failuresInARow += 1;
-            if (failuresInARow >= GIVE_UP_AFTER_FAILURES) return;
-          }
-          if (outOfTime()) return;
-        }
-        hasMore = page.hasMore;
-        // There is nothing to go on from.
-        if (hasMore && page.events.length === 0) throw new StripeApiError("unavailable");
-      }
+    const run: Run = {
+      createdFrom: Math.floor(startMs / 1000) - lookbackDays * DAY_SECONDS,
+      endMs: startMs + maxDurationMs,
+      pagesLeft: maxPages,
+      report: { checked: 0, replayed: [], unreadable: [], notStored: [] },
+      failures: new Set(),
+    };
+    for (const types of PASSES) {
+      await this.pass(types, run);
+      if (run.failures.size > 0) throw new SweepIncompleteError(run.report, [...run.failures]);
     }
-    report.next = null;
+    return run.report;
+  }
+
+  private async pass(types: HandledEventType[], run: Run): Promise<void> {
+    const { createdFrom, failures } = run;
+    const outOfTime = (): boolean => this.clock.now().getTime() >= run.endMs;
+    let startingAfter: string | null = null;
+    let failuresInARow = 0;
+    let hasMore = true;
+    while (hasMore) {
+      if (run.pagesLeft === 0 || outOfTime()) {
+        failures.add("limit_reached");
+        return;
+      }
+      run.pagesLeft -= 1;
+      let page: StripeEventPage;
+      try {
+        page = await this.call(this.stripe.listEvents({ types, createdFrom, startingAfter, limit: PAGE_SIZE }));
+        // There would be nothing to go on from.
+        if (page.hasMore && page.events.length === 0) throw new StripeApiError("unavailable");
+      } catch (error) {
+        failures.add(failureCodeOf(error));
+        return;
+      }
+      for (const listed of page.events) {
+        if (outOfTime()) {
+          failures.add("limit_reached");
+          return;
+        }
+        failuresInARow = (await this.replay(listed, run)) ? 0 : failuresInARow + 1;
+        if (failuresInARow >= GIVE_UP_AFTER_FAILURES) return;
+        startingAfter = listed.id;
+      }
+      hasMore = page.hasMore;
+    }
   }
 
   /** Returns false if the inbox failed. */
-  private async replay(listed: ListedEvent, report: SweepReport): Promise<boolean> {
+  private async replay(listed: ListedEvent, { report, failures }: Run): Promise<boolean> {
     report.checked += 1;
     let event;
     try {
@@ -209,6 +219,7 @@ export class StripeEventSweep {
     } catch (error) {
       if (!(error instanceof UnexpectedEventShapeError)) throw error;
       report.unreadable.push({ eventId: listed.id, eventType: error.eventType, fields: error.fields });
+      failures.add("event_unreadable");
       return true;
     }
     if (event.livemode !== this.livemode) throw new WrongStripeModeError();
@@ -216,19 +227,20 @@ export class StripeEventSweep {
     if (!event.handled) return true;
 
     const { eventId, type: eventType, createdAt } = event;
-    const pending = restrictionOf(event);
     try {
-      const stored = await this.call(() => this.inbox.insertIfNew(event, pending));
+      const stored = await this.call(this.inbox.insertIfNew(event, restrictionOf(event)));
       if (stored === "inserted") report.replayed.push({ eventId, eventType, createdAt });
       return true;
     } catch (error) {
-      report.notStored.push({ eventId, eventType, failure: failureCodeOf(error) });
+      const failure = failureCodeOf(error);
+      report.notStored.push({ eventId, eventType, failure });
+      failures.add(failure);
       return false;
     }
   }
 
-  private async call<T>(work: () => Promise<T>): Promise<T> {
-    return withTimeout(work(), this.options.callTimeoutMs);
+  private call<T>(work: Promise<T>): Promise<T> {
+    return withTimeout(work, this.options.callTimeoutMs);
   }
 }
 
