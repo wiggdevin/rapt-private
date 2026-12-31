@@ -47,6 +47,14 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   const DELETED = "deletion_state = 'DELETED'";
 
   const active = (id: string) => q("insert into order_fences (order_id) values ($1)", [id]);
+  /** Goes past the rules that DELETED has to meet. */
+  const seedDeleted = async (id: string) => {
+    await q("begin");
+    await q("alter table order_fences disable trigger user");
+    await q(fence(id, DELETED));
+    await q("alter table order_fences enable trigger user");
+    await q("commit");
+  };
   const addCopy = (id: string, orderId: string) =>
     q("insert into external_copies (copy_id, order_id, kind, registered_at) values ($1, $2, 'ai_vendor', now())", [id, orderId]);
 
@@ -97,6 +105,10 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     } finally {
       await late.close(1_000);
     }
+    // The generation is the current one, so only the state can refuse these.
+    for (const write of [grant, promotion]) await refuse("order_not_active", write, ["g1", 2]);
+    await seedDeleted("g1");
+    for (const write of [grant, promotion]) await refuse("order_not_active", write, ["g1", 2]);
   });
 
   it("the database gives the id of a grant, whatever the caller supplies", async () => {
@@ -231,6 +243,9 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     for (const claim of [VERIFIED, { horizon_satisfied: true }, { ...VERIFIED, horizon_satisfied: false }]) {
       await refuse("receipt_unproven", ...receipt({ ...first, ...claim }));
     }
+    await q("begin isolation level repeatable read");
+    await refuse("read_committed_required", ...receipt(first));
+    await q("rollback");
     await q(...receipt(first));
     for (const claim of [VERIFIED, { horizon_satisfied: true }, { ...VERIFIED, horizon_satisfied: false }]) {
       await refuse("receipt_unproven", ...receipt(claim));
@@ -379,6 +394,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await confirm("e1-c1", "2027-01-03");
     await refuse("receipt_final", ...of(final));
     await q(fence("e1", DELETED));
+    await refuse("fence_horizon", fence("e1", "horizon_expires_at = '2027-01-03'"));
     await refuse("receipt_final", ...of(final));
     await refuse("receipt_unproven", ...of({ ...VERIFIED, ai_vendor: "outstanding", internal_prefix_empty_verified_at: "2026-12-31" }));
     await confirm("e1-c2", "2027-01-03 00:00:00.001");
@@ -394,6 +410,9 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await q(...of(proven));
     await refuse("fence_moves_forward", fence("e1", "deletion_state = 'DELETING'"));
     await refuse("fence_horizon", fence("e1", "horizon_expires_at = '2027-01-09'"));
+    // FINAL directly after FINAL.
+    const directly = { ...proven, revision: 3, issued_at: "2027-01-06", finalized_at: "2027-01-06", corrects_revision: 2, correction_opened_at: "2027-01-06" };
+    await refuse("receipt_final", ...of(directly));
 
     const opened = "2027-02-01";
     const correction = { corrects_revision: 2, horizon_satisfied: true, issued_at: opened };
