@@ -892,6 +892,15 @@ describe("send config", () => {
     expect(validationError(() => renderEmail(request, { ...TEST_CONFIG, footerLine: value })).issues.map((i) => i.path)).toContain("footerLine");
   });
 
+  it.each([
+    ["brandName", 60],
+    ["footerLine", 200],
+  ] as const)("takes a %s of %i characters and no more", (field, max) => {
+    expect(() => renderEmail(request, { ...TEST_CONFIG, [field]: "b".repeat(max) })).not.toThrow();
+    const error = validationError(() => renderEmail(request, { ...TEST_CONFIG, [field]: "b".repeat(max + 1) }));
+    expect(error.issues.map((issue) => issue.path)).toEqual([field]);
+  });
+
   it("falls back to the default From name when punctuation was all that showed", () => {
     const email = renderEmail(request, { ...TEST_CONFIG, brandName: ",\u200b;" });
     expect(email.from).toBe(`Rapt Cards <orders@${SENDING_DOMAIN}>`);

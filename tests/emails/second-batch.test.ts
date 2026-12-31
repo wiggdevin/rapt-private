@@ -203,6 +203,7 @@ describe("refund issued", () => {
 
   it.each([
     ["an unlisted brand", { brand: "link", last4: "4242" }, "refund.destination.brand"],
+    ["the provider's unknown brand", { brand: "unknown", last4: "4242" }, "refund.destination.brand"],
     ["a brand in words", { brand: "Visa. Funds arrive in 2 days", last4: "4242" }, "refund.destination.brand"],
     ["no brand", { last4: "4242" }, "refund.destination.brand"],
     ["three digits", { brand: "visa", last4: "424" }, "refund.destination.last4"],
@@ -354,16 +355,20 @@ describe("card delivered", () => {
     const row = /<tr>(?:(?!<tr>).)*?Delivered on.*?<\/tr>/s;
     expect(dated.html).toMatch(row);
     expect(undated.html.replace(/\s+/g, "")).toBe(dated.html.replace(row, "").replace(/\s+/g, ""));
-    expect(undated.subject).toBe(dated.subject);
-    expect(undated.idempotencyKey).toBe(dated.idempotencyKey);
+    // Everything else, the subject, the key and the tags included, is the same.
+    expect({ ...undated, html: "", text: "" }).toEqual({ ...dated, html: "", text: "" });
+    const longId = "o".repeat(64);
+    expect(delivered({ orderId: longId, deliveredAt: undefined }).subject).toBe(delivered({ orderId: longId }).subject);
   });
 
   it("says in the subject and the heading that this is the carrier's report", () => {
     const email = delivered();
-    expect(email.subject).toBe("The carrier reports delivery of your Rapt Cards order ord_test_1001");
+    expect(email.subject).toBe("The carrier reports delivery: order ord_test_1001");
     expect(email.html).toContain(">The carrier reports delivery</");
     expect(`${email.subject}\n${email.html}\n${email.text}`).not.toMatch(/(?:card|order [\w-]+) (?:was|has been) delivered\./i);
-    expect(delivered({ orderId: "o".repeat(64) }).subject).toBe("The carrier reports delivery");
+    const longest = "o".repeat(42);
+    expect(delivered({ orderId: longest }).subject).toBe(`The carrier reports delivery: order ${longest}`);
+    expect(delivered({ orderId: `${longest}o` }).subject).toBe("The carrier reports delivery");
   });
 });
 

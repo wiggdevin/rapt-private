@@ -16,7 +16,7 @@ export function cardDelivered(data: CardDeliveredData, ctx: TemplateContext): Te
   if (data.deliveredAt) rows.push(["Delivered on", formatDate(data.deliveredAt)]);
 
   return {
-    subject: `The carrier reports delivery of your ${ctx.brandName} order ${data.orderId}`,
+    subject: `The carrier reports delivery: order ${data.orderId}`,
     fallbackSubject: "The carrier reports delivery",
     preheader: "How to scan the card and start the show.",
     blocks: [
