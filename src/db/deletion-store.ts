@@ -421,11 +421,14 @@ function cleanResultRefusal(
   // The clock went back since the sweep began, so it may have begun too early.
   if (sweep.kind === "second" && nowMs < sweep.horizonExpiresAtMs) return "horizon_not_passed";
   if (sweep.seq <= fence.outdatedUpToSeq) return "older_than_a_finding";
+  if (sweep.kind !== "second") return null;
   // The receipt would have to say that our storage was verified at a time that is not the real one. Not every
-  // confirmation has a revision, so their times count as well.
-  const statedMs = Math.max(Date.parse(receipt.issuedAt), ...copies.map(({ confirmation }) => confirmation?.recordedAtMs ?? 0));
-  if (sweep.kind === "second" && nowMs < statedMs) return "clock_behind_receipt";
-  return null;
+  // confirmation has a revision, so their times count as well. An order can have more copies than a call takes arguments.
+  const statedMs = copies.reduce(
+    (latest, { confirmation }) => Math.max(latest, confirmation?.recordedAtMs ?? 0),
+    Date.parse(receipt.issuedAt),
+  );
+  return nowMs < statedMs ? "clock_behind_receipt" : null;
 }
 
 /** Of the column type `integer`. */

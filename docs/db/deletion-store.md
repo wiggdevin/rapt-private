@@ -61,6 +61,11 @@ is told that the id is used.
 One call can add at most 16,383 external copies, because a statement takes 65,535 values. A longer list fails as a
 whole and adds nothing.
 
+A clean second sweep is refused with `clock_behind_receipt` while the clock is behind the current receipt or behind
+any recorded confirmation of an external copy. That also holds when only a PROVISIONAL receipt would result.
+
+Deadlines work for database clocks up to the year 9998.
+
 What the database refuses by itself, also for a connection that does not use the store, is in
 [deletion-tables.md](deletion-tables.md).
 

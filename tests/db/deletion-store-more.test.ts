@@ -214,6 +214,31 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
   });
 
+  it("takes the result of a sweep for an order with more copies than a call takes arguments", { timeout: 60_000 }, async () => {
+    const { store, clock } = await harness.open();
+    const orderId = "many";
+    await store.createActiveOrder(orderId);
+    for (let batch = 0; batch < 9; batch++) {
+      await store.declareExternalCopies({ orderId, copies: ids(Array.from({ length: 16_000 }, (_, i) => `many-${batch}-${i}`)) });
+    }
+    await store.beginDeletion({ orderId, horizonMs: 1_000 });
+    await store.recordDurableDeleteOrder(orderId, 2);
+    await store.markDurableDeleteRecorded(orderId);
+    await store.closeExternalCopies({ orderId, copies: [] });
+    const sweep = async (kind: "first" | "second") => {
+      const begun = await store.beginSweep({ orderId, kind });
+      return store.recordSweep({ orderId, seq: begun.ok ? begun.ticket.seq : 0, leftovers: 0 });
+    };
+    expect(await sweep("first")).toMatchObject({ ok: true });
+    await clock.advance(5_000);
+    await store.confirmExternalCopy({ orderId, copyId: "many-4-8000", confirmedBy: "v", evidenceRef: "e" });
+    await clock.advance(-1_000);
+    expect(await sweep("second")).toEqual({ ok: false, reason: "clock_behind_receipt" });
+    await clock.advance(1_000);
+    expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "PROVISIONAL" } });
+    expect(await store.getOrder(orderId)).toMatchObject({ deletionState: "DELETED" });
+  });
+
   it("takes a confirmation that comes after the clean sweep, and finishes the receipt with the next one", async () => {
     const { store, clock } = await harness.open();
     const orderId = "late";
