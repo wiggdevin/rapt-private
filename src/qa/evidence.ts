@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { IsoTimeSchema } from "../iso-time.js";
 import {
   QA_RELEASE_MAX_FALSE_APPROVE,
   qaFalseApproveUpperBound95,
@@ -42,7 +43,7 @@ export const QaApprovalEvidenceSchema = z
     recordsSha256: QaSha256Schema,
     /** Opaque id of the person who approved it. Never a name or an email address. */
     approvedBy: QaOpaqueIdSchema,
-    approvedAt: z.string().datetime(),
+    approvedAt: IsoTimeSchema,
   })
   .strict()
   .refine((e) => e.checklistRevision === QA_APPROVAL_CHECKLIST_REVISION, {

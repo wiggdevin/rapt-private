@@ -4,6 +4,7 @@ import {
   finalPrefixFor,
   isExactEtag,
   isFinalFilename,
+  isFinalKeyOf,
   isStagingKeyOf,
   MEDIA_ROOTS,
   mediaPrefixesFor,
@@ -94,6 +95,16 @@ describe("final filenames", () => {
   });
   it.each(["", ".", "..", ".hidden", "-a", "a/b", "a b", "a\n", "a".repeat(129), null, undefined, 1, ["a"]])("refuse %j", (name) => {
     expect(isFinalFilename(name as string)).toBe(false);
+  });
+});
+
+describe("final keys", () => {
+  it("belong to one order", () => {
+    expect(isFinalKeyOf("orders/ord_1/a.png", "ord_1")).toBe(true);
+    expect(isFinalKeyOf("orders/ord_1/a.png", "ord_2")).toBe(false);
+    expect(isFinalKeyOf("orders/ord_1/a/b.png", "ord_1")).toBe(false);
+    expect(isFinalKeyOf(["orders/ord_1/a.png"], "ord_1")).toBe(false);
+    expect(() => isFinalKeyOf("orders/a/b/c.png", "a/b")).toThrow("Invalid order id");
   });
 });
 
