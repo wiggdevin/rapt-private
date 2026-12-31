@@ -259,6 +259,18 @@ describe("edge verifier", () => {
       expect((await checkCard(w.options)).verdict).toEqual(no("expired"));
     });
 
+    it("a slow phone sees that a cached head has expired, and asks the bucket", async () => {
+      const w = await slowPhone(120_000, utc);
+      const old = w.r2.objects.get(HEAD_PATH)!.body as Uint8Array<ArrayBuffer>;
+      w.clock.ms += 600_000;
+      await w.publisher().publish();
+      const edge = (async (url: string, init: RequestInit) =>
+        isHead(url) && !new URL(url).search
+          ? new Response(old, { headers: { date: utc(w.clock.ms) } })
+          : w.options.fetch!(url, init)) as typeof fetch;
+      expect((await checkCard({ ...w.options, fetch: edge })).verdict.status).toBe("active");
+    });
+
     it("a wrong server Date can only end a card sooner", async () => {
       const w = await slowPhone(0, (ms) => utc(ms + 3_600_000));
       expect((await checkCard(w.options)).verdict).toEqual(no("expired"));
@@ -330,6 +342,9 @@ describe("edge verifier", () => {
         expect(await w.verdict("gift", identity)).toEqual(no("identity_required"));
       }
       expect(await w.verdict("gift", { kind: "personalized" })).toEqual(no("entitlement_unavailable"));
+      for (const over of [{ ledgerSeq: undefined }, { ledgerEpoch: undefined }, { ledgerSeq: "1000" }]) {
+        expect(await w.verdict("gift", personalized(over as object))).toEqual(no("entitlement_unavailable"));
+      }
       expect(await w.verdict("alpha", copy("copy-1"))).toEqual({ status: "withdrawn", scope: "copy" });
     });
 

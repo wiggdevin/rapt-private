@@ -170,4 +170,24 @@ describe("staged uploads", () => {
     expect((await files()).sort()).toEqual(["orders/ord-9/a.jpg", "staging/ord-2/1/1", "staging/ord-3/1/1"]);
     expect(await sweepMediaOrphans({ bucket, orders })).toEqual({ cleaned: [], unknownOrders: ["ord-9"] });
   });
+
+  it.each(["listPrefix", "listVersions", "listMultipartUploads"] as const)("the orphan scan finds what only %s shows", async (list) => {
+    await fence.initiateDeletion("ord-1");
+    clock.ms += deletionHorizonSeconds(LIMITS) * 1000;
+    await finalize();
+    const deleted: string[] = [];
+    const none = async (): Promise<string[]> => [];
+    const only = {
+      listPrefix: none,
+      listVersions: none,
+      listMultipartUploads: none,
+      [list]: async (root: string) => (root === "staging/" ? [grant.key] : []),
+      deleteAllUnderPrefix: async (prefix: string) => {
+        deleted.push(prefix);
+        return { deletedObjects: 0, deletedVersions: 0, abortedMultiparts: 0 };
+      },
+    };
+    expect(await sweepMediaOrphans({ bucket: only, orders })).toEqual({ cleaned: ["ord-1"], unknownOrders: [] });
+    expect(deleted).toEqual(["staging/ord-1/"]);
+  });
 });

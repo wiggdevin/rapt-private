@@ -396,6 +396,14 @@ describe("edge manifest publisher", () => {
       expect(await scan(w, "beta")).toMatchObject({ status: "active" });
     });
 
+    it("a reinstatement of something else lifts nothing", async () => {
+      const others = [lift({ editionId: "alpha" }), lift({ kind: "copy", copyId: "copy-1" })];
+      w.ledger.current = snapshot({ seq: 12, reinstatements: others });
+      expect((await w.publisher().publish()).warnings).toEqual({ restriction_kept: 5 });
+      expect(await scan(w, "beta")).toEqual(WITHDRAWN);
+      expect(await scan(w, "alpha", copy("copy-1"))).toEqual(WITHDRAWN_COPY);
+    });
+
     it("nothing lifts a deleted order or its copies", async () => {
       const reinstatements = ["copy-7", "ord-7"].map((copyId) => lift({ kind: "copy", editionId: "alpha", copyId }));
       w.ledger.current = snapshot({ seq: 12, reinstatements: [...reinstatements, lift({ editionId: "alpha" })] });
