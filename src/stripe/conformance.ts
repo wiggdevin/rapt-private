@@ -1,0 +1,901 @@
+import assert from "node:assert/strict";
+import { planEvent, type MarkPaidCommand, type WithdrawPlaybackCommand } from "./commands.js";
+import { STRIPE_API_VERSION } from "./config.js";
+import { toInboxEvent, type HandledEvent, type InboxLane, type Money } from "./events.js";
+import type { InboxRow } from "./memory.js";
+import type { ClaimedEvent, OrderCommands, WebhookInbox } from "./ports.js";
+import { StripeInboxProcessor } from "./processor.js";
+import { restrictionOf, type HoldKind, type PaymentReference } from "./restrictions.js";
+
+/**
+ * What every implementation of the inbox and restriction ports has to pass, on any database. It
+ * needs no test framework: a case is a name and a function that throws. `docs/stripe/conformance.md`
+ * says how to run it. Not exported from `index.ts`, because only tests need it.
+ */
+
+/** Called, and awaited, at every point where a worker can die or be held up. */
+export type AtStep = () => Promise<void>;
+
+/** The ports under test, as one process has them. */
+export interface StripePorts {
+  inbox: WebhookInbox;
+  orders: Pick<OrderCommands, "apply" | "mayPlayOrPrint">;
+}
+
+export type StoredInboxRow = Pick<InboxRow, "lane" | "status" | "attempt" | "note" | "hold">;
+
+/** An empty store and what the kit needs besides the ports. Every case opens its own. */
+export interface StripeStore {
+  /**
+   * The ports of a new process on this store. Nothing in memory may be shared between two workers.
+   *
+   * Call `atStep` just before every statement goes out and again once its reply is in, `commit`
+   * included. If it throws, the process died right there: close the connection without sending
+   * anything more, and let the error through. It keeps throwing after that.
+   */
+  worker(atStep?: AtStep): Promise<StripePorts>;
+  /** Adds an order that waits for its payment. */
+  addOrder(order: { orderId: string; total: Money }): Promise<void>;
+  /** Makes time pass for leases and retry delays. On a database clock, move every due time back. */
+  elapse(ms: number): Promise<void>;
+  /** The row as it is stored, or null. A review queue and an alert read the same. */
+  inboxRow(eventId: string): Promise<StoredInboxRow | null>;
+  /** The kinds of restriction that name the payment or its charge, sorted, each once. */
+  holds(payment: PaymentReference, stage: "pending" | "permanent"): Promise<HoldKind[]>;
+  close(): Promise<void>;
+}
+
+export interface ConformanceCase {
+  name: string;
+  /** Throws if the ports break the rule in `name`. */
+  run(open: () => Promise<StripeStore>): Promise<void>;
+}
+
+const MINUTE = 60_000;
+const LEASE_MS = 10 * MINUTE;
+const YEAR = 365 * 24 * 60 * MINUTE;
+/** Far more than a withdrawal takes, and less than a lock timeout. */
+const PROMPTLY_MS = 3_000;
+/** No port needs this many steps. A worker that never gets through would go on forever. */
+const MOST_STEPS = 5_000;
+
+const TOTAL = { amountMinor: 1899, currency: "USD" };
+
+interface Purchase {
+  orderId: string;
+  payment: { paymentIntentId: string; chargeId: string };
+  paid: HandledEvent;
+}
+
+const CREATED = 1_800_000_000;
+const inboxEvent = (id: string, type: string, object: object, overrides: object = {}) =>
+  toInboxEvent({
+    id: `evt_${id}`,
+    type,
+    created: CREATED,
+    livemode: false,
+    api_version: STRIPE_API_VERSION,
+    data: { object },
+    ...overrides,
+  });
+function handled(...args: Parameters<typeof inboxEvent>): HandledEvent {
+  const event = inboxEvent(...args);
+  assert(event.handled);
+  return event;
+}
+
+const sessionOf = (name: string, overrides: object = {}) => ({
+  id: `cs_${name}`,
+  mode: "payment",
+  payment_status: "paid",
+  payment_intent: `pi_${name}`,
+  amount_total: TOTAL.amountMinor,
+  currency: "usd",
+  metadata: { order_id: `ord_${name}` },
+  ...overrides,
+});
+const refundOf = (name: string, overrides: object = {}) => ({
+  id: `re_${name}`,
+  amount: TOTAL.amountMinor,
+  charge: `ch_${name}`,
+  payment_intent: `pi_${name}`,
+  currency: "usd",
+  status: "pending",
+  ...overrides,
+});
+const disputeOf = (name: string, overrides: object = {}) => ({
+  id: `du_${name}`,
+  amount: TOTAL.amountMinor,
+  charge: `ch_${name}`,
+  payment_intent: `pi_${name}`,
+  currency: "usd",
+  status: "needs_response",
+  reason: "fraudulent",
+  ...overrides,
+});
+const chargeOf = (name: string, overrides: object = {}) => ({
+  id: `ch_${name}`,
+  payment_intent: `pi_${name}`,
+  amount_refunded: TOTAL.amountMinor,
+  currency: "usd",
+  refunded: true,
+  ...overrides,
+});
+
+const refunded = (id: string, name: string, overrides: object = {}) =>
+  handled(id, "refund.created", refundOf(name, overrides));
+const disputed = (id: string, name: string, overrides: object = {}) =>
+  handled(id, "charge.dispute.created", disputeOf(name, overrides));
+
+const purchase = (name: string): Purchase => ({
+  orderId: `ord_${name}`,
+  payment: { paymentIntentId: `pi_${name}`, chargeId: `ch_${name}` },
+  paid: handled(`paid_${name}`, "checkout.session.completed", sessionOf(name)),
+});
+
+function withdrawal(event: HandledEvent): WithdrawPlaybackCommand {
+  const { withdraw } = planEvent(event);
+  assert(withdraw);
+  return withdraw;
+}
+function payment({ paid, payment }: Purchase): MarkPaidCommand {
+  const { settle } = planEvent(paid);
+  assert(settle?.kind === "mark_paid");
+  return { ...settle, chargeId: payment.chargeId };
+}
+
+/** What the intake does with a verified event. */
+const receive = ({ inbox }: StripePorts, event: ReturnType<typeof inboxEvent>) =>
+  inbox.insertIfNew(event, event.handled ? restrictionOf(event) : null);
+
+async function claimOne({ inbox }: StripePorts, lane: InboxLane): Promise<ClaimedEvent | null> {
+  const claimed = await inbox.claim({ lane, limit: 1, leaseMs: LEASE_MS });
+  assert(claimed.length <= 1, "claim returned more events than its limit");
+  return claimed[0] ?? null;
+}
+async function mustClaim(ports: StripePorts, lane: InboxLane, event: HandledEvent): Promise<ClaimedEvent> {
+  const claimed = await claimOne(ports, lane);
+  assert.equal(claimed?.event.eventId, event.eventId, `the ${lane} lane should have handed out this event`);
+  assert.equal(claimed.lane, lane);
+  return claimed;
+}
+async function nothingDue(ports: StripePorts, why: string): Promise<void> {
+  for (const lane of ["restricting", "accounting", "standard"] as const) {
+    assert.equal(await claimOne(ports, lane), null, `the ${lane} lane handed out ${why}`);
+  }
+}
+
+/** The processor's own steps for a withdrawal, up to the end of the handover. */
+async function withdraw(ports: StripePorts, event: HandledEvent): Promise<void> {
+  const claimed = await mustClaim(ports, "restricting", event);
+  assert.notEqual((await ports.orders.apply(withdrawal(event))).outcome, "rejected");
+  assert.equal(await ports.inbox.moveToAccounting(claimed), true);
+}
+
+async function buy(store: StripeStore, ports: StripePorts, bought: Purchase): Promise<void> {
+  await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+  await receive(ports, bought.paid);
+  const claimed = await mustClaim(ports, "standard", bought.paid);
+  assert.equal((await ports.orders.apply(payment(bought))).outcome, "applied");
+  assert.equal(await ports.inbox.complete(claimed, { status: "processed" }), true);
+  assert.equal(await ports.orders.mayPlayOrPrint(bought.orderId), true, "a paid card with no restriction must play");
+}
+
+const drain = ({ inbox, orders }: StripePorts) =>
+  new StripeInboxProcessor({
+    inbox,
+    orders,
+    stripe: { getChargeId: async (paymentIntentId) => paymentIntentId.replace(/^pi_/, "ch_") },
+  }).drain();
+
+async function isOff({ orders }: StripePorts, { orderId }: Purchase, when: string): Promise<void> {
+  assert.equal(await orders.mayPlayOrPrint(orderId), false, `the card could play ${when}`);
+}
+
+/** What a repeat, a late worker or a crash must leave as it was. */
+async function snapshot(store: StripeStore, event: HandledEvent, { payment }: Purchase) {
+  const row = await store.inboxRow(event.eventId);
+  assert(row, "the event is not stored");
+  const { lane, status, attempt, note, hold } = row;
+  return {
+    row: { lane, status, attempt, note, hold },
+    pending: await store.holds(payment, "pending"),
+    permanent: await store.holds(payment, "permanent"),
+  };
+}
+
+async function promptly<T>(work: Promise<T>, failure: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new assert.AssertionError({ message: failure })), PROMPTLY_MS);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** One step in a worker's life, counted from 1, and what happens there. */
+class Moment {
+  private step = 0;
+  /** Kept, because an adapter may replace an error that passes through it. */
+  failure: unknown = null;
+  constructor(private readonly at: number) {}
+
+  get reached(): boolean {
+    return this.step >= this.at;
+  }
+  readonly death: AtStep = async () => {
+    this.step += 1;
+    if (this.reached) throw new Error("the worker died");
+  };
+  /** Holds the worker up there until `meanwhile` is done. */
+  pause(meanwhile: () => Promise<unknown>): AtStep {
+    return async () => {
+      this.step += 1;
+      if (this.step !== this.at) return;
+      try {
+        await meanwhile();
+      } catch (error) {
+        this.failure = error;
+        throw error;
+      }
+    };
+  }
+  /** Lets the errors of a dead worker pass, and nothing else. */
+  readonly excuse = (error: unknown): undefined => {
+    if (!this.reached) throw error;
+    return undefined;
+  };
+}
+
+const conformanceCase = (name: string, scenario: (store: StripeStore) => Promise<void>): ConformanceCase => ({
+  name,
+  run: (open) => onNewStore(open, scenario),
+});
+
+async function onNewStore(open: () => Promise<StripeStore>, scenario: (store: StripeStore) => Promise<void>) {
+  const store = await open();
+  try {
+    await scenario(store);
+  } finally {
+    await store.close();
+  }
+}
+
+/** Repeats a scenario with the moment at step 1, 2, 3 and so on, until the worker has no step left. */
+const atEveryStep = (
+  name: string,
+  scenario: (store: StripeStore, moment: Moment) => Promise<void>,
+): ConformanceCase => ({
+  name,
+  async run(open) {
+    for (let at = 1; at <= MOST_STEPS; at++) {
+      const moment = new Moment(at);
+      await onNewStore(open, async (store) => {
+        try {
+          await scenario(store, moment);
+        } catch (error) {
+          throw moment.failure ?? error;
+        }
+      });
+      if (moment.failure !== null) throw moment.failure;
+      if (!moment.reached) {
+        assert(at > 2, "atStep has to be called before and after everything the worker sends");
+        return;
+      }
+    }
+    assert.fail(`still not through after ${MOST_STEPS} steps`);
+  },
+});
+
+const STORING: ConformanceCase[] = [
+  conformanceCase("a repeated delivery changes nothing, whatever state the event is in", async (store) => {
+    const ports = await store.worker();
+    const bought = purchase("a");
+    await buy(store, ports, bought);
+    const event = refunded("refund", "a");
+    assert.equal(await receive(ports, event), "inserted");
+
+    const repeat = async (state: string): Promise<void> => {
+      const before = await snapshot(store, event, bought);
+      assert.equal(await receive(await store.worker(), event), "duplicate", `delivered again while ${state}`);
+      assert.deepEqual(await snapshot(store, event, bought), before, `a repeat changed an event that was ${state}`);
+    };
+    await repeat("waiting");
+    const claimed = await mustClaim(ports, "restricting", event);
+    await repeat("leased");
+    await ports.orders.apply(withdrawal(event));
+    await ports.inbox.moveToAccounting(claimed);
+    // From here on the pending restriction is gone, and a repeat must not bring it back.
+    await repeat("waiting for its bookkeeping");
+    await ports.inbox.complete(await mustClaim(ports, "accounting", event), { status: "processed" });
+    await repeat("finished");
+    await store.elapse(YEAR);
+    await repeat("finished long ago");
+    await nothingDue(ports, "a finished event after a repeat");
+  }),
+
+  conformanceCase("an event delivered many times at once is stored once", async (store) => {
+    const workers = await Promise.all(Array.from({ length: 8 }, () => store.worker()));
+    const event = refunded("refund", "a");
+    const answers = await Promise.all(workers.map((ports) => receive(ports, event)));
+    assert.equal(answers.filter((answer) => answer === "inserted").length, 1);
+    const [ports] = workers;
+    assert(ports);
+    await mustClaim(ports, "restricting", event);
+    await nothingDue(ports, "a second copy");
+  }),
+
+  conformanceCase("every field of an event comes back unchanged", async (store) => {
+    const ports = await store.worker();
+    const longest = "x".repeat(250);
+    const events = [
+      handled("paid", "checkout.session.completed", sessionOf("a"), { livemode: true }),
+      handled("free", "checkout.session.completed", {
+        ...sessionOf("b", { payment_intent: null, amount_total: null, currency: null, metadata: {} }),
+      }),
+      handled("order", "checkout.session.async_payment_failed", sessionOf("c", { metadata: { order_id: "o".repeat(64) } })),
+      handled("total", "charge.refunded", chargeOf("d", { amount_refunded: Number.MAX_SAFE_INTEGER, refunded: false })),
+      handled("null_status", "refund.updated", refundOf("e", { status: null })),
+      handled("no_payment", "refund.failed", refundOf("f", { payment_intent: null })),
+      handled("no_reference", "refund.updated", refundOf("g", { payment_intent: null, charge: null })),
+      handled("no_details", "charge.dispute.created", disputeOf("h", { amount: "unreadable" }), { api_version: "other" }),
+      handled(longest, "charge.dispute.closed", disputeOf("i", { charge: null, id: `du_${longest}`, payment_intent: `pi_${longest}` }), {
+        api_version: null,
+        created: CREATED + 1,
+      }),
+    ];
+    for (const event of events) {
+      assert.equal(await receive(ports, event), "inserted");
+      const claimed = await mustClaim(ports, event.lane, event);
+      assert.deepEqual(claimed.event, event);
+      if (event.lane !== "restricting") continue;
+      assert.equal(await ports.inbox.moveToAccounting(claimed), true);
+      // `event.lane` stays the lane it started in. `lane` beside it is the one it is in now.
+      assert.deepEqual((await mustClaim(ports, "accounting", event)).event, event);
+    }
+  }),
+
+  conformanceCase("an event of a type we do not act on is remembered and never handed out", async (store) => {
+    const ports = await store.worker();
+    const event = inboxEvent("other", "customer.created", {});
+    assert.equal(event.handled, false);
+    assert.equal(await receive(ports, event), "inserted");
+    assert.equal(await receive(ports, event), "duplicate");
+    await nothingDue(ports, "an event we do not act on");
+    await store.elapse(YEAR);
+    await nothingDue(ports, "an event we do not act on");
+  }),
+
+  conformanceCase("nobody ever sees an event without its restriction, or a restriction without its event", async (store) => {
+    const reader = await store.worker();
+    const bought = purchase("a");
+    await buy(store, reader, bought);
+    const event = refunded("refund", "a");
+    let looks = 0;
+    const look = async (): Promise<void> => {
+      looks += 1;
+      const stored = (await store.inboxRow(event.eventId)) !== null;
+      const held = (await store.holds(bought.payment, "pending")).length > 0;
+      assert.equal(held, stored, stored ? "stored, but the card is still on" : "restricted by an event that is not stored");
+      assert.equal(await reader.orders.mayPlayOrPrint(bought.orderId), !stored);
+    };
+    await receive(await store.worker(look), event);
+    assert(looks >= 2, "atStep has to be called before and after everything the worker sends");
+    await look();
+    await isOff(reader, bought, "after its refund was acknowledged");
+  }),
+
+  atEveryStep("a worker that dies while it stores leaves both the event and its restriction, or neither", async (store, moment) => {
+    const ports = await store.worker();
+    const bought = purchase("a");
+    await buy(store, ports, bought);
+    const event = refunded("refund", "a");
+    await receive(await store.worker(moment.death), event).catch(moment.excuse);
+
+    const stored = (await store.inboxRow(event.eventId)) !== null;
+    assert.deepEqual(await store.holds(bought.payment, "pending"), stored ? ["refund"] : []);
+    // Stripe saw no 2xx, so it sends the event again.
+    assert.equal(await receive(ports, event), stored ? "duplicate" : "inserted");
+    await isOff(ports, bought, "after its refund was delivered again");
+    await mustClaim(ports, "restricting", event);
+  }),
+
+  atEveryStep("a repeat that arrives while the first delivery is being stored waits for how that ends", async (store, moment) => {
+    const event = refunded("refund", "a");
+    const { payment } = purchase("a");
+    const [ports, second] = [await store.worker(), await store.worker()];
+    let repeat: Promise<string> | undefined;
+    // Not awaited: it may have to wait for the first one.
+    const first = await receive(
+      await store.worker(
+        moment.pause(async () => {
+          repeat = receive(second, event);
+          repeat.catch(() => undefined);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }),
+      ),
+      event,
+    );
+    if (repeat) assert.deepEqual([first, await repeat].sort(), ["duplicate", "inserted"]);
+    assert.deepEqual(await store.holds(payment, "pending"), ["refund"]);
+    await mustClaim(ports, "restricting", event);
+    await nothingDue(ports, "a second copy");
+  }),
+];
+
+const CLAIMING: ConformanceCase[] = [
+  conformanceCase("an event waits in one lane at a time, and every claim counts", async (store) => {
+    const ports = await store.worker();
+    const { paid } = purchase("a");
+    const event = refunded("refund", "b");
+    await receive(ports, paid);
+    await receive(ports, event);
+    assert.equal(await claimOne(ports, "accounting"), null);
+    const withdrawing = await mustClaim(ports, "restricting", event);
+    assert.equal(withdrawing.attempt, 1);
+    assert.equal(await claimOne(ports, "restricting"), null);
+    assert.equal(await claimOne(ports, "accounting"), null);
+    assert.equal(await ports.inbox.moveToAccounting(withdrawing), true);
+    assert.equal(await claimOne(ports, "restricting"), null, "an event that moved on is still in its old lane");
+    // Goes on counting, so that the first claim cannot pass for this one.
+    assert.equal((await mustClaim(ports, "accounting", event)).attempt, 2);
+    assert.equal((await mustClaim(ports, "standard", paid)).attempt, 1);
+    await nothingDue(ports, "an event that is leased");
+  }),
+
+  conformanceCase("the event that was due first goes first, then the one stored first", async (store) => {
+    const ports = await store.worker();
+    const events = [0, 1, 2, 3].map((index) => refunded(`refund_${index}`, `payment_${index}`));
+    const [first, second, third, fourth] = events as [HandledEvent, HandledEvent, HandledEvent, HandledEvent];
+    for (const event of events) await receive(ports, event);
+    const claims = [];
+    for (const event of events) claims.push(await mustClaim(ports, "restricting", event));
+    // Two are put off for longer than the lease of the others lasts.
+    const later = (claim: ClaimedEvent | undefined, delayMs: number) => {
+      assert(claim);
+      return ports.inbox.release(claim, { delayMs, failure: "port_failed" });
+    };
+    assert.equal(await later(claims[0], 4 * LEASE_MS), true);
+    assert.equal(await later(claims[1], 2 * LEASE_MS), true);
+    await store.elapse(6 * LEASE_MS);
+    const newest = refunded("refund_4", "payment_4");
+    await receive(ports, newest);
+    for (const event of [third, fourth, second, first, newest]) await mustClaim(ports, "restricting", event);
+  }),
+
+  conformanceCase("a claim takes no more than its limit", async (store) => {
+    const ports = await store.worker();
+    for (let index = 0; index < 5; index++) await receive(ports, refunded(`refund_${index}`, `payment_${index}`));
+    const claim = async () => (await ports.inbox.claim({ lane: "restricting", limit: 2, leaseMs: LEASE_MS })).length;
+    assert.deepEqual([await claim(), await claim(), await claim(), await claim()], [2, 2, 1, 0]);
+  }),
+
+  conformanceCase("workers that claim at the same moment never get the same event", async (store) => {
+    const workers = await Promise.all(Array.from({ length: 6 }, () => store.worker()));
+    const [ports] = workers;
+    assert(ports);
+    const ids = Array.from({ length: 30 }, (_, index) => `evt_refund_${index}`);
+    for (const index of ids.keys()) await receive(ports, refunded(`refund_${index}`, `payment_${index}`));
+    const taken: string[] = [];
+    // A claim may pass over an event that another one is looking at, so ask until all are out.
+    for (let round = 0; round < 20 && taken.length < ids.length; round++) {
+      const claims = await Promise.all(
+        workers.map(({ inbox }) => inbox.claim({ lane: "restricting", limit: 3, leaseMs: LEASE_MS })),
+      );
+      taken.push(...claims.flat().map(({ event }) => event.eventId));
+    }
+    assert.deepEqual(taken.sort(), ids.sort());
+  }),
+
+  conformanceCase("a claimed event comes back when its lease runs out, and not before", async (store) => {
+    const ports = await store.worker();
+    const event = refunded("refund", "a");
+    await receive(ports, event);
+    assert.equal((await mustClaim(ports, "restricting", event)).attempt, 1);
+    await store.elapse(LEASE_MS - MINUTE);
+    await nothingDue(ports, "an event that is leased");
+    await store.elapse(2 * MINUTE);
+    assert.equal((await mustClaim(await store.worker(), "restricting", event)).attempt, 2);
+  }),
+
+  conformanceCase("a worker that lost its lease changes nothing", async (store) => {
+    const ports = await store.worker();
+    const bought = purchase("a");
+    const event = refunded("refund", "a");
+    await receive(ports, event);
+    const nothingWorks = async (stale: ClaimedEvent, when: string): Promise<void> => {
+      const before = await snapshot(store, event, bought);
+      const { inbox } = ports;
+      assert.equal(await inbox.moveToAccounting(stale), false, `moved the event on ${when}`);
+      assert.equal(await inbox.release(stale, { delayMs: YEAR, failure: "port_failed" }), false, `put the event off ${when}`);
+      assert.equal(await inbox.complete(stale, { status: "processed" }), false, `finished the event ${when}`);
+      assert.deepEqual(await snapshot(store, event, bought), before, `changed the event ${when}`);
+    };
+
+    const first = await mustClaim(ports, "restricting", event);
+    await store.elapse(LEASE_MS + MINUTE);
+    await nothingWorks(first, "after its lease ran out");
+    const second = await mustClaim(ports, "restricting", event);
+    await nothingWorks(first, "after another worker had claimed it");
+    assert.equal(await ports.inbox.release(second, { delayMs: 0, failure: "port_failed" }), true);
+    await nothingWorks(second, "after it had put it back");
+
+    const third = await mustClaim(ports, "restricting", event);
+    assert.equal(await ports.inbox.moveToAccounting(third), true);
+    await nothingWorks(third, "after it had moved it on");
+    const fourth = await mustClaim(ports, "accounting", event);
+    for (const stale of [first, second, third]) await nothingWorks(stale, "while it is claimed in the next lane");
+    assert.equal(await ports.inbox.complete(fourth, { status: "processed" }), true);
+    await nothingWorks(fourth, "after it was finished");
+  }),
+
+  conformanceCase("an event that failed waits out its delay in the same lane, and its card stays off", async (store) => {
+    const ports = await store.worker();
+    const bought = purchase("a");
+    await buy(store, ports, bought);
+    const event = refunded("refund", "a");
+    await receive(ports, event);
+    for (const [attempt, lane] of [[1, "restricting"], [3, "accounting"]] as const) {
+      const claimed = await mustClaim(ports, lane, event);
+      assert.equal(claimed.attempt, attempt);
+      assert.equal(await ports.inbox.release(claimed, { delayMs: 5 * MINUTE, failure: "call_timeout" }), true);
+      const { row, pending } = await snapshot(store, event, bought);
+      assert.deepEqual([row.lane, row.status, row.note], [lane, "waiting", "call_timeout"]);
+      assert.deepEqual(pending, lane === "restricting" ? ["refund"] : []);
+      await isOff(ports, bought, "while its refund waits for another try");
+      await store.elapse(4 * MINUTE);
+      await nothingDue(ports, "an event before its delay was over");
+      await store.elapse(2 * MINUTE);
+      if (lane === "restricting") await withdraw(ports, event);
+      else assert.equal((await mustClaim(ports, lane, event)).attempt, attempt + 1);
+    }
+  }),
+
+  conformanceCase("a finished event is never handed out again, and a review keeps its reason", async (store) => {
+    const ports = await store.worker();
+    const inquiry = disputed("inquiry", "a", { status: "warning_needs_response" });
+    const nameless = refunded("nameless", "b", { payment_intent: null, charge: null });
+    for (const event of [inquiry, nameless]) await receive(ports, event);
+    await withdraw(ports, inquiry);
+    // It names no payment, so there is nothing to withdraw and no restriction to drop.
+    assert.equal(await ports.inbox.moveToAccounting(await mustClaim(ports, "restricting", nameless)), true);
+    for (const [event, reason, hold] of [
+      [inquiry, "inquiry_opened", "inquiry"],
+      [nameless, "no_payment_reference", null],
+    ] as const) {
+      const claimed = await mustClaim(ports, "accounting", event);
+      assert.equal(await ports.inbox.complete(claimed, { status: "needs_review", reason, hold }), true);
+      const row = await store.inboxRow(event.eventId);
+      assert.deepEqual([row?.status, row?.note, row?.hold], ["needs_review", reason, hold]);
+    }
+    const { paid } = purchase("c");
+    await receive(ports, paid);
+    assert.equal(await ports.inbox.complete(await mustClaim(ports, "standard", paid), { status: "processed" }), true);
+    assert.equal((await store.inboxRow(paid.eventId))?.status, "processed");
+    await store.elapse(YEAR);
+    await nothingDue(ports, "a finished event");
+  }),
+
+  atEveryStep("an event whose worker dies during the claim is handed out again", async (store, moment) => {
+    const event = refunded("refund", "a");
+    const ports = await store.worker();
+    await receive(ports, event);
+    await claimOne(await store.worker(moment.death), "restricting").catch(moment.excuse);
+    await store.elapse(LEASE_MS + MINUTE);
+    await mustClaim(ports, "restricting", event);
+  }),
+
+  atEveryStep("a worker that dies while it finishes or puts back an event does it whole or not at all", async (store, moment) => {
+    const ports = await store.worker();
+    const [finished, postponed] = [refunded("finished", "a"), refunded("postponed", "b")];
+    for (const event of [finished, postponed]) {
+      await receive(ports, event);
+      await withdraw(ports, event);
+    }
+    const [first, second] = [await mustClaim(ports, "accounting", finished), await mustClaim(ports, "accounting", postponed)];
+    const { inbox } = await store.worker(moment.death);
+    const review = { status: "needs_review", reason: "refund_did_not_complete", hold: "refund" } as const;
+    await inbox.complete(first, review).catch(moment.excuse);
+    await inbox.release(second, { delayMs: LEASE_MS, failure: "port_failed" }).catch(moment.excuse);
+
+    const stateOf = async ({ eventId }: HandledEvent) => {
+      const row = await store.inboxRow(eventId);
+      return [row?.status, row?.note, row?.hold];
+    };
+    const untouched = ["leased", null, null];
+    const [one, other] = [await stateOf(finished), await stateOf(postponed)];
+    assert.deepEqual(one, one[0] === "leased" ? untouched : ["needs_review", review.reason, review.hold]);
+    assert.deepEqual(other, other[0] === "leased" ? untouched : ["waiting", "port_failed", null]);
+    await store.elapse(2 * LEASE_MS);
+    if (one[0] === "leased") await mustClaim(ports, "accounting", finished);
+    await mustClaim(ports, "accounting", postponed);
+    await nothingDue(ports, "a finished event");
+  }),
+];
+
+/** The three ways Stripe names a payment. Any of them has to be enough. */
+const NAMED_BY = {
+  both: {},
+  "payment intent": { charge: null },
+  charge: { payment_intent: null },
+};
+
+const RESTRICTING: ConformanceCase[] = [
+  conformanceCase("a refund, an inquiry and a dispute each hold a paid card, named by payment, by charge or by both", async (store) => {
+    const ports = await store.worker();
+    let index = 0;
+    for (const [by, ids] of Object.entries(NAMED_BY)) {
+      for (const hold of ["refund", "inquiry", "dispute"] as const) {
+        const name = `card_${index++}`;
+        const bought = purchase(name);
+        await buy(store, ports, bought);
+        const event =
+          hold === "refund"
+            ? refunded(name, name, ids)
+            : disputed(name, name, { ...ids, ...(hold === "inquiry" && { status: "warning_needs_response" }) });
+        await receive(ports, event);
+        await isOff(ports, bought, `after a ${hold} that names it by ${by} was stored`);
+        assert.deepEqual(await store.holds(bought.payment, "pending"), [hold]);
+        assert.deepEqual(await store.holds(bought.payment, "permanent"), []);
+        await withdraw(ports, event);
+        await isOff(ports, bought, `after a ${hold} that names it by ${by} was withdrawn`);
+        assert.deepEqual(await store.holds(bought.payment, "permanent"), [hold]);
+        assert.deepEqual(await store.holds(bought.payment, "pending"), [], "the pending restriction outlived the handover");
+      }
+    }
+  }),
+
+  conformanceCase("a restriction leaves other payments alone, even if it names only one id", async (store) => {
+    const ports = await store.worker();
+    const other = purchase("other");
+    await buy(store, ports, other);
+    const on = async (when: string): Promise<void> => {
+      assert.equal(await ports.orders.mayPlayOrPrint(other.orderId), true, `another card went off ${when}`);
+    };
+    for (const [index, ids] of Object.values(NAMED_BY).entries()) {
+      const event = refunded(`refund_${index}`, `payment_${index}`, ids);
+      await receive(ports, event);
+      await on("when a refund was stored");
+      await withdraw(ports, event);
+      await on("when a refund was withdrawn");
+    }
+    await receive(ports, refunded("nameless", "none", { payment_intent: null, charge: null }));
+    await on("over a refund that names no payment");
+  }),
+
+  conformanceCase("two events for one payment hold it separately", async (store) => {
+    const ports = await store.worker();
+    const bought = purchase("a");
+    await buy(store, ports, bought);
+    // The second refund has the same kind of hold, so a set of kinds cannot tell them apart.
+    const [refund, dispute, again] = [refunded("refund", "a"), disputed("dispute", "a"), refunded("again", "a")];
+    for (const event of [refund, dispute, again]) await receive(ports, event);
+    assert.deepEqual(await store.holds(bought.payment, "pending"), ["dispute", "refund"]);
+    await withdraw(ports, refund);
+    assert.deepEqual(await store.holds(bought.payment, "pending"), ["dispute", "refund"], "one handover dropped another event's restriction");
+    await withdraw(ports, dispute);
+    assert.deepEqual(await store.holds(bought.payment, "pending"), ["refund"]);
+    await withdraw(ports, again);
+    assert.deepEqual(await store.holds(bought.payment, "pending"), []);
+    assert.deepEqual(await store.holds(bought.payment, "permanent"), ["dispute", "refund"]);
+    await isOff(ports, bought, "after three withdrawals");
+  }),
+
+  conformanceCase("a withdrawal is never turned away, and applying it again changes nothing", async (store) => {
+    const ports = await store.worker();
+    for (const [index, ids] of Object.values(NAMED_BY).entries()) {
+      // Nobody has heard of this payment yet, and perhaps nobody ever will.
+      const event = refunded(`refund_${index}`, `unknown_${index}`, ids);
+      await receive(ports, event);
+      const command = withdrawal(event);
+      assert.deepEqual(await ports.orders.apply(command), { outcome: "applied" });
+      assert.deepEqual(await (await store.worker()).orders.apply(command), { outcome: "duplicate" });
+      const { payment } = purchase(`unknown_${index}`);
+      assert.deepEqual(await store.holds(payment, "permanent"), ["refund"]);
+      assert.deepEqual(await store.holds(payment, "pending"), ["refund"], "only the handover may drop the pending one");
+    }
+  }),
+
+  atEveryStep("a worker that dies anywhere in the handover leaves the card off, and the next one finishes it", async (store, moment) => {
+    const ports = await store.worker();
+    const bought = purchase("a");
+    await buy(store, ports, bought);
+    const event = refunded("refund", "a");
+    await receive(ports, event);
+    await withdraw(await store.worker(moment.death), event).catch(moment.excuse);
+
+    await isOff(ports, bought, "after the worker died");
+    const { row, pending, permanent } = await snapshot(store, event, bought);
+    // Either it has not moved on, and is held as before, or it has, and the permanent one is in.
+    if (row.lane === "restricting") assert.deepEqual(pending, ["refund"], "the pending restriction went before the move");
+    else assert.deepEqual([pending, permanent], [[], ["refund"]]);
+    await store.elapse(LEASE_MS + MINUTE);
+    if (row.lane === "restricting") await withdraw(ports, event);
+    assert.deepEqual(await store.holds(bought.payment, "pending"), []);
+    assert.deepEqual(await store.holds(bought.payment, "permanent"), ["refund"]);
+    await isOff(ports, bought, "after the next worker");
+    await mustClaim(ports, "accounting", event);
+  }),
+
+  conformanceCase("the card is off at every moment of the handover", async (store) => {
+    const reader = await store.worker();
+    const bought = purchase("a");
+    await buy(store, reader, bought);
+    const event = refunded("refund", "a");
+    await receive(reader, event);
+    let looks = 0;
+    const worker = await store.worker(async () => {
+      looks += 1;
+      await isOff(reader, bought, "during the handover");
+      const [pending, permanent] = [await store.holds(bought.payment, "pending"), await store.holds(bought.payment, "permanent")];
+      assert(pending.length + permanent.length > 0, "there was a moment with neither restriction");
+    });
+    await withdraw(worker, event);
+    assert(looks >= 6, "atStep has to be called before and after everything the worker sends");
+  }),
+
+  atEveryStep("a handover that happens in the middle of a may-play read does not slip through it", async (store, moment) => {
+    const ports = await store.worker();
+    const bought = purchase("a");
+    await buy(store, ports, bought);
+    const event = refunded("refund", "a");
+    await receive(ports, event);
+    const reader = await store.worker(
+      moment.pause(() => promptly(withdraw(ports, event), "a may-play read held up a withdrawal")),
+    );
+    await isOff(reader, bought, "because the read missed both restrictions: look at both kinds in one statement");
+  }),
+
+  conformanceCase("may-play is asked afresh every time", async (store) => {
+    const [asking, working] = [await store.worker(), await store.worker()];
+    const bought = purchase("a");
+    await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+    await isOff(asking, bought, "before it was paid");
+    assert.equal(await asking.orders.mayPlayOrPrint("ord_missing"), false);
+    await receive(working, bought.paid);
+    await isOff(asking, bought, "before its payment was applied");
+    assert.equal((await working.orders.apply(payment(bought))).outcome, "applied");
+    assert.equal(await asking.orders.mayPlayOrPrint(bought.orderId), true, "a paid card with no restriction must play");
+    await receive(working, disputed("dispute", "a"));
+    await isOff(asking, bought, "after another worker had stored a dispute");
+  }),
+];
+
+const ARRIVING: ConformanceCase[] = [
+  conformanceCase("a card refunded before it was paid never plays", async (store) => {
+    const ports = await store.worker();
+    for (const [by, ids] of Object.entries(NAMED_BY)) {
+      for (const finished of [true, false]) {
+        const name = `${by.replace(" ", "_")}_${finished ? "finished" : "waiting"}`;
+        const bought = purchase(name);
+        // The refund comes first, and even the order may be news to us.
+        const event = refunded(name, name, ids);
+        await receive(ports, event);
+        if (finished) await withdraw(ports, event);
+        await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+        await receive(ports, bought.paid);
+        const claimed = await mustClaim(ports, "standard", bought.paid);
+        assert.equal((await ports.orders.apply(payment(bought))).outcome, "applied", "the money did arrive");
+        await isOff(ports, bought, `though its refund named it by ${by}`);
+        await ports.inbox.complete(claimed, { status: "processed" });
+        if (!finished) await withdraw(ports, event);
+        await isOff(ports, bought, `though its refund named it by ${by}`);
+      }
+    }
+  }),
+
+  {
+    name: "every order of delivery ends the same, and never plays once a refund or dispute is stored",
+    async run(open) {
+      const bought = purchase("a");
+      const events = [
+        bought.paid,
+        refunded("refund", "a"),
+        handled("total", "charge.refunded", chargeOf("a")),
+        handled("closed", "charge.dispute.closed", disputeOf("a", { status: "lost" })),
+      ];
+      for (const sequence of permutations(events)) {
+        await onNewStore(open, async (store) => {
+          const ports = await store.worker();
+          await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+          const order = sequence.map(({ eventId }) => eventId).join(", ");
+          let held = false;
+          for (const event of sequence) {
+            assert.equal(await receive(ports, event), "inserted");
+            held ||= event.lane === "restricting";
+            if (held) await isOff(ports, bought, `with the events stored as ${order}`);
+            await drain(ports);
+            assert.equal(await receive(ports, event), "duplicate");
+            assert.equal(await ports.orders.mayPlayOrPrint(bought.orderId), !held && event === bought.paid, order);
+          }
+          await drain(ports);
+          await isSettled(store, ports, bought, events, order);
+        });
+      }
+    },
+  },
+
+  atEveryStep("a withdrawal does not wait for a payment that is held up, and wins", async (store, moment) => {
+    const [ports, paying] = [await store.worker(), purchase("a")];
+    await store.addOrder({ orderId: paying.orderId, total: TOTAL });
+    await receive(ports, paying.paid);
+    await mustClaim(ports, "standard", paying.paid);
+    const event = refunded("refund", "a");
+    const refund = async (): Promise<void> => {
+      await receive(ports, event);
+      await withdraw(ports, event);
+      await isOff(ports, paying, "while its payment was being applied");
+    };
+    const payer = await store.worker(moment.pause(() => promptly(refund(), "a withdrawal waited for a payment")));
+    assert.equal((await payer.orders.apply(payment(paying))).outcome, "applied");
+    // The pending restriction is gone by now, so this is the permanent one alone.
+    if (moment.reached) await isOff(ports, paying, "after its payment got through");
+  }),
+];
+
+/** Everything has been worked off, and doing any of it again would change nothing. */
+async function isSettled(
+  store: StripeStore,
+  ports: StripePorts,
+  bought: Purchase,
+  events: HandledEvent[],
+  when: string,
+): Promise<void> {
+  await isOff(ports, bought, when);
+  await nothingDue(ports, `an event that was finished (${when})`);
+  for (const event of events) {
+    assert.equal((await store.inboxRow(event.eventId))?.status, "processed", `${event.eventId} is not finished (${when})`);
+    const command = event === bought.paid ? payment(bought) : withdrawal(event);
+    assert.equal((await ports.orders.apply(command)).outcome, "duplicate", `${command.commandId} was not applied (${when})`);
+  }
+  assert.deepEqual(await store.holds(bought.payment, "pending"), [], when);
+  assert.deepEqual(await store.holds(bought.payment, "permanent"), ["dispute", "refund"], when);
+}
+
+function permutations<T>(items: T[]): T[][] {
+  if (items.length <= 1) return [items];
+  return items.flatMap((item, index) =>
+    permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]),
+  );
+}
+
+const CRASHING: ConformanceCase[] = [
+  atEveryStep("nothing is lost and nothing happens twice, wherever the process dies", async (store, moment) => {
+    const bought = purchase("a");
+    await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+    const events = [bought.paid, refunded("refund", "a"), disputed("dispute", "a")];
+    const first = await store.worker(moment.death);
+    const unacknowledged: HandledEvent[] = [];
+    let held = false;
+    for (const event of events) {
+      try {
+        await receive(first, event);
+        held ||= event.lane === "restricting";
+      } catch (error) {
+        moment.excuse(error);
+        unacknowledged.push(event);
+      }
+    }
+    await drain(first).catch(moment.excuse);
+
+    const next = await store.worker();
+    if (held) await isOff(next, bought, "after its refund was acknowledged and the worker died");
+    await store.elapse(LEASE_MS + MINUTE);
+    // Stripe sends again only what it saw no 2xx for.
+    for (const event of unacknowledged) await receive(next, event);
+    await drain(next);
+    await isSettled(store, next, bought, events, "after the next worker");
+  }),
+];
+
+/** Run every case, each on an empty store. */
+export const STRIPE_PORT_CONFORMANCE: readonly ConformanceCase[] = [
+  ...STORING,
+  ...CLAIMING,
+  ...RESTRICTING,
+  ...ARRIVING,
+  ...CRASHING,
+];
