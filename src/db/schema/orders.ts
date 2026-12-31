@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { boolean, check, foreignKey, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
-import { createdAtColumn, currencyCode, oneOf, opaqueId, tstz, updatedAtColumn, usableTimes } from "./columns.js";
+import { createdAtColumn, currencyCode, filled, oneOf, opaqueId, tstz, updatedAtColumn, usableTimes } from "./columns.js";
 import { orderFences } from "./deletion.js";
 import { printInventory } from "./inventory.js";
 
@@ -22,6 +22,7 @@ export const customers = pgTable(
     uniqueIndex("customers_stripe_customer_idx").on(t.stripeCustomerId),
     check("customers_id_check", opaqueId("id")),
     check("customers_email_lowercase_check", sql`email = lower(email)`),
+    check("customers_email_filled_check", filled("email")),
     check("customers_stripe_customer_check", stripeId("stripe_customer_id")),
     check("customers_times_check", usableTimes("created_at", "updated_at")),
   ],
@@ -144,6 +145,8 @@ export const orderRecipients = pgTable(
   },
   () => [
     check("order_recipients_country_check", sql`country_code ~ '^[A-Z]{2}$'`),
+    // City and postal code may be empty: not every country has them.
+    check("order_recipients_filled_check", filled("recipient_name", "address_line1")),
     check("order_recipients_message_length_check", sql`length(gift_message) <= 1000`),
     check("order_recipients_times_check", usableTimes("created_at", "updated_at")),
   ],

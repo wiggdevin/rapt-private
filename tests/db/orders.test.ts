@@ -127,6 +127,12 @@ describeWithDatabase("orders", (t) => {
       await refuseInsert("order_items_currency", "order_items", await line(dollars));
       await insert(t.sql, "order_items", await line(inYen));
       expect([await amounts(dollars), await amounts(inYen)]).toEqual([[900, 0, 0, 0, 900], [600, 0, 0, 0, 600]]);
+      // One statement that adds the line first and then its SKU.
+      for (const currency of ["JPY", "USD"]) {
+        await expectRefused(app(`with line as (insert into order_items (id, order_id, line_number, sku, edition_id, quantity, unit_price_cents)
+            values ('${uid("item")}', '${dollars}', 3, '${uid("sku")}', 'late', 1, 900) returning sku, edition_id)
+          insert into print_inventory (sku, edition_id, vendor, unit_cost_cents, retail_price_cents, currency) select sku, edition_id, 'prodigi', 150, 900, '${currency}' from line`), "order_items_sku_first");
+      }
       await refuse("write_once", "update orders set currency = 'JPY' where id = $1", [dollars]);
       await refuse("write_once", "update order_items set sku = $2, edition_id = $3 where order_id = $1", [dollars, yen.sku, yen.editionId]);
       for (const currency of ["usd", "US", "DOLLAR"]) await expectRefused(seedOrder(t.sql, { currency }), "orders_currency_check");
@@ -348,6 +354,12 @@ describeWithDatabase("orders", (t) => {
       for (const from of STATUSES) {
         const id = await reach(from);
         await move(id, from); // written again
+        // Each on its own, so that none of them slips through behind another one.
+        if (from === "pending_payment") {
+          for (const change of ["discount_cents = 1", "shipping_cents = 1", "tax_cents = 1", "fulfillment_mode = 'direct_gift_mail'", "stripe_checkout_session_id = 'cs_late'"]) {
+            await refuse("order_not_active", `update orders set ${change} where id = $1`, [id]);
+          }
+        }
         for (const to of MOVES[from]!) {
           await q("begin");
           if (["paid", "generating", "qa_flagged", "printing"].includes(to)) await expectRefused(move(id, to), "order_not_active");
@@ -386,7 +398,7 @@ describeWithDatabase("orders", (t) => {
       const { sku, editionId } = await seedSku(t.sql);
       const id = await seedOrder(t.sql);
       await refuseInsert("order_items_sku_edition_fk", "order_items", await lineRow(t.sql, id, { sku, edition_id: "other" }));
-      await refuseInsert("order_items_sku_edition_fk", "order_items", await lineRow(t.sql, id, { sku: "unknown", edition_id: editionId }));
+      await refuseInsert("order_items_sku_first", "order_items", await lineRow(t.sql, id, { sku: "unknown", edition_id: editionId }));
       await insert(t.sql, "order_items", await lineRow(t.sql, id, { sku, edition_id: editionId }));
       await expectRefused(app(`with gone as (delete from print_inventory where sku = '${sku}' returning *)
         insert into print_inventory (sku, edition_id, vendor, unit_cost_cents, retail_price_cents) select sku, edition_id, vendor, unit_cost_cents, retail_price_cents from gone`), "order_items_sku_edition_fk");
@@ -440,10 +452,10 @@ describeWithDatabase("orders", (t) => {
       await insert(t.sql, "order_fences", { order_id: "only-a-fence" });
       await expectRefused(write("only-a-fence"), "order_recipients_closed");
       await refuseInsert("order_items_frozen", "order_items", await lineRow(t.sql, "only-a-fence"));
-      for (const [rule, wrong] of [["country_check", { country_code: "usa" }], ["message_length_check", { gift_message: "x".repeat(1001) }]] as const) {
+      for (const [rule, wrong] of [["country_check", { country_code: "usa" }], ["filled_check", { recipient_name: " " }], ["filled_check", { address_line1: "" }], ["message_length_check", { gift_message: "x".repeat(1001) }]] as const) {
         await refuseInsert(`order_recipients_${rule}`, "order_recipients", recipientRow(other, wrong));
       }
-      await insert(t.sql, "order_recipients", recipientRow(other, { gift_message: "x".repeat(1000) }));
+      await insert(t.sql, "order_recipients", recipientRow(other, { gift_message: "x".repeat(1000), city: "", postal_code: "" }));
     });
 
     it("does not hold up the end of a deletion with a late change", async () => {
@@ -551,7 +563,7 @@ describeWithDatabase("orders", (t) => {
       await insert(t.sql, "order_items", await lineRow(t.sql, id, dates));
       await insert(t.sql, "order_recipients", recipientRow(id, dates));
       for (const [table, key, value] of [["customers", "id", customer], ["orders", "id", id], ["order_items", "order_id", id], ["order_recipients", "order_id", id]]) {
-        const { rows } = await q(`select created_at > now() and greatest(created_at, updated_at) <= clock_timestamp() as is_now from ${table} where ${key} = $1`, [value]);
+        const { rows } = await q(`select least(created_at, updated_at) > now() and greatest(created_at, updated_at) <= clock_timestamp() as is_now from ${table} where ${key} = $1`, [value]);
         expect(rows, table).toEqual([{ is_now: true }]);
       }
     } finally {
@@ -561,6 +573,7 @@ describeWithDatabase("orders", (t) => {
     await refuse("orders_times_check", "update orders set photo_expires_at = 'infinity' where id = $1", [id]);
     await app(`update orders set photo_expires_at = now() + interval '30 days' where id = '${id}'`);
     await refuseInsert("customers_id_check", "customers", { id: "a@example.test", email: "x" });
+    for (const email of ["", " ", "\t\n"]) await expectRefused(seedCustomer(t.sql, { email }), "customers_email_filled_check");
     await refuseInsert("customers_stripe_customer_check", "customers", { id: "c", email: "x", stripe_customer_id: "a@example.test" });
     await refuseInsert("order_items_id_check", "order_items", await lineRow(t.sql, id, { id: "a b" }));
     await seedCustomer(t.sql, { stripe_customer_id: "cus_1" });
@@ -607,6 +620,8 @@ describeWithDatabase("an order and its deletion", (t) => {
     await clock.advance(1_000);
     expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
     expect([await recipients(orderId), await recipients(other)]).toEqual([0, 1]);
+    const { rows: traces } = await q("select details, actor_kind, actor_id from audit_log where target_id = $1 and action = 'order.remove_recipient'", [orderId]);
+    expect(traces).toEqual([{ details: {}, actor_kind: "system", actor_id: "database" }]);
     const { rows } = await q("select status, total_cents, deletion_state from orders join order_fences on order_id = id where id = $1", [orderId]);
     expect(rows).toEqual([{ status: "paid", total_cents: 900, deletion_state: "DELETED" }]);
   });

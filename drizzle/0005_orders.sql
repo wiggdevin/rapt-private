@@ -8,6 +8,7 @@ CREATE TABLE "customers" (
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "customers_id_check" CHECK (("id" is null or "id" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
 	CONSTRAINT "customers_email_lowercase_check" CHECK (email = lower(email)),
+	CONSTRAINT "customers_email_filled_check" CHECK (email ~ '[^[:space:]]'),
 	CONSTRAINT "customers_stripe_customer_check" CHECK ("stripe_customer_id" ~ '^[A-Za-z0-9_]{1,255}$'),
 	CONSTRAINT "customers_times_check" CHECK (least(created_at, updated_at) >= '1970-01-01 00:00:00+00' and greatest(created_at, updated_at) < '10000-01-01 00:00:00+00')
 );
@@ -71,6 +72,7 @@ CREATE TABLE "order_recipients" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "order_recipients_country_check" CHECK (country_code ~ '^[A-Z]{2}$'),
+	CONSTRAINT "order_recipients_filled_check" CHECK (recipient_name ~ '[^[:space:]]' and address_line1 ~ '[^[:space:]]'),
 	CONSTRAINT "order_recipients_message_length_check" CHECK (length(gift_message) <= 1000),
 	CONSTRAINT "order_recipients_times_check" CHECK (least(created_at, updated_at) >= '1970-01-01 00:00:00+00' and greatest(created_at, updated_at) < '10000-01-01 00:00:00+00')
 );
@@ -192,6 +194,7 @@ language plpgsql set search_path = pg_catalog, pg_temp as $$
 declare
   target text := case when tg_op = 'INSERT' then new.order_id else old.order_id end;
   sold public.orders;
+  sku_currency text;
 begin
   select * into sold from public.orders where id = target for no key update;
   perform public.rapt_orders_need_active(target);
@@ -201,8 +204,15 @@ begin
   if tg_op = 'DELETE' then
     return old;
   end if;
-  if tg_op = 'INSERT' and (select currency from public.print_inventory where sku = new.sku) <> sold.currency then
-    perform public.rapt_refuse('order_items_currency', 'this SKU is not sold in the currency of the order');
+  if tg_op = 'INSERT' then
+    select currency into sku_currency from public.print_inventory where sku = new.sku;
+    -- The foreign key looks only at the end of the statement, which can still add the SKU, in any currency.
+    if sku_currency is null then
+      perform public.rapt_refuse('order_items_sku_first', 'a line needs a SKU that is there before it');
+    end if;
+    if sku_currency is distinct from sold.currency then
+      perform public.rapt_refuse('order_items_currency', 'this SKU is not sold in the currency of the order');
+    end if;
   end if;
   return new;
 end $$;

@@ -27,7 +27,10 @@ log and Stripe all take. `newId("ord")` gives one.
   one is refused with `orders_totals_derived`.
 - Amounts that are negative or do not fit an integer are refused with `orders_money_check`.
 - An order has one currency for good. A line has no currency column, because its price is in that of its order. A SKU
-  that is sold in another currency is refused with `order_items_currency`. That is looked at when the line is added.
+  that is sold in another currency is refused with `order_items_currency`, and a SKU that is not there before the line,
+  also when the same statement adds it, with `order_items_sku_first`. This is looked at only when the line is added. A
+  change of the SKU's currency later, or at the same moment, goes unnoticed: a lock on the SKU against it would let two
+  checkouts that go on to reserve the same SKU block each other.
 - The database does not compare the unit price with the price of the SKU, and does not ask whether the SKU is active.
 
 ## What changes when
@@ -61,12 +64,14 @@ its lines stay, and so does the customer.
 
 ## Two connections at once
 
-A write to a line, to an amount or to a recipient locks the order and then its fence. So two writers of the same order
-take turns, and a payment or the start of a deletion comes either before a change or after it, never in between.
-These writes need `READ COMMITTED`.
+A write to a line or to an amount locks the order and then its fence, and so does adding or changing a recipient. So
+two writers of the same order take turns, and a payment or the start of a deletion comes either before a change or after
+it, never in between. These writes need `READ COMMITTED`. Removing a recipient locks only its own row: an order that has
+come far enough for that does not go back.
 
 - **Paying:** compare the amount in the update itself, `… set status = 'paid' where id = $1 and total_cents = $2`. An update
-  that waited for a change of the lines looks at the total again.
+  that waited for a change of the lines looks at the total again. Make the payment a statement of its own. The condition
+  sees the total from before its statement, so a change of the lines in the same statement (`with … update`) would pass it.
 - **Several rows of one order in one transaction:** lock the order first, with
   `select from orders where id = $1 for no key update`. An update or delete of a line or of a recipient locks that row
   before the order. Without the first lock, two such transactions can deadlock.
@@ -74,8 +79,8 @@ These writes need `READ COMMITTED`.
 
 ## What leaves a trace
 
-Every row that the application writes leaves an audit row in the same transaction, by `system` / `database`. The
-application has to record who it was.
+Every write of the application that changes something leaves an audit row in the same transaction, by `system` /
+`database`. An update that changes nothing leaves none. The application has to record who it was.
 
 | Action | Target | `details` |
 |---|---|---|
@@ -84,16 +89,25 @@ application has to record who it was.
 | `order.add_line`, `.change_line`, `.remove_line` | `order_item` | `order_id`, `line_number`, `sku`, `edition_id`, `quantity`, `amount_cents` (the unit price), `personalized` |
 | `order.add_recipient`, `.change_recipient`, `.remove_recipient` | `order` | Nothing |
 
-A total that follows from a line leaves no row of its own. No audit row and no refusal holds an email, a name, an address or
-a message. PostgreSQL can add the refused row to a check that fails, and leaves it out for `rapt_app` because of row
-security. It does show that to the owner of the tables, so do not write these two tables as the owner.
+A total that follows from a line leaves no row of its own. The recipient that goes when the order becomes DELETED leaves
+`order.remove_recipient`.
+
+No audit row holds an email, a name, an address or a message, and neither does a refusal by a rule or a constraint.
+PostgreSQL can add the refused row to a check that fails, and leaves it out for `rapt_app` because of row security. It
+does show that to the owner of the tables, so do not write these tables as the owner. A value of the wrong type, such as
+an email where a time belongs, is repeated in PostgreSQL's own error. `PlaneCDatabase` takes it out, so log only the
+errors that it throws, never those of the driver.
 
 ## Left to later slices
 
+- **Checkout.** It checks that the email is one and that the address is complete. The database refuses only an empty or
+  blank email, recipient name or first address line. City and postal code may be empty, because not every country has them.
 - **Payments, refunds, disputes and restrictions.** Nothing here proves that money came in: `paid` is what the
   application says. That slice has to hold that the payment has the currency and the total of its order and came through
   the saved checkout session, and it stores the request that was sent to Stripe. It also has to turn shipping, tax and
-  discount into the lines of the checkout page, which add up to the total there.
+  discount into the lines of the checkout page, which add up to the total there. A `mark_paid` that comes late, for an order
+  that is `payment_failed` or final in another way, must become a reason for a review, so that a person sees the
+  money. It must not be tried again and again against `orders_status_transition`.
 - **Print jobs.** While a vendor works on an order, its address must not change. Until then `printing` allows it.
 - **Erasure of a customer.** There is no column for it yet, and an email cannot be empty.
 - **Editions.** `edition_id` refers to the edition of the SKU, not to a table of editions.
