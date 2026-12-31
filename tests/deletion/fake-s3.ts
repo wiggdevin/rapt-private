@@ -3,7 +3,6 @@ import { createHash, createHmac } from "node:crypto";
 /** Made up at run time, so there is nothing for a secret scanner or an attacker to find. */
 export const credentials = { accessKeyId: sha("test id").slice(0, 20), secretAccessKey: sha("test secret") };
 export const NOW_MS = Date.UTC(2027, 0, 10, 12, 0, 0);
-const DATE = "20270110T120000Z";
 const OWNER = "<Owner><ID>75aa57f0</ID><DisplayName>owner</DisplayName></Owner>";
 
 export interface FakeS3Options {
@@ -12,6 +11,7 @@ export interface FakeS3Options {
   bucket: string;
   keepsVersions: boolean;
   pageSize?: number;
+  now?: () => number;
 }
 
 interface Item {
@@ -20,7 +20,8 @@ interface Item {
 }
 interface Entry extends Item {
   /** Null for a delete marker. */
-  bytes: string | null;
+  bytes: string | Uint8Array | null;
+  contentType?: string;
 }
 
 /**
@@ -40,10 +41,10 @@ export class FakeS3 {
 
   constructor(private readonly options: FakeS3Options) {}
 
-  put(key: string, bytes: string | null = "x"): string {
+  put(key: string, bytes: Entry["bytes"] = "x", contentType?: string): string {
     const id = this.nextId();
     if (!this.options.keepsVersions) this.entries = this.entries.filter((entry) => entry.key !== key);
-    this.entries.push({ key, id, bytes });
+    this.entries.push({ key, id, bytes, contentType });
     return `"${createHash("md5").update(bytes ?? "").digest("hex")}"`;
   }
 
@@ -58,12 +59,14 @@ export class FakeS3 {
   fetch = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(String(input));
     const number = this.requests.length;
-    this.requests.push(`${init.method} ${url.search}`);
+    this.requests.push(`${init.method ?? "GET"} ${url.searchParams.has("X-Amz-Signature") ? "signed" : url.search}`);
     const reply = this.replies.get(number);
     if (reply) return reply();
-    const body = typeof init.body === "string" ? init.body : "";
+    const body = typeof init.body === "string" || init.body instanceof Uint8Array ? init.body : "";
     const headers = { ...(init.headers as Record<string, string>) };
-    if (headers["authorization"] !== this.authorization(url, init.method ?? "", headers, body)) {
+    const link = url.searchParams.has("X-Amz-Signature");
+    if (link ? !this.validLink(url, init.method ?? "GET") :
+      headers["authorization"] !== this.authorization(url, init.method ?? "", headers, body)) {
       return error(403, "SignatureDoesNotMatch");
     }
     const [, bucket, ...path] = url.pathname.split("/");
@@ -71,9 +74,21 @@ export class FakeS3 {
     const key = decodeURIComponent(path.join("/"));
     const query = new Map([...queryOf(url)]);
     if (init.method === "GET" && key === "") return this.list(query);
-    if (init.method === "POST" && query.has("delete")) return this.deleteObjects(headers, body);
+    if (init.method === "POST" && query.has("delete")) return this.deleteObjects(headers, String(body));
     if (init.method === "DELETE" && query.has("uploadId")) return this.abort(key, query.get("uploadId")!);
     if (init.method === "PUT" && headers["x-amz-copy-source"]) return this.copy(key, headers);
+    const entry = this.entries.filter(item => item.key === key).at(-1);
+    if (init.method === "PUT" && key && !query.size) {
+      if (headers["if-none-match"] === "*" && entry?.bytes != null) return error(412, "PreconditionFailed");
+      const etag = this.put(key, body, headers["content-type"]);
+      return new Response(null, { headers: { etag } });
+    }
+    if (link || (init.method === "GET" && key && !query.size)) {
+      if (entry?.bytes == null) return error(404, "NoSuchKey");
+      return new Response(entry.bytes as string | Uint8Array<ArrayBuffer>, { headers: {
+        etag: `"${sha(entry.bytes)}"`, "content-type": entry.contentType ?? "application/octet-stream",
+      } });
+    }
     return error(400, "InvalidRequest");
   };
 
@@ -197,24 +212,46 @@ export class FakeS3 {
   }
 
   /** The signature that S3 expects for the request as it was sent. */
-  private authorization(url: URL, method: string, sent: Record<string, string>, body: string): string {
+  private authorization(url: URL, method: string, sent: Record<string, string>, body: string | Uint8Array): string {
     const { authorization: _, "accept-encoding": encoding, ...others } = sent;
     if (encoding !== "identity") return "";
     const headers: Record<string, string> = { ...others, host: url.host };
-    if (headers["x-amz-date"] !== DATE || headers["x-amz-content-sha256"] !== sha(body)) return "";
+    const date = headers["x-amz-date"];
+    const now = this.options.now?.() ?? NOW_MS;
+    // Only the real clock can tick between signing and receiving.
+    const tolerance = this.options.now === Date.now ? 2_000 : 1;
+    if (!date || !(Math.abs(parseDate(date) - Math.floor(now / 1000) * 1000) < tolerance) ||
+      headers["x-amz-content-sha256"] !== sha(body)) return "";
     const names = Object.keys(headers).sort();
     const lines = names.map((name) => `${name}:${headers[name]}\n`).join("");
     const query = queryOf(url).map((pair) => pair.map(encode).join("=")).sort().join("&");
     const path = decodeURIComponent(url.pathname).split("/").map(encode).join("/");
     const canonical = [method, path, query, lines, names.join(";"), sha(body)].join("\n");
-    const scope = `${DATE.slice(0, 8)}/${this.options.region}/s3/aws4_request`;
-    const toSign = `AWS4-HMAC-SHA256\n${DATE}\n${scope}\n${sha(canonical)}`;
-    let key: string | Buffer = `AWS4${credentials.secretAccessKey}`;
-    for (const part of [...scope.split("/"), toSign]) key = createHmac("sha256", key).update(part).digest();
+    const { scope, signature } = this.sign(date, canonical);
     return (
       `AWS4-HMAC-SHA256 Credential=${credentials.accessKeyId}/${scope},` +
-      `SignedHeaders=${names.join(";")},Signature=${(key as Buffer).toString("hex")}`
+      `SignedHeaders=${names.join(";")},Signature=${signature}`
     );
+  }
+
+  private validLink(url: URL, method: string): boolean {
+    const fields = url.searchParams;
+    const date = fields.get("X-Amz-Date") ?? "";
+    const now = this.options.now?.() ?? NOW_MS;
+    if (!(now < parseDate(date) + Number(fields.get("X-Amz-Expires")) * 1000)) return false;
+    const query = url.search.slice(1).split("&").filter(part => !part.startsWith("X-Amz-Signature=")).sort().join("&");
+    const canonical = [method, url.pathname, query, `host:${url.host}\n`, "host", "UNSIGNED-PAYLOAD"].join("\n");
+    const { scope, signature } = this.sign(date, canonical);
+    return method === "GET" && fields.get("X-Amz-Credential") === `${credentials.accessKeyId}/${scope}` &&
+      fields.get("X-Amz-Signature") === signature;
+  }
+
+  private sign(date: string, canonical: string) {
+    const scope = `${date.slice(0, 8)}/${this.options.region}/s3/aws4_request`;
+    const toSign = `AWS4-HMAC-SHA256\n${date}\n${scope}\n${sha(canonical)}`;
+    let key: string | Buffer = `AWS4${credentials.secretAccessKey}`;
+    for (const part of [...scope.split("/"), toSign]) key = createHmac("sha256", key).update(part).digest();
+    return { scope, signature: (key as Buffer).toString("hex") };
   }
 
   /** With every character that an encoding can get wrong. */
@@ -254,6 +291,10 @@ function encode(text: string): string {
   return encodeURIComponent(text).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-function sha(data: string): string {
+function parseDate(date: string): number {
+  return Date.parse(date.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3T$4:$5:$6Z"));
+}
+
+function sha(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
