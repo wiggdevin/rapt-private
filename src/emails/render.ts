@@ -13,6 +13,7 @@ import {
   deletionRequestReceivedSchema,
   giftReceivedSchema,
   helpPageUrl,
+  isoTimestamp,
   operatorText,
   orderCancelledSchema,
   orderConfirmationSchema,
@@ -332,8 +333,13 @@ export interface FenceReceiptRecord {
 const REVISION_FIELDS = ["revision", "correctsRevision", "correctionOpenedAt"] as const;
 
 /** The same value, or the same instant written another way. */
-const agrees = (a: unknown, b: unknown): boolean =>
-  a === b || (typeof a === "string" && typeof b === "string" && Date.parse(a) === Date.parse(b));
+const agrees = (a: unknown, b: unknown): boolean => {
+  if (a === b) return true;
+  // Both must be timestamps the schema takes: Date.parse drops what is past a millisecond.
+  const first = isoTimestamp.safeParse(a);
+  const second = isoTimestamp.safeParse(b);
+  return first.success && second.success && Date.parse(first.data) === Date.parse(second.data);
+};
 
 /**
  * Checked conversion of a fence record into the renderer's input type.

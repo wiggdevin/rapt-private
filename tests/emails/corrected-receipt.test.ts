@@ -260,6 +260,29 @@ describe("converting a fence record that says which revision it is", () => {
     }
   });
 
+  it("does not take an instant for the same when either spelling is finer than a millisecond", () => {
+    const exact = "2027-02-03T10:00:00.000Z";
+    const finer = "2027-02-03T10:00:00.000500Z";
+    const { refund: _paid, ...final } = finalReceiptFixture;
+    // Verified, issued and finalized half a millisecond before the correction opened.
+    const late = {
+      ...final,
+      revision: 4,
+      correctsRevision: 2,
+      correctionOpenedAt: finer,
+      internalPrefixEmptyVerifiedAt: exact,
+      issuedAt: exact,
+      finalizedAt: exact,
+      horizonSatisfied: true as boolean,
+    };
+    expect(refusedPaths(() => toDeletionReceiptInput(late))).toEqual(["correctionOpenedAt"]);
+    const disagrees = "Invalid deletion_receipt data: correctionOpenedAt disagrees with the record";
+    expect(() => toDeletionReceiptInput(late, { correctionOpenedAt: exact })).toThrow(disagrees);
+    expect(() => toDeletionReceiptInput(record, { correctionOpenedAt: "2027-02-03T10:00:00.000500Z" })).toThrow(
+      disagrees,
+    );
+  });
+
   it("converts with no extras object, and refuses a null extra instead of dropping it", () => {
     expect(render(toDeletionReceiptInput(record, null as never)).idempotencyKey).toBe(KEY);
     expect(refusedPaths(() => toDeletionReceiptInput(record, { refund: null as never }))).toEqual(["refund"]);
