@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { expect, it } from "vitest";
+import { beforeAll, expect, it } from "vitest";
 import { DEFAULT_DELETION_HORIZON_LIMITS, grantSettledAtMs, MAX_DELETION_LIMITS_SUM_SECONDS, resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
 import { isFinalKeyOf } from "../../src/deletion/keys.js";
 import { stagingGrants } from "../../src/db/schema/deletion.js";
+import { replaceClock } from "./deletion-fixture.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
 
 const LIMITS = JSON.stringify(resolveHorizonLimits());
@@ -19,27 +20,35 @@ const MAY_UPDATE = [
 ];
 
 describeWithDatabase("the guards of the deletion tables", (t) => {
-  const q = (text: string, values: unknown[] = []) => t.sql.query(text, values);
+  let setClock: Awaited<ReturnType<typeof replaceClock>>;
+  beforeAll(async () => void (setClock = await replaceClock(t)));
+  /** When the deletions here start, and the time of a write that states none. */
+  const START = "2027-01-01";
+  const q = async (text: string, values: unknown[] = [], at = START) => {
+    await setClock(at);
+    return t.sql.query(text, values);
+  };
   /** As the superuser: a rule that only a missing right enforces would let this through. */
-  const refuse = (rule: string, text: string, values: unknown[] = []) => expectRefused(q(text, values), rule);
+  const refuse = (rule: string, text: string, values: unknown[] = [], at?: string) => expectRefused(q(text, values, at), rule);
   const fence = (id: string, change: string) => `update order_fences set ${change} where order_id = '${id}'`;
   const DELETING = "deletion_state = 'DELETING', order_generation = 2, deletion_started_at = '2027-01-01', horizon_expires_at = '2027-01-02'";
 
   /** What a receipt says once our storage was proven empty. */
   const VERIFIED = { horizon_satisfied: true, internal_prefix_empty_verified_at: "2027-01-01" };
-  type Write = [text: string, values: unknown[]];
-  const receipt = (values: Record<string, unknown>): Write => {
+  type Write = [text: string, values: unknown[], at?: string];
+  /** Written when it is issued, or at the time `at`. */
+  const receipt = (values: Record<string, unknown>, at?: string): Write => {
     const orderId = values["order_id"] ?? "r1";
     const row = { order_id: orderId, revision: 2, receipt_id: `del-${orderId}-g2`, order_generation: 2, status: "PROVISIONAL", horizon_satisfied: false, ai_vendor: "not_applicable", downloaded_print_composite: "not_applicable", print_vendor: "not_applicable", issued_at: "2100-01-01", ...values };
     const names = Object.keys(row);
-    return [`insert into deletion_receipt_revisions (${names.join(", ")}) values (${names.map((_, i) => `$${i + 1}`).join(", ")})`, Object.values(row)];
+    return [`insert into deletion_receipt_revisions (${names.join(", ")}) values (${names.map((_, i) => `$${i + 1}`).join(", ")})`, Object.values(row), at ?? String(row.issued_at)];
   };
   const deleteOrder = (id: string, generation = 2, seq = 1, hash = createHash("sha256").update(id).digest("hex")): Write =>
     ["insert into delete_orders values ($1, $2, $3, $4, now())", [id, generation, seq, hash]];
   const begin = (id: string, seq: number, kind: string, began = "2027-01-02", horizon = "2027-01-02", recorded: string | null = null): Write =>
-    ["insert into deletion_sweeps values ($1, $2, $3, $4, $5, $6, $7)", [id, seq, kind, horizon, began, recorded, recorded && 0]];
+    ["insert into deletion_sweeps values ($1, $2, $3, $4, $5, $6, $7)", [id, seq, kind, horizon, began, recorded, recorded && 0], began];
   const result = (id: string, seq: number, leftovers = 0, refusal: string | null = null, at = "2027-01-03"): Write =>
-    ["update deletion_sweeps set recorded_at = $5, leftovers = $3, refusal = $4 where order_id = $1 and seq = $2", [id, seq, leftovers, refusal, at]];
+    ["update deletion_sweeps set recorded_at = $5, leftovers = $3, refusal = $4 where order_id = $1 and seq = $2", [id, seq, leftovers, refusal, at], at];
   const FINAL = { status: "FINAL", horizon_satisfied: true, internal_prefix_empty_verified_at: "2027-01-03", finalized_at: "2100-01-01" };
   const DURABLE = "durable_delete_recorded_at = '2027-01-01'";
   const FIRST = "first_sweep_done_at = '2027-01-01'";
@@ -54,6 +63,13 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await q(fence(id, DELETED));
     await q("alter table order_fences enable trigger user");
     await q("commit");
+  };
+  /** A sweep that the rules for its beginning refuse. */
+  const beginUnguarded = async (rule: string, ...sweep: Parameters<typeof begin>) => {
+    await refuse(rule, ...begin(...sweep));
+    await q("alter table deletion_sweeps disable trigger deletion_sweeps_rules");
+    await q(...begin(...sweep));
+    await q("alter table deletion_sweeps enable trigger deletion_sweeps_rules");
   };
   const addCopy = (id: string, orderId: string) =>
     q("insert into external_copies (copy_id, order_id, kind, registered_at) values ($1, $2, 'ai_vendor', now())", [id, orderId]);
@@ -92,7 +108,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     }
     await q("begin isolation level repeatable read");
     await refuse("read_committed_required", grant, ["g1", 1]);
-    await q("rollback");
+    await t.sql.query("rollback");
 
     await q("begin");
     await q(fence("g1", DELETING));
@@ -161,9 +177,9 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
 
     await addCopy("k1-c1", "k1");
     const copy = (change: string) => `update external_copies set ${change} where copy_id = 'k1-c1'`;
-    await refuse("external_copies_confirmed_check", copy("confirmed_at = now()"));
-    await refuse("external_copies_evidence_check", copy("confirmed_at = now(), confirmed_by = 'v', evidence_ref = 'free text'"));
-    await q(copy("confirmed_at = now(), confirmed_by = 'v', evidence_ref = 'e'"));
+    await refuse("external_copies_confirmed_check", copy("confirmed_at = '2027-01-01'"));
+    await refuse("external_copies_evidence_check", copy("confirmed_at = '2027-01-01', confirmed_by = 'v', evidence_ref = 'free text'"));
+    await q(copy("confirmed_at = '2027-01-01', confirmed_by = 'v', evidence_ref = 'e'"));
     for (const change of ["evidence_ref = 'f'", "confirmed_at = null, confirmed_by = null, evidence_ref = null", "kind = 'print_vendor'"]) {
       await refuse("write_once", copy(change));
     }
@@ -252,7 +268,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     }
     await q("begin isolation level repeatable read");
     await refuse("read_committed_required", ...receipt(first));
-    await q("rollback");
+    await t.sql.query("rollback");
     await q(...receipt(first));
     for (const claim of [VERIFIED, { horizon_satisfied: true }, { ...VERIFIED, horizon_satisfied: false }]) {
       await refuse("receipt_unproven", ...receipt(claim));
@@ -276,7 +292,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await refuse("sweep_begins", ...begin("s1", 1, "first", "2027-01-02", "2027-01-02", "2027-01-03"));
     await refuse("deletion_sweeps_kind_check", ...begin("s1", 1, "third"));
     for (const seq of [1, 2]) await q(...begin("s1", seq, "first"));
-    await refuse("deletion_sweeps_result_check", "update deletion_sweeps set recorded_at = now()");
+    await refuse("deletion_sweeps_result_check", "update deletion_sweeps set recorded_at = '2027-01-01'");
     await refuse("deletion_sweeps_result_check", ...result("s1", 1, -1));
     await refuse("deletion_sweeps_refusal_check", ...result("s1", 1, 3, "horizon_moved"));
     await refuse("deletion_sweeps_refusal_check", ...result("s1", 1, 0, "other"));
@@ -288,7 +304,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await refuse("no_delete", "delete from deletion_sweeps");
     await q("begin isolation level repeatable read");
     await refuse("read_committed_required", ...begin("s1", 3, "first"));
-    await q("rollback");
+    await t.sql.query("rollback");
   });
 
   it("an entry of the ledger is kept as it was, once per order and generation", async () => {
@@ -316,7 +332,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
 
     await refuse("fence_first_sweep", fence("m1", FIRST));
     for (const [seq, kind, leftovers, reason] of [[1, "first", 3, null], [2, "first", 0, "horizon_moved"], [3, "second", 0, null]] as const) {
-      await q(...begin("m1", seq, kind));
+      await (kind === "first" ? q(...begin("m1", seq, kind)) : beginUnguarded("sweep_second", "m1", seq, kind));
       await q(...result("m1", seq, leftovers, reason));
       await refuse("fence_first_sweep", fence("m1", FIRST));
     }
@@ -344,32 +360,31 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await (instead.first ?? (() => q(fence(id, FIRST))))();
     await (instead.closed ?? (() => q(fence(id, CLOSED))))();
     if (instead.second) return void (await instead.second());
-    await q(...begin(id, 2, "second"));
+    if (instead.durable || instead.first || instead.closed) await beginUnguarded("sweep_second", id, 2, "second");
+    else await q(...begin(id, 2, "second"));
     await q(...result(id, 2));
   };
   const nothing = async () => {};
-  const second = async (id: string, began?: string, ...outcome: [number?, string?]) => {
+  const second = async (id: string, began?: string, ...outcome: [number?, string?, string?]) => {
     await q(...begin(id, 2, "second", began));
     await q(...result(id, 2, ...outcome));
   };
-  /** A second sweep cannot begin with such a promotion either, so this goes past that rule. */
-  const unguardedSecond = async (id: string) => {
-    await refuse("sweep_promotions", ...begin(id, 2, "second"));
-    await q("alter table deletion_sweeps disable trigger deletion_sweeps_rules");
-    await second(id);
-    await q("alter table deletion_sweeps enable trigger deletion_sweeps_rules");
+  const unguardedSecond = async (rule: string, id: string, began?: string) => {
+    await beginUnguarded(rule, id, 2, "second", began);
+    await q(...result(id, 2));
   };
   it.each<[string, (id: string) => Parameters<typeof almostDeleted>[1]]>([
     ["DELETE_ORDER in the ledger", () => ({ durable: nothing })],
     ["a first sweep", () => ({ first: nothing })],
     ["a closed list of external copies", () => ({ closed: nothing })],
-    ["the release of every promotion", (id) => ({ second: () => unguardedSecond(id), promotion: () => q("insert into media_promotions (order_id, order_generation, promotion_id, final_key, registered_at) values ($1, 1, 'p1', 'orders/' || $1::text || '/a.png', now())", [id]) })],
+    ["the release of every promotion", (id) => ({ second: () => unguardedSecond("sweep_promotions", id), promotion: () => q("insert into media_promotions (order_id, order_generation, promotion_id, final_key, registered_at) values ($1, 1, 'p1', 'orders/' || $1::text || '/a.png', now())", [id]) })],
     ["a second sweep", () => ({ second: nothing })],
     ["a result of the second sweep", (id) => ({ second: () => q(...begin(id, 2, "second")) })],
     ["a second sweep that found nothing", (id) => ({ second: () => second(id, undefined, 1) })],
     ["a second sweep that was not refused", (id) => ({ second: () => second(id, undefined, 0, "clock_behind_receipt") })],
-    ["a second sweep that began after the horizon", (id) => ({ second: () => second(id, "2027-01-01") })],
-    ["a second sweep for the horizon that holds", (id) => ({ second: async () => (await second(id, "2027-01-05"), await q(fence(id, "horizon_expires_at = '2027-01-04'"))) })],
+    ["a second sweep that began after the horizon", (id) => ({ second: () => unguardedSecond("sweep_second", id, "2027-01-01 23:59:59.999") })],
+    ["a second sweep that was recorded after the horizon", (id) => ({ second: () => second(id, undefined, 0, undefined, "2027-01-01 23:59:59.999") })],
+    ["a second sweep for the horizon that holds", (id) => ({ second: async () => (await second(id, "2027-01-05", 0, undefined, "2027-01-05"), await q(fence(id, "horizon_expires_at = '2027-01-04'"))) })],
     ["a second sweep that nothing has outdated", (id) => ({ second: async () => (await q(...begin(id, 2, "second")), await q(...begin(id, 3, "second")), await q(...result(id, 2)), await q(...result(id, 3, 1))) })],
   ])("DELETED needs %s", async (name, missing) => {
     const id = name.replace(/[^A-Za-z]/g, "-");
@@ -383,6 +398,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     const claim = { order_id: "v1", receipt_id: "del-v1-g2", revision: 1, issued_at: "2027-01-01", ai_vendor: "outstanding", ...VERIFIED };
     const [text, values] = receipt(claim);
     const literals = values.map((value) => (typeof value === "string" ? `'${value}'` : String(value)));
+    await setClock(START);
     const start = t.database.withTransaction(async (tx) => {
       await tx.execute(fence("v1", DELETING));
       await tx.execute(text.replace(/\$(\d+)/g, (_, n) => literals[Number(n) - 1]!));
@@ -394,8 +410,8 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   it("the receipts of a DELETED order: FINAL needs proof and every copy, and a correction needs an incident and keeps its opening time", async () => {
     await almostDeleted("e1");
     for (const copy of ["e1-c1", "e1-c2"]) await addCopy(copy, "e1");
-    const of = (values: Record<string, unknown>) => receipt({ order_id: "e1", ...values });
-    const confirm = (copy: string, at: string) => q("update external_copies set confirmed_at = $2, confirmed_by = 'v', evidence_ref = 'e' where copy_id = $1", [copy, at]);
+    const of = (values: Record<string, unknown>, at?: string) => receipt({ order_id: "e1", ...values }, at);
+    const confirm = (copy: string, at: string) => q("update external_copies set confirmed_at = $2, confirmed_by = 'v', evidence_ref = 'e' where copy_id = $1", [copy, at], at);
     await q(...of({ revision: 1, issued_at: "2027-01-01", ai_vendor: "outstanding" }));
     const final = { ...FINAL, issued_at: "2027-01-05", finalized_at: "2027-01-05", ai_vendor: "confirmed" };
     await confirm("e1-c1", "2027-01-03");
@@ -413,9 +429,11 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     const proven = { ...final, internal_prefix_empty_verified_at: "2027-01-04" };
     await refuse("receipt_proof", ...of({ ...final, internal_prefix_empty_verified_at: "2027-01-05" }));
     await refuse("deletion_receipt_revisions_final_check", ...of({ ...proven, horizon_satisfied: false }));
-    await refuse("deletion_receipt_revisions_finalized_check", ...of({ ...proven, finalized_at: "2027-01-04" }));
-    for (const finalized_at of ["2026-12-31", "2027-01-03 23:59:59.999"]) await refuse("receipt_final", ...of({ ...proven, finalized_at }));
-    await refuse("receipt_final", ...of({ ...proven, finalized_at: "2026-12-31", internal_prefix_empty_verified_at: null }));
+    await refuse("deletion_receipt_revisions_finalized_check", ...of({ ...proven, finalized_at: "2027-01-04 23:59:59.999" }));
+    // Issued at the time of revision 1, as if the clock had gone back since.
+    const late = { ...proven, issued_at: "2027-01-01" };
+    for (const finalized_at of ["2026-12-31", "2027-01-03 23:59:59.999"]) await refuse("receipt_final", ...of({ ...late, finalized_at }, finalized_at));
+    await refuse("receipt_final", ...of({ ...late, finalized_at: "2026-12-31", internal_prefix_empty_verified_at: null }, "2026-12-31"));
     await refuse("deletion_receipt_revisions_verified_check", ...of({ ...proven, status: "PROVISIONAL", finalized_at: null, horizon_satisfied: false }));
     await q(...of(proven));
     await refuse("fence_moves_forward", fence("e1", "deletion_state = 'DELETING'"));
@@ -428,15 +446,24 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     const correction = { corrects_revision: 2, horizon_satisfied: true, issued_at: opened };
     const third = { ...correction, revision: 3, correction_opened_at: opened };
     await refuse("receipt_incident", ...of(third));
-    const incident = "insert into deletion_incidents (order_id, contradicts_revision, detected_at, external_copy_ids, leftovers) values ('e1', $1, now(), $2, $3)";
-    await refuse("deletion_incidents_revision_fk", incident, [9, [], 1]);
-    await refuse("deletion_incidents_finding_check", incident, [2, [], 0]);
-    await q(incident, [2, [], 1]);
-    await refuse("append_only", "update deletion_incidents set leftovers = 2");
-    await refuse("receipt_correction", ...of({ ...third, correction_opened_at: "2027-01-31" }));
-    await refuse("receipt_horizon", ...of({ ...third, horizon_satisfied: false }));
-    // Media was found again: the verification is withdrawn, and the horizon has still passed.
+    const incident = "insert into deletion_incidents (order_id, contradicts_revision, detected_at, external_copy_ids, leftovers) values ('e1', $1, '2027-02-01', $2, $3)";
+    await refuse("deletion_incidents_revision_fk", incident, [9, [], 1], opened);
+    await refuse("deletion_incidents_finding_check", incident, [2, [], 0], opened);
+    // Media was found again: the verification is withdrawn, and the horizon has still passed. An incident is recorded
+    // together with the correction, so what is refused after it goes back to there.
+    await q("begin");
+    await q(incident, [2, [], 1], opened);
+    await q("savepoint found");
+    for (const [rule, ...write] of [
+      ["append_only", "update deletion_incidents set leftovers = 2", []],
+      ["receipt_correction", ...of({ ...third, correction_opened_at: "2027-01-31" })],
+      ["receipt_horizon", ...of({ ...third, horizon_satisfied: false })],
+    ] satisfies Array<[string, ...Write]>) {
+      await refuse(rule, ...write);
+      await t.sql.query("rollback to savepoint found");
+    }
     await q(...of(third));
+    await q("commit");
     const next = { ...correction, revision: 4, issued_at: "2027-02-02" };
     await refuse("receipt_correction", ...of({ ...next, correction_opened_at: "2027-02-02" }));
     await refuse("receipt_horizon", ...of({ ...next, correction_opened_at: opened, horizon_satisfied: false }));
@@ -462,8 +489,11 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await refuse("receipt_unproven", ...receipt({ ...VERIFIED, ...claim }));
     await refuse("receipt_first", ...receipt({ ...FINAL, ...claim }));
   });
+});
 
+describeWithDatabase("the clock of the deletion store", (t) => {
   it("reads the time in whole milliseconds, at the moment of the call", async () => {
+    const q = (text: string) => t.sql.query(text);
     await q("begin");
     const read = () => q("select rapt_deletion_clock() as now, extract(microseconds from rapt_deletion_clock())::int % 1000 as micros, abs(extract(epoch from rapt_deletion_clock() - clock_timestamp())) < 1 as real");
     const [first] = (await read()).rows;

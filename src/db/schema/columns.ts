@@ -13,7 +13,8 @@ export const updatedAtColumn = () => tstz("updated_at").notNull().defaultNow();
 export function oneOf(column: string, values: readonly string[]): SQL {
   return sql.raw(`"${column}" in (${values.map((v) => `'${v}'`).join(", ")})`);
 }
-export const hex64 = (column: string): SQL => sql.raw(`"${column}" ~ '^[0-9a-f]{64}$'`);
+export const HEX64 = /^[0-9a-f]{64}$/;
+export const hex64 = (column: string): SQL => sql.raw(`"${column}" ~ '${HEX64.source}'`);
 /** Order ids become storage path segments and email references, so the alphabet is closed. */
 export const pathSafeId = (column: string): SQL => sql.raw(`"${column}" ~ '^[A-Za-z0-9_-]{1,64}$'`);
 export const currencyCode = (column: string): SQL => sql.raw(`"${column}" ~ '^[A-Z]{3}$'`);

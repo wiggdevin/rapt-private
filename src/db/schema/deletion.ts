@@ -54,6 +54,9 @@ const LIMIT_NAMES = Object.keys(DEFAULT_DELETION_HORIZON_LIMITS);
 const MAY_BE_ZERO = ["maxJobRuntimeSeconds", "clockSkewSeconds"];
 const limitNames = `array[${LIMIT_NAMES.map((name) => `'${name}'`).join(", ")}]`;
 
+/** What this table takes. It is a number of its own, so that a stored grant stays readable if src/deletion/horizon.ts changes. */
+export const MAX_STORED_LIMITS_SUM_SECONDS = 31_536_000;
+
 /**
  * Exactly the five limits, each in whole seconds. A grant is never changed, and the deletion has to add up every one,
  * so one that `grantSettledAtMs` cannot read would block the deletion for good. The sum is one year at most: a deletion
@@ -65,7 +68,7 @@ const limitsAreWellFormed = [
 ].join(" and ");
 const sumOfLimits = LIMIT_NAMES.map((name) => `(limits ->> '${name}')::integer`).join(" + ");
 // `case` settles the order: only limits that are whole numbers are added.
-const limitsAreUsable = sql.raw(`case when ${limitsAreWellFormed} then ${sumOfLimits} <= 31536000 else false end`);
+const limitsAreUsable = sql.raw(`case when ${limitsAreWellFormed} then ${sumOfLimits} <= ${MAX_STORED_LIMITS_SUM_SECONDS} else false end`);
 
 /** Every upload link that was allowed, with the limits it was given under. A deletion waits for all of them. */
 export const stagingGrants = pgTable(
@@ -134,6 +137,8 @@ export const externalCopies = pgTable(
 );
 
 const COPY_STATUSES = ["not_applicable", "outstanding", "confirmed"] as const satisfies ExternalCopyStatus[];
+/** What the email schema accepts. Every revision has the id of the first one, so a bad one could not be corrected. */
+export const RECEIPT_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const copyStatus = (name: string) => text(name, { enum: COPY_STATUSES }).notNull();
 
 /** Append-only. The highest revision is the current receipt. */
@@ -157,8 +162,7 @@ export const deletionReceiptRevisions = pgTable(
   },
   (t) => [
     primaryKey({ columns: [t.orderId, t.revision] }),
-    // What the email schema accepts. Every revision has the id of the first one, so a bad one could not be corrected.
-    check("deletion_receipt_revisions_receipt_id_check", sql`"receipt_id" ~ '^[A-Za-z0-9_.:-]{1,128}$'`),
+    check("deletion_receipt_revisions_receipt_id_check", sql.raw(`"receipt_id" ~ '${RECEIPT_ID.source}'`)),
     check("deletion_receipt_revisions_status_check", oneOf("status", ["PROVISIONAL", "FINAL"])),
     ...EXTERNAL_COPY_KINDS.map((kind) => check(`deletion_receipt_revisions_${kind}_check`, oneOf(kind, COPY_STATUSES))),
     check(
@@ -211,11 +215,13 @@ export const deletionSweeps = pgTable(
     recordedAt: tstzMs("recorded_at"),
     leftovers: bigint("leftovers", { mode: "number" }),
     refusal: text("refusal", { enum: RESULT_REFUSALS }),
+    /** Written by the database with the result: how many external copies of the order were confirmed by then. */
+    confirmedCopies: integer("confirmed_copies"),
   },
   (t) => [
     primaryKey({ columns: [t.orderId, t.seq] }),
     check("deletion_sweeps_kind_check", oneOf("kind", ["first", "second"])),
-    check("deletion_sweeps_result_check", sql`num_nonnulls(recorded_at, leftovers) in (0, 2) and leftovers >= 0`),
+    check("deletion_sweeps_result_check", sql`num_nonnulls(recorded_at, leftovers, confirmed_copies) in (0, 3) and leftovers >= 0`),
     check("deletion_sweeps_refusal_check", sql`refusal is null or (leftovers is not distinct from 0 and ${oneOf("refusal", RESULT_REFUSALS)})`),
   ],
 );
@@ -238,6 +244,9 @@ export const deletionIncidents = pgTable(
       columns: [t.orderId, t.contradictsRevision],
       foreignColumns: [deletionReceiptRevisions.orderId, deletionReceiptRevisions.revision],
     }),
-    check("deletion_incidents_finding_check", sql`leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0)`),
+    check(
+      "deletion_incidents_finding_check",
+      sql`leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0) and array_position(external_copy_ids, null) is null`,
+    ),
   ],
 );
