@@ -1,17 +1,15 @@
 import net from "node:net";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import pg from "pg";
+import ts from "typescript";
 import { nextMigration, runMigrations } from "../../src/db/migrate.js";
-import {
-  findDestructiveStatement,
-  loadMigrations,
-  MigrationError,
-  refuseTransactionControl,
-  type MigrationFile,
-} from "../../src/db/migrations.js";
+import { checkMigration, loadMigrations, MigrationError, type MigrationFile } from "../../src/db/migrations.js";
 import { describeWithDatabase } from "./support.js";
 
 const extra = (position: number, sql: string, checksum = "x"): MigrationFile => ({ position, tag: `000${position}_extra`, sql, checksum });
@@ -50,34 +48,122 @@ describe("migration files", () => {
     expect(windows).toEqual(files);
   });
 
-  it.each([
+  // One rule: refuse by word, permit by exact sequence. null means that the file may run.
+  it.each<[string, string | null]>([
     ["drop table orders;", "DROP TABLE"],
+    ["drop /* old */ table orders;", "DROP TABLE"],
+    ["drop schema shop;", "DROP SCHEMA"],
+    ["drop database shop;", "DROP DATABASE"],
+    ["drop type size;", "DROP TYPE"],
+    ["drop owned by somebody;", "DROP OWNED"],
+    ["drop sequence order_numbers;", "DROP SEQUENCE"],
+    ["drop materialized view totals;", "DROP MATERIALIZED"],
+    ["drop extension citext;", "DROP EXTENSION"],
+    // A column, with and without the word COLUMN, a space, or ASCII letters.
     ['ALTER TABLE "orders" DROP COLUMN "status";', "DROP COLUMN"],
-    ['alter table orders drop "status";', "DROP COLUMN"],
-    ["alter table orders drop статус;", "DROP COLUMN"],
-    ['alter table orders drop"status";', "DROP COLUMN"],
+    ["alter table orders drop status;", "DROP STATUS"],
+    ['alter table orders drop "status";', "DROP"],
+    ['alter table orders drop"status";', "DROP"],
+    ['alter table "orders"DROP status;', "DROP STATUS"],
+    ["alter table orders drop if exists status;", "DROP IF"],
+    ["alter table orders drop статус;", "DROP"],
+    // These words are column names too when they come straight after the table.
+    ["ALTER TABLE orders DROP identity;", "DROP IDENTITY"],
+    ["alter table orders drop expression;", "DROP EXPRESSION"],
+    ["alter table orders drop trigger;", "DROP TRIGGER"],
+    ["alter table orders add note text, drop index;", "DROP INDEX"],
+    ["alter table orders alter column a drop default, drop policy;", "DROP POLICY"],
+    ["alter table orders drop constraint orders_money_check;", null],
+    ["alter table orders drop constraint if exists orders_money_check;", null],
+    ["drop trigger t on orders;", null],
+    ["drop function if exists f(text);", null],
+    ["drop procedure p;", null],
+    ["drop index orders_idx;", null],
+    ["drop view recent;", null],
+    ["drop policy p on orders;", null],
+    ["drop rule r on orders;", null],
+    ["alter table orders alter column status drop not null;", null],
+    ["alter table orders alter status drop default;", null],
+    ['alter table orders alter column "drop status"drop identity if exists;', null],
+    ["alter table orders alter column total drop expression;", null],
+    ["alter table orders alter column status drop not;", "DROP NOT"],
+    ["drop function f cascade;", "DROP ... CASCADE"],
+    ["drop view recent, older cascade;", "DROP ... CASCADE"],
+    ["alter table orders drop constraint orders_key cascade;", "DROP ... CASCADE"],
+    ["drop view recent; alter table a add foreign key (b) references c on delete cascade;", null],
+    // A quoted name is never a keyword.
+    ['alter table orders add column "drop" integer, add column "truncate" integer, add "drop status" integer;', null],
+    ['select "drop status", "delete from" from "truncate";', null],
+    ["alter table orders add column drop integer;", "DROP INTEGER"],
+    ["alter table orders add column truncate integer;", "TRUNCATE"],
     ["truncate orders;", "TRUNCATE"],
+    ["truncate only orders;", "TRUNCATE"],
     ['TRUNCATE"orders";', "TRUNCATE"],
     ["truncate заказы;", "TRUNCATE"],
-    ["merge into orders o using old on o.id = old.id when matched then delete;", "MERGE ... THEN DELETE"],
-    ["delete from orders;", "DELETE"],
-    ["create procedure p() language sql as $$ delete from orders $$;", "DELETE"],
-    ["do $$ begin execute 'drop table orders'; end $$;", "DROP TABLE"],
-    ["drop function f cascade;", "DROP ... CASCADE"],
+    ["create trigger t before truncate on orders for each statement execute function f();", null],
+    ["create trigger t after insert or truncate or delete on orders for each statement execute function f();", null],
+    ["grant select, truncate on orders to somebody;", null],
+    ["grant truncate, delete on orders to somebody;", null],
+    ["revoke truncate on orders from somebody;", null],
+    ["delete from orders;", "DELETE FROM"],
+    ["delete/* all */from orders;", "DELETE FROM"],
+    ['delete from"orders";', "DELETE FROM"],
+    ["with old as (delete from orders returning *) select 1;", "DELETE FROM"],
+    ["merge into orders o using old on o.id = old.id when matched then delete;", "THEN DELETE"],
+    ["create rule r as on insert to orders do also (select 1; delete from orders);", "DELETE FROM"],
+    ["alter table lines add foreign key (id) references orders on delete cascade on update cascade;", null],
+    ["create trigger t before delete on orders for each row execute function f();", null],
+    ["grant delete on orders to somebody;", null],
+    ["refresh materialized view totals with no data;", "REFRESH ... WITH NO DATA"],
+    ["refresh materialized view totals;", null],
+    ["refresh materialized view concurrently totals with data;", null],
+    ["create materialized view totals as select 1 with no data;", null],
     ["alter table t alter column c type integer using 0;", "ALTER COLUMN TYPE ... USING"],
-  ])("refuses destructive SQL: %s", (sql, name) => {
-    expect(findDestructiveStatement(sql)).toBe(name);
+    ["alter table t alter column c set data type text using c::text;", "ALTER COLUMN TYPE ... USING"],
+    ["alter table t alter column c type text;", null],
+    // Code that runs now, and strings that EXECUTE can run.
+    ["do $$ begin delete from orders; end $$;", "DELETE FROM"],
+    ["do $$ begin execute 'drop table orders'; end $$;", "DROP TABLE"],
+    ["do $$ begin execute 'alter table ' || t || ' drop ' || c; end $$;", "DROP"],
+    ["do $$ begin execute 'drop function ' || f || ' cascade'; end $$;", "DROP ... CASCADE"],
+    ["do $$ begin execute 'alter table t alter c type ' || kind || ' using null'; end $$;", "ALTER COLUMN TYPE ... USING"],
+    [`do $$ begin execute 'alter table "' || t || '" drop column "' || c || '"'; end $$;`, "DROP COLUMN"],
+    [`do $$ begin execute 'select ''--''; drop table orders'; end $$;`, "DROP TABLE"],
+    ["do $$ begin execute E'select 1 -- first\\n; drop table orders'; end $$;", "DROP TABLE"],
+    ["do $$ begin execute 'do $x$ begin delete from orders; end $x$'; end $$;", "DELETE FROM"],
+    ["do $$ begin execute format('truncate %I', t); end $$;", "TRUNCATE"],
+    ["do $$ begin execute 'create trigger t before truncate on orders execute function f()'; end $$;", null],
+    ['do $$ begin execute \'alter table t alter column "c" drop default\'; end $$;', null],
+    ["create procedure p() language sql as $$ delete from orders $$;", "DELETE FROM"],
+    ["select '/*'; drop table orders; select '*/';", "DROP TABLE"],
+    // Code that only runs later, and comments.
+    ["create function f() returns trigger language plpgsql as $$ begin delete from x; end $$;", null],
+    ["create or replace function f() returns trigger language plpgsql as $$ begin truncate x; end $$;", null],
+    ["-- drop table orders\nselect 1; /* truncate orders */", null],
+    ["do $$ begin -- drop table orders\n null; end $$;", null],
+  ])("destructive SQL: %s -> %s", (sql, refused) => {
+    if (refused === null) expect(() => checkMigration("0009_x", sql)).not.toThrow();
+    else expect(() => checkMigration("0009_x", sql)).toThrow(`0009_x.sql would destroy data (${refused});`);
   });
 
-  it.each([
-    "alter table orders drop constraint orders_money_check;",
-    "alter table orders alter column status drop default;",
-    "create function f() returns trigger language plpgsql as $$ begin delete from x; end $$;",
-    "-- drop table orders\nselect 1;",
-    'alter table orders add column "drop" integer, add column "truncate" integer;',
-    "create trigger t before truncate on orders for each statement execute function f();",
-  ])("allows: %s", (sql) => {
-    expect(findDestructiveStatement(sql)).toBeNull();
+  it("checks a supplied list before it connects", async () => {
+    let connections = 0;
+    const server = net.createServer((socket) => {
+      connections++;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const connection = { host: "127.0.0.1", port: (server.address() as net.AddressInfo).port, user: "u", database: "d" };
+      const run = (sql: string) => runMigrations(connection, { migrations: [extra(0, "select 1;"), extra(1, sql)] });
+      await expect(run("truncate orders;")).rejects.toThrow("0001_extra.sql would destroy data (TRUNCATE)");
+      await expect(run("commit;")).rejects.toThrow("0001_extra.sql contains COMMIT");
+      expect(connections).toBe(0);
+      await expect(run("select 2;")).rejects.toThrow();
+      expect(connections).toBe(1);
+    } finally {
+      server.close();
+    }
   });
 
   it.each([
@@ -104,7 +190,7 @@ describe("migration files", () => {
     ["select 1 as \u3000$$; commit; select 1 as \u3000$$;", "COMMIT"],
     ["create function f(begin int) returns int language sql return 1; commit;", "COMMIT"],
   ])("refuses transaction control: %s", (sql, keyword) => {
-    expect(() => refuseTransactionControl("0009_x", sql)).toThrow(`0009_x.sql contains ${keyword};`);
+    expect(() => checkMigration("0009_x", sql)).toThrow(`0009_x.sql contains ${keyword};`);
   });
 
   it.each([
@@ -119,7 +205,7 @@ describe("migration files", () => {
     "prepare p as select 1;",
     "create rule r as on insert to t do also (select 1; select 2);",
   ])("leaves the transaction alone: %s", (sql) => {
-    expect(() => refuseTransactionControl("0009_x", sql)).not.toThrow();
+    expect(() => checkMigration("0009_x", sql)).not.toThrow();
   });
 
   it.each([
@@ -127,12 +213,7 @@ describe("migration files", () => {
     "create function f() returns int language sql begin atomic select 1 case; end; commit;",
     "create procedure p() begin /* x */ ATOMIC select 1; end;",
   ])("refuses a function body that is not a string: %s", (sql) => {
-    expect(() => refuseTransactionControl("0009_x", sql)).toThrow("0009_x.sql contains BEGIN ATOMIC;");
-  });
-
-  it("does not let a string that looks like a comment hide destructive SQL", () => {
-    expect(findDestructiveStatement("select '/*'; drop table orders; select '*/';")).toBe("DROP TABLE");
-    expect(findDestructiveStatement("do $$ begin -- drop table orders\n null; end $$;")).toBeNull();
+    expect(() => checkMigration("0009_x", sql)).toThrow("0009_x.sql contains BEGIN ATOMIC;");
   });
 
   it("refuses a recorded migration under another name, even with the same content", () => {
@@ -276,17 +357,61 @@ describeWithDatabase("migration runner", (t) => {
     }
   });
 
+  it.each([
+    ["ERROR", "40003"],
+    ["ERROR", "08007"],
+    ["FATAL", "XX000"],
+  ])("calls the result unknown when a stored COMMIT is answered with %s %s", async (severity, code) => {
+    await migrate();
+    const all = [...files, extra(files.length, "create table piece (id int);")];
+    const part = (type: string, body: string) => {
+      const size = Buffer.alloc(4);
+      size.writeInt32BE(4 + Buffer.byteLength(body));
+      return Buffer.concat([Buffer.from(type), size, Buffer.from(body)]);
+    };
+    const answer = Buffer.concat([part("E", `S${severity}\0V${severity}\0C${code}\0Mchanged on the way\0\0`), part("Z", "I")]);
+    let answers = 0;
+    const proxy = net.createServer((client) => {
+      const server = net.connect(Number(t.connection().port), String(t.connection().host));
+      let sent = false;
+      for (const socket of [client, server]) socket.on("error", () => {});
+      client.on("data", (chunk) => {
+        sent = chunk.includes("commit\0");
+        server.write(chunk);
+      });
+      server.on("data", (chunk) => {
+        if (sent) answers++;
+        client.write(sent ? answer : chunk);
+        sent = false;
+      });
+      client.on("close", () => server.end());
+      server.on("close", () => client.end());
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    try {
+      const connection = { ...t.connection(), host: "127.0.0.1", port: (proxy.address() as net.AddressInfo).port };
+      await expect(runMigrations(connection, { migrations: all })).rejects.toThrow(/0002_extra: .* result is unknown; run the migrations again/);
+      expect(answers).toBe(1);
+      expect(await migrate({ migrations: all })).toEqual({ applied: [], alreadyApplied: all.length });
+      expect(await absent("public.piece")).toBe(false);
+    } finally {
+      proxy.close();
+      await t.sql.query("drop table if exists piece; delete from rapt_migrations.applied where tag like '%_extra'");
+    }
+  });
+
   it("still says rolled back when Postgres refuses the COMMIT", async () => {
     const sql = "create table piece (id int unique deferrable initially deferred); insert into piece values (1), (1);";
     await expect(migrate({ migrations: [...files, extra(files.length, sql)] })).rejects.toThrow(/failed and was rolled back \(SQLSTATE 23505/);
     expect(await absent("public.piece")).toBe(true);
   });
 
-  it("does not report a file as applied when COMMIT is answered with ROLLBACK", async () => {
+  it("does not report a file as applied when its transaction was aborted just before COMMIT", async () => {
     await migrate();
     const query = pg.Client.prototype.query as (...args: unknown[]) => unknown;
     const spy = vi.spyOn(pg.Client.prototype, "query").mockImplementation(function (this: pg.Client, ...args: unknown[]) {
-      return query.apply(this, args[0] === "commit" ? ["rollback"] : args);
+      if (args[0] === "commit") (query.call(this, "select 1 / 0") as Promise<unknown>).catch(() => {});
+      return query.apply(this, args);
     } as never);
     try {
       await expect(migrate({ migrations: [...files, extra(files.length, "create table piece (id int);")] })).rejects.toThrow("0002_extra was rolled back");
@@ -387,6 +512,48 @@ describeWithDatabase("migration runner", (t) => {
       { name: "statement_timeout", ms: 900_000 },
     ]);
     await t.sql.query("drop table limits; delete from rapt_migrations.applied where tag like '%_extra'");
+  });
+
+  it("runs from the command line on DATABASE_DIRECT_URL, not on DATABASE_URL", async () => {
+    // The program as it is built, in a folder of its own: it reads the drizzle/ folder beside dist/.
+    const root = fileURLToPath(new URL("../..", import.meta.url));
+    const dir = mkdtempSync(join(tmpdir(), "rapt-migrate-cli-"));
+    const pooled = `${t.name}_pooled`;
+    const url = (database: string) => {
+      const { host, port, user, password } = t.connection();
+      return `postgres://${encodeURIComponent(String(user))}:${encodeURIComponent(String(password ?? ""))}@${host}:${port}/${database}`;
+    };
+    const other = new pg.Client({ ...t.connection(), database: pooled });
+    await t.sql.query(`create database ${pooled} template template0`);
+    try {
+      mkdirSync(join(dir, "dist", "db"), { recursive: true });
+      mkdirSync(join(dir, "drizzle", "meta"), { recursive: true });
+      cpSync(join(root, "package.json"), join(dir, "package.json"));
+      symlinkSync(join(root, "node_modules"), join(dir, "node_modules"));
+      for (const file of readdirSync(join(root, "src", "db")).filter((name) => name.endsWith(".ts"))) {
+        const { outputText } = ts.transpileModule(readFileSync(join(root, "src", "db", file), "utf8"), {
+          compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+        });
+        writeFileSync(join(dir, "dist", "db", file.replace(/\.ts$/, ".js")), outputText);
+      }
+      const all = { ...EXAMPLE, "0002_from_cli": "create table from_cli (id text);" };
+      await migrate();
+      writeFileSync(join(dir, "drizzle", "meta", "_journal.json"), JSON.stringify({ entries: Object.keys(all).map((tag, idx) => ({ idx, tag })) }));
+      for (const [tag, sql] of Object.entries(all)) writeFileSync(join(dir, "drizzle", `${tag}.sql`), sql);
+      const { stdout } = await promisify(execFile)(process.execPath, [join(dir, "dist", "db", "migrate.js")], {
+        env: { DATABASE_URL: url(pooled), DATABASE_DIRECT_URL: url(t.name) },
+      });
+      expect(stdout).toBe("applied 0002_from_cli\nmigrations: 1 applied, 2 already there\n");
+      expect(await absent("public.from_cli")).toBe(false);
+      await other.connect();
+      const { rows } = await other.query("select to_regclass('rapt_migrations.applied') is null as untouched");
+      expect(rows).toEqual([{ untouched: true }]);
+    } finally {
+      await other.end().catch(() => {});
+      rmSync(dir, { recursive: true });
+      await t.sql.query(`drop database ${pooled} with (force)`);
+      await t.sql.query("drop table if exists from_cli; delete from rapt_migrations.applied where tag = '0002_from_cli'");
+    }
   });
 
   it("applies a later migration on top of the existing history", async () => {

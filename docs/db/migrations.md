@@ -23,23 +23,37 @@ are reported as skipped; in CI that is an error.
 
 - It takes a transaction-level advisory lock, so parallel deploys take turns.
 - Each file commits together with its checksum row in `rapt_migrations.applied`. A failure rolls
-  that file back completely. Statements that cannot run in a transaction, such as
-  `CREATE INDEX CONCURRENTLY`, are not supported.
-- It refuses files that drop, truncate or delete data, a changed checksum, a changed order, and a
-  database that is ahead of the checkout.
-- Those words are refused inside a quoted name or a string as well, on purpose: `EXECUTE` could run
-  the string. Reword it.
+  that file back completely, with one exception: values taken from or set on a sequence stay
+  (`nextval`, `setval`), so do not reset sequences in a migration. Statements that cannot run in a
+  transaction, such as `CREATE INDEX CONCURRENTLY`, are not supported.
+- It refuses a changed checksum, a changed order, and a database that is ahead of the checkout.
+- It refuses files that could destroy data, before it runs any of them. The rule refuses by word and
+  permits by exact sequence, so what it does not know is refused:
+  - `DROP` passes only as `DROP CONSTRAINT`, as `DROP` with `TRIGGER`, `FUNCTION`, `PROCEDURE`, `INDEX`,
+    `VIEW`, `POLICY` or `RULE` as a statement of its own, and as `ALTER [COLUMN] <name> DROP` with
+    `NOT NULL`, `DEFAULT`, `IDENTITY` or `EXPRESSION`. `CASCADE` after it is always refused. To drop a
+    constraint and add one `ON DELETE CASCADE`, write two statements.
+  - `TRUNCATE` passes only as a trigger event or a privilege. `DELETE FROM` and `THEN DELETE` are refused.
+  - `REFRESH MATERIALIZED VIEW ... WITH NO DATA` and `ALTER COLUMN ... TYPE ... USING` are refused, the
+    second also when it would lose nothing.
+  - A quoted name is never read as a keyword. Quote or rename a column called `drop` or `truncate`.
+  - Strings and `DO` bodies are searched too, because `EXECUTE` could run the string. Reword it. The body
+    of a `CREATE FUNCTION` is not searched when it is written as `AS $$ ... $$`.
 - It refuses files that begin, commit or roll back a transaction, before it runs any of them. Such a
   file could be applied in part, or recorded without being applied. `ROLLBACK TO` a savepoint counts.
   `BEGIN ATOMIC` function bodies are refused too; write the body as a string (`AS $$ ... $$`).
 - A `COMMIT` inside a `DO` block is not found by that check. It is sent, Postgres refuses it (SQLSTATE
   2D000), and the whole file is rolled back.
-- When the connection is lost during COMMIT, the message says that the result is unknown. Run it again:
-  the next run reads the history and applies the file only if it is missing.
-- It waits up to 5 minutes for another runner and at most 10 seconds for a table lock, so it cannot
-  stall live traffic. Run it again. One statement may take 15 minutes, and a pause inside the
-  transaction 1 minute. Do not raise these limits inside a migration file.
-- Errors show the SQLSTATE and constraint name, never row values.
+- When COMMIT is not confirmed, for example because the connection is lost, the message says that the
+  result is unknown. Run it again: the next run reads the history and applies the file only if it is
+  missing.
+- It waits up to 5 minutes for another runner and at most 10 seconds for a table lock. After a timeout,
+  run it again. That limits the waiting for a lock, not the holding: a lock that was taken lasts until
+  the file commits, so keep files that lock busy tables short. One statement may take 15 minutes, and a
+  pause inside the transaction 1 minute. Do not raise these limits inside a migration file.
+- Errors show the SQLSTATE and constraint name, never row values. A code of your own that is not a
+  standard SQLSTATE is shown as unknown. Warnings are printed as the server sent them and can quote
+  values, so do not raise a warning with row values.
 
 ## Undoing a bad migration
 

@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import pg from "pg";
 import { connectionConfigFromEnv } from "./config.js";
 import { DatabaseConfigError, safeDbError } from "./errors.js";
-import { loadMigrations, MigrationError, refuseTransactionControl, type MigrationFile } from "./migrations.js";
+import { checkMigration, loadMigrations, MigrationError, type MigrationFile } from "./migrations.js";
 
 /** Any constant shared by every runner. Transaction-scoped, so a crash or a pooler cannot strand it. */
 const LOCK_KEY = 7_242_026_123;
@@ -29,7 +29,7 @@ export async function runMigrations(
   options: { migrations?: MigrationFile[]; log?: (line: string) => void } & Partial<Timeouts> = {},
 ): Promise<MigrationResult> {
   const migrations = options.migrations ?? loadMigrations();
-  for (const file of migrations) refuseTransactionControl(file.tag, file.sql);
+  for (const file of migrations) checkMigration(file.tag, file.sql);
   const timeouts = timeoutsFrom(options);
   const client = new pg.Client({ ...connection, application_name: "rapt-plane-c-migrate", connectionTimeoutMillis: 10_000 });
   // An idle disconnect would otherwise crash the process; the next query reports it.
@@ -133,12 +133,16 @@ async function applyNext(client: pg.Client, migrations: MigrationFile[], timeout
   }
 }
 
-/** Once COMMIT is sent, only an answer from Postgres says whether it happened. A lost connection says nothing. */
+/**
+ * Once COMMIT is sent, only an ordinary error from Postgres says that it did not happen. A lost connection
+ * says nothing, and neither do the codes about one (08, 57P) or 40003, which means exactly that. Postgres
+ * translates the severity, so on a server in another language more reads as unknown; the next run settles it.
+ */
 async function commit(client: pg.Client, what: string): Promise<void> {
   const done = await client.query("commit").catch((error: unknown) => {
-    // Classes 08 and 57P are about the connection or the server going away, not about the transaction.
-    if (error instanceof pg.DatabaseError && !/^(08|57P)/.test(error.code ?? "")) throw error;
-    throw new MigrationError(`${what}: the connection was lost during COMMIT, so the result is unknown; run the migrations again`);
+    const refused = error instanceof pg.DatabaseError && error.severity === "ERROR" && error.code;
+    if (refused && !/^(08|57P|40003)/.test(refused)) throw error;
+    throw new MigrationError(`${what}: COMMIT was not confirmed, so the result is unknown; run the migrations again`);
   });
   if (done.command !== "COMMIT") throw new MigrationError(`${what} was rolled back`);
 }

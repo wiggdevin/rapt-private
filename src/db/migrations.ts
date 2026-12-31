@@ -30,48 +30,87 @@ export function loadMigrations(dir: string = MIGRATIONS_DIR): MigrationFile[] {
     }
     if (!files.delete(`${entry.tag}.sql`)) throw new MigrationError(`Missing migration file ${entry.tag}.sql`);
     const sql = readFileSync(join(dir, `${entry.tag}.sql`), "utf8").replace(/\r\n/g, "\n");
-    const destructive = findDestructiveStatement(sql);
-    if (destructive) throw new MigrationError(`${entry.tag}.sql would destroy data (${destructive}); write a forward fix instead`);
-    refuseTransactionControl(entry.tag, sql);
+    checkMigration(entry.tag, sql);
     return { position, tag: entry.tag, sql, checksum: createHash("sha256").update(sql).digest("hex") };
   });
   if (files.size > 0) throw new MigrationError(`SQL files missing from the journal: ${[...files].sort().join(", ")}`);
   return migrations;
 }
 
-// Postgres needs no space before a quoted name, and a plain name can start with any character beyond
-// ASCII. The (?<!") leaves a quoted name that ends in the keyword alone.
-const DESTRUCTIVE: Array<[string, RegExp]> = [
-  ["DROP TABLE", /\bdrop\s+table\b/i],
-  ["DROP COLUMN", /\bdrop\s+column\b/i],
-  // ALTER TABLE t DROP col: the COLUMN keyword is optional in Postgres.
-  ["DROP COLUMN", /\balter\s+table\b[^;]*?(?<!")\bdrop(?:\s*"|\s+(?!constraint\b|column\b|default\b|not\s+null\b|identity\b|expression\b)[\w\u0080-\uffff])/i],
-  ["DROP SCHEMA", /\bdrop\s+schema\b/i],
-  ["DROP DATABASE", /\bdrop\s+database\b/i],
-  ["DROP TYPE", /\bdrop\s+type\b/i],
-  ["DROP OWNED", /\bdrop\s+owned\b/i],
-  ["DROP ... CASCADE", /\bdrop\b[^;]*\bcascade\b/i],
-  ["TRUNCATE", /(?<!")\btruncate(?:\s*"|\s+(?!on\b|or\b)[\w\u0080-\uffff])/i],
-  ["DELETE", /\bdelete\s+from\b/i],
-  ["MERGE ... THEN DELETE", /\bthen\s+delete\b/i],
-  ["ALTER COLUMN TYPE ... USING", /\btype\b[^;]*\busing\b/i],
-];
+/**
+ * Refuses a file that could destroy data or that controls its own transaction. Every migration passes
+ * here before anything runs, whether it comes from the folder or from the caller. A guard against
+ * mistakes, not against an author who hides SQL on purpose, which review has to catch.
+ */
+export function checkMigration(tag: string, sql: string): void {
+  const destructive = findDestructiveStatement(sql);
+  if (destructive) throw new MigrationError(`${tag}.sql would destroy data (${destructive}); write a forward fix instead`);
+  refuseTransactionControl(tag, sql);
+}
+
+/** The first statement the rule refuses, or null. */
+function findDestructiveStatement(sql: string): string | null {
+  let statement: string[] = [];
+  for (const text of [...searchableTokens(sql), ";"]) {
+    if (text !== ";") {
+      statement.push(text);
+      continue;
+    }
+    for (let i = 0; i < statement.length; i++) {
+      const refused = refusedAt(statement, i);
+      if (refused) return refused;
+    }
+    statement = [];
+  }
+  return null;
+}
+
+const DROPPABLE = new Set(["trigger", "function", "procedure", "index", "view", "policy", "rule"]);
 
 /**
- * Names the first data-destroying statement, or null. Bodies of CREATE FUNCTION are skipped (they
- * only run later, as triggers); DO blocks are not. A guard against mistakes, not against an author
- * who hides SQL on purpose, which review has to catch.
+ * Refuses by word and permits by exact sequence, so what this does not know is refused: a statement
+ * refused by mistake costs a rename, one accepted by mistake costs data.
  */
-export function findDestructiveStatement(sql: string): string | null {
-  const code = searchableSql(sql);
-  return DESTRUCTIVE.find(([, pattern]) => pattern.test(code))?.[0] ?? null;
+function refusedAt(statement: string[], i: number): string | null {
+  const [before, text, next] = [statement[i - 1], statement[i], statement[i + 1]];
+  switch (text) {
+    case "drop":
+      if (!mayDrop(statement, i)) return /^[a-z]/.test(next ?? "") ? `DROP ${next!.toUpperCase()}` : "DROP";
+      return statement.includes("cascade", i) ? "DROP ... CASCADE" : null;
+    case "truncate": {
+      const event = ["before", "after", "or"].includes(before ?? "") && ["on", "or"].includes(next ?? "");
+      const granted = statement.slice(0, i).some((t) => t === "grant" || t === "revoke");
+      return event || (granted && ["on", ","].includes(next ?? "")) ? null : "TRUNCATE";
+    }
+    case "delete":
+      return next === "from" ? "DELETE FROM" : before === "then" ? "THEN DELETE" : null;
+    case "refresh":
+      return statement.slice(i).join(" ").includes(" with no data") ? "REFRESH ... WITH NO DATA" : null;
+    case "type":
+      // Also when it would lose nothing: which conversions do is not for this check to know.
+      return statement.includes("using", i) ? "ALTER COLUMN TYPE ... USING" : null;
+    default:
+      return null;
+  }
+}
+
+function mayDrop(statement: string[], i: number): boolean {
+  const [next, afterNext] = [statement[i + 1] ?? "", statement[i + 2]];
+  if (next === "constraint") return true;
+  // After ALTER TABLE t, all of these are ordinary column names.
+  if (DROPPABLE.has(next)) return !statement.slice(0, i).includes("alter");
+  if (["default", "identity", "expression"].includes(next) || (next === "not" && afterNext === "null")) {
+    const start = statement[i - 2] === "column" ? i - 3 : i - 2;
+    return statement[start] === "alter" && /^["a-z_\u0080-\uffff]/.test(statement[i - 1]!);
+  }
+  return false;
 }
 
 /**
  * The runner commits each file together with its history row. A file that ends or replaces that
  * transaction could be applied in part, or recorded without being applied.
  */
-export function refuseTransactionControl(tag: string, sql: string): void {
+function refuseTransactionControl(tag: string, sql: string): void {
   const tokens = lex(sql);
   // The semicolons in such a body do not end the statement. Refusing it keeps every COMMIT visible.
   const code = tokens.filter((token) => token.kind !== "gap").map(word);
@@ -181,21 +220,35 @@ function statements(tokens: Token[]): Token[][] {
   return all;
 }
 
-/** The SQL with comments blanked, in DO bodies too, and function bodies emptied. */
-function searchableSql(sql: string): string {
+/** Stands where a string begins or ends, so that words on both sides of it are not neighbours. */
+const EDGE = "'";
+
+/**
+ * The words and symbols of the SQL in one row, without comments. A quoted name is one item that keeps its
+ * quotes, so it never equals a keyword. The insides of DO bodies and of strings are included, because
+ * EXECUTE can run a string. Bodies of CREATE FUNCTION are left out: they only run later, as triggers.
+ *
+ * A string can be a piece of a statement (`'" drop column "' || name`), so inside one its comments count,
+ * and so does everything between double quotes that holds white space.
+ */
+function searchableTokens(sql: string, inString = false): string[] {
   const tokens = lex(sql);
   const skipped = new Set(
-    statements(tokens)
+    (inString ? [] : statements(tokens))
       .filter((statement) => createsFunction(statement))
       .flatMap((statement) => statement.filter((t, i) => t.kind === "body" && word(statement[i - 1]) === "as")),
   );
-  return tokens
-    .map((token) => {
-      if (token.kind === "gap") return " ";
-      if (skipped.has(token)) return "''";
-      if (token.kind !== "body") return token.text;
-      const tag = token.text.slice(0, token.text.indexOf("$", 1) + 1);
-      return tag + searchableSql(token.text.slice(tag.length, -tag.length)) + tag;
-    })
-    .join("");
+  const inside = (text: string, string: boolean) => [EDGE, ...searchableTokens(text, string), EDGE];
+  return tokens.flatMap((token): string[] => {
+    const { kind, text } = token;
+    if (skipped.has(token)) return [EDGE];
+    if (kind === "gap") return inString && /^(--|\/\*)/.test(text) ? inside(text.slice(2), true) : [];
+    if (kind === "body") {
+      const tag = text.slice(0, text.indexOf("$", 1) + 1);
+      return inside(text.slice(tag.length).replace(tag, ""), inString);
+    }
+    if (kind !== "quoted") return [word(token)];
+    if (text.startsWith('"')) return inString && /\s/.test(text) ? inside(text.slice(1).replace(/"$/, ""), true) : [text];
+    return inside(text.replace(/^e?'/i, "").replace(/'$/, ""), true);
+  });
 }
