@@ -127,9 +127,9 @@ describeWithDatabase("inventory", (t) => {
     expect(await audit()).toEqual([...written, row("remove_sku", now)]);
     // Stock has its own ledger, and a SKU with one stays.
     const kept = await stocked(5);
+    await refuse("inventory_movements_sku_print_inventory_sku_fk", "delete from print_inventory where sku = $1", [kept]);
     await insert(t.sql, "inventory_reservations", { id: uid("res"), sku: kept, reference: uid("cart"), quantity: 1 });
     expect((await q("select action from audit_log where target_id = $1", [kept])).rows).toEqual([{ action: "inventory.add_sku" }]);
-    await refuse("inventory_reservations_sku_print_inventory_sku_fk", "delete from print_inventory where sku = $1", [kept]);
   });
 
   it("dates movements and holds by its own clock", async () => {

@@ -36,11 +36,12 @@
 Stock changes are in `inventory_movements` and `inventory_reservations`, and neither can be deleted. What the
 application writes to a SKU itself leaves an audit row in the same transaction: `inventory.add_sku`,
 `inventory.change_sku` or `inventory.remove_sku`, for the target `sku`. The actor is `system` / `database`,
-because the database does not know the person; the code writes its own row for that.
+because the database does not know the person. The application has to record who it was.
 
 `details` holds the SKU after the write: `edition_id`, `vendor`, `kind` (the stock mode), `status` (`active` or
 `inactive`), `amount_cents` (the retail price) and `currency`. The values before are in the SKU's previous row.
-A change of only `unit_cost_cents` or `reorder_threshold` writes no row.
+A change of only `unit_cost_cents` or `reorder_threshold` writes no row, because the audit log has no key for
+them. Nor does a new `expires_at` of a hold.
 
 A SKU can be removed only while it has no movements and no reservations. Set `active` to false otherwise.
 
