@@ -37,7 +37,7 @@ never deleted. An order that became `paid` before this migration has no payment 
 - `hold` is `refund`, `inquiry` or `dispute`. A permanent restriction that we ask for ourselves has no event id.
 - A pending restriction can be deleted only when the permanent one of its event, with the same two ids, is there.
   Otherwise `pending_restrictions_handover`.
-- The inbox is not here yet. That it stores the event and the pending restriction together is up to the adapter.
+- [The inbox](stripe-inbox.md) stores an event and its pending restriction together.
 
 ## May this order play or print?
 
@@ -73,8 +73,9 @@ writes or removes a restriction.
   once a report of 901 has replaced one of 600, a payment of 900 finds nothing that fits, although 600 did. The database
   does not check that. The rule for the application:
   - **While the payment is not there,** keep each report by its event id and write no row here. Whoever stores the payment
-    then takes the kept reports one by one, checks each, and lets the latest of those that fit win, as `memory.ts` does.
-    The place where they are kept comes with [the adapter](#left-to-later-slices).
+    then takes the kept reports one by one, in the order in which they were stored, checks each, and lets the latest of
+    those that fit win, as `memory.ts` does. Of two with the same time and status but different amounts, the first one
+    stored counts. The place where they are kept comes with [the order commands](#left-to-later-slices).
   - **Once it is there,** check the ids (`contradicts`) and `refundFits` before writing the row, also for an older report.
     One that fails goes to a review and not into the row.
   - `refund_totals` has a row per event, so nothing is replaced there.
@@ -136,9 +137,9 @@ So a report that only adds the charge leaves a `.change` that does not show it. 
 
 ## Left to later slices
 
-- **The inbox and the adapter.** The inbox table, `ensurePending` and `moveToAccounting`, the ids of applied commands with
-  their reviews, and the request that was sent to Stripe (`saveCheckoutRequest`). Also every refund and dispute report that
-  came before its payment, by event id, until `mark_paid` has checked it.
+- **The order commands.** The ids of applied commands with their reviews, and the request that was sent to Stripe
+  (`saveCheckoutRequest`). Also every refund and dispute report that came before its payment, by event id and in the order
+  in which it was stored, until `mark_paid` has checked it.
 - **A second payment for an order** and one for an order that has ended are not stored here. The review has to name them.
 - **A refund that we ask for ourselves.** There is no table for the request yet, only its restriction.
 - **Turning a card back on,** with a record that names the restrictions it lifts, and the ledger entry of a withdrawal.

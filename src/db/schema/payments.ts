@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { bigint, boolean, check, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
-import { createdAtColumn, currencyCode, oneOf, stripeId, tstz, updatedAtColumn, usableTimes } from "./columns.js";
+import { codeWord, createdAtColumn, currencyCode, HOLD_KINDS, oneOf, stripeId, tstz, updatedAtColumn, usableTimes } from "./columns.js";
 import { orders } from "./orders.js";
 
 /** How Stripe names the payment that something is about. It can leave out either id, but not both. */
@@ -12,8 +12,6 @@ const namesPayment = sql`num_nonnulls(stripe_payment_intent_id, stripe_charge_id
 
 /** `Money` holds every safe whole number, and Stripe decides what it reports, so an integer is too small. */
 const cents = (name: string) => bigint(name, { mode: "number" }).notNull();
-/** Stripe adds statuses and reasons, so the shape is checked and not the word. */
-const code = (column: string) => sql.raw(`"${column}" ~ '^[a-z_]{1,64}$'`);
 
 /**
  * The one payment that counts for an order. Storing it is what makes the order `paid`. It has the checkout session,
@@ -39,8 +37,6 @@ export const payments = pgTable(
   ],
 );
 
-const HOLDS = ["refund", "inquiry", "dispute"];
-
 /**
  * Takes the card of a payment off from the moment the event is stored until its permanent restriction is in. Like the
  * permanent one it refers to no order and no payment, because it can come before both, and it waits for neither.
@@ -58,7 +54,7 @@ export const pendingRestrictions = pgTable(
     index("pending_restrictions_charge_idx").on(t.stripeChargeId),
     check("pending_restrictions_event_check", stripeId("event_id")),
     check("pending_restrictions_reference_check", namesPayment),
-    check("pending_restrictions_hold_check", oneOf("hold", HOLDS)),
+    check("pending_restrictions_hold_check", oneOf("hold", HOLD_KINDS)),
   ],
 );
 
@@ -80,7 +76,7 @@ export const paymentRestrictions = pgTable(
     index("payment_restrictions_charge_idx").on(t.stripeChargeId),
     check("payment_restrictions_event_check", stripeId("event_id")),
     check("payment_restrictions_reference_check", namesPayment),
-    check("payment_restrictions_hold_check", oneOf("hold", HOLDS)),
+    check("payment_restrictions_hold_check", oneOf("hold", HOLD_KINDS)),
   ],
 );
 
@@ -108,7 +104,7 @@ export const refunds = pgTable(
     check("refunds_reference_check", namesPayment),
     check("refunds_amount_check", sql`amount_cents >= 0`),
     check("refunds_currency_check", currencyCode("currency")),
-    check("refunds_status_check", code("status")),
+    check("refunds_status_check", codeWord("status")),
     check("refunds_times_check", usableTimes("occurred_at")),
   ],
 );
@@ -135,7 +131,7 @@ export const disputes = pgTable(
     check("disputes_reference_check", namesPayment),
     check("disputes_amount_check", sql`amount_cents >= 0`),
     check("disputes_currency_check", currencyCode("currency")),
-    check("disputes_codes_check", sql`${code("status")} and ${code("reason")}`),
+    check("disputes_codes_check", sql`${codeWord("status")} and ${codeWord("reason")}`),
     check("disputes_times_check", usableTimes("occurred_at")),
   ],
 );

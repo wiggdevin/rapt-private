@@ -23,3 +23,4 @@ export {
   type SafeDbError,
 } from "./errors.js";
 export { newId } from "./ids.js";
+export { PostgresWebhookInbox } from "./stripe-inbox.js";

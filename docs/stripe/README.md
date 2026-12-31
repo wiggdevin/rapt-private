@@ -195,14 +195,15 @@ closes. A page may exist all the same. Look for it in the Stripe Dashboard befor
 ## What the database adapter must guarantee
 
 The rules for each method are on the interfaces in `ports.ts`. This table is the contract for building
-them on Postgres. The [conformance kit](conformance.md) runs against an adapter and tests nearly all of
-it. It says what it leaves out.
+them on Postgres. The adapter for `WebhookInbox` is there, see [the inbox](../db/stripe-inbox.md). The one
+for `OrderCommands` is not there yet. The [conformance kit](conformance.md) runs against an adapter and
+tests nearly all of it. It says what it leaves out.
 
 | Area | Required behavior |
 |---|---|
 | Isolation | Use short `READ COMMITTED` transactions, which the triggers of the tables require. Use conditional writes and unique constraints for concurrency. When a method takes a lock and then looks at other rows, the lock is a statement of its own, and the rest follows in later statements of the same transaction. A single statement does not see what was committed while it waited for the lock. This goes for `ensurePending`, `moveToAccounting` and the sum of refunds. |
 | Inbox identity | Unique `event_id`, with account/mode separation if identifiers share infrastructure. Commit before acknowledgment. |
-| Inbox columns | `event_id`, event type, provider creation time, received time or sequence, mode, API-version indicator, reduced facts JSON, lane, status, attempt, `due_at`, safe review/error code. Include searchable payment-intent and charge references for restrictions. |
+| Inbox columns | `event_id`, event type, provider creation time, received time and insertion sequence, mode, API-version indicator, reduced facts JSON, starting lane, lane, status, attempt, `due_at`, safe review/error code, hold. Include searchable payment-intent and charge references for restrictions. They are listed in [the inbox](../db/stripe-inbox.md#a-row). |
 | Claims | Atomically select and lease due waiting or expired rows using `FOR UPDATE SKIP LOCKED`, deterministic ordering, an incremented attempt and a database-clock deadline, counted from `clock_timestamp()`. Commit before external work. |
 | Lease fencing | Conditional completion and release on event ID, leased state, attempt and unexpired deadline, by `clock_timestamp()` and after the row is locked. A timed-out worker must never overwrite a newer owner. |
 | Commands | Unique command ID committed with the effect. Unique payment-intent and session ownership, atomic order transition, and immutable accepted commercial facts. |
@@ -228,13 +229,13 @@ How that maps to the ports:
   statement of the same transaction, it inserts it `where not exists` the same permanent one, `on conflict
   (event_id) do nothing`. A single statement could miss a handover it had to wait for, and leave a
   restriction behind that nobody drops.
-- **`claim`** orders by `due_at`, then by an insertion sequence.
+- **`claim`** orders by `due_at`, then by the insertion sequence `id`.
 - **`moveToAccounting`** locks the inbox row. Then, in later statements of the same transaction, it looks
   for the permanent restriction, deletes the pending one and moves the row. An event that names no payment
   just moves. If a later delivery gave it a pending restriction, that one stays, or the card would come on.
 - **The same restriction,** here and in `ensurePending`, means `sameRestriction`: equal event id, payment
   intent and charge. Two nulls are equal in this one comparison, so use `is not distinct from`.
-- **The review queue** can sort on the `hold`. Add it to the row in `complete`.
+- **The review queue** can sort on the `hold`, which `complete` writes to the row.
 - **`complete`, `release` and `moveToAccounting`** lock the inbox row first, in a statement of its own (`select ... for
   update`). Then all of them have `where event_id = $1 and status = 'leased' and attempt = $2 and due_at >
   clock_timestamp()`. `now()` is when the transaction began, and without the lock the time can be checked before a wait
@@ -245,8 +246,9 @@ How that maps to the ports:
   `refundsExceed`, `refundSupersedes` and `disputeSupersedes` in `commands.ts` are the rules it needs.
   A refund or dispute command first calls `rapt_payments_lock` with the refund or dispute id alone and reads the stored
   row. Then it calls it again with every payment id that the command and that row name. `mark_paid` does the same
-  with the ids of the kept refunds and disputes that it will write, and looks for them again after the second call. A
-  refund total only needs that one. Each call is a statement of its own. The second one locks the stored payment, and an id that has no
+  with the ids of the kept refunds and disputes that it will write, and looks for them again after the second call. It
+  applies them in the order in which they were stored: of two reports with the same time and status but different amounts,
+  the first one counts. A refund total only needs that one. Each call is a statement of its own. The second one locks the stored payment, and an id that has no
   stored payment yet. The steps are in [payments](../db/payments.md#two-connections-at-once).
   Two commands for a stored payment take turns even if each names only one of its ids, and a refund cannot miss a payment that is still being
   written. Then read the payment row by either id, and add up the refunds that have its payment intent **or** its
@@ -260,7 +262,7 @@ How that maps to the ports:
   same moment without seeing each other.
 - **`saveCheckoutRequest`** is insert-if-absent and returns the row that won.
 - **Timeouts.** Set statement, lock and idle-in-transaction timeouts below `callTimeoutMs`.
-- **To run a reviewed event again,** set it back to waiting in the `accounting` or `standard` lane.
+- **To run a reviewed event again,** set it back to waiting in the lane it is in, with no `hold`.
 
 ### Restriction lookups
 
@@ -291,9 +293,9 @@ aside. An `or` over two indexed columns uses both indexes.
 
 ### Fitting it to the database
 
-The tables are there, except the inbox, the ids of applied commands with their reviews, and the stored checkout request.
-Those are built with this adapter. The rules of the tables are in [payments](../db/payments.md) and
-[orders](../db/orders.md). What the adapter has to do about them:
+The tables are there, except those for the ids of applied commands with their reviews, the refund and dispute commands
+that are kept, and the stored checkout request. Those are built with `OrderCommands`. The rules of the tables are in
+[the inbox](../db/stripe-inbox.md), [payments](../db/payments.md) and [orders](../db/orders.md). What the adapter has to do about them:
 
 | There | The adapter |
 |---|---|
@@ -301,7 +303,7 @@ Those are built with this adapter. The rules of the tables are in [payments](../
 | A pending restriction goes only after the permanent one of its event with the same two ids. Otherwise the delete is refused with `pending_restrictions_handover` | Looks first, and returns false |
 | Inserting the payment makes the order `paid`. An order has one payment, set once | `mark_paid` inserts it and never updates the status. A second payment gets `paid_by_another_payment` |
 | An order that is `payment_failed` or `canceled`, or whose deletion has started, takes no payment. `payment_failed` stays that way | Makes `payable` false, and rejects a `mark_paid` that still comes with a review reason, so that a person sees the money |
-| `refunds` and `disputes` keep whatever was reported, also above the payment and after a final status. Each row holds only the latest report | Checks `contradicts` and `refundFits` before it writes the row, also for an older report, and returns the review instead. While the payment is not there, it writes no row and keeps each command by its event id. `mark_paid` takes the kept ones one by one, with the same checks as `memory.ts`, and does not rely on a row that came first |
+| `refunds` and `disputes` keep whatever was reported, also above the payment and after a final status. Each row holds only the latest report | Checks `contradicts` and `refundFits` before it writes the row, also for an older report, and returns the review instead. While the payment is not there, it writes no row and keeps each command by its event id. `mark_paid` takes the kept ones one by one, in the order in which they were stored, with the same checks as `memory.ts`, and does not rely on a row that came first |
 | `occurred_at` is when Stripe created the event. An older report can only add a missing id | Locks the refund or dispute id and reads the row. Then compares with `refundSupersedes` or `disputeSupersedes`. The loser writes only its ids, also in the same second. The number of rows does not say whether the status was taken |
 | A refund or dispute row keeps the ids it has. Another one is refused with `write_once`, also in an older report | Compares them first, before the times, and returns `payment_reference_conflict` |
 | `refund_totals` has a row per event | Takes the highest that fits |

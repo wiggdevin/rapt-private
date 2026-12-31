@@ -34,3 +34,7 @@ export const reasonCode = (column: string): SQL =>
   sql.raw(`("${column}" is null or "${column}" ~ '^[A-Za-z0-9_.:-]{1,120}$')`);
 /** What `StripeIdSchema` takes. A missing id is not looked at. */
 export const stripeId = (column: string): SQL => sql.raw(`"${column}" ~ '^[A-Za-z0-9_]{1,255}$'`);
+/** Stripe adds statuses and reasons, and we add review reasons, so the shape is checked and not the word. */
+export const codeWord = (column: string): SQL => sql.raw(`"${column}" ~ '^[a-z_]{1,64}$'`);
+/** Why a card is off: `HoldKind`. */
+export const HOLD_KINDS = ["refund", "inquiry", "dispute"];
