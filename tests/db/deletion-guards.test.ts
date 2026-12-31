@@ -356,6 +356,20 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     await order.revise(order.final());
   });
 
+  it("refuses FINAL at a verification time that an earlier revision has, when another one was issued since", async () => {
+    const order = await prepare("repeats");
+    await order.ready();
+    await order.app(order.result(await order.begin("second")));
+    await order.app(order.deleted);
+    const verified = order.now();
+    await order.revise({ horizonSatisfied: true, internalPrefixEmptyVerifiedAt: verified.toISOString() });
+    await order.clock.advance(5);
+    await order.revise({});
+    await expectRefused(order.revise(order.final(verified)), "receipt_proof");
+    await order.app(order.result(await order.begin("second")));
+    await order.revise(order.final());
+  });
+
   it("refuses a corrected FINAL that was verified before the correction was opened", async () => {
     const order = await prepare("opened", ["opened-a"]);
     await order.ready();
