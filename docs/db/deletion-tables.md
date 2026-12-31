@@ -14,7 +14,7 @@ these names. A name that ends in `_check` is a constraint of its table.
 | `fence_starts_active`, `fence_moves_forward`, `fence_generation` | Any other way than ACTIVE, DELETING, DELETED, with one new generation at the start of the deletion |
 | `fence_horizon`, `order_fences_horizon_check` | An earlier horizon, and one before the start of the deletion |
 | `order_not_active` | A grant or a promotion for an order that is not ACTIVE at that generation. The write locks the order, so it cannot slip past a deletion that is starting |
-| `staging_grants_limits_check`, `staging_grants_expires_check` | A grant that `grantSettledAtMs` could not read. The limits are exactly the five of `DeletionHorizonLimits`, in whole seconds below 100,000, and the expiry is before the year 9999 |
+| `staging_grants_limits_check`, `staging_grants_expires_check` | A grant that `grantSettledAtMs` could not read. The limits are exactly the five of `DeletionHorizonLimits`, in whole seconds that are one year or less together, and the expiry is before the year 9999 |
 | `media_promotions_key_check` | A final key that `isFinalKeyOf` does not accept for this order |
 | `write_once`, `append_only` | Changing a time, a release or a confirmation that is set |
 | `receipt_revision_order`, `receipt_needs_deletion` | A revision that does not follow the last one of the same receipt, or belongs to another generation |

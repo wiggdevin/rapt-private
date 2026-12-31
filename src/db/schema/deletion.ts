@@ -43,15 +43,16 @@ const limitNames = `array[${LIMIT_NAMES.map((name) => `'${name}'`).join(", ")}]`
 
 /**
  * Exactly the five limits, each in whole seconds. A grant is never changed, and the deletion has to add up every one,
- * so one that `grantSettledAtMs` cannot read would block the deletion for good. Five digits are about 28 hours: enough
- * for any job or link, and too few for most values that were given in milliseconds by mistake.
+ * so one that `grantSettledAtMs` cannot read would block the deletion for good. The sum is one year at most: a deletion
+ * that waits for centuries never ends.
  */
-const limitsAreUsable = sql.raw(
-  [
-    `jsonb_typeof(limits) = 'object' and limits ?& ${limitNames} and limits - ${limitNames} = '{}'`,
-    ...LIMIT_NAMES.map((name) => `(limits -> '${name}')::text ~ '^${MAY_BE_ZERO.includes(name) ? "(0|[1-9][0-9]{0,4})" : "[1-9][0-9]{0,4}"}$'`),
-  ].join(" and "),
-);
+const limitsAreWellFormed = [
+  `jsonb_typeof(limits) = 'object' and limits ?& ${limitNames} and limits - ${limitNames} = '{}'`,
+  ...LIMIT_NAMES.map((name) => `(limits -> '${name}')::text ~ '^${MAY_BE_ZERO.includes(name) ? "(0|[1-9][0-9]{0,7})" : "[1-9][0-9]{0,7}"}$'`),
+].join(" and ");
+const sumOfLimits = LIMIT_NAMES.map((name) => `(limits ->> '${name}')::integer`).join(" + ");
+// `case` settles the order: only limits that are whole numbers are added.
+const limitsAreUsable = sql.raw(`case when ${limitsAreWellFormed} then ${sumOfLimits} <= 31536000 else false end`);
 
 /** Every upload link that was allowed, with the limits it was given under. A deletion waits for all of them. */
 export const stagingGrants = pgTable(
