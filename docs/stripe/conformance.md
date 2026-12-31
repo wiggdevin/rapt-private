@@ -105,6 +105,10 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
   too. With one restriction for each event it does not. Stripe does not send one id for two payments.
 - **A payment for an order whose payment failed before.** The adapter may take it or turn it away with a
   reason. If it says that it took it, the card has to play.
+- **A statement that the database refuses while the connection lives**, such as after a lock timeout. The
+  kit can only break the connection. Let every error out of the unit of work. If an adapter catches one and
+  commits, Postgres rolls back and reports no error, so it would say `applied` for a withdrawal that is gone.
+  Test that with a lock timeout.
 - **The exact millisecond a lease ends.** A database clock does not stand still for a test.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
