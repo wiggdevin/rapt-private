@@ -164,6 +164,30 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
     }
   });
 
+  it("gives a revoked session nothing, even for requests that were already waiting", async () => {
+    const [thief, target] = [await enrolledOwner(), await enrolledOwner()];
+    // Holding the lock on people queues the revocation first and the stolen session's requests after it.
+    await test.sql.query("begin");
+    await test.sql.query("select pg_advisory_xact_lock(hashtext('rapt.auth.bootstrap'))");
+    const queued = async (count: number) => {
+      const waiting = "select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())";
+      await expect.poll(async () => (await test.sql.query(waiting)).rows[0].n).toBe(count);
+    };
+    const revoking = revokePasskey(test.database, ownerPrincipal, thief.passkeyId);
+    await queued(1);
+    const late = Promise.allSettled([
+      createEnrollmentInvite(test.database, thief.principal, target.userId),
+      disableUser(test.database, thief.principal, target.userId),
+      revokePasskey(test.database, thief.principal, target.passkeyId),
+    ]);
+    await queued(4);
+    await test.sql.query("commit");
+    await revoking;
+    for (const result of await late) expect(result).toMatchObject({ status: "rejected", reason: { reason: "not_signed_in" } });
+    const { rows } = await test.sql.query("select 1 from auth_enrollment_invites where user_id = $1 and consumed_at is null", [target.userId]);
+    expect(rows).toEqual([]);
+  });
+
   it("lets only one of two owners removing each other succeed", async () => {
     const [a, b] = [await enrolledOwner(), await enrolledOwner()];
     const results = await Promise.allSettled([disableUser(test.database, a.principal, b.userId), disableUser(test.database, b.principal, a.userId)]);
@@ -181,7 +205,7 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
     await test.sql.query("update auth_users set disabled_at = now() where id in (select id from parked)");
     try {
       await test.sql.query("delete from auth_passkeys where user_id = $1", [keep.userId]);
-      await expect(disableUser(test.database, keep.principal, last.userId)).rejects.toThrow(/last owner passkey/);
+      await expect(disableUser(test.database, keep.principal, last.userId)).rejects.toMatchObject({ reason: "not_signed_in" });
       await expect(revokePasskey(test.database, last.principal, last.passkeyId)).rejects.toThrow(/last owner passkey/);
     } finally {
       await test.sql.query("update auth_users set disabled_at = null where id in (select id from parked)");

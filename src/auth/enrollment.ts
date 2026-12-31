@@ -100,7 +100,10 @@ export function bootstrapFirstOwner(database: PlaneCDatabase, owner: { name: str
 /** Changes to people take turns, so that two owners removing each other cannot both succeed. */
 const lockPeople = (tx: PlaneCTransaction) => tx.execute(sql`select pg_advisory_xact_lock(hashtext('rapt.auth.bootstrap'))`);
 
-/** Runs `work` for an owner, checking again under the lock that they still are one. */
+/**
+ * Runs `work` for an owner, checking again under the lock that they still are one and that their
+ * session still exists: a request already on its way when their passkey was revoked must not count.
+ */
 function asOwner<T>(database: PlaneCDatabase, actor: HumanPrincipal, work: (tx: PlaneCTransaction) => Promise<T>): Promise<T> {
   if (actor.role !== "owner") throw new Error("Only an owner can manage users");
   return database.withTransaction(async (tx) => {
@@ -108,6 +111,11 @@ function asOwner<T>(database: PlaneCDatabase, actor: HumanPrincipal, work: (tx: 
     const [current] = await tx.select({ role: authUsers.role, disabledAt: authUsers.disabledAt }).from(authUsers).where(eq(authUsers.id, actor.userId));
     if (!current || current.disabledAt !== null) throw new AccessDeniedError("account_disabled");
     if (current.role !== "owner") throw new AccessDeniedError("role_not_allowed");
+    const [session] = await tx
+      .select({ id: authSessions.id })
+      .from(authSessions)
+      .where(and(eq(authSessions.id, actor.sessionId), eq(authSessions.userId, actor.userId), gt(authSessions.expiresAt, sql`clock_timestamp()`)));
+    if (!session) throw new AccessDeniedError("not_signed_in");
     return work(tx);
   });
 }
