@@ -83,6 +83,9 @@ export const REVIEW_REASONS = [
   "missing_payment_intent",
   // The card is off, but the amounts or the status could not be read, so nothing was recorded.
   "unreadable_details",
+  // Every card it names is off, but the refund or dispute has the intent of one payment and the charge
+  // of another. Nobody knows whose it is, so it was not recorded. Can be on a payment event as well.
+  "payment_reference_conflict",
   // The card is off, but this refund cannot belong to the payment, so it was not recorded. On a
   // payment event it is about refunds that came first. Then check their sum as well.
   "refund_does_not_fit_payment",

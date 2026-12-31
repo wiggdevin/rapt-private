@@ -90,6 +90,7 @@ export type RejectionReason = Extract<
   /** The order was canceled, or its deletion has started, before the buyer paid. */
   | "order_closed"
   | "already_paid"
+  | "payment_reference_conflict"
   | "refund_does_not_fit_payment"
   | "refunds_exceed_payment"
 >;
@@ -136,6 +137,9 @@ export interface OrderCommands {
    *   paid later by that payment never becomes playable. No command here undoes it.
    * - `mark_paid` and `withdraw_playback` for one payment can run at the same moment. The
    *   withdrawal must win, and must not wait for a lock that a payment or a grant can hold.
+   * - A refund or dispute that names one payment by intent and another by charge (`contradicts`) goes
+   *   in the books of neither: `payment_reference_conflict`. If it came first, it stays aside, and
+   *   `mark_paid` of either payment reports the same in `review`, before anything else.
    * - A refund goes in the books only if it fits the payment (`refundFits`). If the payment is not
    *   known yet, keep the refund or dispute aside. `mark_paid` then checks and records it, and
    *   reports `refund_does_not_fit_payment` in `review` if it had to leave one out.
