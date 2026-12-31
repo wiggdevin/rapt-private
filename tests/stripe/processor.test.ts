@@ -24,6 +24,7 @@ import {
   CHECKOUT_CONFIG,
   dispute,
   harness,
+  openPage,
   order,
   ORDER_ID,
   PAYMENT_ID,
@@ -169,7 +170,7 @@ describe("payments", () => {
   });
 
   it.each(["expired", "open", null])("takes no payment on the page we opened while it is %s", async (status) => {
-    const h = harness();
+    const h = harness({ checkedOut: false });
     const { sessionId } = await new CheckoutService({
       config: CHECKOUT_CONFIG,
       orders: h.orders,
@@ -193,6 +194,7 @@ describe("payments", () => {
   it("asks Stripe about the payment in the event, so a hold by charge alone finds any order", async () => {
     const h = harness();
     h.orders.addOrder(order({ orderId: "ord_200" }));
+    await openPage(h.orders, "ord_200", "cs_test_200");
     h.stripe.setCharge("pi_200", "ch_of_another_name");
     await h.deliver(completed({ id: "cs_test_200", payment_intent: "pi_200", metadata: { order_id: "ord_200" } }));
     await h.processor.drain();
@@ -268,9 +270,10 @@ describe("payments", () => {
 
 describe("one payment, one order", () => {
   /** Two orders at the same price, so the amount check cannot tell them apart. */
-  function twoOrders() {
+  function twoOrders(secondCheckedOut = true) {
     const h = harness();
     h.orders.addOrder(order({ orderId: "ord_200" }));
+    if (secondCheckedOut) void openPage(h.orders, "ord_200", "cs_test_200");
     return h;
   }
   const forOrder = (orderId: string, overrides: Record<string, unknown> = {}) =>
@@ -282,7 +285,7 @@ describe("one payment, one order", () => {
     ["the same session with another payment", { payment_intent: "pi_200" }, "session_bound_to_another_order"],
   ])("pays one order when a second names %s", async (_, overrides, reason) => {
     for (const together of [true, false]) {
-      const h = twoOrders();
+      const h = twoOrders("id" in overrides);
       await h.deliver(forOrder(ORDER_ID));
       if (!together) await h.processor.drain();
       const second = forOrder("ord_200", overrides);
@@ -315,7 +318,7 @@ describe("one payment, one order", () => {
   });
 
   it("keeps a session whose payment failed to its order", async () => {
-    const h = twoOrders();
+    const h = twoOrders(false);
     await h.deliver(asyncFailed());
     await h.processor.drain();
     await h.deliver(forOrder("ord_200"));
@@ -323,18 +326,8 @@ describe("one payment, one order", () => {
     expect(await h.playable("ord_200")).toBe(false);
   });
 
-  const openSession = (h: Harness, orderId: string, sessionId: string) =>
-    h.orders.saveCheckoutSession(orderId, {
-      id: sessionId,
-      url: `https://checkout.stripe.com/c/pay/${sessionId}`,
-      total: TOTAL,
-      expiresAt: START_SECONDS + 3600,
-      livemode: false,
-    });
-
   it("keeps to the session that checkout opened, in both directions", async () => {
-    const h = twoOrders();
-    expect(await openSession(h, ORDER_ID, "cs_test_100")).toBe(true);
+    const h = twoOrders(false);
     await h.deliver(forOrder("ord_200"));
     expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "session_bound_to_another_order" }]);
     await h.deliver(forOrder(ORDER_ID, { id: "cs_test_300" }));
@@ -346,17 +339,17 @@ describe("one payment, one order", () => {
   });
 
   it("does not tie a session to a second order, or an order to a second session", async () => {
-    const h = twoOrders();
-    expect(await openSession(h, ORDER_ID, "cs_a")).toBe(true);
-    expect(await openSession(h, ORDER_ID, "cs_a")).toBe(true);
-    expect(await openSession(h, "ord_200", "cs_a")).toBe(false);
-    expect(await openSession(h, ORDER_ID, "cs_b")).toBe(false);
-    expect(await openSession(h, "ord_200", "cs_b")).toBe(true);
+    const { orders } = harness({ checkedOut: false });
+    orders.addOrder(order({ orderId: "ord_200" }));
+    expect(await openPage(orders, ORDER_ID, "cs_a")).toBe(true);
+    expect(await openPage(orders, ORDER_ID, "cs_a")).toBe(true);
+    expect(await openPage(orders, "ord_200", "cs_a")).toBe(false);
+    expect(await openPage(orders, ORDER_ID, "cs_b")).toBe(false);
+    expect(await openPage(orders, "ord_200", "cs_b")).toBe(true);
   });
 
   it("does not fail an order over another order's session", async () => {
-    const h = twoOrders();
-    await openSession(h, ORDER_ID, "cs_test_100");
+    const h = twoOrders(false);
     await h.deliver(
       stripeEvent(
         "checkout.session.async_payment_failed",
@@ -365,6 +358,46 @@ describe("one payment, one order", () => {
     );
     expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "session_bound_to_another_order" }]);
     expect(h.orders.orderStatus("ord_200")).toBe("pending_payment");
+  });
+});
+
+describe("a session whose order we are not sure of", () => {
+  /** Stripe opened a page for the first order, and we never got the answer. */
+  async function lostAnswer() {
+    const h = harness({ checkedOut: false });
+    h.orders.addOrder(order({ orderId: "ord_200" }));
+    const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, ...h });
+    h.stripe.loseNextReply = true;
+    await expect(checkout.start(ORDER_ID)).rejects.toMatchObject({ kind: "unavailable" });
+    const sessionId = h.stripe.sessions[0]?.id ?? "";
+    expect(sessionId).toMatch(/^cs_/);
+    return { h, checkout, sessionId };
+  }
+
+  it("does not pay the order that its metadata names", async () => {
+    const { h, checkout, sessionId } = await lostAnswer();
+    const wrong = completed({ id: sessionId, metadata: { order_id: "ord_200" } });
+    await h.deliver(wrong);
+    expect((await h.processor.drain()).needsReview).toEqual([
+      { eventId: wrong.id, reason: "unknown_session", hold: null },
+    ]);
+    expect(h.orders.applied).toEqual([]);
+
+    // The first order finds its session again, and that one still counts.
+    expect(await checkout.start(ORDER_ID)).toMatchObject({ sessionId });
+    await h.deliver(completed({ id: sessionId }));
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, needsReview: [] });
+    expect([await h.playable(ORDER_ID), await h.playable("ord_200")]).toEqual([true, false]);
+  });
+
+  it("neither pays nor fails its own order before the session is saved", async () => {
+    for (const type of ["checkout.session.completed", "checkout.session.async_payment_failed"]) {
+      const { h, sessionId } = await lostAnswer();
+      const status = type.endsWith("failed") ? "unpaid" : "paid";
+      await h.deliver(stripeEvent(type, session({ id: sessionId, payment_status: status })));
+      expect((await h.processor.drain()).needsReview).toMatchObject([{ reason: "unknown_session" }]);
+      expect(h.orders.orderStatus(ORDER_ID)).toBe("pending_payment");
+    }
   });
 });
 

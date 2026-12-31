@@ -79,6 +79,7 @@ export type RejectionReason = Extract<
   | "payment_bound_to_another_order"
   | "session_bound_to_another_order"
   | "order_bound_to_another_session"
+  | "unknown_session"
   | "payment_has_another_charge"
   /** The order was canceled, or its deletion has started, before the buyer paid. */
   | "order_closed"
@@ -123,6 +124,9 @@ export interface OrderCommands {
    * - A payment intent, a charge and a checkout session each belong to one order for good, and an
    *   order to one of each. A command that says otherwise is rejected and changes neither order.
    *   Two of them at the same moment must not both pass.
+   * - Only the session that `saveCheckoutSession` saved for an order may pay or fail it. If none was
+   *   saved, that is `unknown_session`. The order id in the event is no proof: the buyer gets the
+   *   address after the save, so nobody can have paid on a page of this order.
    * - `mark_paid` is applied only if the amount equals the order's own and is one we can charge
    *   (`isChargeable`), so a free order is never paid. It never reopens a canceled or deleting
    *   order: that is `order_closed`.

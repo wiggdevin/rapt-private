@@ -196,7 +196,7 @@ describe("what a failing adapter says stays with the adapter", () => {
     "turns everything %s can throw at checkout into a known code",
     async (method) => {
       for (const [, thrown, failure] of forged) {
-        const h = harness();
+        const h = harness({ checkedOut: false });
         const orders = Object.assign(Object.create(h.orders) as OrderCommands, {
           [method]: () => Promise.reject(thrown()),
         });
@@ -215,7 +215,7 @@ describe("what a failing adapter says stays with the adapter", () => {
 
   it("turns everything Stripe's adapter can throw at checkout into one of our own errors", async () => {
     const start = async (thrown: unknown): Promise<unknown> => {
-      const h = harness();
+      const h = harness({ checkedOut: false });
       const stripe = { createCheckoutSession: () => Promise.reject(thrown) };
       const checkout = new CheckoutService({ config: CHECKOUT_CONFIG, orders: h.orders, stripe, clock: h.clock });
       return checkout.start(ORDER_ID).catch((reason: unknown) => reason);
@@ -237,7 +237,7 @@ describe("what a failing adapter says stays with the adapter", () => {
   });
 
   it("turns an answer of the wrong type at checkout into a known code", async () => {
-    const h = harness();
+    const h = harness({ checkedOut: false });
     const stored = await h.orders.getCheckoutOrder(ORDER_ID);
     const lines = {
       get: () => {
@@ -301,7 +301,7 @@ describe("what a failing adapter says stays with the adapter", () => {
   });
 
   it("keeps checkout errors clean", async () => {
-    const h = harness();
+    const h = harness({ checkedOut: false });
     const checkout = new CheckoutService({
       config: CHECKOUT_CONFIG,
       orders: h.orders,

@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
-import { planEvent, type MarkPaidCommand, type WithdrawPlaybackCommand } from "./commands.js";
+import type { CreateCheckoutSessionParams, StripeCheckoutSession } from "./checkout.js";
+import {
+  planEvent,
+  type AccountingCommand,
+  type MarkPaidCommand,
+  type OrderCommand,
+  type WithdrawPlaybackCommand,
+} from "./commands.js";
 import { STRIPE_API_VERSION } from "./config.js";
 import { toInboxEvent, type HandledEvent, type InboxLane, type Money } from "./events.js";
 import { storeEvent } from "./intake.js";
 import type { InboxRow } from "./memory.js";
-import type { ClaimedEvent, CommandResult, OrderCommands, WebhookInbox } from "./ports.js";
+import type { ClaimedEvent, CommandResult, OrderCommands, RejectionReason, WebhookInbox } from "./ports.js";
 import { StripeInboxProcessor } from "./processor.js";
 import { restrictionOf, type HoldKind, type PaymentReference } from "./restrictions.js";
 
@@ -20,7 +27,7 @@ export type AtStep = () => Promise<void>;
 /** The ports under test, as one process has them. */
 export interface StripePorts {
   inbox: WebhookInbox;
-  orders: Pick<OrderCommands, "apply" | "mayPlayOrPrint">;
+  orders: Pick<OrderCommands, "apply" | "mayPlayOrPrint" | "saveCheckoutRequest" | "saveCheckoutSession">;
 }
 
 export type StoredInboxRow = Pick<InboxRow, "lane" | "status" | "attempt" | "note" | "hold">;
@@ -35,8 +42,10 @@ export interface StripeStore {
    * more, and let the error through. If the whole process died, it keeps throwing after that.
    */
   worker(atStep?: AtStep): Promise<StripePorts>;
-  /** Adds an order that waits for its payment. */
+  /** Adds an order that waits for its payment. It has no checkout session yet. */
   addOrder(order: { orderId: string; total: Money }): Promise<void>;
+  /** What cancels an order, or starts its deletion, whether it is paid or not. */
+  closeOrder(orderId: string, why: "canceled" | "deleting"): Promise<void>;
   /** Makes time pass for leases and retry delays. On a database clock, move every due time back. */
   elapse(ms: number): Promise<void>;
   /** The row as it is stored, or null. A review queue and an alert read the same. */
@@ -69,6 +78,7 @@ const TOTAL = { amountMinor: 1899, currency: "USD" };
 
 interface Purchase {
   orderId: string;
+  sessionId: string;
   payment: { paymentIntentId: string; chargeId: string };
   paid: HandledEvent;
 }
@@ -141,6 +151,7 @@ const disputed = (id: string, name: string, overrides: object = {}) =>
 
 const purchase = (name: string): Purchase => ({
   orderId: `ord_${name}`,
+  sessionId: `cs_${name}`,
   payment: { paymentIntentId: `pi_${name}`, chargeId: `ch_${name}` },
   paid: handled(`paid_${name}`, "checkout.session.completed", sessionOf(name)),
 });
@@ -154,6 +165,12 @@ function payment({ paid, payment }: Purchase): MarkPaidCommand {
   const { settle } = planEvent(paid);
   assert(settle?.kind === "mark_paid");
   return { ...settle, chargeId: payment.chargeId };
+}
+
+function booking(event: HandledEvent): AccountingCommand {
+  const { settle } = planEvent(event);
+  assert(settle && settle.kind !== "mark_paid" && settle.kind !== "mark_payment_failed");
+  return settle;
 }
 
 /** What the intake does with a verified event. */
@@ -183,8 +200,36 @@ async function withdraw(ports: StripePorts, event: HandledEvent): Promise<void> 
   assert.equal(await ports.inbox.moveToAccounting(claimed), true);
 }
 
+const pageOf = (id: string, total: Money = TOTAL): StripeCheckoutSession => ({
+  id,
+  url: `https://checkout.stripe.com/c/pay/${id}`,
+  total,
+  expiresAt: CREATED + 60 * 60,
+  livemode: false,
+});
+const requestOf = (orderId: string, total: Money = TOTAL): CreateCheckoutSessionParams => ({
+  orderId,
+  currency: "USD",
+  lines: [{ description: "Card", unitAmountMinor: total.amountMinor, quantity: 1 }],
+  successUrl: "https://raptcards.com/order-status/?session_id={CHECKOUT_SESSION_ID}",
+  cancelUrl: "https://raptcards.com/cart/",
+  expiresAt: CREATED + 60 * 60,
+});
+
+/** An order whose buyer can pay now: checkout has saved the session it opened. */
+async function openOrder(
+  store: StripeStore,
+  { orders }: StripePorts,
+  { orderId, sessionId }: Pick<Purchase, "orderId" | "sessionId">,
+  total: Money = TOTAL,
+): Promise<void> {
+  await store.addOrder({ orderId, total });
+  await orders.saveCheckoutRequest(requestOf(orderId, total));
+  assert.equal(await orders.saveCheckoutSession(orderId, pageOf(sessionId, total)), true, "the session is free");
+}
+
 async function buy(store: StripeStore, ports: StripePorts, bought: Purchase): Promise<void> {
-  await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+  await openOrder(store, ports, bought);
   await receive(ports, bought.paid);
   const claimed = await mustClaim(ports, "standard", bought.paid);
   assert.equal((await ports.orders.apply(payment(bought))).outcome, "applied");
@@ -260,7 +305,7 @@ class Moment {
   private step = 0;
   /** Kept, because an adapter may replace an error that passes through it. */
   failure: unknown = null;
-  constructor(private readonly at: number) {}
+  constructor(readonly at: number) {}
 
   get reached(): boolean {
     return this.step >= this.at;
@@ -315,6 +360,31 @@ async function watched(
   if (failure !== null) throw failure;
   assert(looks >= 2, STEPS_MISSING);
 }
+
+/**
+ * Two workers at the same moment: the first is held up there while the second gets its turn. Gives
+ * the answers they have in the end. A port may answer "not yet" by throwing, and is asked again.
+ */
+async function meet<T>(
+  store: StripeStore,
+  moment: Moment,
+  first: (ports: StripePorts) => Promise<T>,
+  second: (ports: StripePorts) => Promise<T>,
+): Promise<[T, T]> {
+  const free = await store.worker();
+  let started: Promise<T> | undefined;
+  const heldUp = await store.worker(moment.pause(() => beside((started = second(free)))));
+  const [one] = await Promise.allSettled([first(heldUp)]);
+  const [two] = await Promise.allSettled([started ?? second(free)]);
+  return [
+    one.status === "fulfilled" ? one.value : await first(free),
+    two.status === "fulfilled" ? two.value : await second(free),
+  ];
+}
+const applying =
+  (command: OrderCommand) =>
+  ({ orders }: StripePorts): Promise<CommandResult> =>
+    orders.apply(command);
 
 const conformanceCase = (name: string, scenario: (store: StripeStore) => Promise<void>): ConformanceCase => ({
   name,
@@ -937,7 +1007,7 @@ const RESTRICTING: ConformanceCase[] = [
   conformanceCase("may-play is asked afresh every time", async (store) => {
     const [asking, working] = [await store.worker(), await store.worker()];
     const bought = purchase("a");
-    await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+    await openOrder(store, working, bought);
     await isOff(asking, bought, "before it was paid");
     assert.equal(await asking.orders.mayPlayOrPrint("ord_missing"), false);
     await receive(working, bought.paid);
@@ -960,7 +1030,7 @@ const ARRIVING: ConformanceCase[] = [
         const event = refunded(name, name, ids);
         await receive(ports, event);
         if (finished) await withdraw(ports, event);
-        await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+        await openOrder(store, ports, bought);
         await receive(ports, bought.paid);
         const claimed = await mustClaim(ports, "standard", bought.paid);
         assert.equal((await ports.orders.apply(payment(bought))).outcome, "applied", "the money did arrive");
@@ -985,7 +1055,7 @@ const ARRIVING: ConformanceCase[] = [
       for (const sequence of permutations(events)) {
         await onNewStore(open, async (store) => {
           const ports = await store.worker();
-          await store.addOrder({ orderId: bought.orderId, total: TOTAL });
+          await openOrder(store, ports, bought);
           const order = sequence.map(({ eventId }) => eventId).join(", ");
           let held = false;
           for (const event of sequence) {
@@ -1004,7 +1074,7 @@ const ARRIVING: ConformanceCase[] = [
 
   atEveryStep("a withdrawal does not wait for a payment that is held up, and wins", async (store, moment) => {
     const [ports, paying] = [await store.worker(), purchase("a")];
-    await store.addOrder({ orderId: paying.orderId, total: TOTAL });
+    await openOrder(store, ports, paying);
     await receive(ports, paying.paid);
     await mustClaim(ports, "standard", paying.paid);
     const event = refunded("refund", "a");
@@ -1021,7 +1091,7 @@ const ARRIVING: ConformanceCase[] = [
 
   atEveryStep("a payment that gets through while the withdrawal is held up does not win", async (store, moment) => {
     const [ports, paying] = [await store.worker(), purchase("a")];
-    await store.addOrder({ orderId: paying.orderId, total: TOTAL });
+    await openOrder(store, ports, paying);
     const event = refunded("refund", "a");
     await receive(ports, event);
     let paid: Promise<CommandResult> | undefined;
@@ -1029,6 +1099,276 @@ const ARRIVING: ConformanceCase[] = [
     await withdraw(await store.worker(moment.pause(() => beside(pay()))), event);
     assert.equal((await (paid ?? pay())).outcome, "applied", "the money did arrive");
     await isOff(ports, paying, "because its payment got through in the middle of the withdrawal");
+  }),
+];
+
+const rejected = (reason: RejectionReason): CommandResult => ({ outcome: "rejected", reason });
+
+/** One of two answers is yes and the other no, and it does not matter which. */
+function onlyOne(answers: [CommandResult, CommandResult], reason: RejectionReason): void {
+  const [yes, no] = answers[0].outcome === "applied" ? answers : [answers[1], answers[0]];
+  assert.equal(yes.outcome, "applied");
+  assert.deepEqual(no, rejected(reason));
+}
+async function howManyPlay({ orders }: StripePorts, bought: Purchase[]): Promise<number> {
+  const answers = await Promise.all(bought.map(({ orderId }) => orders.mayPlayOrPrint(orderId)));
+  return answers.filter(Boolean).length;
+}
+
+const [a, b] = [purchase("a"), purchase("b")];
+/** Two payments that cannot both be good, and why the second is turned away. */
+const RIVALS: [name: string, first: MarkPaidCommand, second: MarkPaidCommand, reason: RejectionReason][] = [
+  [
+    "two orders with one payment intent",
+    payment(a),
+    { ...payment(b), paymentIntentId: a.payment.paymentIntentId },
+    "payment_bound_to_another_order",
+  ],
+  [
+    "two orders with one charge",
+    payment(a),
+    { ...payment(b), chargeId: a.payment.chargeId },
+    "payment_bound_to_another_order",
+  ],
+  [
+    "two payments for one order",
+    payment(a),
+    { ...payment(b), orderId: a.orderId, checkoutSessionId: a.sessionId },
+    "paid_by_another_payment",
+  ],
+  ["one payment with two charges", payment(a), { ...payment(a), chargeId: "ch_other" }, "payment_has_another_charge"],
+];
+
+const PAYING: ConformanceCase[] = [
+  conformanceCase("only the session that was saved for an order can pay or fail it", async (store) => {
+    const ports = await store.worker();
+    const { orders } = ports;
+    const failed: OrderCommand = {
+      kind: "mark_payment_failed",
+      commandId: "failed_b",
+      eventId: "evt_failed_b",
+      occurredAt: CREATED,
+      orderId: b.orderId,
+      checkoutSessionId: b.sessionId,
+    };
+    await store.addOrder({ orderId: b.orderId, total: TOTAL });
+    await orders.saveCheckoutRequest(requestOf(b.orderId));
+    // The answer to the request was lost. The event names the order, but that is all there is.
+    for (const command of [payment(b), failed]) {
+      assert.deepEqual(await orders.apply(command), rejected("unknown_session"), command.kind);
+    }
+    await openOrder(store, ports, a);
+    for (const command of [payment(b), failed]) {
+      const taken = { ...command, checkoutSessionId: a.sessionId };
+      assert.deepEqual(await orders.apply(taken), rejected("session_bound_to_another_order"), command.kind);
+    }
+    assert.equal(await orders.saveCheckoutSession(b.orderId, pageOf(b.sessionId)), true, "nothing took the order");
+    for (const command of [payment(b), failed]) {
+      const other = { ...command, checkoutSessionId: "cs_other" };
+      assert.deepEqual(await orders.apply(other), rejected("order_bound_to_another_session"), command.kind);
+    }
+    await isOff(ports, b, "though no session of its own had paid");
+    assert.equal((await orders.apply(payment(b))).outcome, "applied");
+    assert.equal(await howManyPlay(ports, [a, b]), 1);
+  }),
+
+  conformanceCase("an order takes its own price and nothing else", async (store) => {
+    const ports = await store.worker();
+    const { orders } = ports;
+    await openOrder(store, ports, a);
+    for (const [amount, reason] of [
+      [{ ...TOTAL, amountMinor: TOTAL.amountMinor - 1 }, "amount_mismatch"],
+      [{ ...TOTAL, amountMinor: TOTAL.amountMinor + 1 }, "amount_mismatch"],
+      [{ ...TOTAL, currency: "EUR" }, "currency_mismatch"],
+    ] as const) {
+      assert.deepEqual(await orders.apply({ ...payment(a), amount }), rejected(reason));
+    }
+    const nothing = { ...TOTAL, amountMinor: 0 };
+    await openOrder(store, ports, b, nothing);
+    assert.deepEqual(await orders.apply({ ...payment(b), amount: nothing }), rejected("amount_not_chargeable"));
+    assert.equal(await howManyPlay(ports, [a, b]), 0, "a card played without its price being paid");
+    assert.equal((await orders.apply(payment(a))).outcome, "applied");
+  }),
+
+  conformanceCase("a payment that comes back with other facts is not a repeat", async (store) => {
+    const ports = await store.worker();
+    const { orders } = ports;
+    await openOrder(store, ports, a);
+    assert.equal((await orders.apply(payment(a))).outcome, "applied");
+    for (const [other, reason] of [
+      [{ checkoutSessionId: "cs_other" }, "order_bound_to_another_session"],
+      [{ amount: { ...TOTAL, amountMinor: 1 } }, "amount_mismatch"],
+      [{ amount: { ...TOTAL, currency: "EUR" } }, "currency_mismatch"],
+      [{ chargeId: "ch_other" }, "payment_has_another_charge"],
+    ] as const) {
+      assert.deepEqual(await orders.apply({ ...payment(a), ...other }), rejected(reason));
+    }
+    assert.equal((await orders.apply(payment(a))).outcome, "duplicate");
+    assert.equal(await howManyPlay(ports, [a]), 1);
+  }),
+
+  ...RIVALS.map(([name, first, second, reason]) =>
+    atEveryStep(`${name}, at the same moment: one of them counts`, async (store, moment) => {
+      const ports = await store.worker();
+      for (const bought of [a, b]) await openOrder(store, ports, bought);
+      onlyOne(await meet(store, moment, applying(first), applying(second)), reason);
+      assert.equal(await howManyPlay(ports, [a, b]), 1);
+    }),
+  ),
+
+  ...(
+    [
+      ["one session for two orders", [a.orderId, a.sessionId], [b.orderId, a.sessionId]],
+      ["two sessions for one order", [a.orderId, a.sessionId], [a.orderId, b.sessionId]],
+    ] as const
+  ).map(([name, first, second]) =>
+    atEveryStep(`${name}, at the same moment: one of them is saved`, async (store, moment) => {
+      for (const { orderId } of [a, b]) await store.addOrder({ orderId, total: TOTAL });
+      const saving =
+        ([orderId, sessionId]: readonly [string, string]) =>
+        async ({ orders }: StripePorts) => {
+          await orders.saveCheckoutRequest(requestOf(orderId));
+          return orders.saveCheckoutSession(orderId, pageOf(sessionId));
+        };
+      const answers = await meet(store, moment, saving(first), saving(second));
+      assert.deepEqual([...answers].sort(), [false, true]);
+      // And that is still so when both ask again.
+      const ports = await store.worker();
+      assert.deepEqual([await saving(first)(ports), await saving(second)(ports)], answers);
+    }),
+  ),
+
+  atEveryStep("two checkouts of one order at the same moment send the same request", async (store, moment) => {
+    await store.addOrder({ orderId: a.orderId, total: TOTAL });
+    const save =
+      (cancelUrl: string) =>
+      ({ orders }: StripePorts) =>
+        orders.saveCheckoutRequest({ ...requestOf(a.orderId), cancelUrl });
+    const [one, two] = await meet(store, moment, save("https://raptcards.com/a/"), save("https://raptcards.com/b/"));
+    assert.deepEqual(one, two);
+    assert.equal(one.session, null);
+  }),
+
+  conformanceCase("an order that was canceled or is being deleted is never paid and never plays", async (store) => {
+    const ports = await store.worker();
+    for (const why of ["canceled", "deleting"] as const) {
+      const [unpaid, paid] = [purchase(`${why}_unpaid`), purchase(`${why}_paid`)];
+      await openOrder(store, ports, unpaid);
+      await store.closeOrder(unpaid.orderId, why);
+      assert.deepEqual(await ports.orders.apply(payment(unpaid)), rejected("order_closed"));
+      await isOff(ports, unpaid, `though its order was ${why}`);
+      await buy(store, ports, paid);
+      await store.closeOrder(paid.orderId, why);
+      await isOff(ports, paid, `though its order was ${why}`);
+      assert.equal((await ports.orders.apply(payment(paid))).outcome, "duplicate");
+      await isOff(ports, paid, `after a repeat of its payment, though its order was ${why}`);
+    }
+  }),
+
+  atEveryStep("an order that is closed in the middle of its payment does not play", async (store, moment) => {
+    const ports = await store.worker();
+    await openOrder(store, ports, a);
+    await openOrder(store, ports, b);
+    const close = (orderId: string, why: "canceled" | "deleting") => async () => {
+      await store.closeOrder(orderId, why);
+      return null;
+    };
+    await meet<CommandResult | null>(store, moment, applying(payment(a)), close(a.orderId, "canceled"));
+    await isOff(ports, a, "though its order was canceled");
+    await meet<CommandResult | null>(store, new Moment(moment.at), applying(payment(b)), close(b.orderId, "deleting"));
+    await isOff(ports, b, "though its order was being deleted");
+  }),
+];
+
+const succeeded = (name: string, amount: number, overrides: object = {}) =>
+  booking(refunded(name, "a", { id: `re_${name}`, amount, status: "succeeded", ...overrides }));
+
+/** The books cannot be read through the ports. But a refund too much is reported only if they are right. */
+async function isBooked({ orders }: StripePorts, why: string): Promise<void> {
+  const answer = await orders.apply(succeeded("one_cent", 1));
+  assert.deepEqual(answer, { outcome: "applied", review: "refunds_exceed_payment" }, why);
+}
+
+const BOOKING: ConformanceCase[] = [
+  conformanceCase("a refund that cannot belong to its payment is left out, whichever came first", async (store) => {
+    const ports = await store.worker();
+    const { orders } = ports;
+    const [tooMuch, fits] = [succeeded("misfit", TOTAL.amountMinor + 1), succeeded("fits", TOTAL.amountMinor)];
+    for (const command of [tooMuch, fits]) assert.equal((await orders.apply(command)).outcome, "applied");
+    await openOrder(store, ports, a);
+    const review = "refund_does_not_fit_payment";
+    assert.deepEqual(await orders.apply(payment(a)), { outcome: "applied", review });
+    // The worker may have died before it wrote that down.
+    assert.deepEqual(await orders.apply(payment(a)), { outcome: "duplicate", review }, "the review was forgotten");
+    assert.deepEqual(await orders.apply(succeeded("late", TOTAL.amountMinor + 1)), rejected(review));
+    await isBooked(ports, "a refund that fits was left out with the one that does not");
+  }),
+
+  conformanceCase("a refund or dispute that names two payments holds both, and is booked for neither", async (store) => {
+    const ports = await store.worker();
+    const reason = "payment_reference_conflict";
+    for (const [name, early] of [
+      ["early", true],
+      ["late", false],
+    ] as const) {
+      const pair = [purchase(`${name}_a`), purchase(`${name}_b`)] as const;
+      const mixed = { charge: pair[1].payment.chargeId, status: "succeeded" };
+      const event = refunded(name, `${name}_a`, mixed);
+      for (const bought of pair) await openOrder(store, ports, bought);
+      const pay = async (review: object) => {
+        for (const bought of pair) {
+          const { outcome, ...rest } = await ports.orders.apply(payment(bought));
+          assert.equal(outcome, "applied");
+          assert.deepEqual({ ...review, ...rest }, rest);
+          if (early) assert.deepEqual(rest, { review: reason });
+        }
+      };
+      if (!early) await pay({});
+      await receive(ports, event);
+      await withdraw(ports, event);
+      const answer = await ports.orders.apply(booking(event));
+      if (early) {
+        assert.equal(answer.outcome, "applied", "its payment is not known yet");
+        await pay({ review: reason });
+      } else {
+        assert.deepEqual(answer, rejected(reason));
+      }
+      for (const bought of pair) await isOff(ports, bought, "though a refund named it");
+    }
+  }),
+
+  atEveryStep("a refund that comes in the middle of its payment is not left aside", async (store, moment) => {
+    const ports = await store.worker();
+    await openOrder(store, ports, a);
+    const all = applying(succeeded("all", TOTAL.amountMinor));
+    const answers = await meet(store, moment, applying(payment(a)), all);
+    for (const { outcome } of answers) assert.equal(outcome, "applied");
+    await isBooked(ports, "the payment and its refund missed each other");
+  }),
+
+  atEveryStep("a payment that comes in the middle of its refund takes the refund along", async (store, moment) => {
+    const ports = await store.worker();
+    await openOrder(store, ports, a);
+    // By charge alone, so nobody can go by the payment intent.
+    const all = applying(succeeded("all", TOTAL.amountMinor, { payment_intent: null }));
+    const answers = await meet(store, moment, all, applying(payment(a)));
+    for (const { outcome } of answers) assert.equal(outcome, "applied");
+    await isBooked(ports, "the payment and its refund missed each other");
+  }),
+
+  atEveryStep("two refunds at the same moment are added up", async (store, moment) => {
+    const ports = await store.worker();
+    await openOrder(store, ports, a);
+    assert.equal((await ports.orders.apply(payment(a))).outcome, "applied");
+    const answers = await meet(
+      store,
+      moment,
+      applying(succeeded("most", TOTAL.amountMinor - 1)),
+      applying(succeeded("rest", 2)),
+    );
+    const reviews = answers.map((answer) => (answer.outcome === "applied" ? answer.review : answer.outcome));
+    assert(reviews.includes("refunds_exceed_payment"), "nobody noticed that more went back than was paid");
+    assert(reviews.includes(undefined), "one refund alone is not too much");
   }),
 ];
 
@@ -1061,9 +1401,9 @@ function permutations<T>(items: T[]): T[][] {
 /** Runs a payment, a refund and a dispute on a worker that fails somewhere, and finishes on another. */
 async function failsSomewhere(store: StripeStore, moment: Moment, failure: AtStep): Promise<void> {
   const bought = purchase("a");
-  await store.addOrder({ orderId: bought.orderId, total: TOTAL });
   const events = [bought.paid, refunded("refund", "a"), disputed("dispute", "a")];
   const [first, next] = [await store.worker(failure), await store.worker()];
+  await openOrder(store, next, bought);
   const unacknowledged: HandledEvent[] = [];
   let held = false;
   for (const event of events) {
@@ -1102,5 +1442,7 @@ export const STRIPE_PORT_CONFORMANCE: readonly ConformanceCase[] = [
   ...CLAIMING,
   ...RESTRICTING,
   ...ARRIVING,
+  ...PAYING,
+  ...BOOKING,
   ...CRASHING,
 ];

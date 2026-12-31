@@ -10,13 +10,21 @@ import {
   InMemoryRestrictions,
   InMemoryWebhookInbox,
   ManualClock,
+  refundFits,
+  refundsExceed,
+  type AccountingCommand,
   type ClaimedEvent,
   type CommandResult,
+  type CreateCheckoutSessionParams,
   type InboxEvent,
   type InboxLane,
   type InboxRow,
+  type Money,
   type OrderCommand,
+  type PaymentRecord,
+  type PaymentReference,
   type Restriction,
+  type StripeCheckoutSession,
 } from "../../src/stripe/index.js";
 import { START } from "./support.js";
 
@@ -48,6 +56,42 @@ class Parts {
     return row;
   }
 }
+/** What the working commands port keeps, for the broken versions below. */
+interface Insides {
+  orders: Map<
+    string,
+    {
+      order: { total: Money };
+      status: string;
+      payment: PaymentRecord | null;
+      checkoutRequest: object | null;
+      checkoutSession: object | null;
+    }
+  >;
+  aside: AccountingCommand[];
+  finished: Map<string, object>;
+  paymentOf(reference: PaymentReference): PaymentRecord | null;
+  sessionConflict(state: object, sessionId: string): string | null;
+}
+const insidesOf = ({ orders }: Parts) => orders as unknown as Insides;
+/** The same port with some of its checks replaced, as if they had been made at another time. */
+const checking = ({ orders }: Parts, checks: Partial<Insides>) =>
+  Object.assign(Object.create(orders) as InMemoryOrderCommands, checks);
+
+type CommandOf<K extends OrderCommand["kind"]> = Extract<OrderCommand, { kind: K }>;
+/** Breaks some kinds of command and leaves the others alone. */
+const breaking = <K extends OrderCommand["kind"]>(
+  { orders }: Parts,
+  kinds: readonly K[],
+  apply: (command: CommandOf<K>) => Promise<CommandResult>,
+) => ({
+  orders: {
+    apply: (command: OrderCommand) =>
+      (kinds as readonly string[]).includes(command.kind) ? apply(command as CommandOf<K>) : orders.apply(command),
+  },
+});
+const BOOKED = ["record_refund_total", "record_refund", "record_dispute"] as const;
+
 /** Replaces methods of the working ports. It runs once for every worker. */
 type Breakage = (parts: Parts, atStep: AtStep) => { inbox?: object; orders?: object };
 
@@ -71,6 +115,7 @@ function inMemoryStore(breakage?: Breakage): () => Promise<StripeStore> {
           lines: [{ description: "Card", unitAmount: total, quantity: 1 }],
         });
       },
+      closeOrder: async (orderId) => orders.closeOrder(orderId),
       elapse: async (ms) => clock.advance(ms),
       inboxRow: async (eventId) => inbox.get(eventId) ?? null,
       holds: async (payment, stage) => restrictions.holdsOn(payment, stage),
@@ -849,6 +894,214 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
         },
       };
     },
+  ],
+  [
+    "ties an order to the first session that reports on it",
+    "only the session that was saved for an order",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const state = insidesOf(parts).orders.get(command.orderId);
+        if (state) state.checkoutSession ??= { id: command.checkoutSessionId };
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "does not compare the amount with the price",
+    "an order takes its own price",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const state = insidesOf(parts).orders.get(command.orderId);
+        if (state) state.order = { ...state.order, total: command.amount };
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "takes every command id it knows for the same payment",
+    "a payment that comes back with other facts",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) =>
+        insidesOf(parts).finished.has(command.commandId) ? { outcome: "duplicate" } : parts.orders.apply(command),
+      ),
+  ],
+  [
+    "calls a payment a repeat because another one took its command id first",
+    "one payment with two charges, at the same moment",
+    (parts, atStep) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const known = insidesOf(parts).finished.has(command.commandId);
+        await atStep();
+        const result = await parts.orders.apply(command);
+        return !known && result.outcome === "rejected" ? { outcome: "duplicate" } : result;
+      }),
+  ],
+  [
+    "keeps only the charge unique",
+    "two orders with one payment intent, at the same moment",
+    (parts) => {
+      const { paymentOf } = insidesOf(parts);
+      const byCharge = (reference: PaymentReference) =>
+        paymentOf.call(parts.orders, { ...reference, paymentIntentId: null });
+      return breaking(parts, ["mark_paid"], (command) => checking(parts, { paymentOf: byCharge }).apply(command));
+    },
+  ],
+  [
+    "looks if a payment is taken and marks the order paid in two steps",
+    "two orders with one charge, at the same moment",
+    (parts, atStep) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const taken = insidesOf(parts).paymentOf(command);
+        await atStep();
+        return checking(parts, { paymentOf: () => taken }).apply(command);
+      }),
+  ],
+  [
+    "looks if the order is paid and marks it paid in two steps",
+    "two payments for one order, at the same moment",
+    (parts, atStep) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const state = insidesOf(parts).orders.get(command.orderId);
+        const unpaid = state?.payment === null;
+        await atStep();
+        if (state && unpaid) state.payment = null;
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "looks for the owner of a session and ties it in two steps",
+    "one session for two orders, at the same moment",
+    (parts, atStep) => ({
+      orders: {
+        async saveCheckoutSession(orderId: string, page: StripeCheckoutSession) {
+          const state = insidesOf(parts).orders.get(orderId);
+          const conflict = state ? insidesOf(parts).sessionConflict(state, page.id) : null;
+          await atStep();
+          return checking(parts, { sessionConflict: () => conflict }).saveCheckoutSession(orderId, page);
+        },
+      },
+    }),
+  ],
+  [
+    "lets a second session take the place of the first",
+    "two sessions for one order, at the same moment",
+    (parts) => ({
+      orders: {
+        async saveCheckoutSession(orderId: string, page: StripeCheckoutSession) {
+          const state = insidesOf(parts).orders.get(orderId);
+          if (state) state.checkoutSession = null;
+          return parts.orders.saveCheckoutSession(orderId, page);
+        },
+      },
+    }),
+  ],
+  [
+    "keeps the last checkout request and not the first",
+    "two checkouts of one order at the same moment",
+    (parts) => ({
+      orders: {
+        async saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          const state = insidesOf(parts).orders.get(request.orderId);
+          if (state) state.checkoutRequest = null;
+          return parts.orders.saveCheckoutRequest(request);
+        },
+      },
+    }),
+  ],
+  [
+    "looks at the payment only, and not at what became of the order",
+    "an order that was canceled or is being deleted",
+    ({ orders, restrictions }) => ({
+      orders: {
+        async mayPlayOrPrint(orderId: string) {
+          const payment = orders.payment(orderId);
+          return payment !== null && restrictions.holdsOn(payment).length === 0;
+        },
+      },
+    }),
+  ],
+  [
+    "reopens a canceled order when its money arrives",
+    "an order that was canceled or is being deleted",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const state = insidesOf(parts).orders.get(command.orderId);
+        if (state) state.status = "pending_payment";
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "looks if the order is open and marks it paid in two steps",
+    "an order that is closed in the middle of its payment",
+    (parts, atStep) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const state = insidesOf(parts).orders.get(command.orderId);
+        const status = state?.status;
+        await atStep();
+        if (state && status) state.status = status;
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "forgets on a repeat what a person has to look at",
+    "a refund that cannot belong to its payment",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        return result.outcome === "duplicate" ? { outcome: "duplicate" } : result;
+      }),
+  ],
+  [
+    "leaves out every early refund because one does not fit",
+    "a refund that cannot belong to its payment",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const insides = insidesOf(parts);
+        const misfits = insides.aside.filter((entry) => !refundFits(entry, command.amount));
+        if (misfits.length > 0) insides.aside = misfits;
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "books a refund by its payment intent and does not look at the charge",
+    "a refund or dispute that names two payments",
+    (parts) => breaking(parts, BOOKED, (command) => parts.orders.apply({ ...command, chargeId: null })),
+  ],
+  [
+    "looks for early refunds before it takes the payment",
+    "a refund that comes in the middle of its payment",
+    (parts, atStep) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const insides = insidesOf(parts);
+        const seen = [...insides.aside];
+        await atStep();
+        const missed = insides.aside.filter((entry) => !seen.includes(entry));
+        insides.aside = seen;
+        const result = await parts.orders.apply(command);
+        insides.aside = [...insides.aside, ...missed];
+        return result;
+      }),
+  ],
+  [
+    "looks for the payment and puts the refund aside in two steps",
+    "a payment that comes in the middle of its refund",
+    (parts, atStep) =>
+      breaking(parts, BOOKED, async (command) => {
+        const payment = insidesOf(parts).paymentOf(command);
+        await atStep();
+        return checking(parts, { paymentOf: () => payment }).apply(command);
+      }),
+  ],
+  [
+    "adds up the refunds before it stores its own",
+    "two refunds at the same moment",
+    (parts, atStep) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const payment = insidesOf(parts).paymentOf(command);
+        const known = Object.values(payment?.refunds ?? {});
+        await atStep();
+        await parts.orders.apply(command);
+        const tooMuch = payment !== null && refundsExceed([...known, command], payment.paid);
+        return tooMuch ? { outcome: "applied", review: "refunds_exceed_payment" } : { outcome: "applied" };
+      }),
   ],
   [
     "acknowledges an event it could not store",
