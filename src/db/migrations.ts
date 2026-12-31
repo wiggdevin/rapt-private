@@ -39,18 +39,21 @@ export function loadMigrations(dir: string = MIGRATIONS_DIR): MigrationFile[] {
   return migrations;
 }
 
+// Postgres needs no space before a quoted name, and a plain name can start with any character beyond
+// ASCII. The (?<!") leaves a quoted name that ends in the keyword alone.
 const DESTRUCTIVE: Array<[string, RegExp]> = [
   ["DROP TABLE", /\bdrop\s+table\b/i],
   ["DROP COLUMN", /\bdrop\s+column\b/i],
   // ALTER TABLE t DROP col: the COLUMN keyword is optional in Postgres.
-  ["DROP COLUMN", /\balter\s+table\b[^;]*?\bdrop\s+(?!constraint\b|column\b|default\b|not\s+null\b|identity\b|expression\b)["\w]/i],
+  ["DROP COLUMN", /\balter\s+table\b[^;]*?(?<!")\bdrop(?:\s*"|\s+(?!constraint\b|column\b|default\b|not\s+null\b|identity\b|expression\b)[\w\u0080-\uffff])/i],
   ["DROP SCHEMA", /\bdrop\s+schema\b/i],
   ["DROP DATABASE", /\bdrop\s+database\b/i],
   ["DROP TYPE", /\bdrop\s+type\b/i],
   ["DROP OWNED", /\bdrop\s+owned\b/i],
   ["DROP ... CASCADE", /\bdrop\b[^;]*\bcascade\b/i],
-  ["TRUNCATE", /\btruncate\s+(?!on\b|or\b)["\w]/i],
+  ["TRUNCATE", /(?<!")\btruncate(?:\s*"|\s+(?!on\b|or\b)[\w\u0080-\uffff])/i],
   ["DELETE", /\bdelete\s+from\b/i],
+  ["MERGE ... THEN DELETE", /\bthen\s+delete\b/i],
   ["ALTER COLUMN TYPE ... USING", /\btype\b[^;]*\busing\b/i],
 ];
 

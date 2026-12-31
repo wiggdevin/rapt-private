@@ -108,7 +108,7 @@ async function applyNext(client: pg.Client, migrations: MigrationFile[], timeout
     );
     const next = nextMigration(rows, migrations);
     if (next === null) {
-      await client.query("commit");
+      await commit(client, "The check of the migration history");
       return null;
     }
     current = next.tag;
@@ -120,8 +120,7 @@ async function applyNext(client: pg.Client, migrations: MigrationFile[], timeout
       next.tag,
       next.checksum,
     ]);
-    const done = await client.query("commit");
-    if (done.command !== "COMMIT") throw new MigrationError(`${next.tag} was rolled back`);
+    await commit(client, next.tag);
     return next.tag;
   } catch (error) {
     await client.query("rollback").catch(() => {});
@@ -132,6 +131,16 @@ async function applyNext(client: pg.Client, migrations: MigrationFile[], timeout
       `${current} failed and was rolled back (SQLSTATE ${info.sqlState ?? "unknown"}${info.constraint ? `, ${info.constraint}` : ""})`,
     );
   }
+}
+
+/** Once COMMIT is sent, only an answer from Postgres says whether it happened. A lost connection says nothing. */
+async function commit(client: pg.Client, what: string): Promise<void> {
+  const done = await client.query("commit").catch((error: unknown) => {
+    // Classes 08 and 57P are about the connection or the server going away, not about the transaction.
+    if (error instanceof pg.DatabaseError && !/^(08|57P)/.test(error.code ?? "")) throw error;
+    throw new MigrationError(`${what}: the connection was lost during COMMIT, so the result is unknown; run the migrations again`);
+  });
+  if (done.command !== "COMMIT") throw new MigrationError(`${what} was rolled back`);
 }
 
 /** The recorded history must be an exact prefix of the files in this checkout. */
