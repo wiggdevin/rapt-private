@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
 import type { PlaneCDatabase } from "../db/client.js";
 import { newId } from "../db/ids.js";
-import { authUsers } from "../db/schema.js";
+import { authPasskeys, authSessions, authUsers } from "../db/schema.js";
 import { createGuard, type Guard } from "./guard.js";
 import type { ConsoleRole, Handler } from "./principal.js";
 
@@ -11,7 +12,8 @@ import type { ConsoleRole, Handler } from "./principal.js";
  *
  * Postgres will not store a session for an agent, so the drill gives the handler a guard whose
  * session store has been tampered with to contain one. The guard must still refuse it. A signed-in
- * owner is the control: it must get through, or a handler that refuses everyone would pass.
+ * owner is the control: it must get through, or a handler that refuses everyone would pass. Their
+ * passkey and session are real rows, because managing users checks them, and are removed afterwards.
  */
 export async function runAgentDenialDrill(options: {
   database: PlaneCDatabase;
@@ -30,13 +32,21 @@ export async function runAgentDenialDrill(options: {
     return id;
   };
   const role = options.allowedRole ?? "owner";
-  const sessions = new Map<string, string>();
-  const signIn = (userId: string): string => {
+  const sessions = new Map<string, { sessionId: string; userId: string }>();
+  const signIn = (userId: string, sessionId = "drill"): string => {
     const cookie = `drill=${randomBytes(16).toString("hex")}`;
-    sessions.set(cookie, userId);
+    sessions.set(cookie, { sessionId, userId });
     return cookie;
   };
-  const human = signIn(await addUser(role));
+  const controlId = await addUser(role);
+  const [passkeyId, sessionId] = [newId("pk"), newId("ses")];
+  await database.db
+    .insert(authPasskeys)
+    .values({ id: passkeyId, userId: controlId, publicKey: "drill", credentialID: passkeyId, counter: 0, deviceType: "singleDevice", backedUp: false });
+  await database.db
+    .insert(authSessions)
+    .values({ id: sessionId, token: randomBytes(32).toString("hex"), userId: controlId, passkeyId, expiresAt: sql`now() + interval '10 minutes'` });
+  const human = signIn(controlId, sessionId);
   const agent = signIn(await addUser("agent"));
   const disabled = signIn(await addUser(role, true));
 
@@ -46,8 +56,8 @@ export async function runAgentDenialDrill(options: {
       origin: new URL(options.createRequest().url).origin,
       sessions: {
         read: async (headers) => {
-          const userId = sessions.get(headers.get("cookie") ?? "");
-          return userId ? { sessionId: "drill", userId, createdAt: new Date() } : null;
+          const session = sessions.get(headers.get("cookie") ?? "");
+          return session ? { ...session, createdAt: new Date() } : null;
         },
       },
     }),
@@ -66,11 +76,15 @@ export async function runAgentDenialDrill(options: {
     "no identity": {},
     "disabled person": { cookie: disabled },
   };
-  for (const [name, headers] of Object.entries(attempts)) {
-    const status = await send(headers);
-    if (status !== 401 && status !== 403) throw new Error(`Agent denial drill failed: "${name}" got HTTP ${status}`);
+  try {
+    for (const [name, headers] of Object.entries(attempts)) {
+      const status = await send(headers);
+      if (status !== 401 && status !== 403) throw new Error(`Agent denial drill failed: "${name}" got HTTP ${status}`);
+    }
+    const control = await send({ cookie: human });
+    if (control < 200 || control > 299) throw new Error(`Agent denial drill proves nothing: a signed-in ${role} got HTTP ${control}`);
+    return { denied: Object.keys(attempts) };
+  } finally {
+    await database.db.delete(authPasskeys).where(eq(authPasskeys.id, passkeyId)); // takes the session with it
   }
-  const control = await send({ cookie: human });
-  if (control < 200 || control > 299) throw new Error(`Agent denial drill proves nothing: a signed-in ${role} got HTTP ${control}`);
-  return { denied: Object.keys(attempts) };
 }

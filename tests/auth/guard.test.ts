@@ -36,8 +36,8 @@ describeWithDatabase("console guard", (test) => {
     const response = await invite(get());
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "not_signed_in" });
-    const { rows } = await test.sql.query("select actor_kind, outcome, reason_code from audit_log where actor_id = $1", [userId]);
-    expect(rows).toEqual([{ actor_kind: "human", outcome: "denied", reason_code: "not_signed_in" }]);
+    const { rows } = await test.sql.query("select action, actor_kind, outcome, reason_code from audit_log where actor_id = $1", [userId]);
+    expect(rows).toEqual([{ action: "access.check", actor_kind: "human", outcome: "denied", reason_code: "not_signed_in" }]);
     await expect(guard.protect(["owner"], () => Promise.reject(new Error("bug")))(get())).rejects.toThrow("bug");
   });
 
@@ -65,6 +65,15 @@ describeWithDatabase("console guard", (test) => {
     const database = test.database;
     const guarded = await runAgentDenialDrill({ database, createRequest, createHandler: (guard) => guard.protect(["owner"], async () => json({})) });
     expect(guarded.denied).toContain("agent with a session");
+    // Managing users checks the session row again, so the drill's control person needs a real one.
+    const target = await seedUser(test.sql, "operator");
+    const inviting = await runAgentDenialDrill({
+      database,
+      createRequest,
+      createHandler: (guard) => guard.protect(["owner"], async (_request, person) => json(await createEnrollmentInvite(database, person, target))),
+    });
+    expect(inviting.denied).toEqual(guarded.denied);
+    expect((await test.sql.query("select 1 from auth_passkeys")).rowCount).toBe(0);
     await expect(runAgentDenialDrill({ database, createRequest, createHandler: () => async () => json({}) })).rejects.toThrow(/got HTTP 200/);
     await expect(runAgentDenialDrill({ database, createRequest, createHandler: () => async () => json({}, 403) })).rejects.toThrow(/proves nothing/);
   });

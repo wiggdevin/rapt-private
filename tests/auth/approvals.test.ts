@@ -172,9 +172,18 @@ describeWithDatabase("publication approvals", (test) => {
   it("limits each person's requests, so the audit log cannot be flooded", async () => {
     for (let i = 0; i < CEREMONY_LIMITS.client.max; i++) expect((await operator.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(404);
     expect((await operator.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(429);
-    const { rows } = await test.sql.query("select action, actor_kind, actor_role from audit_log where reason_code = 'rate_limited'");
-    expect(rows).toEqual([{ action: "publication.deny", actor_kind: "human", actor_role: "operator" }]);
     expect((await owner.send("POST", "/approvals/deny", { approvalId: "apr_none" })).status).toBe(404);
+  });
+
+  it("records a rate-limited approval request under its own action and person", async () => {
+    const routes = { options: "publication.approve", approve: "publication.approve", deny: "publication.deny", withdraw: "publication.withdraw" };
+    for (const [route, action] of Object.entries(routes)) {
+      await test.sql.query("delete from auth_rate_limits");
+      for (let i = 0; i < CEREMONY_LIMITS.client.max; i++) await owner.send("POST", `/approvals/${route}`, { approvalId: "apr_none" });
+      expect((await owner.send("POST", `/approvals/${route}`, { approvalId: "apr_none" })).status, route).toBe(429);
+      const { rows } = await test.sql.query("select action, actor_id, reason_code from audit_log order by id desc limit 1");
+      expect(rows, route).toEqual([{ action, actor_id: ownerPrincipal.userId, reason_code: "rate_limited" }]);
+    }
   });
 
   it("is consumed exactly once by 25 concurrent publishers", async () => {
