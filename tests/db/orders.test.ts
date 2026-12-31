@@ -150,7 +150,7 @@ describeWithDatabase("orders", (t) => {
         expect(await amounts(id)).toEqual(before);
       }
       // A line keeps its order, its number and its SKU.
-      for (const change of [`order_id = '${other}'`, "line_number = 7", "id = 'item'"]) {
+      for (const change of [`order_id = '${other}'`, "line_number = 7", "id = 'item'", "sku = 'other'", "edition_id = 'other'", "created_at = now()"]) {
         await refuse("write_once", `update order_items set ${change} where order_id = $1`, [await orderIn("pending_payment")]);
       }
     });
@@ -203,6 +203,7 @@ describeWithDatabase("orders", (t) => {
     it("cannot write to an order whose deletion is starting, and a deletion waits for such a write", async () => {
       const writes: Array<[string, (id: string) => Promise<string>]> = [
         ["a line", async (id) => reprice(id)],
+        ["a line, without a new amount", async (id) => `update order_items set personalized = true where order_id = '${id}'`],
         ["an amount", async (id) => `update orders set tax_cents = 5 where id = '${id}'`],
         ["a checkout page", async (id) => `update orders set stripe_checkout_session_id = 'cs_${id}' where id = '${id}'`],
         ["a payment", async (id) => `update orders set status = 'paid' where id = '${id}'`],
@@ -229,6 +230,22 @@ describeWithDatabase("orders", (t) => {
           await early.query("commit");
           expect((await started).rowCount, what).toBe(1);
           await deletion.query("commit");
+        });
+      }
+    });
+
+    it("lock the order before its fence, so that a writer that has the order can go on", async () => {
+      const id = await seedOrder(t.sql, { lines: 1 });
+      await insert(t.sql, "order_recipients", recipientRow(id));
+      const line = await lineRow(t.sql, id, { line_number: 2 });
+      for (const write of [(late: pg.Client) => insert(late, "order_items", line), (late: pg.Client) => late.query("update order_recipients set city = 'x' where order_id = $1", [id])]) {
+        await both(async (first, late, waits) => {
+          await first.query("select from orders where id = $1 for no key update", [id]);
+          const stored = write(late);
+          await waits(late);
+          await first.query("update orders set tax_cents = tax_cents + 1 where id = $1", [id]);
+          await first.query("commit");
+          await stored;
         });
       }
     });
@@ -330,6 +347,7 @@ describeWithDatabase("orders", (t) => {
       };
       for (const from of STATUSES) {
         const id = await reach(from);
+        await move(id, from); // written again
         for (const to of MOVES[from]!) {
           await q("begin");
           if (["paid", "generating", "qa_flagged", "printing"].includes(to)) await expectRefused(move(id, to), "order_not_active");

@@ -192,7 +192,6 @@ declare
   target text := case when tg_op = 'INSERT' then new.order_id else old.order_id end;
   sold public.orders;
 begin
-  perform public.rapt_require_read_committed();
   select * into sold from public.orders where id = target for no key update;
   perform public.rapt_orders_need_active(target);
   if sold.status is distinct from 'pending_payment' or sold.stripe_checkout_session_id is not null then
@@ -245,7 +244,6 @@ begin
   if exists (select 1 from public.order_fences where order_id = new.order_id and deletion_state <> 'ACTIVE') then
     perform public.rapt_refuse('order_not_active', 'this needs an order that is ACTIVE');
   end if;
-  perform public.rapt_require_read_committed();
   select status into state from public.orders where id = new.order_id for no key update;
   perform public.rapt_orders_need_active(new.order_id);
   if state is null or state not in ('pending_payment', 'paid', 'generating', 'qa_flagged', 'printing') then
