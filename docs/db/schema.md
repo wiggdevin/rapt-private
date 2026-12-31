@@ -40,8 +40,9 @@ Postgres 16. Tables are defined in `src/db/schema/*.ts`; triggers, roles and gra
 
 ## Rules the database enforces
 
-Every refusal is SQLSTATE 23514 with a constraint name. Match it with
-`violatesConstraint(error, "<name>")`.
+A rule refuses with SQLSTATE 23514 and a constraint name; unique and foreign keys with 23505 and
+23503 and theirs. Match them with `violatesConstraint(error, "<name>")`. An update or delete that
+`rapt_app` has no right to is 42501, with no name.
 
 - **Deletion fence.** `deletion_state` goes ACTIVE, DELETING, DELETED and never back. Starting a
   deletion raises `order_generation` by one and moves the horizon to the latest live upload grant.
@@ -55,13 +56,17 @@ Every refusal is SQLSTATE 23514 with a constraint name. Match it with
   location's registered copies deleted.
 - **A copy found late** can still be registered at an external location. The database then sets that
   line back to `outstanding` and the receipt back to PROVISIONAL, and writes a
-  `deletion_receipt.reopen` audit row. Nothing else can reopen a FINAL receipt.
+  `deletion_receipt.reopen` audit row. Nothing else can reopen a FINAL receipt. This also works for
+  an asset id that was confirmed deleted and turns up again.
+- **A confirmation** covers the copies registered before its `confirmed_at`, so store the time the
+  vendor confirmed, not the time you recorded it. If a later copy exists, COMMIT is refused.
 - **Stock.** A new SKU starts at 0. Change stock by inserting movements or reservations.
 - **Payments.** An order can have more than one successful payment, because a customer can be charged
   twice. Record the duplicate and refund it.
 - **Refunds** that are pending or succeeded can never add up to more than the payment.
 - **Print jobs** start `queued`. Submitting one, or trying again, needs an ACTIVE order and at least
-  one line; the lines cannot change after that. Later vendor updates and cancelling are always
+  one line; the lines cannot change after that. Each submission raises `attempts`. A job never goes
+  back to `queued`, because after a timeout the vendor may have it. Later vendor updates and cancelling are always
   allowed. An order line can be in only one open job, across all vendors.
 - **Order lines.** Grants name their order line, and media copies and cards can. The database checks
   that the line belongs to the same order. `personalized_media_prefix` must start with
@@ -70,8 +75,8 @@ Every refusal is SQLSTATE 23514 with a constraint name. Match it with
   approves it, for at most four hours. It is spent once, for exactly the same envelope, and only while
   the approver is still an enabled owner and the passkey that signed it still exists. Until then it
   can be withdrawn (`revoked`).
-- **Email.** When an order is DELETED or a customer erased, their unsent email is canceled and its
-  address cleared. Insert the deletion receipt email after the order is DELETED.
+- **Email.** When an order is DELETED or a customer erased, unsent email for that order or customer is
+  canceled and its address cleared. Insert the deletion receipt email after the order is DELETED.
 - **Agents** cannot have a session, a passkey or an invite (composite foreign key).
 - **A session** belongs to the passkey that opened it and goes away with it.
 - **Isolation.** Rules that lock a row and then read others refuse `repeatable read` and

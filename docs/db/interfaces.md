@@ -30,7 +30,8 @@ Shared types and helpers:
 - `saveReceipt` must write the receipt and its three copy rows in one `withTransaction`.
 - Mark internal copies with `deleted_at` before moving to DELETED, or the database refuses.
 - Register every external copy in `registered_media_copies`, even one found after the receipt was
-  issued. That reopens the receipt; confirm the line and set FINAL again in one transaction.
+  issued. That reopens the receipt; confirm the line, with the time
+  the vendor confirmed, and set FINAL again in one transaction.
 - Insert the deletion receipt email after DELETED, because that step cancels unsent email.
 
 ## Notes for uploads and cards
@@ -44,6 +45,10 @@ Shared types and helpers:
 
 Insert the job as `queued`, add its lines, then set `submitting` and raise `attempts` before calling
 the vendor. If that update fails with `order_must_be_active`, cancel the job.
+
+After a timeout, leave the job `submitting`, set `next_attempt_at`, and try again with the same
+idempotency key, raising `attempts`. Mark it `failed` or `cancelled` only when the vendor says it does
+not have it: both are final, and both free the line for another vendor.
 
 ## Notes for workers
 

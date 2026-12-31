@@ -53,7 +53,9 @@ Everything else is 404, including the rest of better-auth.
 - Everyone else, and every extra passkey: an owner calls `createConsoleUser` and
   `createEnrollmentInvite`. An invite works once, for 30 minutes. A session alone cannot add a passkey.
 - `revokePasskey` and `disableUser` also end the person's sessions and withdraw the approvals they
-  signed that have not been spent. Sessions last 12 hours.
+  signed that have not been spent. They also cancel the invites that person issued, so create a
+  replacement invite after revoking, not before. Sessions last 12 hours.
+- The last passkey of an enabled owner cannot be removed.
 - **Enrol two owner passkeys.** There is no other way back in.
 
 ## Publication approval

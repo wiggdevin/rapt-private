@@ -34,13 +34,15 @@ Keep `instances x DATABASE_POOL_MAX` below the pooler's client limit.
 - Do not use `database.db` or start another transaction inside a transaction. Both are refused,
   because taking a second connection while holding one can deadlock the pool.
 - Call `database.close()` on SIGTERM. It stops new work, waits up to 10 seconds for the rest and
-  then cuts it off.
+  then cuts it off. `drained: false` means something was cut off: transactions were rolled back
+  unless they report `CommitOutcomeUnknownError`, and a single statement may still have finished.
 
 ## Errors
 
 Every failed statement throws `PlaneCDatabaseError` with the SQLSTATE and constraint name, and never
-the SQL or its values, so it is safe to log. `sqlState` is null when Postgres gave no answer.
-`DatabaseUsageError` means the calling code is wrong: nested transactions, a late statement, or a
+the SQL or its values, so it is safe to log. Errors your callback throws come out unchanged.
+`sqlState` is null when Postgres gave no answer: a transaction was then rolled back, but a single
+write on `database.db` may have happened. `DatabaseUsageError` means the calling code is wrong: nested transactions, a late statement, or a
 timeout of 0, which Postgres would read as no limit.
 
 Remote hosts always use TLS with the certificate and host name checked. For a private CA, add
