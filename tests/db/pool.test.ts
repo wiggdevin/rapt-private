@@ -516,6 +516,28 @@ describeWithDatabase("pooled client", (t) => {
     expect(Math.max(...waits)).toBeLessThanOrEqual(1_000);
   });
 
+  it("reports every query, on each connection and also when a transaction fails", async () => {
+    let queries = 0;
+    const counted = t.open({ max: 2, onQuery: () => void queries++ });
+    const during = async (work: () => Promise<unknown>) => {
+      queries = 0;
+      await work();
+      return queries;
+    };
+    const one = () => counted.db.execute(sql`select pg_sleep(0.05)`);
+    try {
+      // BEGIN with its limits, the statement, COMMIT.
+      expect(await during(one)).toBe(3);
+      expect(await during(() => Promise.all([one(), one()]))).toBe(6);
+      expect(counted.stats().open).toBe(2);
+      expect(await during(() => counted.withTransaction(async (tx) => [await tx.execute(sql`select 1`), await tx.execute(sql`select 2`)]))).toBe(4);
+      const failing = () => counted.withTransaction((tx) => tx.execute(sql`select 1/0`));
+      expect(await during(() => expect(failing()).rejects.toMatchObject({ sqlState: "22012" }))).toBe(3);
+    } finally {
+      await counted.close(1_000);
+    }
+  });
+
   it("reports an unreachable server as unhealthy rather than throwing", async () => {
     const dead = new PlaneCDatabase({ host: "127.0.0.1", port: 1, user: "u", database: "d" }, { max: 1 });
     expect((await dead.health()).ok).toBe(false);
