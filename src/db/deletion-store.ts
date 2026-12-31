@@ -258,11 +258,13 @@ export class PostgresDeletionStore implements DurableDeletionStore {
         deletionStartedAt: new Date(startedAtMs),
         horizonExpiresAt: new Date(horizonExpiresAtMs),
       };
-      if (isStart || horizonExpiresAtMs !== fence.horizonExpiresAt?.getTime()) await updateFence(tx, orderId, changes);
-      const order = orderOf({ ...fence, ...changes }, inFlight);
+      const isMoved = isStart || horizonExpiresAtMs !== fence.horizonExpiresAt?.getTime();
+      // As the database wrote it: it dates the start with the moment of this write, and moves the horizon with it.
+      const written = isMoved ? await updateFence(tx, orderId, changes) : fence;
+      const order = orderOf(written, inFlight);
       // A repeat also writes a first revision that is missing. Without one, no sweep could finish the deletion.
       if (isStart || !(await readReceipt(tx, orderId))) {
-        const receipt = firstReceiptRevision(order, await readCopies(tx, orderId), startedAtMs);
+        const receipt = firstReceiptRevision(order, await readCopies(tx, orderId), order.deletionStartedAtMs!);
         await tx.insert(deletionReceiptRevisions).values(receiptRow(receipt));
       }
       return order;
@@ -441,8 +443,9 @@ function cleanResultRefusal(
 const MAX_INTEGER = 2 ** 31 - 1;
 const isPositive = (value: number) => Number.isSafeInteger(value) && value > 0;
 
-async function updateFence(tx: PlaneCTransaction, orderId: string, changes: PgUpdateSetSource<typeof orderFences>): Promise<void> {
-  await tx.update(orderFences).set(changes).where(eq(orderFences.orderId, orderId));
+async function updateFence(tx: PlaneCTransaction, orderId: string, changes: PgUpdateSetSource<typeof orderFences>): Promise<FenceRow> {
+  const [row] = await tx.update(orderFences).set(changes).where(eq(orderFences.orderId, orderId)).returning();
+  return row!;
 }
 
 async function readOrder(db: PlaneCQueryable, orderId: string): Promise<FencedOrderRecord | null> {
@@ -488,8 +491,8 @@ async function insertCopies({ tx, nowMs }: Locked, orderId: string, copies: read
 /** Adds what is new and revises the receipt, or throws and thereby adds nothing. Returns every copy of the order. */
 async function declareCopies(order: LockedOrder, given: readonly ExternalCopyId[]): Promise<ExternalCopyRecord[]> {
   const { orderId } = order.fence;
-  // Each id once, and all of them as one value: a statement takes 65,535.
-  const ids = sql.param([...new Set(given.map(({ copyId }) => copyId))]);
+  // All of them as one value: a statement takes 65,535.
+  const ids = sql.param(given.map(({ copyId }) => copyId));
   const rows = await order.tx
     .select()
     .from(externalCopies)

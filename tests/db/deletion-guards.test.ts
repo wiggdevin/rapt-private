@@ -104,6 +104,71 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     expect(await order.store.getOrder("cte-1")).toMatchObject({ deletionState: "DELETING" });
   });
 
+  it("refuses a finding in the transaction that made its order DELETED, whenever the constraints are checked", async () => {
+    const [immediate, deferred] = ["immediate", "deferred"].map((when) => sql.raw(`set constraints all ${when}`)) as [SQL, SQL];
+    const [mark, back, release] = ["savepoint here", "rollback to savepoint here", "release savepoint here"].map((text) => sql.raw(text)) as [SQL, SQL, SQL];
+    const orders: Array<(deleted: SQL, finding: SQL) => Array<SQL | "fails">> = [
+      (deleted, finding) => [immediate, deleted, finding],
+      (deleted, finding) => [immediate, deleted, deferred, finding, immediate],
+      (deleted, finding) => [deleted, immediate, finding],
+      (deleted, finding) => [mark, deleted, release, immediate, finding],
+      (deleted, finding) => [immediate, deleted, mark, "fails", back, finding],
+      (deleted, finding) => [immediate, deleted, mark, finding],
+    ];
+    for (const [n, steps] of orders.entries()) {
+      for (const found of ["leftovers", "incident"]) {
+        const orderId = `${found}-${n}`;
+        const order = await prepare(orderId);
+        await order.ready();
+        await order.app(order.result(await order.begin("second")));
+        const write = t.database.withTransaction(async (tx) => {
+          for (const step of steps(order.deleted, order.result(LATE, 4))) {
+            if (step === "fails") await expect(tx.execute(order.result(LATE, -1))).rejects.toMatchObject({ constraint: "deletion_sweeps_result_check" });
+            else if (found === "incident" && step !== order.deleted && ![immediate, deferred, mark, back, release].includes(step)) {
+              await order.revise(order.final(), tx);
+              await tx.execute(order.incident({ leftovers: 0, copyIds: "{x}" }));
+            } else await tx.execute(step);
+          }
+        });
+        await expectRefused(write, "fence_deleted");
+        expect(await order.store.getOrder(orderId)).toMatchObject({ deletionState: "DELETING" });
+        expect(await order.store.listReceiptRevisions(orderId)).toHaveLength(1);
+      }
+    }
+  });
+
+  it("refuses that finding also when the receipt already calls the horizon satisfied", async () => {
+    const order = await prepare("claimed", ["claimed-a"]);
+    await order.ready();
+    await order.app(order.result(await order.begin("second")));
+    const { revision } = (await order.store.getReceipt("claimed"))!;
+    const write = t.database.withTransaction(async (tx) => {
+      await tx.execute(sql`set constraints all immediate`);
+      await tx.execute(order.deleted);
+      await order.revise({ revision: revision + 1, horizonSatisfied: true, internalPrefixEmptyVerifiedAt: order.now().toISOString() }, tx);
+      await order.revise({ revision: revision + 2, horizonSatisfied: true }, tx);
+      await tx.execute(order.result(LATE, 4));
+    });
+    await expectRefused(write, "fence_deleted");
+    expect(await order.store.getReceipt("claimed")).toMatchObject({ revision });
+  });
+
+  it("takes a finding after DELETED was rolled back, and in a later transaction", async () => {
+    const order = await prepare("undone");
+    await order.ready();
+    await order.app(order.result(await order.begin("second")));
+    await t.database.withTransaction(async (tx) => {
+      for (const step of [sql`savepoint here`, order.deleted, sql`rollback to savepoint here`, order.result(LATE, 4)]) await tx.execute(step);
+    });
+    expect(await order.store.getOrder("undone")).toMatchObject({ deletionState: "DELETING" });
+    await expectRefused(order.app(order.deleted), "fence_deleted");
+    const late = await order.begin("second");
+    await order.app(order.result(await order.begin("second")));
+    await order.app(order.deleted);
+    await order.app(order.result(late, 1));
+    expect(await order.store.getOrder("undone")).toMatchObject({ deletionState: "DELETED" });
+  });
+
   it("refuses FINAL together with a finding that outdates its proof", async () => {
     const order = await prepare("cte-2", ["cte-2-a"]);
     await order.ready();
@@ -194,6 +259,55 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     await claim(order.now());
   });
 
+  it("refuses a horizon that is called satisfied without the proof, also without a verification time", async () => {
+    const order = await prepare("satisfied", ["satisfied-a"]);
+    await order.ready();
+    await order.app(order.result(await order.begin("second")));
+    await order.app(order.deleted);
+    await expectRefused(order.revise({ horizonSatisfied: true }), "receipt_proof");
+    await order.app(order.result(LATE, 1));
+    await expectRefused(order.revise({ horizonSatisfied: true }), "receipt_proof");
+    expect(await order.sweep("second")).toMatchObject({ status: "PROVISIONAL", horizonSatisfied: true });
+  });
+
+  it("refuses a verification time that is not one", async () => {
+    const order = await prepare("endless", ["endless-a"]);
+    await order.ready();
+    await order.app(order.result(await order.begin("second")));
+    await order.app(order.deleted);
+    for (const at of ["infinity", "-infinity"]) {
+      const claim = sql`insert into deletion_receipt_revisions (order_id, revision, receipt_id, order_generation, status, internal_prefix_empty_verified_at,
+          horizon_satisfied, ai_vendor, downloaded_print_composite, print_vendor, issued_at)
+        select order_id, revision + 1, receipt_id, 2, 'PROVISIONAL', ${at}::timestamptz, true, 'outstanding', 'not_applicable', 'not_applicable', ${order.now()}
+        from deletion_receipt_revisions where order_id = 'endless' order by revision desc limit 1`;
+      await expectRefused(order.app(claim), at === "infinity" ? "receipt_proof" : "receipt_unproven");
+    }
+  });
+
+  it("takes only usable times, in every column of its tables", async () => {
+    const TIMES = ["delete_orders", "deletion_incidents", "deletion_receipt_revisions", "deletion_sweeps", "external_copies", "media_promotions", "order_fences", "staging_grants"];
+    const { rows: columns } = await t.sql.query<{ table_name: string; column_name: string }>(
+      "select table_name, column_name from information_schema.columns where table_schema = 'public' and data_type = 'timestamp with time zone' and table_name = any ($1)",
+      [TIMES],
+    );
+    expect(columns).toHaveLength(19);
+    for (const { table_name: table, column_name: column } of columns) {
+      const isExpiry = table === "staging_grants";
+      const { rows } = await t.sql.query("select pg_get_constraintdef(oid) as rule from pg_constraint where conname = $1", [
+        `${table}_${isExpiry ? "expires" : "times"}_check`,
+      ]);
+      // The rule alone, on a table without any other.
+      const others = columns.filter((other) => other.table_name === table).map((other) => `${other.column_name} timestamptz`);
+      await t.sql.query(`create temp table alone (${others.join(", ")}, constraint alone_check ${rows[0].rule})`);
+      const insert = (at: string) => t.sql.query(`insert into alone (${column}) values ($1)`, [at]);
+      for (const at of ["infinity", "-infinity", "1969-12-31 23:59:59.999+00", "10000-01-01 00:00:00+00"]) {
+        await expect(insert(at), `${table}.${column} ${at}`).rejects.toMatchObject({ constraint: "alone_check" });
+      }
+      for (const at of ["1970-01-01 00:00:00+00", `${isExpiry ? 9998 : 9999}-12-31 23:59:59.999+00`]) await insert(at);
+      await t.sql.query("drop table alone");
+    }
+  });
+
   it("takes a clean result, and no other step of a sweep, from a transaction with another isolation level", async () => {
     const order = await prepare("levels");
     await order.ready();
@@ -202,6 +316,8 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     await expectRefused(write(order.result(seq, 1)), "read_committed_required");
     await write(order.result(seq));
     await order.app(order.deleted);
+    // For a copy, this is checked at the commit only.
+    await expectRefused(write(order.copy("levels-a")), "read_committed_required");
   });
 
   it("refuses an incident with leftovers beside a verification time, also when a correction is open", async () => {
@@ -219,9 +335,19 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     await order.ready();
     await order.sweep("second");
     await expectRefused(order.app(order.incident({ status: "PROVISIONAL" })), "incident_final");
-    for (const copyIds of ["{}", "{null}", "{names-a,null}"]) {
+    for (const copyIds of ["{}", "{null}", "{names-a,null}", '{""}', '{names-a,""}']) {
       await expectRefused(order.app(order.incident({ leftovers: 0, copyIds })), "deletion_incidents_finding_check");
     }
+    // Nor one that names a revision of the same statement which is not FINAL. The incident is written first.
+    await order.store.declareExternalCopies({ orderId: "names", copies: [{ copyId: "names-a", kind: "ai_vendor" }] });
+    const at = order.now();
+    const together = sql`with revised as (
+        insert into deletion_receipt_revisions (order_id, revision, receipt_id, order_generation, status, internal_prefix_empty_verified_at,
+          horizon_satisfied, ai_vendor, downloaded_print_composite, print_vendor, issued_at, corrects_revision, correction_opened_at)
+        select order_id, 4, receipt_id, 2, 'PROVISIONAL', null, true, 'outstanding', 'not_applicable', 'not_applicable', ${at}, 2, ${at}
+        from deletion_receipt_revisions where order_id = 'names' and revision = 3)
+      insert into deletion_incidents (order_id, contradicts_revision, detected_at, external_copy_ids, leftovers) values ('names', 4, ${at}, '{x}', 0)`;
+    await expectRefused(order.app(together), "incident_final");
   });
 
   it("starts a deletion only in a transaction that sees every grant that others committed", async () => {
@@ -286,6 +412,8 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     }
     await order.ready();
     for (const at of wrong()) await expectRefused(order.insertSweep("second", at), "deletion_time");
+    // A minute is still taken, and a millisecond more is not.
+    await order.insertSweep("first", new Date(clock.nowMs() - 60_000));
     const seq = await order.begin("second");
     for (const at of wrong()) await expectRefused(order.app(order.result(seq, 0, at)), "deletion_time");
     for (const at of wrong()) {
@@ -327,6 +455,34 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
       await order.app(order.result(early));
       await order.revise(order.final());
     }
+  });
+
+  it("refuses a verification time before a confirmation, also when that confirmation was counted", async () => {
+    const order = await prepare("ahead-of", ["ahead-of-a", "ahead-of-b"]);
+    await order.ready();
+    const confirm = (copyId: string) =>
+      order.app(sql`update external_copies set confirmed_at = ${order.now()}, confirmed_by = 'v', evidence_ref = 'e' where copy_id = ${copyId}`);
+    await order.clock.advance(5);
+    await confirm("ahead-of-a");
+    await order.clock.advance(-4);
+    await confirm("ahead-of-b");
+    const prove = async () => order.app(order.result(await order.begin("second")));
+    await prove();
+    await order.app(order.deleted);
+    const claims = () => [order.final(), { horizonSatisfied: true, internalPrefixEmptyVerifiedAt: order.now().toISOString() }];
+    for (const claim of claims()) await expectRefused(order.revise(claim), "receipt_proof");
+    await order.clock.advance(4);
+    await prove();
+    for (const claim of claims().reverse()) await order.revise(claim);
+  });
+
+  it("dates the start of a deletion with its own clock, and moves the horizon with it", async () => {
+    const order = await prepare("set-back");
+    const stated = order.clock.nowMs() - 60_000;
+    await order.app(sql`update order_fences set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = ${new Date(stated)},
+      horizon_expires_at = ${new Date(stated + HORIZON_MS)} where order_id = 'set-back'`);
+    const nowMs = order.clock.nowMs();
+    expect(await order.store.getOrder("set-back")).toMatchObject({ deletionStartedAtMs: nowMs, horizonExpiresAtMs: nowMs + HORIZON_MS });
   });
 
   it("refuses a clean result that was recorded before the horizon", async () => {

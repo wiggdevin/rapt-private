@@ -163,7 +163,7 @@ export function incidentOf(row: typeof deletionIncidents.$inferSelect): Deletion
   const { contradictsRevision, detectedAt, externalCopyIds, leftovers } = row;
   need(
     "deletion_incidents_finding_check",
-    leftovers >= 0 && leftovers + externalCopyIds.length > 0 && !externalCopyIds.some(isNull),
+    leftovers >= 0 && leftovers + externalCopyIds.length > 0 && !externalCopyIds.some((id) => !id),
   );
   return { contradictsRevision, detectedAtMs: detectedAt.getTime(), externalCopyIds, leftovers };
 }

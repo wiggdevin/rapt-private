@@ -8,6 +8,8 @@ select rapt_close('function rapt_close(text)');
 ALTER TABLE "order_fences" ADD COLUMN "durable_delete_recorded_at" timestamp (3) with time zone,
 	ADD COLUMN "first_sweep_done_at" timestamp (3) with time zone,
 	ADD COLUMN "outdated_up_to_seq" integer DEFAULT 0 NOT NULL,
+	ADD COLUMN "deleted_in_transaction" xid8,
+	ADD CONSTRAINT "order_fences_times_check" CHECK (least(deletion_started_at, horizon_expires_at, external_copies_closed_at, durable_delete_recorded_at, first_sweep_done_at) >= '1970-01-01 00:00:00+00' and greatest(deletion_started_at, horizon_expires_at, external_copies_closed_at, durable_delete_recorded_at, first_sweep_done_at) < '10000-01-01 00:00:00+00'),
 	ADD CONSTRAINT "order_fences_progress_check" CHECK (deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0));
 --> statement-breakpoint
 CREATE TABLE "delete_orders" (
@@ -20,7 +22,8 @@ CREATE TABLE "delete_orders" (
 	CONSTRAINT "delete_orders_head_hash_key" UNIQUE("head_hash"),
 	CONSTRAINT "delete_orders_id_check" CHECK ("order_id" ~ '^[A-Za-z0-9_-]{1,64}$'),
 	CONSTRAINT "delete_orders_numbers_check" CHECK (order_generation > 0 and ledger_seq > 0),
-	CONSTRAINT "delete_orders_hash_check" CHECK ("head_hash" ~ '^[0-9a-f]{64}$')
+	CONSTRAINT "delete_orders_hash_check" CHECK ("head_hash" ~ '^[0-9a-f]{64}$'),
+	CONSTRAINT "delete_orders_times_check" CHECK (recorded_at >= '1970-01-01 00:00:00+00' and recorded_at < '10000-01-01 00:00:00+00')
 );
 --> statement-breakpoint
 CREATE TABLE "deletion_sweeps" (
@@ -36,7 +39,8 @@ CREATE TABLE "deletion_sweeps" (
 	CONSTRAINT "deletion_sweeps_order_id_seq_pk" PRIMARY KEY("order_id","seq"),
 	CONSTRAINT "deletion_sweeps_kind_check" CHECK ("kind" in ('first', 'second')),
 	CONSTRAINT "deletion_sweeps_result_check" CHECK (num_nonnulls(recorded_at, leftovers, confirmed_copies) in (0, 3) and leftovers >= 0),
-	CONSTRAINT "deletion_sweeps_refusal_check" CHECK (refusal is null or (leftovers is not distinct from 0 and "refusal" in ('horizon_moved', 'horizon_not_passed', 'older_than_a_finding', 'clock_behind_receipt')))
+	CONSTRAINT "deletion_sweeps_refusal_check" CHECK (refusal is null or (leftovers is not distinct from 0 and "refusal" in ('horizon_moved', 'horizon_not_passed', 'older_than_a_finding', 'clock_behind_receipt'))),
+	CONSTRAINT "deletion_sweeps_times_check" CHECK (least(horizon_expires_at, began_at, recorded_at) >= '1970-01-01 00:00:00+00' and greatest(horizon_expires_at, began_at, recorded_at) < '10000-01-01 00:00:00+00')
 );
 --> statement-breakpoint
 CREATE TABLE "deletion_incidents" (
@@ -46,7 +50,8 @@ CREATE TABLE "deletion_incidents" (
 	"detected_at" timestamp (3) with time zone NOT NULL,
 	"external_copy_ids" text[] NOT NULL,
 	"leftovers" bigint NOT NULL,
-	CONSTRAINT "deletion_incidents_finding_check" CHECK (leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0) and array_position(external_copy_ids, null) is null)
+	CONSTRAINT "deletion_incidents_finding_check" CHECK (leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0) and array_position(external_copy_ids, null) is null and array_position(external_copy_ids, '') is null),
+	CONSTRAINT "deletion_incidents_times_check" CHECK (detected_at >= '1970-01-01 00:00:00+00' and detected_at < '10000-01-01 00:00:00+00')
 );
 --> statement-breakpoint
 ALTER TABLE "deletion_sweeps" ADD CONSTRAINT "deletion_sweeps_order_id_order_fences_order_id_fk" FOREIGN KEY ("order_id") REFERENCES "public"."order_fences"("order_id") ON DELETE no action ON UPDATE no action;
@@ -54,7 +59,12 @@ ALTER TABLE "deletion_sweeps" ADD CONSTRAINT "deletion_sweeps_order_id_order_fen
 ALTER TABLE "deletion_incidents" ADD CONSTRAINT "deletion_incidents_revision_fk" FOREIGN KEY ("order_id","contradicts_revision") REFERENCES "public"."deletion_receipt_revisions"("order_id","revision") ON DELETE no action ON UPDATE no action;
 --> statement-breakpoint
 ALTER TABLE "deletion_receipt_revisions" ADD CONSTRAINT "deletion_receipt_revisions_finalized_check" CHECK (finalized_at >= issued_at),
-	ADD CONSTRAINT "deletion_receipt_revisions_verified_check" CHECK (internal_prefix_empty_verified_at is null or horizon_satisfied);
+	ADD CONSTRAINT "deletion_receipt_revisions_verified_check" CHECK (internal_prefix_empty_verified_at is null or horizon_satisfied),
+	ADD CONSTRAINT "deletion_receipt_revisions_times_check" CHECK (least(internal_prefix_empty_verified_at, issued_at, finalized_at, correction_opened_at) >= '1970-01-01 00:00:00+00' and greatest(internal_prefix_empty_verified_at, issued_at, finalized_at, correction_opened_at) < '10000-01-01 00:00:00+00');
+--> statement-breakpoint
+ALTER TABLE "external_copies" ADD CONSTRAINT "external_copies_times_check" CHECK (least(registered_at, confirmed_at) >= '1970-01-01 00:00:00+00' and greatest(registered_at, confirmed_at) < '10000-01-01 00:00:00+00');
+--> statement-breakpoint
+ALTER TABLE "media_promotions" ADD CONSTRAINT "media_promotions_times_check" CHECK (least(registered_at, released_at) >= '1970-01-01 00:00:00+00' and greatest(registered_at, released_at) < '10000-01-01 00:00:00+00');
 --> statement-breakpoint
 CREATE INDEX "deletion_incidents_order_idx" ON "deletion_incidents" USING btree ("order_id");
 --> statement-breakpoint
@@ -77,16 +87,17 @@ begin
   return new;
 end $$;
 --> statement-breakpoint
--- A revision never changes, so this needs no lock. One that does not exist is refused by the foreign key.
+-- Runs when the statement has ended, so it also sees a revision that the same statement wrote. A revision never changes,
+-- so this needs no lock.
 create function rapt_incident_rules() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
   perform rapt_happens_now(new.detected_at);
-  if exists (select 1 from deletion_receipt_revisions
-    where order_id = new.order_id and revision = new.contradicts_revision and status <> 'FINAL') then
+  if not exists (select 1 from deletion_receipt_revisions
+    where order_id = new.order_id and revision = new.contradicts_revision and status = 'FINAL') then
     perform rapt_refuse('incident_final', 'an incident contradicts a FINAL revision');
   end if;
-  return new;
+  return null;
 end $$;
 --> statement-breakpoint
 -- Null unless a second sweep proved that our storage is empty: begun after the horizon that still holds, recorded as
@@ -102,22 +113,27 @@ language sql stable set search_path = pg_catalog, public, pg_temp as $$
       select 1 from staging_grants, make_interval(secs => (limits ->> 'maxTokenLifeSeconds')::int) as life,
         make_interval(secs => (limits ->> 'maxJobRuntimeSeconds')::int + (limits ->> 'maxUploadTransferSeconds')::int
           + (limits ->> 'clockSkewSeconds')::int + (limits ->> 'transactionDelaySeconds')::int) as rest
-      -- `greatest` ignores null, so `life` counts on its own. A limit that is missing refuses the proof.
+      -- `greatest` ignores null, so `life` counts on its own. A limit that is missing refuses the proof. Whether one makes
+      -- sense is for staging_grants_limits_check.
       where order_id = fence.order_id
         and (greatest(fence.deletion_started_at + life, expires_at) + rest <= fence.horizon_expires_at and life is not null) is not true
     )
 $$;
 --> statement-breakpoint
--- Whether that proof is for our storage at this time and was recorded after the last of all confirmations. Counted and not
--- compared by time: two writes can have the same millisecond, and a clock can go back.
-create function rapt_final_proof(fence order_fences, proven_at timestamptz) returns boolean
+-- Whether a receipt may say that our storage was empty at this time: the proof was recorded then, after every confirmation
+-- so far. They are counted, because two writes can have the same millisecond. None may have a later time either, which one
+-- can have if the clock went back.
+create function rapt_verification_proof(fence order_fences, verified_at timestamptz) returns boolean
 language sql stable set search_path = pg_catalog, public, pg_temp as $$
-  select rapt_second_sweep_proof(fence, proven_at) is not distinct from
-    (select count(*) from external_copies where order_id = fence.order_id)
+  select rapt_second_sweep_proof(fence, verified_at) is not distinct from count(confirmed_at)
+    and coalesce(max(confirmed_at) <= verified_at, true)
+  from external_copies where order_id = fence.order_id
 $$;
 --> statement-breakpoint
 create or replace function rapt_order_fence_rules() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+declare
+  late interval;
 begin
   if tg_op = 'INSERT' then
     if new.deletion_state <> 'ACTIVE' or new.order_generation <> 1 then
@@ -128,6 +144,10 @@ begin
   perform rapt_require_read_committed();
   if old.deletion_started_at is null then
     perform rapt_happens_now(new.deletion_started_at);
+    -- Links are given until this moment, so an earlier start would make the wait too short. The horizon moves with it.
+    late := rapt_deletion_clock() - new.deletion_started_at;
+    new.deletion_started_at := new.deletion_started_at + late;
+    new.horizon_expires_at := new.horizon_expires_at + late;
   end if;
   if (old.deletion_state, new.deletion_state) not in (('ACTIVE', 'ACTIVE'), ('ACTIVE', 'DELETING'), ('DELETING', 'DELETING'), ('DELETING', 'DELETED'), ('DELETED', 'DELETED')) then
     perform rapt_refuse('fence_moves_forward', format('an order does not go from %s to %s', old.deletion_state, new.deletion_state));
@@ -157,6 +177,9 @@ begin
     or rapt_second_sweep_proof(new, null) is null
   ) then
     perform rapt_refuse('fence_deleted', 'DELETED needs every condition of the second sweep, and its clean result');
+  end if;
+  if old.deletion_state <> new.deletion_state and new.deletion_state = 'DELETED' then
+    new.deleted_in_transaction := pg_current_xact_id();
   end if;
   return new;
 end $$;
@@ -195,11 +218,19 @@ end $$;
 --> statement-breakpoint
 -- What was found makes every sweep that had begun by then too old to prove anything. With the rights of the owner: the
 -- application may not write the number itself.
+-- So the transaction that made the order DELETED cannot record a finding too: its proof would be gone. The number of the
+-- transaction is the same inside a savepoint, and what is rolled back takes it along. This runs at the end of the
+-- statement whether constraints are deferred or not.
 create function rapt_outdate_sweeps() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+declare
+  deleted_in xid8;
 begin
   perform public.rapt_require_read_committed();
-  perform 1 from public.order_fences where order_id = new.order_id for update;
+  select deleted_in_transaction into deleted_in from public.order_fences where order_id = new.order_id for update;
+  if deleted_in = pg_current_xact_id() then
+    perform public.rapt_refuse('fence_deleted', 'DELETED and a finding that outdates its proof do not go together');
+  end if;
   update public.order_fences set outdated_up_to_seq = last_seq
     from (select max(seq) as last_seq from public.deletion_sweeps where order_id = new.order_id) as sweeps
     where order_id = new.order_id and outdated_up_to_seq < last_seq;
@@ -221,21 +252,19 @@ begin
   if new.finalized_at <> new.issued_at then
     perform rapt_happens_now(new.finalized_at);
   end if;
-  -- `greatest` ignores a missing verification time. deletion_receipt_revisions_final_check refuses that.
+  -- `greatest` ignores a missing verification time. The next rule refuses that.
   if new.status = 'FINAL' and (fence.external_copies_closed_at is null
     or new.finalized_at < greatest(fence.deletion_started_at, new.internal_prefix_empty_verified_at)) then
     perform rapt_refuse('receipt_final', 'FINAL needs a closed list of external copies, and is not dated before the deletion or the verification');
   end if;
-  if new.status = 'FINAL' and (new.internal_prefix_empty_verified_at < last.issued_at
-    or not rapt_final_proof(fence, new.internal_prefix_empty_verified_at)) then
-    perform rapt_refuse('receipt_proof', 'FINAL needs a clean second sweep, recorded at its verification time, after every confirmation and not before the last revision');
-  end if;
-  -- The same proof as for FINAL, but copies may still be outstanding.
-  if new.internal_prefix_empty_verified_at <> coalesce(last.internal_prefix_empty_verified_at, 'infinity')
-    and (new.internal_prefix_empty_verified_at < last.issued_at
-      or rapt_second_sweep_proof(fence, new.internal_prefix_empty_verified_at) is distinct from
-        (select count(*) from external_copies where order_id = new.order_id and confirmed_at is not null)) then
-    perform rapt_refuse('receipt_proof', 'a new verification time needs a clean second sweep, recorded then, after every confirmation so far and not before the last revision');
+  -- What a revision can claim anew: FINAL, a satisfied horizon, and another verification time. To take that time back, when
+  -- media was found, claims nothing. While copies are outstanding, only FINAL is refused, by the rules of the revisions.
+  if (new.status = 'FINAL' or new.horizon_satisfied and not last.horizon_satisfied
+      or new.internal_prefix_empty_verified_at is not null
+        and new.internal_prefix_empty_verified_at is distinct from last.internal_prefix_empty_verified_at)
+    and (new.internal_prefix_empty_verified_at is null or new.internal_prefix_empty_verified_at < last.issued_at
+      or not rapt_verification_proof(fence, new.internal_prefix_empty_verified_at)) then
+    perform rapt_refuse('receipt_proof', 'FINAL, a satisfied horizon and a verification time need a clean second sweep, recorded then, after every confirmation and not before the last revision');
   end if;
   if new.corrects_revision is not null
     and not exists (select 1 from deletion_incidents where order_id = new.order_id and contradicts_revision = new.corrects_revision) then
@@ -256,9 +285,6 @@ begin
   perform rapt_require_read_committed();
   select * into fence from order_fences where order_id = new.order_id;
   select * into receipt from deletion_receipt_revisions where order_id = new.order_id order by revision desc limit 1;
-  if tg_table_name = 'order_fences' and rapt_second_sweep_proof(fence, null) is null then
-    perform rapt_refuse('fence_deleted', 'DELETED and a finding that outdates its proof do not go together');
-  end if;
   if tg_table_name in ('deletion_sweeps', 'deletion_incidents') then
     if new.leftovers > 0 and receipt.internal_prefix_empty_verified_at is not null then
       perform rapt_refuse('receipt_finding', 'leftovers are recorded together with a revision that withdraws the verification time');
@@ -266,7 +292,8 @@ begin
   end if;
   -- Not in one condition: without a receipt, that would count the copies again for each one that was added.
   if receipt.status = 'FINAL' then
-    if not rapt_final_proof(fence, receipt.internal_prefix_empty_verified_at) then
+    if not rapt_verification_proof(fence, receipt.internal_prefix_empty_verified_at)
+      or exists (select 1 from external_copies where order_id = new.order_id and confirmed_at is null) then
       perform rapt_refuse('receipt_proof', 'what contradicts a FINAL revision is recorded together with its correction');
     end if;
   end if;
@@ -308,11 +335,8 @@ create trigger deletion_receipt_revisions_sweeps before insert on deletion_recei
 create trigger external_copies_confirmed_now before insert or update of confirmed_at on external_copies
   for each row when (new.confirmed_at is not null) execute function rapt_confirmed_now();
 --> statement-breakpoint
-create trigger deletion_incidents_rules before insert on deletion_incidents
+create trigger deletion_incidents_rules after insert on deletion_incidents
   for each row execute function rapt_incident_rules();
---> statement-breakpoint
-create constraint trigger order_fences_holds after update on order_fences deferrable initially deferred
-  for each row when (old.deletion_state <> new.deletion_state and new.deletion_state = 'DELETED') execute function rapt_deletion_holds();
 --> statement-breakpoint
 create constraint trigger deletion_sweeps_holds after update on deletion_sweeps deferrable initially deferred
   for each row when (new.leftovers > 0) execute function rapt_deletion_holds();

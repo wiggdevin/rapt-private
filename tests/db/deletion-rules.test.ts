@@ -444,7 +444,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     }
   });
 
-  it("a grant whose limits cannot be read refuses the proof", async () => {
+  it("a grant that misses a limit refuses the proof", async () => {
     const id = "unread";
     await provenUntil(id, [["2027-01-01", limitsOf(60, 3)]], "2027-01-05");
     const without = (name: string) => ({ ...limitsOf(60, 3), [name]: undefined });

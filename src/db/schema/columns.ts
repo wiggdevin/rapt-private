@@ -5,6 +5,11 @@ import { timestamp } from "drizzle-orm/pg-core";
 export const tstz = (name: string) => timestamp(name, { withTimezone: true });
 /** The same in whole milliseconds, for times that code compares: a JavaScript date holds no more. */
 export const tstzMs = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
+/** Refuses `infinity` and every other time that `assertTimestampMs` does not take. A missing time is not looked at. */
+export function usableTimes(...columns: [string, ...string[]]): SQL {
+  const [first, last] = columns.length === 1 ? [columns[0], columns[0]] : ["least", "greatest"].map((f) => `${f}(${columns.join(", ")})`);
+  return sql.raw(`${first} >= '1970-01-01 00:00:00+00' and ${last} < '10000-01-01 00:00:00+00'`);
+}
 export const createdAtColumn = () => tstz("created_at").notNull().defaultNow();
 /** Kept current by the `touch_updated_at` trigger, not by callers. */
 export const updatedAtColumn = () => tstz("updated_at").notNull().defaultNow();

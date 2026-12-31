@@ -1,8 +1,11 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, customType, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
 import { DEFAULT_DELETION_HORIZON_LIMITS, type DeletionHorizonLimits } from "../../deletion/horizon.js";
 import { EXTERNAL_COPY_KINDS, type ExternalCopyStatus, type OrderDeletionState, type SweepResultRefusal } from "../../deletion/ports.js";
-import { hex64, oneOf, pathSafeId, reasonCode, tstzMs } from "./columns.js";
+import { hex64, oneOf, pathSafeId, reasonCode, tstzMs, usableTimes } from "./columns.js";
+
+/** The number of a transaction. It is only compared in the database. */
+const xid8 = customType<{ data: string }>({ dataType: () => "xid8" });
 
 const STATES = ["ACTIVE", "DELETING", "DELETED"] as const satisfies OrderDeletionState[];
 
@@ -27,6 +30,8 @@ export const orderFences = pgTable(
      * the results and the incidents set it, and the application may not.
      */
     outdatedUpToSeq: integer("outdated_up_to_seq").notNull().default(0),
+    /** The transaction that made the order DELETED. It may not record a finding too. Set by the database. */
+    deletedInTransaction: xid8("deleted_in_transaction"),
   },
   () => [
     check("order_fences_id_check", pathSafeId("order_id")),
@@ -41,6 +46,7 @@ export const orderFences = pgTable(
       "order_fences_progress_check",
       sql`deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0)`,
     ),
+    check("order_fences_times_check", usableTimes("deletion_started_at", "horizon_expires_at", "external_copies_closed_at", "durable_delete_recorded_at", "first_sweep_done_at")),
   ],
 );
 
@@ -111,6 +117,7 @@ export const mediaPromotions = pgTable(
       "media_promotions_key_check",
       sql`starts_with(final_key, 'orders/' || order_id || '/') and substr(final_key, length('orders/' || order_id || '/') + 1) ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'`,
     ),
+    check("media_promotions_times_check", usableTimes("registered_at", "released_at")),
   ],
 );
 
@@ -133,6 +140,7 @@ export const externalCopies = pgTable(
     check("external_copies_confirmed_check", sql`num_nonnulls(confirmed_at, confirmed_by, evidence_ref) in (0, 3)`),
     check("external_copies_confirmed_by_check", reasonCode("confirmed_by")),
     check("external_copies_evidence_check", reasonCode("evidence_ref")),
+    check("external_copies_times_check", usableTimes("registered_at", "confirmed_at")),
   ],
 );
 
@@ -175,6 +183,7 @@ export const deletionReceiptRevisions = pgTable(
       "deletion_receipt_revisions_correction_check",
       sql`num_nonnulls(corrects_revision, correction_opened_at) in (0, 2) and corrects_revision < revision`,
     ),
+    check("deletion_receipt_revisions_times_check", usableTimes("internal_prefix_empty_verified_at", "issued_at", "finalized_at", "correction_opened_at")),
   ],
 );
 
@@ -198,6 +207,7 @@ export const deleteOrders = pgTable(
     check("delete_orders_id_check", pathSafeId("order_id")),
     check("delete_orders_numbers_check", sql`order_generation > 0 and ledger_seq > 0`),
     check("delete_orders_hash_check", hex64("head_hash")),
+    check("delete_orders_times_check", usableTimes("recorded_at")),
   ],
 );
 
@@ -223,6 +233,7 @@ export const deletionSweeps = pgTable(
     check("deletion_sweeps_kind_check", oneOf("kind", ["first", "second"])),
     check("deletion_sweeps_result_check", sql`num_nonnulls(recorded_at, leftovers, confirmed_copies) in (0, 3) and leftovers >= 0`),
     check("deletion_sweeps_refusal_check", sql`refusal is null or (leftovers is not distinct from 0 and ${oneOf("refusal", RESULT_REFUSALS)})`),
+    check("deletion_sweeps_times_check", usableTimes("horizon_expires_at", "began_at", "recorded_at")),
   ],
 );
 
@@ -246,7 +257,8 @@ export const deletionIncidents = pgTable(
     }),
     check(
       "deletion_incidents_finding_check",
-      sql`leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0) and array_position(external_copy_ids, null) is null`,
+      sql`leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0) and array_position(external_copy_ids, null) is null and array_position(external_copy_ids, '') is null`,
     ),
+    check("deletion_incidents_times_check", usableTimes("detected_at")),
   ],
 );

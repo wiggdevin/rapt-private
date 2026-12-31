@@ -17,6 +17,7 @@ const active: Parameters<typeof orderOf>[0] = {
   durableDeleteRecordedAt: null,
   firstSweepDoneAt: null,
   outdatedUpToSeq: 0,
+  deletedInTransaction: null,
 };
 const deleting = { ...active, deletionState: "DELETING" as const, orderGeneration: 2, deletionStartedAt: at(1), horizonExpiresAt: at(2) };
 const grant: Parameters<typeof grantOf>[0] = { id: 1, orderId: "o1", orderGeneration: 1, expiresAt: at(1), limits: DEFAULT_DELETION_HORIZON_LIMITS };
@@ -116,6 +117,7 @@ const DAMAGED: Array<[rule: string, what: string, read: () => unknown]> = [
   ["deletion_sweeps_refusal_check", "an unknown refusal", () => sweepOf({ ...clean, refusal: "bored" as never })],
   ["deletion_incidents_finding_check", "an incident without a finding", () => incidentOf({ ...incident, externalCopyIds: [] })],
   ["deletion_incidents_finding_check", "an incident with a copy that has no id", () => incidentOf({ ...incident, externalCopyIds: ["c1", null as never] })],
+  ["deletion_incidents_finding_check", "an incident with an empty copy id", () => incidentOf({ ...incident, externalCopyIds: ["c1", ""] })],
   ["deletion_incidents_finding_check", "an incident with a count below zero", () => incidentOf({ ...incident, leftovers: -1 })],
   ["deletion_receipt_revisions_receipt_id_check", "free text for a receipt id", () => receiptOf({ ...first, receiptId: "a b" })],
   ["deletion_receipt_revisions_status_check", "an unknown status", () => receiptOf({ ...first, status: "DRAFT" as never })],

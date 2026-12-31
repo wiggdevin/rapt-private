@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { violatesConstraint } from "../../src/db/errors.js";
 import { PostgresDeletionStore } from "../../src/db/deletion-store.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS } from "../../src/deletion/horizon.js";
 import type { DurableDeletionStore, SweepKind } from "../../src/deletion/ports.js";
@@ -105,6 +106,88 @@ describeWithDatabase("what is found late, or while the clock goes back", (t) => 
     expect(await sweep("second")).toMatchObject({ ok: true, receipt: { status: "FINAL" } });
   });
 
+  /** Runs each call with the clock moved by this much before one of its statements, for every statement in turn. */
+  const whileClockMoves = async (
+    by: number,
+    check: (orderId: string, call: () => Promise<unknown>, move: (watched: () => Promise<void>) => Promise<boolean>) => Promise<void>,
+  ) => {
+    const { store, clock, overlap } = await harness.open();
+    const calls: Record<string, (orderId: string) => Promise<() => Promise<unknown>>> = {
+      start: async (orderId) => () => store.beginDeletion({ orderId, horizonMs: HORIZON_MS }),
+      begin: async (orderId) => {
+        await ready(store, orderId);
+        await clock.advance(HORIZON_MS);
+        return () => store.beginSweep({ orderId, kind: "second" });
+      },
+      finding: async (orderId) => {
+        const { late } = await ready(store, orderId);
+        return () => store.recordSweep({ orderId, seq: late[0], leftovers: 1 });
+      },
+      confirm: async (orderId) => {
+        await ready(store, orderId, [`${orderId}-c`]);
+        return () => store.confirmExternalCopy({ orderId, copyId: `${orderId}-c`, confirmedBy: "v", evidenceRef: "e" });
+      },
+      incident: async (orderId) => {
+        const { sweep, late } = await ready(store, orderId);
+        await clock.advance(HORIZON_MS);
+        await sweep("second");
+        return () => store.recordSweep({ orderId, seq: late[0], leftovers: 1 });
+      },
+      clean: async (orderId) => {
+        const { begin } = await ready(store, orderId);
+        await clock.advance(HORIZON_MS);
+        const seq = await begin("second");
+        await clock.advance(1);
+        return () => store.recordSweep({ orderId, seq, leftovers: 0 });
+      },
+    };
+    for (const [name, prepare] of Object.entries(calls)) {
+      for (let point = 1, isReached = true; isReached; point++) {
+        const orderId = `${name}${by < 0 ? "-back" : "-on"}-${point}`;
+        await store.createActiveOrder(orderId);
+        const call = await prepare(orderId);
+        await clock.advance(10);
+        await check(orderId, call, async (watched) => (isReached = await overlap(watched, () => clock.advance(by), point)));
+      }
+    }
+  };
+  const stored = async (orderId: string) => {
+    const tables = ["order_fences", "external_copies", "deletion_sweeps", "deletion_incidents", "deletion_receipt_revisions"];
+    return Promise.all(tables.map(async (table) => (await t.sql.query(`select * from ${table} where order_id = $1`, [orderId])).rows));
+  };
+
+  it("stores nothing if the clock goes back between its read and a write, and succeeds when the call is repeated", async () => {
+    const refused = new Set<string>();
+    await whileClockMoves(-1, async (orderId, call, move) => {
+      const before = await stored(orderId);
+      let failure: unknown;
+      await move(() => call().then(() => {}, (error: unknown) => void (failure = error)));
+      if (failure === undefined) return;
+      expect(violatesConstraint(failure, "deletion_time"), `${orderId}: ${String(failure)}`).toBe(true);
+      expect(await stored(orderId)).toEqual(before);
+      await call();
+      expect(await stored(orderId)).not.toEqual(before);
+      refused.add(orderId.split("-")[0]!);
+    });
+    expect([...refused]).toEqual(["start", "begin", "finding", "confirm", "incident", "clean"]);
+  });
+
+  it("starts a deletion at the time of its write, with a horizon and a first revision that fit", async () => {
+    const { store } = await harness.open();
+    let moved = 0;
+    await whileClockMoves(7, async (orderId, call, move) => {
+      let answer: unknown;
+      await move(async () => void (answer = await call()));
+      if (!orderId.startsWith("start")) return;
+      const order = (await store.getOrder(orderId))!;
+      expect(answer).toEqual(order);
+      expect(order.horizonExpiresAtMs).toBe(order.deletionStartedAtMs! + HORIZON_MS);
+      expect(await store.listReceiptRevisions(orderId)).toMatchObject([{ revision: 1, issuedAt: new Date(order.deletionStartedAtMs!).toISOString() }]);
+      moved++;
+    });
+    expect(moved).toBeGreaterThan(3);
+  });
+
   it("changes nothing when a release is repeated after the clock moved", async () => {
     const { store, clock } = await harness.open();
     const orderId = "released";
@@ -174,6 +257,7 @@ describeWithDatabase("a store on tables that have lost their rules", (t) => {
     // JavaScript would take a horizon of `infinity` for one that has passed.
     await store.createActiveOrder("endless");
     await store.beginDeletion({ orderId: "endless", horizonMs: 1 });
+    await t.sql.query("alter table order_fences drop constraint order_fences_times_check");
     await t.sql.query("update order_fences set horizon_expires_at = 'infinity', external_copies_closed_at = 'infinity' where order_id = 'endless'");
     for (const call of [
       () => store.getOrder("endless"),
