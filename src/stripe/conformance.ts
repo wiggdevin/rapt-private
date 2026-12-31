@@ -193,11 +193,13 @@ async function nothingDue(ports: StripePorts, why: string): Promise<void> {
   }
 }
 
+async function handOver({ inbox, orders }: StripePorts, claimed: ClaimedEvent): Promise<void> {
+  assert.notEqual((await orders.apply(withdrawal(claimed.event))).outcome, "rejected");
+  assert.equal(await inbox.moveToAccounting(claimed), true);
+}
 /** The processor's own steps for a withdrawal, up to the end of the handover. */
 async function withdraw(ports: StripePorts, event: HandledEvent): Promise<void> {
-  const claimed = await mustClaim(ports, "restricting", event);
-  assert.notEqual((await ports.orders.apply(withdrawal(event))).outcome, "rejected");
-  assert.equal(await ports.inbox.moveToAccounting(claimed), true);
+  await handOver(ports, await mustClaim(ports, "restricting", event));
 }
 
 const pageOf = (id: string, total: Money = TOTAL): StripeCheckoutSession => ({
@@ -290,14 +292,14 @@ async function promptly<T>(work: Promise<T>, failure: string): Promise<T> {
   }
 }
 
-/** Gives work of another worker the time to finish, unless it has to wait for the one held up here. */
+/** Gives work of another worker the time to end, well or not, unless it waits for the one held up here. */
 async function beside(work: Promise<unknown>): Promise<void> {
-  work.catch(() => undefined);
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, BESIDE_MS);
   });
-  await Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+  await Promise.race([work.catch(() => undefined), timeout]);
+  clearTimeout(timer);
 }
 
 /** One step in a worker's life, counted from 1, and what happens there. */
@@ -957,16 +959,22 @@ const RESTRICTING: ConformanceCase[] = [
     await isHandedOver(store, purchase("a"));
   }),
 
-  atEveryStep("a handover in the middle of a repeat leaves no restriction behind", async (store, moment) => {
-    const ports = await store.worker();
-    const event = refunded("refund", "a");
-    await receive(ports, event);
-    let handover: Promise<void> | undefined;
-    const handOver = () => (handover = withdraw(ports, event));
-    assert.equal(await receive(await store.worker(moment.pause(() => beside(handOver()))), event), "duplicate");
-    await (handover ?? handOver());
-    await isHandedOver(store, purchase("a"));
-  }),
+  ...(["repeat", "repair"] as const).map((what) =>
+    atEveryStep(`a handover in the middle of a ${what} leaves no restriction behind`, async (store, moment) => {
+      const ports = await store.worker();
+      const event = refunded("refund", "a");
+      await receive(ports, event);
+      // Then the delivery sets it again, and the handover may not see that it did.
+      if (what === "repair") await store.losePending(event.eventId);
+      // Claimed before, because the repeat may lock the row, and a claim skips a locked one.
+      const claimed = await mustClaim(ports, "restricting", event);
+      let handover: Promise<void> | undefined;
+      const start = () => (handover = handOver(ports, claimed));
+      assert.equal(await receive(await store.worker(moment.pause(() => beside(start()))), event), "duplicate");
+      await (handover ?? start());
+      await isHandedOver(store, purchase("a"));
+    }),
+  ),
 
   conformanceCase("the card is off at every moment of the handover", async (store) => {
     const reader = await store.worker();
@@ -1360,12 +1368,10 @@ const BOOKING: ConformanceCase[] = [
     const ports = await store.worker();
     await openOrder(store, ports, a);
     assert.equal((await ports.orders.apply(payment(a))).outcome, "applied");
-    const answers = await meet(
-      store,
-      moment,
-      applying(succeeded("most", TOTAL.amountMinor - 1)),
-      applying(succeeded("rest", 2)),
-    );
+    // Each names the payment by another id, so a lock on the ids alone is not enough.
+    const most = applying(succeeded("most", TOTAL.amountMinor - 1, { charge: null }));
+    const rest = applying(succeeded("rest", 2, { payment_intent: null }));
+    const answers = await meet(store, moment, most, rest);
     const reviews = answers.map((answer) => (answer.outcome === "applied" ? answer.review : answer.outcome));
     assert(reviews.includes("refunds_exceed_payment"), "nobody noticed that more went back than was paid");
     assert(reviews.includes(undefined), "one refund alone is not too much");

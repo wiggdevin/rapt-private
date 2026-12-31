@@ -183,8 +183,8 @@ closes. A page may exist all the same. Look for it in the Stripe Dashboard befor
 ## What the database adapter must guarantee
 
 The rules for each method are on the interfaces in `ports.ts`. This table is the contract for building
-them on Postgres. The [conformance kit](conformance.md) tests an adapter against the inbox, claim,
-fencing, restriction and eligibility rows, and says what it leaves out.
+them on Postgres. The [conformance kit](conformance.md) runs against an adapter and tests nearly all of
+it. It says what it leaves out.
 
 | Area | Required behavior |
 |---|---|
@@ -237,6 +237,35 @@ How that maps to the ports:
 - **`saveCheckoutRequest`** is insert-if-absent and returns the row that won.
 - **Timeouts.** Set statement, lock and idle-in-transaction timeouts below `callTimeoutMs`.
 - **To run a reviewed event again,** set it back to waiting in the `accounting` or `standard` lane.
+
+### Restriction lookups
+
+**A payment intent alone is not enough.** Stripe may leave it out of a refund or a dispute, and then the
+charge is all we have. So both restriction tables need `payment_intent_id` and `charge_id`, each nullable,
+with a check that at least one is set. Neither column may reference an order or a payment: the restriction
+can come first.
+
+| Who asks | Looks for | By |
+|---|---|---|
+| `mayPlayOrPrint` | Any pending or permanent restriction on the order's payment | Payment intent **or** charge. The order has both, because `mark_paid` always carries the charge |
+| `ensurePending`, `moveToAccounting`, a repeated `withdraw_playback` | The restriction this event has set | Event id, the unique key |
+| `mark_paid` | Refunds and disputes kept aside for this payment | Payment intent **or** charge |
+| The refund and dispute commands | The order whose payment they are about | Payment intent **or** charge |
+| `mark_paid` | Another order with this payment | Payment intent **or** charge. Both are unique on the order |
+
+What a restriction can name:
+
+| Names | Comes from | Holds |
+|---|---|---|
+| Both ids | The usual refund or dispute | Every order with that intent or that charge. If they belong to two orders, both |
+| The charge only | A refund or dispute without a payment intent. A person gets `missing_payment_intent` as well | The order with that charge, also if it is paid later |
+| The payment intent only | A refund without a charge | The order with that intent, also if it is paid later |
+| Neither | An event like that is stored, but sets no restriction. A person gets `no_payment_reference` | Nothing |
+
+So put an index on each of the two columns in both restriction tables and in the table for the ones set
+aside. An `or` over two indexed columns uses both indexes.
+
+### Fitting it to the database pull request
 
 The inbox table is built with this adapter. The database pull request leaves it out on purpose. Its order
 status has no `payment_failed`: keep the failure on a payment attempt, and make sure that `payable` is then

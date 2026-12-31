@@ -133,7 +133,7 @@ describe("the in-memory ports", () => {
 const VARIANTS: [variant: string, Breakage][] = [
   [
     "answers not yet when two commands for one payment meet",
-    (parts) => {
+    (parts, atStep) => {
       const locks = parts as Parts & { busy?: boolean };
       return {
         orders: {
@@ -143,11 +143,33 @@ const VARIANTS: [variant: string, Breakage][] = [
             if (locks.busy) throw new Error("not yet");
             locks.busy = true;
             try {
-              await new Promise((resolve) => setImmediate(resolve));
+              await atStep();
               return await parts.orders.apply(command);
             } finally {
               locks.busy = false;
             }
+          },
+        },
+      };
+    },
+  ],
+  [
+    "locks an event while it repairs its restriction, and hands out no locked one",
+    (parts, atStep) => {
+      const locks = parts as Parts & { repair?: Promise<unknown> };
+      const { inbox } = parts;
+      return {
+        inbox: {
+          ensurePending(pending: Restriction) {
+            const repair = atStep().then(() => inbox.ensurePending(pending));
+            const done = repair.catch(() => undefined).then(() => (locks.repair = undefined));
+            locks.repair = done;
+            return repair;
+          },
+          claim: async (request: Parameters<typeof inbox.claim>[0]) => (locks.repair ? [] : inbox.claim(request)),
+          async moveToAccounting(claimed: ClaimedEvent) {
+            await locks.repair;
+            return inbox.moveToAccounting(claimed);
           },
         },
       };
@@ -266,13 +288,27 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
   ],
   [
     "looks for the permanent restriction and sets the pending one in two steps",
-    "a handover in the middle of a repeat",
+    "a handover in the middle of a repair",
     ({ restrictions }, atStep) => ({
       inbox: {
         async ensurePending(pending: Restriction) {
           if (restrictions.isPermanent(pending.eventId)) return;
           await atStep();
           restrictions.addPending(pending);
+        },
+      },
+    }),
+  ],
+  [
+    "looks if the event still waits and sets the pending restriction again in two steps",
+    "a handover in the middle of a repeat",
+    ({ inbox, restrictions }, atStep) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const waits = inbox.get(event.eventId)?.lane === "restricting";
+          await atStep();
+          if (waits && pending) restrictions.addPending(pending);
+          return inbox.insertIfNew(event, pending);
         },
       },
     }),
