@@ -228,20 +228,41 @@ export function normalise(value: string, bare = USUAL_BARE_NAMES): string | null
 }
 
 /**
+ * The text with its escapes read as it was written: nothing folded away, and every
+ * reference there is to read before the next percent decoding. HTML ends a numeric reference with no semicolon at its last ASCII
+ * digit, so a full width, accented, unseen or percent-encoded letter after it is
+ * not part of the number, though it would be once folded or decoded.
+ */
+function readAsWritten(value: string, bare: ReadonlySet<string>): string {
+  let current = value.toLowerCase();
+  // Each layer of either kind takes a step of its own here.
+  for (let step = 0; step <= 2 * MAX_DECODE_PASSES; step++) {
+    let next = decodeReferences(current, bare);
+    if (next === current) next = percentDecodeOnce(current).toLowerCase();
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+/**
  * True when the text names the store's hostname in any spelling, whatever stands
  * before or after it, or when the text is encoded too deeply to read. This is the
  * rule for free text, which never has a reason to name the store's address.
  *
- * The text is read twice, with and without the older names that HTML reads with no
- * semicolon, and either reading can refuse it. Reading such a name can also hide
- * the address: `&macraptcards.com` would lose its `r`.
+ * The text is read in more than one way, and any reading can refuse it: with and
+ * without the older names that HTML reads with no semicolon, since reading one can
+ * hide the address (`&macraptcards.com` would lose its `r`), and both folded first
+ * and as written.
  */
 export function namesStoreHost(value: string): boolean {
-  return [USUAL_BARE_NAMES, ALL_BARE_NAMES].some((bare) => {
-    const text = normalise(value, bare);
-    // Accents and other marks are ignored, so one inside the name cannot hide it.
-    return text === null || text.replace(/\p{M}/gu, "").includes(STORE_HOST);
-  });
+  return [USUAL_BARE_NAMES, ALL_BARE_NAMES].some((bare) =>
+    [value, readAsWritten(value, bare)].some((start) => {
+      const text = normalise(start, bare);
+      // Accents and other marks are ignored, so one inside the name cannot hide it.
+      return text === null || text.replace(/\p{M}/gu, "").includes(STORE_HOST);
+    }),
+  );
 }
 
 /** First path segments that open a card: the two scan routes and the web player's own. */
