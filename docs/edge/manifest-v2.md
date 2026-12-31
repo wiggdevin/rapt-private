@@ -418,7 +418,8 @@ the verdict `unavailable`.
      in either from the application.
    - Active: only rows whose grant is durable. Withdrawn: also `pending_durable` ones.
    - Return bad rows as they are. A row that the adapter leaves out is a restriction nobody hears about.
-   - `reinstatements`: every one with a `commitSeq` above `published.seq`. `witnessed` is true only for a dual-witnessed
+   - `reinstatements`: every one with a `commitSeq` above `published.seq`. Returning older ones as well does no harm, and
+     it is how `reinstatement_rejected` can report one that came too late. `witnessed` is true only for a dual-witnessed
      commit. Raise the sequence when the witness confirms, and use that number as `commitSeq`.
    - `deletedOrders`: orders in **DELETING** as well as DELETED. `DELETING` can last for hours.
    - `deletedOrders[].copyIds`: all copies of that order. An empty list means it had none.

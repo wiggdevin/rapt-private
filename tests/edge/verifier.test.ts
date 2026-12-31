@@ -13,7 +13,7 @@ import {
   type EdgeSeenHead,
   type VerifiedEdgeCard,
 } from "../../src/edge/verifier.js";
-import { copy, HEAD_PATH, personalized, PREVIEW, refs, setup, shardPaths, snapshot, T0 } from "./support.js";
+import { copy, HEAD_PATH, newSigner, personalized, pin, PREVIEW, refs, setup, shardPaths, snapshot, T0 } from "./support.js";
 
 const vectors = JSON.parse(
   readFileSync(new URL("./vectors/edge-manifest-v2.json", import.meta.url), "utf8"),
@@ -553,6 +553,23 @@ describe("edge verifier", () => {
         reason: "rolled_back",
       });
     }
+  });
+
+  it("a mark made with a key that is no longer pinned does not hide a stored one", async () => {
+    const w = await world();
+    const leaked = newSigner("leaked");
+    const thief = setup();
+    await thief.publisher({ signer: leaked, trustedKeys: pin(leaked) }).bootstrap({ generation: 1000 });
+    const forged = new Response(thief.r2.objects.get(HEAD_PATH)!.body as Uint8Array<ArrayBuffer>);
+    let stored: EdgeSeenHead | null = null;
+    const rollback = { load: () => stored, save: (seen: EdgeSeenHead) => void (stored = seen) };
+    const fetchForged = (async (url: string, init: RequestInit) =>
+      isHead(url) ? forged.clone() : w.options.fetch!(url, init)) as typeof fetch;
+    await checkCard({ ...w.options, rollback, keys: pin(w.signer, leaked), fetch: fetchForged });
+    expect(stored).toMatchObject({ kid: "leaked", generation: 1000 });
+    // Another tab, already without the leaked key, saw a newer head than this one gets.
+    stored = { kid: w.signer.kid, generation: 2, ledgerEpoch: 1, ledgerSeq: 11, digest: "x" };
+    expect((await checkCard({ ...w.options, rollback })).verdict).toEqual(no("rolled_back"));
   });
 
   it("keeps the newest generation when an asynchronous store is written in parallel", async () => {
