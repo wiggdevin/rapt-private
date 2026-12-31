@@ -33,7 +33,7 @@ export async function runMigrations(
   for (const file of migrations) checkMigration(file.tag, file.sql);
   const timeouts = timeoutsFrom(options);
   const client = new pg.Client({ ...connection, application_name: "rapt-plane-c-migrate", connectionTimeoutMillis: 10_000 });
-  watchQueries(client, options.onQuery);
+  watchQueries(client, { onQuery: options.onQuery });
   // An idle disconnect would otherwise crash the process; the next query reports it.
   client.on("error", () => {});
   // A migration can go on after something it could not do; whoever runs it has to know. The severity
