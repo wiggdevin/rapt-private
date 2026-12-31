@@ -972,12 +972,19 @@ describe("scan links typed into free text", () => {
     validationError(() => renderEmail({ template: "gift_received", data: { ...gift, senderName: value } }));
   });
 
-  it.each(["Sample Buyer", "AC/DC Fan", "Visit raptcards.com/help", "50% off / today", "c/o Sample"])(
+  it.each(["Sample Buyer", "AC/DC Fan", "Visit our help page", "50% off / today", "c/o Sample"])(
     "allows ordinary text %j",
     (value) => {
       expect(() => renderEmail({ template: "gift_received", data: { ...gift, senderName: value } })).not.toThrow();
     },
   );
+
+  it("refuses the store's address with no card path at all", () => {
+    const error = validationError(() =>
+      renderEmail({ template: "gift_received", data: { ...gift, senderName: "Visit raptcards.com/help" } }),
+    );
+    expect(error.issues.map((issue) => issue.message)).toEqual(["must not name the store's web address"]);
+  });
 });
 
 describe("dates and money that contradict each other", () => {
@@ -1181,7 +1188,10 @@ describe("one detector over every way a link can be written", () => {
     "matches on a hostname boundary, so %s is not ours",
     (value) => {
       expect(isScanLink(value)).toBe(false);
-      expect(tracking(`https://${value}`)).not.toThrow();
+      const config = { ...TEST_CONFIG, trackingHosts: [new URL(`https://${value}`).hostname] };
+      expect(() =>
+        renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl: `https://${value}` } }, config),
+      ).not.toThrow();
     },
   );
 
@@ -1464,11 +1474,12 @@ describe("fifth review regressions", () => {
     "treats %s as a different hostname",
     (host) => {
       expect(isScanLink(`https://${host}/c/TESTCODE`)).toBe(false);
+      const trackingHosts = [new URL(`https://${host}`).hostname];
       expect(() =>
-        renderEmail({
-          template: "card_shipped",
-          data: { ...cardShippedFixture, trackingUrl: `https://${host}/c/TESTCODE` },
-        }),
+        renderEmail(
+          { template: "card_shipped", data: { ...cardShippedFixture, trackingUrl: `https://${host}/c/TESTCODE` } },
+          { ...TEST_CONFIG, trackingHosts },
+        ),
       ).not.toThrow();
     },
   );
@@ -1508,11 +1519,18 @@ describe("deliberately refused: scan-like sequences after a store hostname", () 
     validationError(shipped(rest));
   });
 
+  // A link may not carry the store's address at all, card path or not.
   it.each([
     "tracking.example.com/r?next=https://raptcards.com/help",
-    "tracking.example.com/r#/../c/TESTCODE",
     "tracking.example.com/r?next=https://raptcards.com/help#/c/TESTCODE",
-  ])("still allows https://%s", (rest) => {
+  ])("refuses https://%s for naming the store", (rest) => {
+    expect(isScanLink(`https://${rest}`)).toBe(false);
+    const error = validationError(shipped(rest));
+    expect(error.issues.map((issue) => issue.message)).toEqual(["must not name the store's web address"]);
+  });
+
+  it("still allows a card-like fragment on another host that never names the store", () => {
+    const rest = "tracking.example.com/r#/../c/TESTCODE";
     expect(isScanLink(`https://${rest}`)).toBe(false);
     expect(shipped(rest)).not.toThrow();
   });

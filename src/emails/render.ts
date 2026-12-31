@@ -1,14 +1,16 @@
 import { z } from "zod/v3";
 import { singleLine } from "./escape.js";
 import { renderLayoutHtml, renderLayoutText } from "./layout.js";
-import { isScanLink } from "./scan-link.js";
+import { isScanLink, namesStoreHost } from "./scan-link.js";
 import type { LayoutInput } from "./layout.js";
 import {
+  DEFAULT_TRACKING_HOSTS,
   cardShippedSchema,
   deletionReceiptSchema,
   giftReceivedSchema,
   orderConfirmationSchema,
   raptSiteUrl,
+  refuseStoreAddress,
 } from "./schemas.js";
 import type {
   CardShippedInput,
@@ -48,6 +50,11 @@ export interface EmailSendConfig {
   siteUrl?: string;
   /** Optional extra footer line, for example a postal address. */
   footerLine?: string;
+  /**
+   * Hosts a tracking link may use, matched exactly. Replaces the built-in list of
+   * carrier hosts when given.
+   */
+  trackingHosts?: readonly string[];
 }
 
 const DEFAULT_BRAND_NAME = "Rapt Cards";
@@ -145,7 +152,11 @@ const onSendingDomain = (address: string): boolean => {
   return domain === SENDING_DOMAIN || domain.endsWith(`.${SENDING_DOMAIN}`);
 };
 
-const noScanLink = [(value: string) => !isScanLink(value), { message: "must not contain a card scan link" }] as const;
+const hostname = z
+  .string()
+  .max(253)
+  .regex(/^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i)
+  .transform((value) => value.toLowerCase());
 
 const configSchema = z
   .object({
@@ -156,9 +167,14 @@ const configSchema = z
       message: `must not be on ${SENDING_DOMAIN}, which cannot receive mail`,
     }),
     helpUrl: raptSiteUrl,
-    brandName: z.string().trim().min(1).max(60).refine(...noScanLink).default(DEFAULT_BRAND_NAME),
+    brandName: z.string().trim().min(1).max(60).superRefine(refuseStoreAddress).default(DEFAULT_BRAND_NAME),
     siteUrl: raptSiteUrl.default(DEFAULT_SITE_URL),
-    footerLine: z.string().trim().min(1).max(200).refine(...noScanLink).optional(),
+    footerLine: z.string().trim().min(1).max(200).superRefine(refuseStoreAddress).optional(),
+    trackingHosts: z
+      .array(hostname)
+      .min(1)
+      .max(50)
+      .default([...DEFAULT_TRACKING_HOSTS]),
   })
   .strict();
 
@@ -168,12 +184,31 @@ function parse<S extends z.ZodTypeAny>(schema: S, value: unknown, what: string):
   return result.data as z.output<S>;
 }
 
-function buildContent(request: EmailRequest, ctx: TemplateContext): TemplateContent {
+/** The tracking link's host must be a known carrier's, on the default port. */
+function assertTrackingHost(trackingUrl: string, allowed: readonly string[]): void {
+  const url = new URL(trackingUrl);
+  if (url.port === "" && allowed.includes(url.hostname)) return;
+  const issue: z.ZodIssue = {
+    code: z.ZodIssueCode.custom,
+    path: ["trackingUrl"],
+    message: "must be on an allow-listed carrier host",
+  };
+  throw new EmailValidationError("card_shipped data", new z.ZodError([issue]));
+}
+
+function buildContent(
+  request: EmailRequest,
+  ctx: TemplateContext,
+  trackingHosts: readonly string[],
+): TemplateContent {
   switch (request.template) {
     case "order_confirmation":
       return orderConfirmation(parse(orderConfirmationSchema, request.data, "order_confirmation data"), ctx);
-    case "card_shipped":
-      return cardShipped(parse(cardShippedSchema, request.data, "card_shipped data"), ctx);
+    case "card_shipped": {
+      const data = parse(cardShippedSchema, request.data, "card_shipped data");
+      assertTrackingHost(data.trackingUrl, trackingHosts);
+      return cardShipped(data, ctx);
+    }
     case "gift_received":
       return giftReceived(parse(giftReceivedSchema, request.data, "gift_received data"), ctx);
     case "deletion_receipt":
@@ -189,9 +224,10 @@ function buildContent(request: EmailRequest, ctx: TemplateContext): TemplateCont
 
 /**
  * The last gate, over what actually leaves: input checks cannot see what
- * joining or cleaning up values might produce.
+ * joining or cleaning up values might produce. The From name is free text by
+ * now, so it may not name the store's address either.
  */
-function assertNoScanLink(parts: Record<string, readonly string[]>): void {
+function assertNoScanLink(parts: Record<string, readonly string[]>, displayName: string): void {
   const issues: z.ZodIssue[] = Object.entries(parts)
     .filter(([, values]) => values.some(isScanLink))
     .map(([part]) => ({
@@ -199,6 +235,13 @@ function assertNoScanLink(parts: Record<string, readonly string[]>): void {
       path: ["output", part],
       message: "must not contain a card scan link",
     }));
+  if (!isScanLink(displayName) && namesStoreHost(displayName)) {
+    issues[issues.length] = {
+      code: z.ZodIssueCode.custom,
+      path: ["output", "from"],
+      message: "must not name the store's web address",
+    };
+  }
   if (issues.length > 0) throw new EmailValidationError("rendered email", new z.ZodError(issues));
 }
 
@@ -236,7 +279,7 @@ export function toDeletionReceiptInput(
 export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig): RenderedEmail {
   const config = parse(configSchema, sendConfig, "send config");
   const brandName = singleLine(config.brandName);
-  const content = buildContent(request, { brandName, helpUrl: config.helpUrl });
+  const content = buildContent(request, { brandName, helpUrl: config.helpUrl }, config.trackingHosts);
 
   const fullSubject = singleLine(content.subject);
   const subject = fullSubject.length <= MAX_SUBJECT_LENGTH ? fullSubject : content.fallbackSubject;
@@ -256,13 +299,16 @@ export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig):
 
   const displayName = brandName.replace(/[<>"\\,;:@]/g, "").trim();
   const text = renderLayoutText(layout);
-  assertNoScanLink({
-    subject: [subject],
-    from: [displayName],
-    preheader: [layout.preheader],
-    text: [text],
-    href: content.blocks.flatMap((block) => ("href" in block ? [block.href] : [])),
-  });
+  assertNoScanLink(
+    {
+      subject: [subject],
+      from: [displayName],
+      preheader: [layout.preheader],
+      text: [text],
+      href: content.blocks.flatMap((block) => ("href" in block ? [block.href] : [])),
+    },
+    displayName,
+  );
 
   const tags: RenderedEmail["tags"] = [{ name: "template", value: request.template }];
   if (content.orderId) tags.push({ name: "order_id", value: content.orderId });

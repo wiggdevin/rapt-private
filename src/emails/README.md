@@ -23,30 +23,56 @@ second record. Before rendering, the caller must make sure that:
 Pass a fence record through `toDeletionReceiptInput(record, extras)`. It returns
 the renderer's input type, or throws if the record is not sendable.
 
-## Known limits
-
-- Bare domain names (`example.com`) are accepted in customer text. `://`, `www.`
-  and card scan links are not. A mail client may still link a bare domain.
-- A card link disguised with look-alike letters from another script is not
-  detected. It is not a working link, and the card is the sender's to share.
-
 ## What is deliberately refused
 
-After the store's hostname, the detector reads the link's path on its own and
-then the whole remainder of the link as if it were one path. A link is refused if
-`c` or `e` is ever the first segment on either reading, as written or after `.`
-and `..` are resolved. The second reading catches a path split by an encoded `?`
-or `#`. It also means that a link which names the store's hostname and later,
-anywhere in the same link, holds a sequence that resolves to `/c/...` or `/e/...`
-is refused, even when that sequence sits in a query string or a fragment and the
-link is not a scan link.
+No email may carry a card link, because a card's code is its key.
 
-Link fields are also checked against their own origin: a query value or fragment
-that starts with `/` is read as a path on the link's own host, so
-`/help?next=/c/...` on the store's host is refused.
+### Free text
+
+Free text never names the store's hostname, with or without a path. This covers
+customer names, item descriptions, address lines, carrier, tracking number, gift
+names, the refund destination, the receipt id, the brand name (also as it appears
+in the From name) and the footer line.
+
+The value is read as it could be displayed: Unicode compatibility forms and case
+folded, invisible, format and control characters removed, and percent escapes and
+HTML character references decoded until nothing changes, at most five rounds. A
+value that needs more is refused. If `raptcards.com` appears anywhere in the
+result, accents and other marks ignored, the value is refused, whatever stands
+before or after it.
+
+So `help@raptcards.com`, `evil-raptcards.com` and `raptcards.community` are
+refused too. That is the price of not guessing where a mail client will start or
+end a link.
+
+### Link fields
+
+Each link field has a list of hosts it may use:
+
+- the order, help and site links: `raptcards.com` or `www.raptcards.com`;
+- the tracking link: the send config's `trackingHosts`, matched exactly. The
+  built-in list is `tools.usps.com`, `www.ups.com`, `www.fedex.com` and
+  `www.dhl.com`. Add a carrier's host there before sending its links.
+
+No query key, query value or fragment may name the store, read the same way as
+free text, which covers redirect parameters. On another host neither may the path.
+On the store's own host, a path, query value or fragment that reads as a `c` or `e`
+path once decoded is refused as well, since a redirect there needs no hostname.
+
+The whole link also goes through `isScanLink`. It reads the path after the store's
+hostname on its own and then the whole remainder of the link as one path, and
+refuses the link if `c` or `e` is ever the first segment on either reading, as
+written or after `.` and `..` are resolved. The finished email goes through the
+same check.
 
 These checks refuse when in doubt, so they can block an email that carried no
-card. A real carrier link would need both the store's hostname and such a
-sequence to hit it. If an operator sees a tracking link refused for this reason,
-send the carrier's plain tracking link instead, without the query string or
-fragment that carries the store address.
+card. If a tracking link is refused for naming the store, send the carrier's plain
+tracking link instead.
+
+## Known limits
+
+- Bare domain names other than the store's (`example.com`) are accepted in
+  customer text. `://` and `www.` are not. A mail client may still link a bare
+  domain.
+- The store's hostname written with look-alike letters from another script is not
+  detected. It is not a working link, and the card is the sender's to share.

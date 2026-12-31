@@ -1,8 +1,19 @@
 import { z } from "zod/v3";
 import { safeHttpsUrl } from "./escape.js";
-import { canonicalize, isScanLink } from "./scan-link.js";
+import { STORE_HOST, canonicalize, isScanLink, namesStoreHost, normalise, reachesCardPath } from "./scan-link.js";
 
 const SCAN_LINK_MESSAGE = "must not contain a card scan link";
+const STORE_NAME_MESSAGE = "must not name the store's web address";
+
+/**
+ * The rule for free text: it never names the store's hostname. A card link is
+ * one way to do that, and gets its own message.
+ */
+export function refuseStoreAddress(value: string, ctx: z.RefinementCtx): void {
+  const cardLink = isScanLink(value);
+  if (!cardLink && !namesStoreHost(value)) return;
+  ctx.addIssue({ code: z.ZodIssueCode.custom, message: cardLink ? SCAN_LINK_MESSAGE : STORE_NAME_MESSAGE });
+}
 
 const CONTROL_CHARACTERS = /[\p{Cc}\u2028\u2029]/u;
 /** Bidirectional embedding, override and isolate controls. Ordinary right-to-left text does not need them. */
@@ -12,8 +23,9 @@ const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{White_Space}\p{Cc}\p{Cf}\
 
 /**
  * Single-line, customer-controlled text that will be printed in an email.
- * It cannot carry a scan link, a web address, a forged extra line or reordering
- * controls, and it must show something. Bare domain names are accepted.
+ * It cannot name the store's address or carry a web address, a forged extra line
+ * or reordering controls, and it must show something. Other bare domain names are
+ * accepted.
  */
 const text = (max: number) =>
   z
@@ -26,7 +38,7 @@ const text = (max: number) =>
         .trim()
         .min(1)
         .max(max)
-        .refine((value) => !isScanLink(value), { message: SCAN_LINK_MESSAGE })
+        .superRefine(refuseStoreAddress)
         .refine((value) => !BIDI_CONTROLS.test(value), { message: "must not contain bidirectional controls" })
         .refine((value) => value.replace(INVISIBLE, "") !== "", { message: "must contain visible characters" })
         .refine(
@@ -41,22 +53,49 @@ const text = (max: number) =>
 /** Hosts that count as "ours" for links back to the site. */
 export const RAPT_HOSTS: readonly string[] = ["raptcards.com", "www.raptcards.com"];
 
+/** Carrier hosts a tracking link may use, unless the send config names others. */
+export const DEFAULT_TRACKING_HOSTS: readonly string[] = [
+  "tools.usps.com",
+  "www.ups.com",
+  "www.fedex.com",
+  "www.dhl.com",
+];
+
 /** Currencies the store charges in. USD only at launch; anything else is refused. */
 export const SUPPORTED_CURRENCIES = ["USD"] as const;
 
 const MAX_URL_LENGTH = 2048;
 
+const isStoreHost = (hostname: string): boolean => {
+  const host = hostname.replace(/\.+$/, "");
+  return host === STORE_HOST || host.endsWith(`.${STORE_HOST}`);
+};
+
+/** A path, query value or fragment decoded and read as a path from the site root, as a redirect or router might. */
+function readsAsCardPath(part: string): boolean {
+  const read = normalise(part);
+  return read !== null && /[/\\]/.test(read) && reachesCardPath(read);
+}
+
 /**
- * Checks a URL field. The raw value, the normalised URL, every query value and
- * the fragment all go through the one detector, so a nested link in `next=` is
- * caught, including a path-only one on our own host.
+ * What is wrong with what a link carries, if anything.
+ *
+ * The raw value, the normalised URL, every query key and value and the fragment
+ * go through the card-link detector. Beyond that, no query or fragment may name
+ * the store, which covers redirect parameters, and on another host neither may
+ * the path. On our own host neither the decoded path nor a query value or fragment
+ * may read as a card path, since a redirect there needs no hostname.
  */
-function urlHoldsScanLink(raw: string, safe: string): boolean {
+function linkProblem(raw: string, safe: string): string | null {
   const url = new URL(safe);
-  const nested = [...url.searchParams.values(), url.hash.slice(1)];
-  return [raw, safe, ...nested].some(
+  const carried = [...url.searchParams.keys(), ...url.searchParams.values(), url.hash.slice(1)];
+  const onStore = isStoreHost(url.hostname);
+  const cardLink = [raw, safe, ...carried].some(
     (part) => isScanLink(part) || (part.startsWith("/") && isScanLink(`${url.origin}${part}`)),
   );
+  if (cardLink || (onStore && [url.pathname, ...carried].some(readsAsCardPath))) return SCAN_LINK_MESSAGE;
+  const mustNotName = [url.search, url.hash, ...carried, ...(onStore ? [] : [url.pathname])];
+  return mustNotName.some(namesStoreHost) ? STORE_NAME_MESSAGE : null;
 }
 
 function checkUrl(value: string, ctx: z.RefinementCtx): string | null {
@@ -68,13 +107,18 @@ function checkUrl(value: string, ctx: z.RefinementCtx): string | null {
   if (safe === null) return fail("must be an absolute https URL without credentials");
   // Normalising percent-encodes, so the result is measured too.
   if (safe.length > MAX_URL_LENGTH) return fail("is too long once normalised");
-  if (urlHoldsScanLink(value, safe)) return fail(SCAN_LINK_MESSAGE);
+  const problem = linkProblem(value, safe);
+  if (problem !== null) return fail(problem);
   return safe;
 }
 
 const httpsUrlBase = z.string().max(MAX_URL_LENGTH);
 
-/** Any absolute https URL without credentials, as long as it is not a scan link. Used for carrier tracking. */
+/**
+ * An absolute https URL without credentials that carries neither a scan link nor
+ * the store's address. Used for carrier tracking; the renderer also holds its
+ * host to the configured carrier hosts.
+ */
 export const externalHttpsUrl = httpsUrlBase.transform((value, ctx) => checkUrl(value, ctx) ?? z.NEVER);
 
 /** An https URL on an allow-listed Rapt host that is not a scan link. Used for every link back to the site. */
@@ -230,7 +274,11 @@ export const deletionReceiptSchema = z
   .object({
     orderId,
     customerName: text(120).optional(),
-    receiptId: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),
+    // Dots are allowed, so it is held to the free-text rule as well.
+    receiptId: z
+      .string()
+      .regex(/^[A-Za-z0-9_.:-]{1,128}$/)
+      .superRefine(refuseStoreAddress),
     orderGeneration: z.number().int().positive().safe(),
     status: z.enum(["PROVISIONAL", "FINAL"]),
     issuedAt: isoTimestamp,

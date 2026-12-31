@@ -1,7 +1,12 @@
 /**
- * The one detector for card scan links (`raptcards.com/c/...` and `/e/...`).
- * A card's code is its key, so no email may carry one. URL fields, free text and
- * the finished email all go through `isScanLink`.
+ * Keeps card scan links (`raptcards.com/c/...` and `/e/...`) out of email. A
+ * card's code is its key, so no email may carry one.
+ *
+ * Two checks live here:
+ *   - `namesStoreHost`, for free text and for what a link carries: the store's
+ *     hostname in any spelling, with or without a path;
+ *   - `isScanLink`, for link fields and the finished email, which hold the
+ *     store's own address for good reason: the hostname followed by a card path.
  *
  * What it is for:
  *   1. one of our own systems passing a card link into any field by mistake;
@@ -12,6 +17,9 @@
  * look-alike letters from another script. The card is theirs to share, and such
  * text is not a working link.
  */
+
+/** The store's own hostname. Free text never names it. */
+export const STORE_HOST = "raptcards.com";
 
 const MAX_DECODE_PASSES = 5;
 
@@ -50,6 +58,78 @@ export function canonicalize(value: string): string | null {
  */
 const STORE_HOST_AND_PATH = /(?<![\p{L}\p{M}\p{N}-])raptcards\.com\.*(?::\d*)?(?=[/\\]([^\s"'<>]*))/gu;
 
+/** Invisible, format and control characters. */
+const UNSEEN = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}]/gu;
+
+/**
+ * Named HTML character references that can spell part of an address or draw
+ * nothing. Every numeric reference is read as well, and so are the letters of the
+ * double-struck, script and fraktur alphabets (`&ropf;`, `&ascr;`, `&tfr;`).
+ */
+const NAMED_REFERENCES = new Map<string, string>(
+  Object.entries({
+    amp: "&", num: "#", semi: ";", percnt: "%", period: ".", sol: "/", bsol: "\\", colon: ":", quest: "?",
+    equals: "=", tab: "\t", newline: "\n", nbsp: "\u00a0", shy: "\u00ad", zwj: "\u200d", zwnj: "\u200c",
+    lrm: "\u200e", rlm: "\u200f", zerowidthspace: "\u200b", negativeverythinspace: "\u200b",
+    negativethinspace: "\u200b", negativemediumspace: "\u200b", negativethickspace: "\u200b", nobreak: "\u2060",
+    applyfunction: "\u2061", af: "\u2061", invisibletimes: "\u2062", it: "\u2062", invisiblecomma: "\u2063",
+    ic: "\u2063", complexes: "c", primes: "p", reals: "r",
+  }),
+);
+
+const REFERENCE = /&(?:#x0*([0-9a-f]{1,6});?|#0*([0-9]{1,7});?|([a-z])(?:opf|scr|fr);|(amp|nbsp|shy);?|([a-z]+);)/g;
+
+/** Expects lower case, which `fold` gives. */
+function decodeReferences(value: string): string {
+  return value.replace(REFERENCE, (whole, hex, decimal, letter, legacy, name) => {
+    if (letter !== undefined) return letter;
+    const named = legacy ?? name;
+    if (named !== undefined) return NAMED_REFERENCES.get(named) ?? whole;
+    const point = hex !== undefined ? parseInt(hex, 16) : parseInt(decimal, 10);
+    return point <= 0x10ffff ? String.fromCodePoint(point) : "\ufffd";
+  });
+}
+
+/**
+ * Compatibility forms opened up (NFKD, so that a combining mark cannot fuse with a
+ * hex digit of an escape), case folded, unseen characters dropped.
+ */
+function fold(value: string): string {
+  return value
+    .normalize("NFKD")
+    .toUpperCase()
+    .toLowerCase()
+    .replace(UNSEEN, "")
+    .replace(/[\u3002\uff0e\uff61]/g, ".");
+}
+
+/**
+ * The text as it could be read: Unicode compatibility forms and case folded,
+ * invisible, format and control characters removed, and percent escapes and HTML
+ * character references decoded until nothing changes. Returns null when five
+ * rounds are not enough.
+ */
+export function normalise(value: string): string | null {
+  let current = fold(value);
+  for (let round = 0; round <= MAX_DECODE_PASSES; round++) {
+    const next = fold(decodeReferences(percentDecodeOnce(current)));
+    if (next === current) return current;
+    current = next;
+  }
+  return null;
+}
+
+/**
+ * True when the text names the store's hostname in any spelling, whatever stands
+ * before or after it, or when the text is encoded too deeply to read. This is the
+ * rule for free text, which never has a reason to name the store's address.
+ */
+export function namesStoreHost(value: string): boolean {
+  const text = normalise(value);
+  // Accents and other marks are ignored, so one on the last letter cannot hide the name.
+  return text === null || text.replace(/\p{M}/gu, "").includes(STORE_HOST);
+}
+
 const isCardSegment = (segment: string): boolean => {
   const name = segment.split(/[?#]/)[0];
   return name === "c" || name === "e";
@@ -60,7 +140,7 @@ const isCardSegment = (segment: string): boolean => {
  * any later `..` removes it, or once empty and dot segments are resolved. A mail
  * client links the visible text and can stop short of trailing `..` segments.
  */
-function reachesCardPath(path: string): boolean {
+export function reachesCardPath(path: string): boolean {
   const kept: string[] = [];
   for (const segment of path.split(/[/\\]/)) {
     if (segment === "" || segment === ".") continue;

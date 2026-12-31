@@ -14,6 +14,7 @@ export const TEST_CONFIG: EmailSendConfig = {
   fromAddress: "orders@send.raptcards.com",
   replyTo: "help@example.com",
   helpUrl: "https://raptcards.com/help",
+  trackingHosts: ["tracking.example.com"],
 };
 
 export const orderConfirmationFixture: OrderConfirmationInput = {
