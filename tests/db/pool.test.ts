@@ -1,6 +1,6 @@
 import net from "node:net";
 import { inspect } from "node:util";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import { pgTable, text } from "drizzle-orm/pg-core";
 import pg from "pg";
 import { beforeAll, expect, it, vi } from "vitest";
@@ -262,6 +262,7 @@ describeWithDatabase("pooled client", (t) => {
 
   it("keeps bound values out of errors from single statements too", async () => {
     const { db } = t.database;
+    const relational = Object.values(db.query)[0] as unknown as { findFirst(options: { where: SQL }): Promise<unknown> };
     const row = { id: "c-single", email: "single@example.test" };
     await db.insert(people).values(row);
     const failures = [
@@ -269,8 +270,8 @@ describeWithDatabase("pooled client", (t) => {
       await db.update(people).set({ email: "LOUD@example.test" }).where(eq(people.id, row.id)).catch((e: unknown) => e),
       await db.select({ bad: sql`${"single@example.test"}::integer` }).from(people).catch((e: unknown) => e),
       await db.$count(people, sql`${"single@example.test"}::boolean`).then(() => null, (e: unknown) => e),
-      // Relational queries only know the schema file's tables. This one does not exist here, which fails too.
-      await db.query.customers.findFirst({ where: sql`${"single@example.test"}::boolean` }).catch((e: unknown) => e),
+      // Any table of the schema file will do: none exists in this database, and the error must be clean as well.
+      await relational.findFirst({ where: sql`${"single@example.test"}::boolean` }).catch((e: unknown) => e),
       await db.execute(sql`select ${"single@example.test"}::integer`).then(() => null, (e: unknown) => e),
     ];
     for (const failure of failures) {
