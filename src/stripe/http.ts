@@ -95,15 +95,29 @@ function transport(options: StripeHttpOptions, events: boolean) {
     let requestId: string | null = null;
 
     async function exchange(): Promise<{ value: T } | { kind: Failure }> {
-      const response = await send(url, {
-        method, body, signal, redirect: "error", credentials: "omit", cache: "no-store",
-        headers: { ...headers, Authorization: `Bearer ${apiKey}` },
-      });
+      const requestHeaders: Record<string, string> = { ...headers, Authorization: `Bearer ${apiKey}` };
+      const init: RequestInit & { duplex?: "half" } = {
+        method, body: null, signal, redirect: "error", credentials: "omit", cache: "no-store", headers: requestHeaders,
+      };
+      if (body !== null) {
+        // A one-shot body prevents Node's fetch from replaying the POST after HTTP 421.
+        const bytes = Buffer.from(body);
+        requestHeaders["Content-Length"] = String(bytes.length);
+        init.duplex = "half";
+        init.body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        });
+      }
+      const response = await send(url, init);
       const { status } = response;
       if (!signal.aborted && !response.redirected) requestId = response.headers.get("request-id");
       // No error type can make a refusal of the key or an uncertain outcome definitive.
       const clientError = status >= 400 && status < 500 && ![401, 403, 409, 429].includes(status);
-      if (signal.aborted || response.redirected || (status !== 200 && !clientError)) {
+      if (signal.aborted || response.redirected || (method === "POST" && status === 421) ||
+          (status !== 200 && !clientError)) {
         void response.body?.cancel().catch(() => {});
         throw new Error();
       }

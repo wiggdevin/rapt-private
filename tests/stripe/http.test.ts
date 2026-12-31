@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as checkoutRequests from "../../src/stripe/checkout.js";
@@ -60,16 +62,23 @@ async function failed(work: Promise<unknown>, kind: StripeApiErrorKind = "unavai
   expect(error.cause).toBeUndefined();
 }
 
-function checkRequest([address, init]: Parameters<typeof fetch>, request: StripeHttpRequest, expectedKey: string) {
+async function checkRequest([address, init]: Parameters<typeof fetch>, request: StripeHttpRequest, expectedKey: string) {
   expect(address).toBe(request.url);
   expect(new URL(String(address)).origin).toBe("https://api.stripe.com");
   expect(init?.method).toBe(request.method);
-  expect(init?.body).toBe(request.body);
   expect(init?.redirect).toBe("error");
   expect(init?.signal).toBeInstanceOf(AbortSignal);
   const sent = new Headers(init?.headers);
   expect(sent.get("authorization") === `Bearer ${expectedKey}`).toBe(true);
   sent.delete("authorization");
+  if (request.body === null) {
+    expect(init?.body).toBeNull();
+  } else {
+    expect(init?.body).toBeInstanceOf(ReadableStream);
+    expect(await new Response(init?.body).text()).toBe(request.body);
+    expect(sent.get("content-length")).toBe(String(Buffer.byteLength(request.body)));
+    sent.delete("content-length");
+  }
   expect([...sent]).toEqual([...new Headers(request.headers)]);
 }
 
@@ -101,11 +110,46 @@ describe("Stripe HTTP clients", () => {
     });
     expect(await stripe.getChargeId(PAYMENT_ID)).toBe(CHARGE_ID);
     expect(await events.listEvents(page)).toEqual({ events: [{ id: "evt_a", created: START_SECONDS }], hasMore: true });
-    checkRequest(send.mock.calls[0]!, buildCheckoutSessionRequest(params, idempotencyKey), apiKey);
-    checkRequest(send.mock.calls[1]!, buildPaymentIntentRequest(PAYMENT_ID), apiKey);
-    checkRequest(send.mock.calls[2]!, buildListEventsRequest(page), readKey);
+    await checkRequest(send.mock.calls[0]!, buildCheckoutSessionRequest(params, idempotencyKey), apiKey);
+    await checkRequest(send.mock.calls[1]!, buildPaymentIntentRequest(PAYMENT_ID), apiKey);
+    await checkRequest(send.mock.calls[2]!, buildListEventsRequest(page), readKey);
     checkPrivate(stripe);
     checkPrivate(events);
+  });
+
+  it("sends one complete checkout POST on loopback even when the server returns 421", async () => {
+    const expected = Buffer.from(buildCheckoutSessionRequest(params, idempotencyKey).body!);
+    let requests = 0;
+    const chunks: Buffer[] = [];
+    const server = createServer((req, res) => {
+      requests++;
+      req.on("data", chunk => chunks.push(chunk));
+      req.on("end", () => res.writeHead(421).end(JSON.stringify({ error: { type: "idempotency_error" } })));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error();
+      const local = `http://127.0.0.1:${address.port}/`;
+      const stripe = createStripeApi({ ...config, fetch: (_, init) => fetch(local, init) });
+      const first = once(server, "request");
+      await failed(stripe.createCheckoutSession(params, idempotencyKey));
+      // A replay can reach the server after fetch has already rejected.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(requests).toBe(1);
+      const [req] = await first;
+      expect(req.method).toBe("POST");
+      expect(req.headers["idempotency-key"]).toBe(idempotencyKey);
+      expect(req.headers["content-length"]).toBe(String(expected.length));
+      expect(req.headers["transfer-encoding"]).toBeUndefined();
+      expect(Buffer.concat(chunks)).toEqual(expected);
+    } finally {
+      const closed = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    }
   });
 
   it("repeats only at the caller's request, under the same key after a lost reply", async () => {
@@ -115,7 +159,7 @@ describe("Stripe HTTP clients", () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect((await stripe.createCheckoutSession(params, idempotencyKey)).id).toBe(reply.id);
     expect(send).toHaveBeenCalledTimes(2);
-    for (const call of send.mock.calls) checkRequest(call, buildCheckoutSessionRequest(params, idempotencyKey), apiKey);
+    for (const call of send.mock.calls) await checkRequest(call, buildCheckoutSessionRequest(params, idempotencyKey), apiKey);
   });
 
   it("can recover a session after the window for new sessions closes", async () => {
@@ -130,7 +174,7 @@ describe("Stripe HTTP clients", () => {
     expect((await checkout.start(ORDER_ID)).sessionId).toBe(reply.id);
     expect(send).toHaveBeenCalledTimes(3);
     const saved = (await orders.getCheckoutOrder(ORDER_ID))!.checkout!;
-    for (const call of send.mock.calls) checkRequest(call, buildCheckoutSessionRequest(saved.request, idempotencyKey), apiKey);
+    for (const call of send.mock.calls) await checkRequest(call, buildCheckoutSessionRequest(saved.request, idempotencyKey), apiKey);
   });
 
   it("closes the window only for a definite refusal after a lost response", async () => {
@@ -209,7 +253,7 @@ describe("Stripe HTTP clients", () => {
     const send = vi.fn<typeof fetch>().mockResolvedValue(Response.redirect("https://other.invalid/", status));
     await failed(createStripeApi({ ...config, fetch: send }).getChargeId(PAYMENT_ID));
     expect(send).toHaveBeenCalledTimes(1);
-    checkRequest(send.mock.calls[0]!, buildPaymentIntentRequest(PAYMENT_ID), apiKey);
+    await checkRequest(send.mock.calls[0]!, buildPaymentIntentRequest(PAYMENT_ID), apiKey);
   });
 
   it("keeps only a single well-formed request id from the headers", async () => {
@@ -354,12 +398,15 @@ describe("Stripe response limits", () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
-  it.each([200, 400])("refuses HTTP %i ready exactly at the deadline before the timer fires", async status => {
+  it.each([
+    [200, reply],
+    [200, { url }],
+    [400, { error: { type: "invalid_request_error" } }],
+  ] as const)("refuses HTTP %i ready exactly at the deadline before the timer fires (case %#)", async (status, json) => {
     let now = 0;
     vi.spyOn(performance, "now").mockImplementation(() => now);
     const response = new Response(new ReadableStream({
       start(controller) {
-        const json = status === 200 ? reply : { error: { type: "invalid_request_error" } };
         controller.enqueue(Buffer.from(JSON.stringify(json)));
       },
       pull(controller) {

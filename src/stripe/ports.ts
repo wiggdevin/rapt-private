@@ -182,6 +182,7 @@ export interface OrderCommands {
   saveCheckoutSession(orderId: string, session: StripeCheckoutSession): Promise<boolean>;
 }
 
+/** Both methods throw a plain `Error` if the request cannot be built. */
 export interface StripeApi {
   /** An unusable session raises CheckoutError("session_mismatch"). Stripe failures raise StripeApiError. */
   createCheckoutSession(params: CreateCheckoutSessionParams, idempotencyKey: string): Promise<StripeCheckoutSession>;
