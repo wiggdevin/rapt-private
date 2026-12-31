@@ -108,26 +108,41 @@ export class FakeR2 {
     return new Response(null, { headers: { etag } });
   }
 
+  /** Either the headers sign the request, or the query does (a presigned URL). Never a mix of both. */
   private authorize(url: URL, method: string, headers: Record<string, string>, body: Uint8Array): string | null {
+    const raw = url.search.slice(1).split("&").filter(Boolean);
+    const params = url.searchParams;
+    const presigned = params.has("X-Amz-Signature");
     const auth = headers["authorization"] ?? "";
-    const field = (name: string) => new RegExp(`${name}=([^,]+)`).exec(auth)?.[1] ?? "";
+    if (presigned && auth) return "InvalidRequest";
+    const field = (name: string) =>
+      (presigned ? params.get(`X-Amz-${name}`) : new RegExp(`${name}=([^,]+)`).exec(auth)?.[1]) ?? "";
     const credential = field("Credential");
     const signed = field("SignedHeaders");
-    const date = headers["x-amz-date"] ?? "";
+    const date = (presigned ? params.get("X-Amz-Date") : headers["x-amz-date"]) ?? "";
     const issued = Date.parse(date.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3T$4:$5:$6Z"));
     // Written this way round so that a missing or unreadable date is refused too.
-    if (!(Math.abs(this.clock.ms - issued) <= 15 * 60_000)) return "RequestTimeTooSkewed";
-    if (headers["x-amz-content-sha256"] !== sha(body)) return "XAmzContentSHA256Mismatch";
+    if (presigned) {
+      if (!(this.clock.ms < issued + Number(params.get("X-Amz-Expires")) * 1000)) return "ExpiredRequest";
+    } else {
+      if (!(Math.abs(this.clock.ms - issued) <= 15 * 60_000)) return "RequestTimeTooSkewed";
+      if (headers["x-amz-content-sha256"] !== sha(body)) return "XAmzContentSHA256Mismatch";
+    }
     const names = signed.split(";");
     if (!names.includes("host")) return "SignatureDoesNotMatch";
     const request = [
       method,
       url.pathname,
-      url.search.slice(1),
+      presigned
+        ? raw
+            .filter((pair) => !pair.startsWith("X-Amz-Signature="))
+            .sort()
+            .join("&")
+        : url.search.slice(1),
       ...names.map((n) => `${n}:${headers[n] ?? ""}`),
       "",
       signed,
-      sha(body),
+      presigned ? "UNSIGNED-PAYLOAD" : sha(body),
     ].join("\n");
     const [id, day, region, service, end] = credential.split("/");
     if (id !== CREDENTIALS.accessKeyId || region !== "auto" || service !== "s3" || end !== "aws4_request") {

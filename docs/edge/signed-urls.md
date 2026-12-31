@@ -1,0 +1,93 @@
+# Links to private media
+
+`MediaLinkSigner` (`src/edge/media-links.ts`) makes a link that reads one finished file from the private media bucket. The
+bucket credentials never leave Plane C. This is the only code that signs links to an order's files. The signature itself,
+AWS Signature Version 4 in the query, is `presignUrl` in `src/edge/sigv4.ts`, checked against the vectors that AWS publishes.
+
+```ts
+const bucket = loadMediaBucket(process.env);
+const signer = new MediaLinkSigner({ ...bucket, orders, allowedHosts });
+const { url, expiresAtMs } = await signer.sign({ orderId, filename }); // for playback
+```
+
+| `use` | Longest life, also when no life is given | For |
+|---|---|---|
+| `playback`, the default | 300 s | A player, right before it loads the file |
+| `print` | 48 h | The `artwork_url` of a print job |
+
+Only `use: "print"` reaches the longer limit. A larger number without it is refused.
+
+**What 48 hours mean:** whoever holds a print link can read that one artwork until the link expires or the file is deleted.
+Nobody can take the link back in between.
+
+A link reads exactly `orders/<order>/<filename>`. It cannot list, write or delete, and it cannot be changed to another
+file, bucket or lifetime: the store answers 403. The signer refuses any order that is not ACTIVE.
+
+Links are never in the edge manifest, which is public.
+
+## Before you call it
+
+1. Check that the requester may see the order. The signer only knows whether the order is ACTIVE.
+2. For `print`, also call `authorizeExternalCopy` with kind `print_vendor` right before the job leaves, or the deletion
+   receipt will not know about the vendor's copy. The signer does not do this.
+3. **Never put a link into a log, an error message, a receipt or an email.** Whoever has it can use it. It also shows the
+   account id, the bucket name and the access key id, but not the secret.
+
+## Print jobs
+
+**Life.** The coordinator refuses artwork with less than 24 hours left, when it takes a job and again right before it sends
+the order. So a job may wait one second less than 24 hours after its link was signed. Pass `expiresAtMs` on as the expiry
+of the artwork. Every retry must use the same link, and signing again gives another one.
+
+**A signed link cannot be renewed.** The coordinator's print guide asks for access that can be extended behind the same
+URL, for example when the vendor is down. This link cannot do that: a job that waits longer fails with `artwork_expiring`
+and cannot go on with its link. That needs a stable address of our own that checks the order and then reads the file.
+There is none yet.
+
+**Host.** Links have the path-style form, and the entry for the coordinator's `PRINT_ASSET_ALLOWED_HOSTS` is
+
+```text
+<account>.r2.cloudflarestorage.com/<media bucket>/orders/
+```
+
+`mediaLinkScope(bucket)` returns it. It has no `https://` and no port. A host without a path matches nothing there. The
+signer takes the same entries as `allowedHosts` and does not start unless one of them is exactly this scope. A wider one
+would also let through uploads that nobody has checked.
+
+The entry covers every finished file of every order, not only print files, because both are under `orders/<order>/`. A
+narrower one needs print files under a prefix of their own.
+
+Signed links work [only on this host](https://developers.cloudflare.com/r2/api/s3/presigned-urls/), not on a custom domain.
+
+## In a drill
+
+`signMediaLink(location, request, timestampMs)` makes the same link with the same limits, but **does not ask whether the
+order is ACTIVE**, so it is not for the files of real orders. `location` may have a `keyPrefix` such as `drills/42/`. The
+entry for the coordinator is then `mediaLinkScope(location)` too, and ends in `drills/42/orders/`.
+
+## What a deletion does to links
+
+| Moment | A new link | A link from before |
+|---|---|---|
+| The order leaves ACTIVE | Refused | **Still reads the file** |
+| The first sweep has removed the file | Refused | 404 |
+| The link expires | Refused | 403 |
+
+- **A link cannot be taken back.** Until the sweep removes the file, everyone who holds the link can still read it.
+- A download that is already running may still finish. We have not measured this.
+- What was downloaded stays where it is. For print, that is the vendor's copy, which the deletion tracks on its own.
+- If a file is written again under the same key before the link expires, the link reads it. The fence must prevent that,
+  and the second sweep removes what slipped through.
+- Withdrawing an edition does not end a link. Only the removal of the file, the expiry or revoking the R2 token does.
+- Revoking the token ends all links at once, print links too. So when the token is rotated, keep the old one until the last
+  print link signed with it has expired or is no longer needed: up to 48 hours, not 5 minutes.
+
+## Settings
+
+`CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET_MEDIA`. The bucket needs a CORS rule for
+`GET` from the player's origins. The bucket must not have a public hostname, or no link would be needed to read it.
+
+## Not tested against the real service
+
+R2 itself has not been called. To measure in staging: 200 for a fresh link, 403 after its expiry and for another method,
+404 right after the file is deleted, and what happens to a download that is running at that moment.
