@@ -33,10 +33,18 @@ const MAY_BE_ZERO: ReadonlySet<string> = new Set<keyof DeletionHorizonLimits>([
 /** The last millisecond of the year 9999. Later dates get a longer ISO form that the receipt email refuses. */
 export const MAX_TIMESTAMP_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 
-/** Missing limits get their default. The result is frozen: a deletion and a link minter may share it. */
+/** One year. A deletion waits for every grant, so one with limits of centuries would mean that it never ends. */
+export const MAX_DELETION_LIMITS_SUM_SECONDS = 365 * 24 * 60 * 60;
+
+/**
+ * Missing limits get their default. The result is frozen: a deletion and a link minter may share it. Every new grant goes
+ * through here, and this is the only place with the upper limit: a stored grant has to stay readable if that changes.
+ */
 export function resolveHorizonLimits(limits: Partial<DeletionHorizonLimits> = {}): Readonly<DeletionHorizonLimits> {
   const resolved = readLimits(limits, DEFAULT_DELETION_HORIZON_LIMITS);
-  sumMs(resolved);
+  if (sumMs(resolved) > MAX_DELETION_LIMITS_SUM_SECONDS * 1000) {
+    throw new Error("The sum of the deletion limits is above one year");
+  }
   return resolved;
 }
 

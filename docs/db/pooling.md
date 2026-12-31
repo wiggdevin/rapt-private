@@ -17,13 +17,14 @@ The app connects through a transaction pooler (Supabase Supavisor or pgBouncer) 
 **The sum.** 1,500 orders an hour is 0.42 a second. If an order takes 30 units of work of 20 ms
 each, that is 0.42 x 30 x 0.02 = 0.25 connections busy on average. Five per instance leaves room for
 bursts of 20 times that. The 30 and the 20 ms are assumptions; measure them when the slices exist. A
-single statement is three round trips, which the 20 ms has to include.
+single statement is three round trips, which the 20 ms has to include. To measure, pass `onQuery` to `PlaneCDatabase`
+or `runMigrations`. It is called once per round trip, without the text or the values.
 Keep `instances x DATABASE_POOL_MAX` below the pooler's client limit.
 
 ## Rules behind a transaction pooler
 
 - Nothing depends on the session: no `LISTEN`, session advisory locks, `SET` or named prepared
-  statements. Timeouts are set inside each transaction. A single statement on `database.db` gets a
+  statements. Timeouts and the date format are set inside each transaction. A single statement on `database.db` gets a
   short transaction of its own, so it runs under the same limits. That costs two more round trips:
   put several reads in one `withTransaction`.
 - Use `database.withTransaction(async (tx) => ...)` for two or more writes. It retries SQLSTATE
@@ -62,8 +63,9 @@ other settings. For a private CA, add `?sslrootcert=/path/to/ca.crt` to the URL 
 
 ## The login role
 
-Create it by hand, once for each environment, without `BYPASSRLS` or ownership of any table. Set the
-same limits on it, for anything that connects without this client:
+Create it by hand, once for each environment, as a member of `rapt_app` and without `BYPASSRLS` or
+ownership of any table. The migration gives `rapt_app` timeouts, or warns and goes on when somebody else
+created that role. Postgres does not pass role settings on to members, so always set them on the login role:
 
 ```sql
 alter role <login role> set statement_timeout = '10s';
@@ -71,7 +73,8 @@ alter role <login role> set lock_timeout = '5s';
 alter role <login role> set idle_in_transaction_session_timeout = '10s';
 ```
 
-Behind a pooler, reconnect the server connections after changing them.
+They cover anything that connects without this client. Behind a pooler, reconnect the server
+connections after changing them.
 
 ## Server logs
 

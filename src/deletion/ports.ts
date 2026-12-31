@@ -22,7 +22,7 @@ export interface FencedOrderRecord {
   deletionStartedAtMs?: number;
   /** The second sweep may not begin before this. It can move later, never earlier. */
   horizonExpiresAtMs?: number;
-  /** When the first sweep was recorded as clean. A second sweep can only begin after that. */
+  /** Set when a clean result of a `first` sweep is accepted for the first time. Only then may a second sweep begin. */
   firstSweepDoneAtMs?: number;
 }
 
@@ -47,7 +47,10 @@ export interface ExternalCopyId {
 }
 
 export interface ExternalCopyConfirmation {
-  /** Who says that the copy is gone, and the ticket or request that proves it. References only, no customer data. */
+  /**
+   * Who says that the copy is gone, and the reference that proves it. An open ticket or a cancellation proves nothing:
+   * the copy may still exist. References only, no customer data.
+   */
   confirmedBy: string;
   evidenceRef: string;
 }
@@ -83,6 +86,7 @@ export type StagingGrantDecision =
  *   `ticket_already_used`.
  * - An error that leaves open whether the write was committed, such as a lost connection, means UNKNOWN. Repeat the call
  *   with the same input, or read the state. Each method says what a repeat does.
+ * - An order id that is not a string in the allowed form throws, in every method and before the lookup.
  * - An unknown order gives `null` from `getOrder`, an empty list of grants or promotions, and the refusal
  *   `order_not_found` from the three calls that need an ACTIVE order. Releasing a promotion does nothing and reserves
  *   nothing. The rest throw.
@@ -95,6 +99,7 @@ export interface DeletionAuthorizationStore {
   /**
    * ACTIVE only. The link lives `limits.maxTokenLifeSeconds`, and the store keeps its expiry and its limits. A repeat
    * adds another record, also in the same millisecond. One too many is harmless: the deletion waits for all of them.
+   * Throws if the limits add up to more than `MAX_DELETION_LIMITS_SUM_SECONDS`.
    */
   authorizeStagingGrant(request: {
     orderId: string;
@@ -162,6 +167,8 @@ export interface DeletionAuthorizationStore {
    * which is always PROVISIONAL: all or nothing. The horizon ends at the latest of `horizonMs` after the start and the
    * moment at which each grant ever given out has settled under its own limits.
    *
+   * On ACTIVE and DELETING orders, throws without changes unless `horizonMs` is a nonnegative whole number of
+   * milliseconds and the start plus that duration is within the calendar through year 9999 (see `deadlineAfter`).
    * On a DELETING order the generation and the start time stay, and only a later end of the horizon has an effect, so a
    * repeat changes nothing. On a DELETED order nothing has an effect.
    */
@@ -187,6 +194,7 @@ export interface DeletionReceiptRecord {
    * adjusted. Null before that, and after media was found again. On a FINAL one it is the time of the sweep that made it.
    */
   internalPrefixEmptyVerifiedAt: string | null;
+  /** True from the first clean second sweep on, also after media was found again. */
   horizonSatisfied: boolean;
   externalCopies: ExternalCopiesState;
   issuedAt: string;
@@ -274,7 +282,8 @@ export interface DeletionSweepStore {
    * and nothing elsewhere can put media back into our storage.
    *
    * A clean second sweep is refused as `clock_behind_receipt` while the store's clock is behind the issue time of the
-   * current receipt. So a verification time is always the real one, and never before the correction that it closes.
+   * current receipt or the time of any confirmation, also of one that made no revision. So a verification time is always
+   * the real one, and never before a confirmation or before the correction that it closes.
    *
    * A repeat gives `ticket_already_used`. After a lost answer, `listSweeps` has the result and `getReceipt` the receipt.
    */

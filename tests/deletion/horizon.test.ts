@@ -4,6 +4,8 @@ import {
   deadlineAfter,
   DEFAULT_DELETION_HORIZON_LIMITS,
   effectiveHorizonMs,
+  grantSettledAtMs,
+  MAX_DELETION_LIMITS_SUM_SECONDS,
   MAX_TIMESTAMP_MS,
   minimumDeletionHorizonMs,
   resolveHorizonLimits,
@@ -79,10 +81,20 @@ describe("deletion limits", () => {
 
   it("refuses limits that are fine one by one but too large together", () => {
     const half = Math.ceil(MAX_TIMESTAMP_MS / 2000);
-    expect(() => resolveHorizonLimits({ maxJobRuntimeSeconds: half })).not.toThrow();
-    expect(() => resolveHorizonLimits({ maxJobRuntimeSeconds: half, maxUploadTransferSeconds: half })).toThrow(
+    const limits = { ...DEFAULT_DELETION_HORIZON_LIMITS, maxJobRuntimeSeconds: half };
+    expect(() => minimumDeletionHorizonMs(limits)).not.toThrow();
+    expect(() => minimumDeletionHorizonMs({ ...limits, maxUploadTransferSeconds: half })).toThrow(
       "The sum of the deletion limits",
     );
+  });
+
+  it("allows a sum of one year for a new grant, and can still read a stored one with more", () => {
+    expect(MAX_DELETION_LIMITS_SUM_SECONDS).toBe(31_536_000);
+    // The other four add up to 760 seconds.
+    expect(minimumDeletionHorizonMs(resolveHorizonLimits({ maxJobRuntimeSeconds: 31_535_240 }))).toBe(31_536_000_000);
+    expect(() => resolveHorizonLimits({ maxJobRuntimeSeconds: 31_535_241 })).toThrow("above one year");
+    const limits = { ...DEFAULT_DELETION_HORIZON_LIMITS, maxJobRuntimeSeconds: 31_535_241 };
+    expect(grantSettledAtMs(0, { expiresAtMs: 0, limits })).toBe(31_536_001_000);
   });
 
   describe("every function that takes limits", () => {

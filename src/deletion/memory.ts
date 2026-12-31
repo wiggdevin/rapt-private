@@ -5,29 +5,29 @@ import {
   resolveHorizonLimits,
   type DeletionHorizonLimits,
 } from "./horizon.js";
+import { assertReference, plainCopyId, plainCopyIds } from "./input.js";
 import { assertFencedOrderId, isFinalKeyOf } from "./keys.js";
 import { firstReceiptRevision, nextReceiptRevision } from "./receipts.js";
-import {
-  EXTERNAL_COPY_KINDS,
-  type DeletionIncident,
-  type DeletionReceiptRecord,
-  type DurableDeletionStore,
-  type ExternalCopyConfirmation,
-  type ExternalCopyId,
-  type ExternalCopyList,
-  type ExternalCopyRecord,
-  type FencedOrderRecord,
-  type FenceDecision,
-  type FenceRefusal,
-  type PromotionRecord,
-  type StagingGrantDecision,
-  type StagingGrantRecord,
-  type SweepDecision,
-  type SweepKind,
-  type SweepRecord,
-  type SweepRefusal,
-  type SweepResultDecision,
-  type SweepResultRefusal,
+import type {
+  DeletionIncident,
+  DeletionReceiptRecord,
+  DurableDeletionStore,
+  ExternalCopyConfirmation,
+  ExternalCopyId,
+  ExternalCopyList,
+  ExternalCopyRecord,
+  FencedOrderRecord,
+  FenceDecision,
+  FenceRefusal,
+  PromotionRecord,
+  StagingGrantDecision,
+  StagingGrantRecord,
+  SweepDecision,
+  SweepKind,
+  SweepRecord,
+  SweepRefusal,
+  SweepResultDecision,
+  SweepResultRefusal,
 } from "./ports.js";
 
 interface OrderRow {
@@ -66,13 +66,12 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async getOrder(orderId: string): Promise<FencedOrderRecord | null> {
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     return row ? orderOf(row) : null;
   }
 
   async createActiveOrder(orderId: string): Promise<FencedOrderRecord> {
-    assertFencedOrderId(orderId);
-    let row = this.rows.get(orderId);
+    let row = this.find(orderId);
     if (!row) {
       row = {
         order: { orderId, deletionState: "ACTIVE", orderGeneration: 1, durableDeleteRecorded: false },
@@ -98,7 +97,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     const { orderId, limits: givenLimits } = request;
     const limits = resolveHorizonLimits(givenLimits);
     const expiresAtMs = deadlineAfter(this.nowMs(), limits.maxTokenLifeSeconds * 1000);
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     const reason = stateRefusal(row);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
     const generation = row.order.orderGeneration;
@@ -107,7 +106,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async listStagingGrants(orderId: string): Promise<StagingGrantRecord[]> {
-    return structuredClone(this.rows.get(orderId)?.grants ?? []);
+    return structuredClone(this.find(orderId)?.grants ?? []);
   }
 
   async registerPromotion(request: {
@@ -119,7 +118,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     const { orderId, generation, promotionId, finalKey } = request;
     assertReference(promotionId, "promotion id");
     const registeredAtMs = this.nowMs();
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     const reason = refusal(row, generation);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
     if (!isFinalKeyOf(finalKey, orderId)) throw new Error("The final key is not one of this order");
@@ -133,14 +132,14 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
 
   async releasePromotion(orderId: string, promotionId: string): Promise<void> {
     assertReference(promotionId, "promotion id");
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     if (!row) return;
     row.releasedPromotionIds.add(promotionId);
     row.promotions.delete(promotionId);
   }
 
   async listPromotions(orderId: string): Promise<PromotionRecord[]> {
-    return structuredClone([...(this.rows.get(orderId)?.promotions.values() ?? [])]);
+    return structuredClone([...(this.find(orderId)?.promotions.values() ?? [])]);
   }
 
   async authorizeExternalCopy(
@@ -149,7 +148,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     const { orderId, generation, copyId, kind } = request;
     const copy = plainCopyId({ copyId, kind });
     const nowMs = this.nowMs();
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     const reason = refusal(row, generation);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };
     // A confirmed copy is gone. Media that is sent again is another copy and needs its own id.
@@ -236,6 +235,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void> {
+    assertFencedOrderId(orderId);
     if (!this.isDeleteOrderDurable(orderId, orderGeneration)) this.deleteOrders.push({ orderId, orderGeneration });
   }
 
@@ -290,19 +290,19 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async listSweeps(orderId: string): Promise<SweepRecord[]> {
-    return structuredClone(this.rows.get(orderId)?.sweeps ?? []);
+    return structuredClone(this.find(orderId)?.sweeps ?? []);
   }
 
   async getReceipt(orderId: string): Promise<DeletionReceiptRecord | null> {
-    return structuredClone(this.rows.get(orderId)?.receipts.at(-1) ?? null);
+    return structuredClone(this.find(orderId)?.receipts.at(-1) ?? null);
   }
 
   async listReceiptRevisions(orderId: string): Promise<DeletionReceiptRecord[]> {
-    return structuredClone(this.rows.get(orderId)?.receipts ?? []);
+    return structuredClone(this.find(orderId)?.receipts ?? []);
   }
 
   async listIncidents(orderId: string): Promise<DeletionIncident[]> {
-    return structuredClone(this.rows.get(orderId)?.incidents ?? []);
+    return structuredClone(this.find(orderId)?.incidents ?? []);
   }
 
   /** Appends a revision if there is something new to say, and an incident if a FINAL one had said that nothing was left. */
@@ -331,8 +331,14 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
     return assertTimestampMs(this.now().getTime(), "The store clock");
   }
 
+  /** The only lookup by an id that a caller gave. */
+  private find(orderId: string): OrderRow | undefined {
+    assertFencedOrderId(orderId);
+    return this.rows.get(orderId);
+  }
+
   private mustFind(orderId: string): OrderRow {
-    const row = this.rows.get(orderId);
+    const row = this.find(orderId);
     if (!row) throw new Error(`Unknown order ${orderId}`);
     return row;
   }
@@ -395,38 +401,24 @@ function cleanResultRefusal(row: OrderRow, sweep: SweepRecord, nowMs: number): S
   // The clock went back since the sweep began, so it may have begun too early.
   if (sweep.kind === "second" && nowMs < sweep.horizonExpiresAtMs) return "horizon_not_passed";
   if (sweep.seq <= row.outdatedUpToSeq) return "older_than_a_finding";
-  // The receipt would have to say that our storage was verified at a time that is not the real one.
-  if (sweep.kind === "second" && nowMs < Date.parse(currentReceipt(row).issuedAt)) return "clock_behind_receipt";
+  if (sweep.kind === "second" && isBehindReceipt(row, nowMs)) return "clock_behind_receipt";
   return null;
+}
+
+/**
+ * The receipt would have to say that our storage was verified at a time that is not the real one. Not every confirmation
+ * has a revision of its own, so their times count too.
+ */
+function isBehindReceipt(row: OrderRow, nowMs: number): boolean {
+  if (nowMs < Date.parse(currentReceipt(row).issuedAt)) return true;
+  for (const { confirmation } of row.externalCopies.values()) {
+    if (confirmation && nowMs < confirmation.recordedAtMs) return true;
+  }
+  return false;
 }
 
 function currentReceipt(row: OrderRow): DeletionReceiptRecord {
   return structuredClone(row.receipts.at(-1)!);
-}
-
-/** Ids and references end up in logs and receipts, so free text is refused. The value is not repeated in the error. */
-function assertReference(value: string, name: string): void {
-  if (typeof value !== "string" || !/^[A-Za-z0-9_.:-]{1,120}$/.test(value)) throw new Error(`Invalid ${name}`);
-}
-
-/** Reads each field once. What was checked here is what is compared and stored. */
-function plainCopyId({ copyId, kind }: ExternalCopyId): ExternalCopyId {
-  assertReference(copyId, "external copy id");
-  if (!EXTERNAL_COPY_KINDS.includes(kind)) throw new Error("Unknown kind of external copy");
-  return { copyId, kind };
-}
-
-/** Reads the length once, and copies each entry before it reads the next: two entries may be one object that changes. */
-function plainCopyIds(given: readonly ExternalCopyId[]): ExternalCopyId[] {
-  if (!Array.isArray(given)) throw new Error("The external copies are not a list");
-  const { length } = given;
-  const copies: ExternalCopyId[] = [];
-  for (let index = 0; index < length; index++) {
-    const entry: ExternalCopyId | undefined = given[index];
-    if (!entry) throw new Error("An external copy is missing from the list");
-    copies.push(plainCopyId(entry));
-  }
-  return copies;
 }
 
 function orderOf(row: OrderRow): FencedOrderRecord {

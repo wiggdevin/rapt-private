@@ -296,6 +296,19 @@ describeWithDatabase("migration runner", (t) => {
     expect(rows[0]).toEqual({ t: null });
   });
 
+  it("reports every query, also the ones around a migration", async () => {
+    await migrate();
+    let queries = 0;
+    const onQuery = () => void queries++;
+    await migrate({ onQuery });
+    // BEGIN, the advisory lock, a timeout, the schema, the table, the history and COMMIT.
+    expect(queries).toBe(7);
+    queries = 0;
+    await expect(migrate({ onQuery, migrations: [...files, extra(files.length, "select 1/0;")] })).rejects.toThrow("22012");
+    // No COMMIT, but a timeout, the migration and ROLLBACK.
+    expect(queries).toBe(9);
+  });
+
   const absent = async (table: string) => (await t.sql.query("select to_regclass($1) is null as absent", [table])).rows[0].absent;
 
   it.each(["CREATE TABLE piece (id int); COMMIT; SELECT 1/0;", "CREATE TABLE piece (id int); ROLLBACK;"])(
@@ -578,4 +591,4 @@ describeWithDatabase("migration runner", (t) => {
     const next = extra(files.length, "create table later (id text);", "later");
     expect((await migrate({ migrations: [...files, next] })).applied).toEqual([next.tag]);
   });
-});
+}, { migrate: false });
