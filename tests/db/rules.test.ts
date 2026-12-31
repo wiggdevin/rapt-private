@@ -14,6 +14,9 @@ const tableNames = Object.values<unknown>(schema)
   .map((table) => getTableConfig(table).name)
   .sort();
 
+/** What rapt_app may do with a table that is not of the class `deletable`. */
+const rights: Record<string, string> = { audit_log: "INSERT,SELECT" };
+
 it("makes ids that are safe in a path and do not repeat", () => {
   const ids = Array.from({ length: 1_000 }, () => newId("ord"));
   expect(new Set(ids).size).toBe(1_000);
@@ -58,7 +61,7 @@ describeWithDatabase("shared rules", (t) => {
     expect(tables.rows).toEqual(tableNames.map((name) => ({ name, rls: true })));
     const { rows } = await q(`select table_name as name, string_agg(privilege_type, ',' order by privilege_type) as may
       from information_schema.role_table_grants where grantee = 'rapt_app' and table_schema = 'public' group by 1`);
-    expect(rows).toEqual([{ name: "audit_log", may: "INSERT,SELECT" }]);
+    expect(rows).toEqual(tableNames.map((name) => ({ name, may: rights[name] ?? "DELETE,INSERT,SELECT,UPDATE" })));
   });
 
   it("gives each class its own rights, and nothing to a table no migration names", async () => {

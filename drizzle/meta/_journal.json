@@ -1,3 +1,6 @@
 {
-  "entries": [{ "idx": 0, "tag": "0000_shared_rules" }]
+  "entries": [
+    { "idx": 0, "tag": "0000_shared_rules" },
+    { "idx": 1, "tag": "0001_sign_in_tables" }
+  ]
 }

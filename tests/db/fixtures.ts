@@ -1,0 +1,48 @@
+import { createHash, randomBytes } from "node:crypto";
+import type pg from "pg";
+
+/** Raw-SQL fixtures, so each constraint is tested against Postgres and not through a helper. */
+export type Row = Record<string, unknown>;
+export type Client = Pick<pg.Client, "query">;
+
+let counter = 0;
+export const uid = (prefix: string): string => `${prefix}_${++counter}_${randomBytes(4).toString("hex")}`;
+export const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+export async function insert(client: Client, table: string, row: Row): Promise<void> {
+  const keys = Object.keys(row);
+  await client.query(
+    `insert into ${table} (${keys.map((k) => `"${k}"`).join(", ")}) values (${keys.map((_, i) => `$${i + 1}`).join(", ")})`,
+    keys.map((k) => row[k]),
+  );
+}
+
+export async function seedUser(client: Client, role: "owner" | "operator" | "agent"): Promise<string> {
+  const id = uid("usr");
+  await insert(client, "auth_users", { id, name: role, email: `${id}@example.test`, role });
+  return id;
+}
+
+/** An open invite. `created_by` stays empty, as for the first owner and for a recovery, unless given. */
+export async function seedInvite(client: Client, userId: string, overrides: Row = {}): Promise<string> {
+  const id = uid("inv");
+  await insert(client, "auth_enrollment_invites", { id, token_sha256: sha256(id), user_id: userId, expires_at: new Date(Date.now() + 1_800_000), ...overrides });
+  return id;
+}
+
+/** Spends an invite on a credential, as the sign-in code does right before the passkey is stored. */
+export const spendInvite = (client: Client, id: string, credentialId: string) =>
+  client.query("update auth_enrollment_invites set consumed_at = clock_timestamp(), credential_id = $2 where id = $1", [id, credentialId]);
+
+export const passkeyRow = (userId: string, credentialId: string): Row => ({
+  id: uid("pk"), user_id: userId, public_key: "x", credential_id: credentialId, counter: 0, device_type: "singleDevice", backed_up: false,
+});
+
+/** A passkey, enrolled through an invite like every other. */
+export async function seedPasskey(client: Client, userId: string): Promise<{ id: string; credentialId: string }> {
+  const credentialId = uid("cred");
+  await spendInvite(client, await seedInvite(client, userId, { created_by: userId }), credentialId);
+  const row = passkeyRow(userId, credentialId);
+  await insert(client, "auth_passkeys", row);
+  return { id: row.id as string, credentialId };
+}
