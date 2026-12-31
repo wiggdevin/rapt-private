@@ -125,7 +125,7 @@ commit;
 
 The kit is in `tests/deletion/store-kit*.ts`. It uses the methods of the interface only, and never looks into a store. A
 store is done when every check passes. `store-kit.test.ts` runs the kit against the reference store and
-against another correct one. It also has five faulty stores and four useless harnesses that the kit must reject.
+against another correct one. It also has eight faulty stores and eight useless harnesses that the kit must reject.
 
 ```ts
 describeDeletionStore("Postgres", openFixture, [...ORDER_CHECKS, ...COPY_CHECKS, ...SWEEP_CHECKS]);
@@ -135,7 +135,8 @@ There are two kinds of checks. The first kind states a rule of `ports.ts` with i
 one write and gives three checks:
 
 - **While it runs, another call comes.** The results and the final state must be those of one of the possible orders in
-  which the calls could have come one after the other. The kit gets these from the same store.
+  which the calls could have come one after the other. The kit gets these from the same store. A call with an old
+  generation for an order that is not ACTIVE may be refused for either reason, because both are true.
 - **The connection is lost.** The state is the one before the call or the one after it, and a repeat works.
 - **Another connection reads.** It sees the state before the call or the one after it, and never goes back.
 
@@ -147,7 +148,7 @@ one write and gives three checks:
 |---|---|
 | `store`, `other` | Two stores on the same database, each with its own connection |
 | `clock` | The store's clock, under control of the test. It stands still until `advance` moves it, also backwards. Put `clock_timestamp()` behind a function that the test can replace |
-| `overlap` | Runs `call` on the connection of `store` and holds it at its n-th pause point. Then it starts `meanwhile`, and lets `call` go on when `meanwhile` has ended or waits for a lock. `pg_blocking_pids` shows the wait |
+| `overlap` | Runs `call` on the connection of `store` and holds it at its n-th pause point. Then it starts `meanwhile` from there, inside the store's own method, and lets `call` go on when `meanwhile` has ended or waits for a lock. `pg_blocking_pids` shows the wait |
 | `cut` | Ends the connection of `call` at its n-th pause point. The next call gets a new connection |
 | `deleteOrderLogs` | Reads the entries of `DELETE_ORDER` from each of the two logs itself, not through the store |
 | `dispose` | Closes the connections. The database need not be emptied: every check uses new order ids |
@@ -156,9 +157,17 @@ one write and gives three checks:
 statements. There is one point before each statement, BEGIN and COMMIT included, and one more when the last statement
 has been answered and the method has not returned yet. A cut there loses the answer of a call that is committed.
 
-The kit fails with a message that starts with `Harness:` if a call was never held or cut, if the second call did not
-start during the first one, if a cut call still got its answer, or if a write was not cut both before and after its
-commit. It cannot see a point that is missing between two statements. So show first that the harness works: give it a
+Start `meanwhile` in that wrapper. The kit follows the async context of `call` and does not believe an `overlap` that
+starts `meanwhile` beside it. A signal that goes through an event emitter or a queue can lose that context.
+
+The kit fails with a message that starts with `Harness:` in these cases:
+
+- A call was never held or cut.
+- The second call did not start from inside the first one, or one of them was still running at the end.
+- The first call never waited at a pause point until the second one had ended.
+- A cut call still got its answer, or a write was not cut both before and after its commit.
+
+It cannot see a point that is missing between two statements. So show first that the harness works: give it a
 store that commits between the lock and the write, and see the kit reject it.
 
 ### What it does not show
