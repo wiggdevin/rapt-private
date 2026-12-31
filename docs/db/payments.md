@@ -85,8 +85,8 @@ its payment that is being written, and the payment for its refund. These writes 
 - **The order of locks** is ids, payment, order, fence. A transaction that locks an order first and then writes here can
   deadlock. So can two reports of the same refund or dispute:
   - One by a plain `update`, which locks the row before the payment, and one by an insert.
-  - Two by `on conflict do update`, when one of them adds an id and no stored payment has both ids. Each locks the ids that
-    it names, then the row, and then the ids that only the row has.
+  - Two by `on conflict do update` that name different ids of it, when no stored payment has both. Each locks the ids that
+    it names, then the row, and then the ids that only the row has. Neither has to add an id for that.
 
   Calling `rapt_payments_lock` first, with every id of the report and of the stored row, avoids all of these.
   `PlaneCDatabase.withTransaction` repeats a deadlock.
