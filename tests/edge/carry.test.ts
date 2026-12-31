@@ -299,6 +299,21 @@ describe("restrictions carried from the published manifest", () => {
       expect(() => buildEdgeContent(ledger, [])).toThrow("ref_key_unknown");
       expect(() => carryRestrictions(buildEdgeContent(ledger, [refs]), m.content, at)).toThrow("ref_key_unknown");
     });
+
+    // The types forbid it, but settings can be read by plain JavaScript or through a cast.
+    const REFUSED = expect.objectContaining({ name: "EdgePublishRefusedError", code: "ref_key_unknown" });
+    const noList = [undefined, null];
+
+    it.each(noList)("building refuses when the list of keys is %s", (missing) => {
+      const ledger = { readAtMs: T0, ...snapshot({ seq: 11 }) };
+      expect(() => buildEdgeContent(ledger, missing as unknown as EdgeRefDeriver[])).toThrow(REFUSED);
+    });
+
+    it.each(noList)("carrying over refuses when the list of keys is %s", (missing) => {
+      const ledger = { readAtMs: T0, ...snapshot({ seq: 11 }) };
+      const at = { published: { epoch: 1, seq: 10 }, snapshot: ledger, refs: missing as unknown as EdgeRefDeriver[] };
+      expect(() => carryRestrictions(buildEdgeContent(ledger, [refs]), m.content, at)).toThrow(REFUSED);
+    });
   });
 
   describe("a changed ref key", () => {

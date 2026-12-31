@@ -317,7 +317,7 @@ Reinstating the edition does not lift it, also not when the row is gone. To turn
 | `restriction_unreadable` | See above | Repair the row at once |
 | `published_shard_unreadable` | A shard that must change is gone or damaged, so nobody knows what was restricted in it | See below |
 | `ref_key_unknown` | There is no ref key at all, or the published refs were made with one we do not have | Set the key. Pass the old one in `previousRefs` |
-| `shard_too_large` | One edition needs a shard above 4 MiB, which players refuse. It stops **every** publication, also of withdrawals elsewhere | At once: see "One manifest or shards" |
+| `shard_too_large` | A shard is too large (above 4 MiB, which players refuse) and cannot be split further. It stops **every** publication, also of withdrawals elsewhere | At once: see "One manifest or shards" |
 | `pointer_missing` | No head object | First launch or lost object: `bootstrap({ generation })` |
 | `pointer_exists` | `bootstrap` was called although a head exists | Call `publish()` |
 | `pointer_untrusted` | The head's signature does not verify | Something else wrote it. Investigate before deleting it |
@@ -400,10 +400,11 @@ withdrawn copies of one edition make a shard of 48 KB: `shard_over_target`, slow
 at about 20,000 withdrawn copies in one edition.
 
 The hard limit is 4 MiB (`EDGE_MAX_SHARD_BYTES`, the same constant in builder and player), about 220,000 withdrawn
-copies of one edition, or half of that while `previousRefs` holds one old key. A larger shard is not built: the
-publication is refused with `shard_too_large` and the old head stays until it expires. Then **every** card is
-"temporarily unavailable", so act within 10 minutes. Withdrawing the edition does not help on its own, because its copies
-are still listed. Withdraw the edition **and** leave the copies that are not public yet out of the ledger's answer. The
+copies, or half of that while `previousRefs` holds one old key. They are usually of one edition, but two editions can
+share a shard even at 256 shards, and then they count together. A shard that is too large and cannot be split further is
+not built: the publication is refused with `shard_too_large` and the old head stays until it expires. Then **every**
+card is "temporarily unavailable", so act within 10 minutes. Withdrawing the edition does not help on its own, because
+its copies are still listed. Withdraw the edition **and** leave the copies that are not public yet out of the ledger's answer. The
 edition's withdrawal covers them. Do not reinstate it before the format has changed and those copies are listed again.
 
 A heartbeat is one PUT and one GET of the head, and one HEAD and one GET of every shard. A publication also reads each
