@@ -34,15 +34,18 @@ export async function runMigrations(
   const client = new pg.Client({ ...connection, application_name: "rapt-plane-c-migrate", connectionTimeoutMillis: 10_000 });
   // An idle disconnect would otherwise crash the process; the next query reports it.
   client.on("error", () => {});
-  // A migration can go on after something it could not do; whoever runs it has to know.
+  // A migration can go on after something it could not do; whoever runs it has to know. The severity
+  // comes in the server's language, the code (class 01) does not.
+  const warnings: string[] = [];
   client.on("notice", (notice) => {
-    if (notice.severity === "WARNING") options.log?.(`warning: ${notice.message}`);
+    if (notice.severity === "WARNING" || notice.code?.startsWith("01")) warnings.push(`warning: ${notice.message}`);
   });
   await client.connect();
   const applied: string[] = [];
   try {
     for (;;) {
       const tag = await applyNext(client, migrations, timeouts);
+      for (const line of warnings.splice(0)) options.log?.(line);
       if (tag === null) return { applied, alreadyApplied: migrations.length - applied.length };
       applied.push(tag);
       options.log?.(`applied ${tag}`);

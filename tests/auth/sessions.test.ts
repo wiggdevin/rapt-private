@@ -229,7 +229,7 @@ describeWithDatabase("sessions and enrolment", (test) => {
          insert into auth_enrollment_invites (id, token_sha256, user_id, expires_at) values ('inv_recovery', repeat('a', 64), new.user_id, now() + interval '30 minutes');
          return new; end $$;
        create trigger test_recover after update on auth_enrollment_invites for each row execute function test_recover()`,
-      "drop function test_recover() cascade",
+      "drop function test_recover() cascade; delete from auth_enrollment_invites where id = 'inv_recovery'",
       () => browser.enroll(invite),
     );
     expect(result).toMatchObject({ status: 403, body: { error: "invite_invalid" } });

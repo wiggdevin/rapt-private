@@ -238,6 +238,7 @@ describeWithDatabase(
     });
 
     it("passes on a warning, and reads backslashes in strings the way the check does", async () => {
+      await runMigrations(t.connection());
       await t.sql.query(`alter database ${t.name} set standard_conforming_strings = off`);
       try {
         const lines: string[] = [];
@@ -247,6 +248,22 @@ describeWithDatabase(
         expect((await t.sql.query("select v from slash")).rows).toEqual([{ v: "\\" }]);
       } finally {
         await t.sql.query(`alter database ${t.name} reset standard_conforming_strings; drop table if exists slash; delete from rapt_migrations.applied where tag like '%_extra'`);
+      }
+    });
+
+    it("rejects when its log fails on a warning", async () => {
+      await runMigrations(t.connection());
+      const next = extra(files.length, "do $$ begin raise warning 'not done'; end $$", "warn");
+      try {
+        const run = runMigrations(t.connection(), {
+          migrations: [...files, next],
+          log: (line) => {
+            if (line.startsWith("warning")) throw new Error("log failed");
+          },
+        });
+        await expect(run).rejects.toThrow("log failed");
+      } finally {
+        await t.sql.query("delete from rapt_migrations.applied where tag like '%_extra'");
       }
     });
 

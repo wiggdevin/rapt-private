@@ -74,7 +74,9 @@ Shared types and helpers:
 
 Insert the job as `queued` with the order's current `order_generation` and add its lines. To claim it, set
 `submitting`, raise `attempts` by one and set `lease_owner` and `lease_expires_at` in one update, then
-call the vendor. A refusal named after the order, the customer or the payment
+call the vendor. Claim inside `withTransaction`: a claim that meets a change to one of its editions fails
+with SQLSTATE 40001 and is tried again. If 40001 still comes out, nothing was claimed; leave the job and
+claim it later. A refusal named after the order, the customer or the payment
 (see "Eligibility" in [schema.md](schema.md)) means it may not be printed: cancel the job.
 Make the lease longer than the vendor call's timeout.
 
