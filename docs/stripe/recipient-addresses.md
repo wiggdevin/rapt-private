@@ -72,7 +72,7 @@ The mail code does none of these steps. It checks the stored form and refuses an
 - **ASCII only before the `@`.** Such an address needs mail servers that support SMTPUTF8 all the way.
   Not all do. Amazon SES, for one, [says it does not](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_Destination.html),
   and asks for Punycode in the domain. It is better to tell the buyer before they pay.
-- **Lower case.** The database pull request stores a buyer's address in lower case and checks that. A mail
+- **Lower case.** `customers.email` holds a buyer's address in lower case, and the database checks that. A mail
   server may treat `Buyer@` and `buyer@` as two mailboxes, but in practice they are one.
 - **The signs before the `@`** are the ones the mail standard allows without quotes.
 - **The browser's own check is not enough.** `<input type="email">` takes `buyer@localhost` and

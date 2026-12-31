@@ -40,7 +40,7 @@ email and address. Read an event in the Stripe Dashboard by its id if you need t
 ## May this card play or print?
 
 Ask `OrderCommands.mayPlayOrPrint(orderId)`. It is yes when the order was paid, it has not been canceled
-since, its deletion has not started, and no restriction names its payment intent or its charge. It counts
+or refunded since, its deletion has not started, and no restriction names its payment intent or its charge. It counts
 both kinds of restriction:
 
 - **Pending**, written with the inbox row. It covers the time until the event is processed, however
@@ -200,11 +200,11 @@ it. It says what it leaves out.
 
 | Area | Required behavior |
 |---|---|
-| Isolation | Use short `READ COMMITTED` transactions, consistent with PR #4's trigger requirements. Use conditional writes and unique constraints for concurrency. When a method takes a lock and then looks at other rows, the lock is a statement of its own, and the rest follows in later statements of the same transaction. A single statement does not see what was committed while it waited for the lock. This goes for `ensurePending`, `moveToAccounting` and the sum of refunds. |
+| Isolation | Use short `READ COMMITTED` transactions, which the triggers of the tables require. Use conditional writes and unique constraints for concurrency. When a method takes a lock and then looks at other rows, the lock is a statement of its own, and the rest follows in later statements of the same transaction. A single statement does not see what was committed while it waited for the lock. This goes for `ensurePending`, `moveToAccounting` and the sum of refunds. |
 | Inbox identity | Unique `event_id`, with account/mode separation if identifiers share infrastructure. Commit before acknowledgment. |
 | Inbox columns | `event_id`, event type, provider creation time, received time or sequence, mode, API-version indicator, reduced facts JSON, lane, status, attempt, `due_at`, safe review/error code. Include searchable payment-intent and charge references for restrictions. |
-| Claims | Atomically select and lease due waiting or expired rows using `FOR UPDATE SKIP LOCKED`, deterministic ordering, an incremented attempt and a database-clock deadline. Commit before external work. |
-| Lease fencing | Conditional completion and release on event ID, leased state, attempt and unexpired deadline. A timed-out worker must never overwrite a newer owner. |
+| Claims | Atomically select and lease due waiting or expired rows using `FOR UPDATE SKIP LOCKED`, deterministic ordering, an incremented attempt and a database-clock deadline, counted from `clock_timestamp()`. Commit before external work. |
+| Lease fencing | Conditional completion and release on event ID, leased state, attempt and unexpired deadline, by `clock_timestamp()` and after the row is locked. A timed-out worker must never overwrite a newer owner. |
 | Commands | Unique command ID committed with the effect. Unique payment-intent and session ownership, atomic order transition, and immutable accepted commercial facts. |
 | Repeated payment | Keep the session, charge, amount and currency of an applied `mark_paid` with its command id. A repeat that differs in any of them is rejected with a review code, never answered as a duplicate. |
 | Charge ownership | A charge belongs to one order, and an order has one charge. Unique constraint on the charge id. |
@@ -235,18 +235,25 @@ How that maps to the ports:
 - **The same restriction,** here and in `ensurePending`, means `sameRestriction`: equal event id, payment
   intent and charge. Two nulls are equal in this one comparison, so use `is not distinct from`.
 - **The review queue** can sort on the `hold`. Add it to the row in `complete`.
-- **`complete`, `release` and `moveToAccounting`** all have `where event_id = $1 and status = 'leased'
-  and attempt = $2 and due_at > now()`. Finishing late is not allowed, even if nobody else has claimed
-  the event yet. It is safe to do the work again.
+- **`complete`, `release` and `moveToAccounting`** lock the inbox row first, in a statement of its own (`select ... for
+  update`). Then all of them have `where event_id = $1 and status = 'leased' and attempt = $2 and due_at >
+  clock_timestamp()`. `now()` is when the transaction began, and without the lock the time can be checked before a wait
+  and not again after it. Finishing late is not allowed, even if nobody else has claimed the event yet. It is safe to do
+  the work again.
 - **`apply`** stores the `review` it returned with the command id, and returns it again for a repeat.
   Otherwise a crash right after the commit would lose the review. `paymentConflict`, `refundFits`,
   `refundsExceed`, `refundSupersedes` and `disputeSupersedes` in `commands.ts` are the rules it needs.
-  `mark_paid` and the refund and dispute commands first take `pg_advisory_xact_lock` on every payment intent
-  id and charge id they name, hashed and in sorted order. Then they lock the payment row, if there is one.
-  The row alone is not enough: while the payment is still being written there is none, and the refund would
-  be kept aside for good. **`withdraw_playback` takes neither lock.**
-- **`mayPlayOrPrint`** on the tables of the database pull request: `paid_at` is set, the status is not
-  `canceled` and `deletion_state` is `ACTIVE`. Do not ask for the status `paid`, because it moves on to
+  A refund or dispute command first calls `rapt_payments_lock` with the refund or dispute id alone and reads the stored
+  row. Then it calls it again with every payment id that the command and that row name. `mark_paid` does the same
+  with the ids of the kept refunds and disputes that it will write, and looks for them again after the second call. A
+  refund total only needs that one. Each call is a statement of its own. The second one locks the stored payment, and an id that has no
+  stored payment yet. The steps are in [payments](../db/payments.md#two-connections-at-once).
+  Two commands for a stored payment take turns even if each names only one of its ids, and a refund cannot miss a payment that is still being
+  written. Then read the payment row by either id, and add up the refunds that have its payment intent **or** its
+  charge, not only the id of the command. A lock on the payment row is not needed, and `rapt_app` has no right to
+  one. **`withdraw_playback` takes no such lock.**
+- **`mayPlayOrPrint`** is `select rapt_orders_may_play_or_print($1)`: the order has its payment, the status is not
+  `canceled` or `refunded` and `deletion_state` is `ACTIVE`. Do not ask for the status `paid`, because it moves on to
   printing and delivery. It reads both restriction tables in **one statement**. Two statements could look at
   the permanent table just before the handover and at the pending table just after it, and miss the
   restriction in both. Do not store the answer. `mark_paid` and `withdraw_playback` can commit at the
@@ -266,7 +273,7 @@ can come first.
 |---|---|---|
 | `mayPlayOrPrint` | Any pending or permanent restriction on the order's payment | Payment intent **or** charge. The order has both, because `mark_paid` always carries the charge |
 | `ensurePending`, `moveToAccounting`, a repeated `withdraw_playback` | The restriction this event has set | Event id, the unique key. The first two then compare both ids with those of the stored event |
-| `mark_paid` | Refunds and disputes kept aside for this payment | Payment intent **or** charge |
+| `mark_paid` | Refund and dispute commands kept aside for this payment | Payment intent **or** charge |
 | The refund and dispute commands | The order whose payment they are about | Payment intent **or** charge |
 | `mark_paid` | Another order with this payment | Payment intent **or** charge. Both are unique on the order |
 
@@ -282,31 +289,29 @@ What a restriction can name:
 So put an index on each of the two columns in both restriction tables and in the table for the ones set
 aside. An `or` over two indexed columns uses both indexes.
 
-### Fitting it to the database pull request
+### Fitting it to the database
 
-The inbox table is built with this adapter. The database pull request leaves it out on purpose. An order
-with the status `payment_failed` stays that way there, so make sure that `payable` is then false.
+The tables are there, except the inbox, the ids of applied commands with their reviews, and the stored checkout request.
+Those are built with this adapter. The rules of the tables are in [payments](../db/payments.md) and
+[orders](../db/orders.md). What the adapter has to do about them:
 
-These parts of it do not fit yet. Seen at its commit `e4ea318`:
-
-| There | Needed |
+| There | The adapter |
 |---|---|
-| `payment_restrictions.stripe_payment_intent_id` cannot be null, and there is no charge id | Both ids, as above. `rapt_order_block_reason` has to look by charge as well |
-| `payment_restrictions` has no event id. It is unique on intent, `kind` and `provider_ref` | The event id, unique where there is one. One refund has several events, and the handover looks for the restriction of its own |
-| `kind` is `refund` or `dispute` | `inquiry` too, or the review queue cannot put inquiries first |
-| An order cannot go from `payment_failed` to `paid` | If a `mark_paid` still comes for it, let it through, as `InMemoryOrderCommands` does, or reject the command with a review reason, so that a person sees the money |
-| `refunds_within_payment` refuses a refund that takes the sum above the payment | Relax it for refunds that Stripe reported, or keep such a refund in the table for the ones set aside. Return the review |
-| `refunds_transition` lets a succeeded refund change no more | Allow `failed`, `canceled` and `requires_action` after `succeeded`. A bank can send a refund back [for up to 30 days](https://docs.stripe.com/refunds) |
-| `disputes_transition` lets a decided dispute change no more | Take the newer status, or in the same second the one that `disputeSupersedes` picks |
-| An order can have several succeeded payments, because a customer can be charged twice | One payment that counts for the order, set once by `mark_paid`. `mayPlayOrPrint`, `rapt_order_block_reason` and the order's books go by that one alone. A second payment gets `paid_by_another_payment`. If you keep a row for it, its refund must not take the card off |
-| `refunds` and `disputes` have no time from Stripe, only `created_at` and `updated_at` | When Stripe created the event that the status comes from (`occurredAt`). `refundSupersedes` and `disputeSupersedes` compare it. Without it an older event that comes late wins |
-| The triggers `refunds_restrict` and `disputes_restrict` write restrictions without an event id | None of that for what Stripe reports: `withdraw_playback` has written the restriction of the event before its row comes in. A refund that we ask for ourselves has no event yet, so its restriction has no event id. `ensurePending` and `moveToAccounting` must not take it for the one of an event |
+| `pending_restrictions` and `payment_restrictions` have both ids, either of them nullable, and are unique on the event id alone. One that we ask for ourselves has no event id | Writes with `on conflict (event_id) do nothing`. `ensurePending` and `moveToAccounting` look by event id, so they never take one of ours for the one of an event |
+| A pending restriction goes only after the permanent one of its event with the same two ids. Otherwise the delete is refused with `pending_restrictions_handover` | Looks first, and returns false |
+| Inserting the payment makes the order `paid`. An order has one payment, set once | `mark_paid` inserts it and never updates the status. A second payment gets `paid_by_another_payment` |
+| An order that is `payment_failed` or `canceled`, or whose deletion has started, takes no payment. `payment_failed` stays that way | Makes `payable` false, and rejects a `mark_paid` that still comes with a review reason, so that a person sees the money |
+| `refunds` and `disputes` keep whatever was reported, also above the payment and after a final status. Each row holds only the latest report | Checks `contradicts` and `refundFits` before it writes the row, also for an older report, and returns the review instead. While the payment is not there, it writes no row and keeps each command by its event id. `mark_paid` takes the kept ones one by one, with the same checks as `memory.ts`, and does not rely on a row that came first |
+| `occurred_at` is when Stripe created the event. An older report can only add a missing id | Locks the refund or dispute id and reads the row. Then compares with `refundSupersedes` or `disputeSupersedes`. The loser writes only its ids, also in the same second. The number of rows does not say whether the status was taken |
+| A refund or dispute row keeps the ids it has. Another one is refused with `write_once`, also in an older report | Compares them first, before the times, and returns `payment_reference_conflict` |
+| `refund_totals` has a row per event | Takes the highest that fits |
+| Refunds and disputes write no restriction | `withdraw_playback` has written it before |
 
 A trigger that refuses what Stripe has reported makes `apply` fail. The event is then retried for ever, and
 nobody is asked.
 
-**Turning a card back on.** An owner does it with a reinstatement record, which the database pull request
-adds. `mayPlayOrPrint` then has to weigh that record against the restrictions it names. Do not delete the
+**Turning a card back on.** An owner does it with a reinstatement record, which has no
+table yet. `mayPlayOrPrint` then has to weigh that record against the restrictions it names. Do not delete the
 permanent restriction for it. A repeat delivery of the old event would find none, and take the card off
 again.
 
@@ -338,7 +343,7 @@ in a test database, delete them.
 | `WebhookInbox.moveToAccounting(claimed)` is new | See `moveToAccounting` above |
 | `WebhookInbox.claim` orders by due time and takes a third lane, `accounting`. `ClaimedEvent` has the `lane` it was claimed from | Return it. `HandledEvent.lane` stays the lane the event started in |
 | `WebhookInbox.release` takes `failure`, a `FailureCode`, instead of `errorName` | Rename the column. It holds one of `FAILURE_CODES` |
-| `complete`, `release` and `moveToAccounting` refuse a lease that has run out | Add the deadline to the condition |
+| `complete`, `release` and `moveToAccounting` refuse a lease that has run out | Add the deadline to the condition, by `clock_timestamp()` and after locking the row |
 | `InboxOutcome` with `needs_review` has a `hold`, and its `reason` is a `ReviewReason` | Store both |
 | `OrderCommands.mayPlayOrPrint(orderId)` is new and asynchronous | Use it for every play, grant and print |
 | `OrderCommands.saveCheckoutRequest` and `saveCheckoutSession` are new, and `CheckoutOrder` needs `checkout`, a `CheckoutAttempt` or null | Store the request and the session with the order. `saveCheckoutSession` returns false, and changes nothing, on an ownership conflict |

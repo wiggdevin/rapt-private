@@ -5,6 +5,7 @@
     { "idx": 2, "tag": "0002_deletion_sweeps" },
     { "idx": 3, "tag": "0003_sign_in_tables" },
     { "idx": 4, "tag": "0004_inventory" },
-    { "idx": 5, "tag": "0005_orders" }
+    { "idx": 5, "tag": "0005_orders" },
+    { "idx": 6, "tag": "0006_payments" }
   ]
 }

@@ -32,3 +32,5 @@ export const opaqueId = (column: string): SQL => sql.raw(`("${column}" is null o
 /** Machine reason codes such as `dpi_below_300:250`. Keeps free text (and names) out of codes. */
 export const reasonCode = (column: string): SQL =>
   sql.raw(`("${column}" is null or "${column}" ~ '^[A-Za-z0-9_.:-]{1,120}$')`);
+/** What `StripeIdSchema` takes. A missing id is not looked at. */
+export const stripeId = (column: string): SQL => sql.raw(`"${column}" ~ '^[A-Za-z0-9_]{1,255}$'`);

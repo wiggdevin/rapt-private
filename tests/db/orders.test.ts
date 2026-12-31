@@ -4,8 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgresDeletionStore } from "../../src/db/deletion-store.js";
 import * as schema from "../../src/db/schema.js";
 import { openHarness, type Harness } from "./deletion-fixture.js";
-import { insert, lineRow, recipientRow, type Row, seedCustomer, seedOrder, seedSku, uid } from "./fixtures.js";
-import { describeWithDatabase, expectRefused, type TestDatabase } from "./support.js";
+import { insert, lineRow, pay, paymentRow, recipientRow, type Row, seedCustomer, seedOrder, seedSku, startDeletion, uid } from "./fixtures.js";
+import { describeWithDatabase, expectRefused, type TestDatabase, twoConnections } from "./support.js";
 
 const max = 2_147_483_647;
 const STATUSES = ["pending_payment", "payment_failed", "paid", "generating", "qa_flagged", "printing", "shipped", "delivered", "refunded", "canceled"];
@@ -37,18 +37,19 @@ const helpers = (t: TestDatabase) => {
     refuse: (rule: string, text: string, values: unknown[] = []) => expectRefused(q(text, values), rule),
     refuseInsert: (rule: string, table: string, row: Row) => expectRefused(insert(t.sql, table, row), rule),
     app: (text: string) => t.database.db.execute(sql.raw(text)),
-    move: (id: string, status: string) => q("update orders set status = $2 where id = $1", [id, status]),
+    /** An order that waits for its payment gets one. */
+    move: async (id: string, status: string) => {
+      const waits = status === "paid" && (await q("select 1 from orders where id = $1 and status = 'pending_payment'", [id])).rowCount;
+      await (waits ? pay(t.sql, id) : q("update orders set status = $2 where id = $1", [id, status]));
+    },
     amounts: async (id: string) =>
       Object.values((await q("select subtotal_cents, discount_cents, shipping_cents, tax_cents, total_cents from orders where id = $1", [id])).rows[0]),
     recipients: async (id: string) => (await q("select 1 from order_recipients where order_id = $1", [id])).rowCount,
-    /** As the store does it, but without the store. */
-    startDeletion: (client: Pick<pg.Client, "query">, id: string) =>
-      client.query("update order_fences set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = rapt_deletion_clock(), horizon_expires_at = rapt_deletion_clock() where order_id = $1", [id]),
   };
 };
 
 describeWithDatabase("orders", (t) => {
-  const { q, refuse, refuseInsert, app, move, amounts, startDeletion } = helpers(t);
+  const { q, refuse, refuseInsert, app, move, amounts } = helpers(t);
   const auditOf = async (id: string) =>
     (await q("select action, target_type, details from audit_log where target_id = $1 order by id", [id])).rows;
   const orderIn = async (status: string) => {
@@ -58,23 +59,7 @@ describeWithDatabase("orders", (t) => {
   };
   const reprice = (id: string) => `update order_items set quantity = 2 where order_id = '${id}'`;
 
-  /** Two connections of the application in a transaction each. What waits for the other one is given back. */
-  const both = async (work: (first: pg.Client, second: pg.Client, waits: (client: pg.Client) => Promise<void>) => Promise<void>) => {
-    const clients = [new pg.Client(t.connection()), new pg.Client(t.connection())] as const;
-    const waits = async (client: pg.Client) => {
-      const pid = (client as unknown as { processID: number }).processID;
-      await expect.poll(async () => (await q("select wait_event_type as w from pg_stat_activity where pid = $1", [pid])).rows[0].w, { interval: 10 }).toBe("Lock");
-    };
-    try {
-      for (const client of clients) {
-        await client.connect();
-        await client.query("set role rapt_app; begin");
-      }
-      await work(...clients, waits);
-    } finally {
-      for (const client of clients) await client.end();
-    }
-  };
+  const both = (work: Parameters<typeof twoConnections>[1]) => twoConnections(t, work);
 
   describe("amounts", () => {
     it("are worked out from the lines at every write of the application", async () => {
@@ -164,8 +149,8 @@ describeWithDatabase("orders", (t) => {
     it("cannot part from the lines within one statement either", async () => {
       const id = await seedOrder(t.sql, { lines: 2 });
       const { rows: [{ id: item }] } = await q("select id from order_items where order_id = $1 and line_number = 2", [id]);
-      const remove = `with gone as (delete from order_items where id = '${item}' returning id) update orders set status = 'paid' where id = '${id}'`;
-      await expectRefused(app(remove), "order_items_frozen"); // paid first
+      const remove = `with gone as (delete from order_items where id = '${item}' returning id) update orders set stripe_checkout_session_id = 'cs_${id}' where id = '${id}'`;
+      await expectRefused(app(remove), "order_items_frozen"); // opened first
       await app(`${remove} and exists (select from gone)`); // removed first
       expect(await amounts(id)).toEqual([900, 0, 0, 0, 900]);
     });
@@ -186,24 +171,24 @@ describeWithDatabase("orders", (t) => {
       expect(await amounts(id)).toEqual([915, 0, 0, 0, 915]);
     });
 
-    it("cannot change a line of an order that is being paid, and a payment sees every line", async () => {
-      const paidFirst = await seedOrder(t.sql, { lines: 1 });
-      await both(async (payment, change, waits) => {
-        await payment.query("update orders set status = 'paid' where id = $1", [paidFirst]);
-        const refused = expectRefused(change.query(reprice(paidFirst)), "order_items_frozen");
+    it("cannot change a line while the checkout page is opened, and the page sees every line", async () => {
+      const openedFirst = await seedOrder(t.sql, { lines: 1 });
+      await both(async (checkout, change, waits) => {
+        await checkout.query("update orders set stripe_checkout_session_id = 'cs_opened' where id = $1", [openedFirst]);
+        const refused = expectRefused(change.query(reprice(openedFirst)), "order_items_frozen");
         await waits(change);
-        await payment.query("commit");
+        await checkout.query("commit");
         await refused;
       });
       const changedFirst = await seedOrder(t.sql, { lines: 1 });
-      await both(async (change, payment, waits) => {
+      await both(async (change, checkout, waits) => {
         await change.query(reprice(changedFirst));
-        const paid = payment.query("update orders set status = 'paid' where id = $1 and total_cents = 900", [changedFirst]);
-        await waits(payment);
+        const opened = checkout.query("update orders set stripe_checkout_session_id = 'cs_changed' where id = $1 and total_cents = 900", [changedFirst]);
+        await waits(checkout);
         await change.query("commit");
-        expect((await paid).rowCount).toBe(0); // it is 1800 by now
+        expect((await opened).rowCount).toBe(0); // it is 1800 by now
       });
-      expect([await amounts(paidFirst), await amounts(changedFirst)]).toEqual([[900, 0, 0, 0, 900], [1800, 0, 0, 0, 1800]]);
+      expect([await amounts(openedFirst), await amounts(changedFirst)]).toEqual([[900, 0, 0, 0, 900], [1800, 0, 0, 0, 1800]]);
     });
 
     it("cannot write to an order whose deletion is starting, and a deletion waits for such a write", async () => {
@@ -212,7 +197,10 @@ describeWithDatabase("orders", (t) => {
         ["a line, without a new amount", async (id) => `update order_items set personalized = true where order_id = '${id}'`],
         ["an amount", async (id) => `update orders set tax_cents = 5 where id = '${id}'`],
         ["a checkout page", async (id) => `update orders set stripe_checkout_session_id = 'cs_${id}' where id = '${id}'`],
-        ["a payment", async (id) => `update orders set status = 'paid' where id = '${id}'`],
+        ["a payment", async (id) => {
+          const row = await paymentRow(t.sql, id);
+          return `insert into payments (${Object.keys(row).join(", ")}) values (${Object.values(row).map((value) => `'${value}'`).join(", ")})`;
+        }],
         ["an address", async (id) => `update order_recipients set city = 'Elsewhere' where order_id = '${id}'`],
       ];
       const id = async () => {
@@ -222,15 +210,16 @@ describeWithDatabase("orders", (t) => {
       };
       for (const [what, write] of writes) {
         const [deletedFirst, writtenFirst] = [await id(), await id()];
+        const [lateWrite, earlyWrite] = [await write(deletedFirst), await write(writtenFirst)];
         await both(async (deletion, late, waits) => {
           await startDeletion(deletion, deletedFirst);
-          const refused = expectRefused(late.query(await write(deletedFirst)), "order_not_active");
+          const refused = expectRefused(late.query(lateWrite), "order_not_active");
           await waits(late);
           await deletion.query("commit");
           await refused;
         });
         await both(async (early, deletion, waits) => {
-          await early.query(await write(writtenFirst));
+          await early.query(earlyWrite);
           const started = startDeletion(deletion, writtenFirst);
           await waits(deletion);
           await early.query("commit");
@@ -334,7 +323,7 @@ describeWithDatabase("orders", (t) => {
       const id = await seedOrder(t.sql, { lines: 1 });
       await refuse("orders_paid_check", "update orders set paid_at = now() where id = $1", [id]);
       await q("begin");
-      await q("update orders set status = 'paid', paid_at = '2001-01-01' where id = $1", [id]);
+      await pay(t.sql, id);
       const { rows } = await q("select paid_at > now() and paid_at <= clock_timestamp() as is_now from orders where id = $1", [id]);
       await q("commit");
       expect(rows).toEqual([{ is_now: true }]);
@@ -484,7 +473,8 @@ describeWithDatabase("orders", (t) => {
     await db.insert(orderRecipients).values({ orderId: id, ...recipient });
     await db.insert(orderRecipients).values({ orderId: id, ...recipient }).onConflictDoUpdate({ target: orderRecipients.orderId, set: { city: "Elsewhere" } });
     await db.update(orders).set({ stripeCheckoutSessionId: `cs_${id}` }).where(eq(orders.id, id));
-    for (const status of ["paid", "canceled"]) await db.update(orders).set({ status }).where(eq(orders.id, id));
+    await db.insert(schema.payments).values({ orderId: id, stripeCheckoutSessionId: `cs_${id}`, stripePaymentIntentId: `pi_${id}`, stripeChargeId: `ch_${id}`, amountCents: 2300, currency: "USD" });
+    await db.update(orders).set({ status: "canceled" }).where(eq(orders.id, id));
     await db.delete(orderRecipients).where(eq(orderRecipients.orderId, id));
 
     expect(await auditOf(customer)).toEqual(["add", "change"].map((what) => ({ action: `customer.${what}`, target_type: "customer", details: {} })));
@@ -605,7 +595,7 @@ describeWithDatabase("an order and its deletion", (t) => {
     await insert(t.sql, "orders", { id: orderId, customer_id: await seedCustomer(t.sql) });
     await insert(t.sql, "order_items", await lineRow(t.sql, orderId));
     for (const id of [orderId, other]) await insert(t.sql, "order_recipients", recipientRow(id));
-    await q("update orders set status = 'paid' where id = $1", [orderId]);
+    await pay(t.sql, orderId);
     await store.beginDeletion({ orderId, horizonMs: 1_000 });
     await store.recordDurableDeleteOrder(orderId, 2);
     await store.markDurableDeleteRecorded(orderId);

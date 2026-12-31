@@ -69,6 +69,24 @@ export async function seedOrder(client: Client, { lines = 0, ...overrides }: Row
   return id;
 }
 
+/** The payment that fits an order as it is now. Opens the checkout page if there is none. */
+export async function paymentRow(client: Client, orderId: string, overrides: Row = {}): Promise<Row> {
+  await client.query("update orders set stripe_checkout_session_id = $2 where id = $1 and stripe_checkout_session_id is null", [orderId, uid("cs")]);
+  const { rows: [order] } = await client.query("select stripe_checkout_session_id, total_cents as amount_cents, currency from orders where id = $1", [orderId]);
+  return { order_id: orderId, stripe_payment_intent_id: uid("pi"), stripe_charge_id: uid("ch"), ...order, ...overrides };
+}
+
+/** Pays an order, which is the only way to `paid`. */
+export async function pay(client: Client, orderId: string, overrides: Row = {}): Promise<{ intent: string; charge: string }> {
+  const row = await paymentRow(client, orderId, overrides);
+  await insert(client, "payments", row);
+  return { intent: row["stripe_payment_intent_id"] as string, charge: row["stripe_charge_id"] as string };
+}
+
+/** Starts the deletion of an order as the store does it, but without the store. */
+export const startDeletion = (client: Client, id: string) =>
+  client.query("update order_fences set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = rapt_deletion_clock(), horizon_expires_at = rapt_deletion_clock() where order_id = $1", [id]);
+
 /** A line with a new SKU, unless `overrides` name one. */
 export async function lineRow(client: Client, orderId: string, overrides: Row = {}): Promise<Row> {
   const { sku, editionId } = overrides["sku"] ? { sku: "", editionId: "" } : await seedSku(client);

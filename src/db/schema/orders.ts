@@ -1,10 +1,8 @@
 import { sql } from "drizzle-orm";
 import { boolean, check, foreignKey, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
-import { createdAtColumn, currencyCode, filled, oneOf, opaqueId, tstz, updatedAtColumn, usableTimes } from "./columns.js";
+import { createdAtColumn, currencyCode, filled, oneOf, opaqueId, stripeId, tstz, updatedAtColumn, usableTimes } from "./columns.js";
 import { orderFences } from "./deletion.js";
 import { printInventory } from "./inventory.js";
-
-const stripeId = (column: string) => sql.raw(`"${column}" ~ '^[A-Za-z0-9_]{1,255}$'`);
 
 /** A buyer. `email` and `name` are personal data and are stored nowhere else. */
 export const customers = pgTable(
