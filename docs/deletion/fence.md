@@ -65,7 +65,8 @@ await fence.scanForOrphans(); // on a schedule, at least daily
 first one. The second sweep refuses an ACTIVE order, so a stray retry cannot start a deletion.
 
 A crash, a lost connection or a storage error between two steps loses nothing: call the same method again. The same holds
-when `PostgresDeletionStore` refuses a step with `deletion_time`, because the clock of the database went back.
+when `PostgresDeletionStore` refuses a step with `deletion_time`, because the clock of the database went back. The one
+exception is a promotion that was not released, see below.
 
 The store decides when the deletion started and when the horizon ends. Both can be a little later than the call, so take
 them from the answer and do not work them out.
@@ -89,7 +90,12 @@ The fence copies its configuration when it is made. To add a bucket or to change
 else can know that its copy will not land. `store.listPromotions` shows when it was registered. Once
 `maxJobRuntimeSeconds` have passed since then and the process is gone, call `store.releasePromotion`.
 
-**A promotion whose answer was lost** is released right away, although storage may still finish the copy. Only
+**A promotion whose release failed,** while its process is alive, has the same effect. The fence tries the release three
+times with the same id and then throws `PromotionReleaseError`. It has `orderId`, `promotionId`, and in `copied` whether
+the file was copied, or null if storage gave no answer. Call `store.releasePromotion(orderId, promotionId)` when the store
+answers again. There is no need to wait. Another promotion gets another id and does not release this one.
+
+**A copy whose answer was lost** is released right away, although storage may still finish the copy. Only
 `maxJobRuntimeSeconds` covers that case.
 
 ## Buckets
@@ -109,8 +115,9 @@ empty one does not win.
 
 After the second sweep, media can only come back if one of the limits did not hold. `scanForOrphans` looks for it in every
 bucket. While the receipt of a `DELETED` order is still PROVISIONAL, a repeated second sweep and a confirmation look too,
-and throw `OrphanedMediaError`. After FINAL only the scan looks. The finding is recorded first and the media removed
-after that.
+and throw `OrphanedMediaError`. After FINAL only the scan looks, and a sweep that was already running when another call
+finished the deletion. That one throws the same error, also from `initiateDeletion`. The finding is recorded first and the
+media removed after that.
 
 | Result of the scan | Meaning |
 |---|---|
@@ -128,6 +135,7 @@ The receipt is then PROVISIONAL again. Neither the scan nor a later confirmation
 |---|---|---|---|---|
 | Before a clean second sweep | PROVISIONAL | false | null | no |
 | Second sweep clean, a copy outstanding | PROVISIONAL | true | time of the sweep | **yes** |
+| The last copy is confirmed, the check after it is not done | PROVISIONAL | true | time of the sweep | no |
 | Second sweep clean, nothing outstanding | FINAL | true | time of the sweep | **yes** |
 | Media turned up again | PROVISIONAL | true | null | no |
 
@@ -138,6 +146,9 @@ Check `isSendableDeletionReceipt(receipt)` before `toDeletionReceiptInput`: the 
 
 - **A copy abandoned at the storage provider.** After a lost answer or a dead process, nothing proves that storage will
   not still finish the copy. The fence relies on `maxJobRuntimeSeconds` for that, and does not ask storage.
+- **Two calls at the same moment.** A sweep reads the state of the order right before it removes what it listed. If another
+  call finishes the deletion between those two steps, a file that arrives in that moment under a listed key can be removed
+  without a record.
 - **Listings that lag behind.** The fence believes a complete listing. If storage answers with an old state, only the
   orphan scan finds the rest.
 - **A clock that jumps while a process runs.** `clockSkewSeconds` covers a steady difference between clocks, not a jump

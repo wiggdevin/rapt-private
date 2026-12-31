@@ -52,7 +52,11 @@ export interface DeletionFenceOptions {
   jobs?: DeletionJobCanceller;
   /** Told about a failed cancellation. The deletion goes on without it, also if this throws. */
   onCancelFailure?: (error: unknown) => void;
+  /** Waits before the release of a promotion is tried again. `failures` counts from 1. For tests. */
+  pauseAfter?: (failures: number) => Promise<void>;
 }
+
+const RELEASE_TRIES = 3;
 
 export type PromotionRefusal =
   | FenceRefusal
@@ -76,6 +80,24 @@ export class DeletionNotReadyError extends Error {
   ) {
     super(`The deletion of order ${orderId} cannot go on yet: ${code}`, options);
     this.name = "DeletionNotReadyError";
+  }
+}
+
+/**
+ * The store did not confirm the release of a promotion, so it may still hold the second sweep back. Another promotion does
+ * not release it: call `store.releasePromotion(orderId, promotionId)` once the store answers again.
+ */
+export class PromotionReleaseError extends Error {
+  constructor(
+    readonly orderId: string,
+    readonly promotionId: string,
+    /** Whether the file was copied. Null if storage gave no answer. */
+    readonly copied: boolean | null,
+    options: ErrorOptions,
+  ) {
+    const copy = copied === null ? "may have been copied" : copied ? "was copied" : "was not copied";
+    super(`The release of promotion ${promotionId} of order ${orderId} failed. The file ${copy}.`, options);
+    this.name = "PromotionReleaseError";
   }
 }
 
@@ -117,17 +139,19 @@ export class RaceFreeDeletionFence {
   private readonly media: MediaBucket;
   private readonly allBuckets: readonly SweepableBucket[];
   private readonly cancellation: Readonly<Pick<DeletionFenceOptions, "jobs" | "onCancelFailure">>;
+  private readonly pauseAfter: (failures: number) => Promise<void>;
 
   constructor(
     { media, others }: FenceBuckets,
     private readonly store: DurableDeletionStore,
-    { limits, maxGrantHorizonMs, ...cancellation }: DeletionFenceOptions = {},
+    { limits, maxGrantHorizonMs, pauseAfter, ...cancellation }: DeletionFenceOptions = {},
   ) {
     this.limits = resolveHorizonLimits(limits);
     this.deletionHorizonMs = effectiveHorizonMs(this.limits, maxGrantHorizonMs);
     this.media = media;
     this.allBuckets = Object.freeze([media, ...others]);
     this.cancellation = Object.freeze(cancellation);
+    this.pauseAfter = pauseAfter ?? ((failures) => new Promise((resolve) => setTimeout(resolve, failures * 200)));
   }
 
   async registerActiveOrder(orderId: string): Promise<FencedOrderRecord> {
@@ -152,7 +176,7 @@ export class RaceFreeDeletionFence {
 
   /**
    * The only way from staging to final. `verifiedEtag` is the ETag of the object that was checked: if the object was
-   * replaced since, storage refuses the copy.
+   * replaced since, storage refuses the copy. Throws `PromotionReleaseError` if the promotion could not be released.
    */
   async promoteStagingToFinal(request: {
     orderId: string;
@@ -168,14 +192,29 @@ export class RaceFreeDeletionFence {
 
     const finalKey = `${finalPrefixFor(orderId)}${finalFilename}`;
     const promotionId = randomUUID();
+    let copied: boolean | null = false;
     // Inside the `try`: if the answer to the registration is lost, it may still have been stored.
     try {
       const registered = await this.store.registerPromotion({ orderId, generation, promotionId, finalKey });
       if (!registered.ok) return { promoted: false, reason: registered.reason };
+      copied = null;
       const copy = await this.media.copyObject(stagingKey, finalKey, { sourceEtag: verifiedEtag });
+      copied = copy.copied;
       return copy.copied ? { promoted: true } : { promoted: false, reason: copy.reason };
     } finally {
-      await this.store.releasePromotion(orderId, promotionId);
+      await this.release(orderId, promotionId, copied);
+    }
+  }
+
+  /** The same id each time, so it does not matter whether a try that failed was stored. */
+  private async release(orderId: string, promotionId: string, copied: boolean | null): Promise<void> {
+    for (let failures = 1; ; failures++) {
+      try {
+        return await this.store.releasePromotion(orderId, promotionId);
+      } catch (cause) {
+        if (failures === RELEASE_TRIES) throw new PromotionReleaseError(orderId, promotionId, copied, { cause });
+      }
+      await this.pauseAfter(failures);
     }
   }
 
@@ -227,8 +266,8 @@ export class RaceFreeDeletionFence {
   async confirmExternalDeletion(
     request: ExternalCopyConfirmation & { orderId: string; copyId: string },
   ): Promise<DeletionReceiptRecord | null> {
-    const { orderId } = request;
-    await this.store.confirmExternalCopy(request);
+    const { orderId, copyId, confirmedBy, evidenceRef } = request;
+    await this.store.confirmExternalCopy({ orderId, copyId, confirmedBy, evidenceRef });
     const order = await this.store.getOrder(orderId);
     const receipt = await this.store.getReceipt(orderId);
     // Before the second sweep there is nothing to check again. That sweep will see this confirmation.
@@ -269,8 +308,8 @@ export class RaceFreeDeletionFence {
   }
 
   /** For an order that was already proven empty: it looks before it removes, so that a finding is never lost. */
-  private async checkAgain(orderId: string): Promise<DeletionReceiptRecord> {
-    const ticket = await this.beginSweep(orderId, "second");
+  private async checkAgain(orderId: string, begun?: SweepTicket): Promise<DeletionReceiptRecord> {
+    const ticket = begun ?? (await this.beginSweep(orderId, "second"));
     const found = countOf(await this.listOrder(orderId));
     if (found > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, found));
     return this.recordClean(orderId, ticket);
@@ -278,13 +317,16 @@ export class RaceFreeDeletionFence {
 
   private async recordOrphans(orderId: string, { seq }: SweepTicket, leftovers: number): Promise<boolean> {
     await this.store.recordSweep({ orderId, seq, leftovers });
-    return (await this.empty(orderId)).leftovers === 0;
+    return (await this.empty(orderId, await this.listOrder(orderId))).leftovers === 0;
   }
 
   /** Removes everything, lists again and records what is left. */
   private async sweep(orderId: string, kind: SweepKind): Promise<DeletionReceiptRecord> {
     const ticket = await this.beginSweep(orderId, kind);
-    const { leftovers, cause } = await this.empty(orderId);
+    const found = await this.listOrder(orderId);
+    // Another call can have finished the deletion since this one began. Then what is there came late, or is gone by now.
+    if ((await this.store.getOrder(orderId))?.deletionState === "DELETED") return this.checkAgain(orderId, ticket);
+    const { leftovers, cause } = await this.empty(orderId, found);
     if (leftovers === 0) return this.recordClean(orderId, ticket);
     await this.store.recordSweep({ orderId, seq: ticket.seq, leftovers });
     throw new DeletionNotReadyError("media_remains", orderId, undefined, { cause });
@@ -304,22 +346,23 @@ export class RaceFreeDeletionFence {
   }
 
   /** A bucket that fails does not keep the others. What counts in the end is the listing, not the answers. */
-  private async empty(orderId: string): Promise<{ leftovers: number; cause?: unknown }> {
+  private async empty(orderId: string, found: readonly FoundMedia[]): Promise<{ leftovers: number; cause?: unknown }> {
     let cause: unknown;
-    for (const { bucket, media } of await this.listOrder(orderId)) {
+    for (const { bucket, media } of found) {
       if (media.length > 0) await bucket.removeMedia(media).catch((error: unknown) => (cause ??= error));
     }
     return { leftovers: countOf(await this.listOrder(orderId)), cause };
   }
 
+  /** Each file once per bucket, however often it was listed. */
   private async listOrder(orderId: string): Promise<FoundMedia[]> {
     const found: FoundMedia[] = [];
     for (const bucket of this.allBuckets) {
-      const media: StoredMedia[] = [];
+      const media = new Map<string, StoredMedia>();
       for (const prefix of mediaPrefixesFor(orderId)) {
-        for await (const item of listUnder(bucket, prefix)) media.push(item);
+        for await (const item of listUnder(bucket, prefix)) media.set(JSON.stringify(item), item);
       }
-      found.push({ bucket, media });
+      found.push({ bucket, media: [...media.values()] });
     }
     return found;
   }
@@ -346,9 +389,14 @@ function countOf(found: readonly FoundMedia[]): number {
   return found.reduce((sum, { media }) => sum + media.length, 0);
 }
 
-/** A key from somewhere else would be another order's file, and the next step may be to remove it. */
+/**
+ * A key from somewhere else would be another order's file, and the next step may be to remove it. So this checks and
+ * yields its own copy, with the fields always in the same order.
+ */
 async function* listUnder(bucket: SweepableBucket, prefix: string): AsyncIterable<StoredMedia> {
-  for await (const media of bucket.listMedia(prefix)) {
+  for await (const listed of bucket.listMedia(prefix)) {
+    const { kind, key, id = "" } = listed as { kind: StoredMedia["kind"]; key: string; id?: string };
+    const media: StoredMedia = kind === "object" ? { kind, key } : { kind, key, id };
     if (!media.key.startsWith(prefix)) throw new Error("A bucket listed a key outside the prefix");
     yield media;
   }

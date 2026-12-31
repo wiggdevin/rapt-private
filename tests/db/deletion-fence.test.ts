@@ -8,6 +8,7 @@ import {
   RaceFreeDeletionFence,
   type DurableDeletionStore,
 } from "../../src/deletion/fence.js";
+import { checkSweepRecords, type Clock } from "../deletion/fence-kit.js";
 import { openHarness, type Harness } from "./deletion-fixture.js";
 import { describeWithDatabase } from "./support.js";
 
@@ -21,17 +22,12 @@ const LIMITS = {
 const HORIZON_MS = 630_000;
 const PRINT = { copyId: "print-1", kind: "print_vendor" as const };
 
-interface Clock {
-  nowMs(): number;
-  advance(ms: number): Promise<void>;
-}
-
 /** A fence with an ordinary bucket for media and a backup that keeps versions. */
 function fenceOn(store: DurableDeletionStore, clock: Clock) {
   const now = () => new Date(clock.nowMs());
   const media = new InMemoryMediaBucket(now);
   const backup = new InMemoryMediaBucket(now, { keepsVersions: true });
-  const fence = new RaceFreeDeletionFence({ media, others: [backup] }, store, { limits: LIMITS });
+  const fence = new RaceFreeDeletionFence({ media, others: [backup] }, store, { limits: LIMITS, pauseAfter: async () => {} });
   return { fence, media, backup, keys: async () => [...(await media.keys()), ...(await backup.keys())] };
 }
 const errorOf = (promise: Promise<unknown>) => promise.then(() => undefined, (error: unknown) => error);
@@ -122,7 +118,35 @@ describeWithDatabase("the deletion fence on Postgres", (t) => {
     expect(onPostgres).toEqual(await deleteOrder(inMemory, sameClock, "whole"));
   });
 
-  it("answers with the start and the horizon that were stored, and waits for that horizon", async () => {
+  checkSweepRecords(() => harness.open());
+
+  it("releases a promotion wherever its connection breaks, and finishes the deletion", { timeout: 30_000 }, async () => {
+    const { store, clock, cut } = await harness.open();
+    const seen = { promoted: 0, failed: 0 };
+    for (let point = 1, isCut = true; isCut; point++) {
+      const orderId = `broken-${point}`;
+      const { fence, media, keys } = fenceOn(store, clock);
+      await fence.registerActiveOrder(orderId);
+      const { key: stagingKey, expiresAtMs } = await fence.issueSingleKeyStagingGrant(orderId, 1);
+      const { etag: verifiedEtag } = await media.putObject(stagingKey, "photo", expiresAtMs);
+      const promotion = { orderId, jobGeneration: 1, stagingKey, verifiedEtag, finalFilename: "photo.jpg" };
+      let failure: unknown;
+      isCut = await cut(async () => void (failure = await errorOf(fence.promoteStagingToFinal(promotion))), point);
+      // Without an answer to the registration nothing is copied. After it, only the release can break, and it is repeated.
+      expect(await media.keys("orders/")).toHaveLength(failure === undefined ? 1 : 0);
+      if (isCut) seen[failure === undefined ? "promoted" : "failed"]++;
+      expect(await store.listPromotions(orderId)).toEqual([]);
+
+      await fence.initiateDeletion(orderId);
+      await store.closeExternalCopies({ orderId, copies: [] });
+      await clock.advance(HORIZON_MS);
+      expect(await fence.finalizeSweepAndIssueReceipt({ orderId })).toMatchObject({ status: "FINAL" });
+      expect(await keys()).toEqual([]);
+    }
+    expect(Math.min(seen.promoted, seen.failed)).toBeGreaterThan(1);
+  });
+
+  it("answers with the start and the horizon that were stored, and waits for that horizon", { timeout: 30_000 }, async () => {
     const { store, clock, overlap } = await harness.open();
     let later = 0;
     for (let point = 1, isReached = true; isReached; point++) {

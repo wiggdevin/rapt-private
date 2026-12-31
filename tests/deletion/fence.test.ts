@@ -4,6 +4,7 @@ import {
   InMemoryMediaBucket,
   isSendableDeletionReceipt,
   minimumDeletionHorizonMs,
+  PromotionReleaseError,
   RaceFreeDeletionFence,
   type DeletionFenceOptions,
   type DurableDeletionStore,
@@ -13,6 +14,7 @@ import {
   type SweepableBucket,
 } from "../../src/deletion/fence.js";
 import { toDeletionReceiptInput } from "../../src/emails/index.js";
+import { checkSweepRecords } from "./fence-kit.js";
 
 const ORDER = "ord-1";
 const START_MS = Date.parse("2027-01-20T16:00:00.000Z");
@@ -224,6 +226,65 @@ describe("promotion", () => {
     }
   });
 
+  describe("whose release fails", () => {
+    const pauseAfter = vi.fn(async (_failures: number) => {});
+    beforeEach(() => void pauseAfter.mockClear());
+    /** Fails this many times, before or after the release was stored. */
+    const releaseFailing = (times: number, when: "before" | "after") =>
+      vi.fn<DurableDeletionStore["releasePromotion"]>(async (orderId, promotionId) => {
+        const fails = times-- > 0;
+        if (!fails || when === "after") await store.releasePromotion(orderId, promotionId);
+        if (fails) await fail();
+      });
+
+    it.each(["before", "after"] as const)("is released by another try with the same id, %s the first one was stored", async (when) => {
+      const releasePromotion = releaseFailing(2, when);
+      const result = await promote(await stagedPhoto(), {}, fenceWith({ pauseAfter }, { store: { releasePromotion } }));
+      expect(result).toEqual({ promoted: true });
+      expect(releasePromotion).toHaveBeenCalledTimes(3);
+      expect(new Set(releasePromotion.mock.calls.map(([, id]) => id)).size).toBe(1);
+      expect(pauseAfter.mock.calls).toEqual([[1], [2]]);
+      expect(await store.listPromotions(ORDER)).toEqual([]);
+      await waitedOut();
+      expect((await finalize()).status).toBe("FINAL");
+    });
+
+    it("three times gives an error with what it takes to release it, and says what became of the file", async () => {
+      const staged = await stagedPhoto();
+      const missing: MediaBucket["copyObject"] = async () => ({ copied: false, reason: "source_missing" });
+      const cases = [
+        { ports: {}, copied: true, text: "was copied" },
+        { ports: { media: { copyObject: missing } }, copied: false, text: "was not copied" },
+        { ports: { media: { copyObject: fail } }, copied: null, text: "may have been copied" },
+        { ports: {}, over: { jobGeneration: 1, orderId: "unknown", stagingKey: "staging/unknown/1/1" }, copied: false, text: "was not copied" },
+      ];
+      for (const { ports, over, copied, text } of cases) {
+        const releasePromotion = releaseFailing(Infinity, "before");
+        const failing = fenceWith({ pauseAfter }, { ...ports, store: { releasePromotion } });
+        const error = await promote(staged, over, failing).catch((caught: unknown) => caught);
+        if (!(error instanceof PromotionReleaseError)) throw error;
+        expect(error).toMatchObject({ orderId: over?.orderId ?? ORDER, copied, cause: new Error("connection lost") });
+        expect(error.message).toContain(text);
+        expect(releasePromotion).toHaveBeenCalledTimes(3);
+        expect(releasePromotion).toHaveBeenLastCalledWith(error.orderId, error.promotionId);
+        if (over) continue;
+
+        // Another promotion does not release this one. The ids in the error do.
+        expect(await promote(staged)).toEqual({ promoted: true });
+        expect(await store.listPromotions(ORDER)).toMatchObject([{ promotionId: error.promotionId }]);
+        await store.releasePromotion(error.orderId, error.promotionId);
+        expect(await store.listPromotions(ORDER)).toEqual([]);
+      }
+    });
+
+    it("waits a moment between the tries on its own", async () => {
+      const failing = fenceWith({}, { store: { releasePromotion: releaseFailing(1, "before") } });
+      const startedAt = performance.now();
+      expect(await promote(await stagedPhoto(), {}, failing)).toEqual({ promoted: true });
+      expect(performance.now() - startedAt).toBeGreaterThan(100);
+    });
+  });
+
   it("holds the second sweep back until a registered copy has landed, which it then removes", async () => {
     const staged = await stagedPhoto();
     let land!: () => void;
@@ -361,6 +422,20 @@ describe("the start of a deletion", () => {
   });
 });
 
+describe("a deletion that is over", () => {
+  it("does not ask for the jobs to be cancelled again", async () => {
+    const cancelJobs = vi.fn(async () => {});
+    const cancelling = fenceWith({ jobs: { cancelJobs } });
+    await waitedOut();
+    await finalize();
+    expect(await cancelling.initiateDeletion(ORDER)).toMatchObject({ deletionState: "DELETED" });
+    expect(cancelJobs).not.toHaveBeenCalled();
+  });
+});
+
+describe("the sweeps on the in-memory store", () =>
+  checkSweepRecords(async () => ({ store, clock: { nowMs: () => nowMs, advance: async (ms) => void (nowMs += ms) } })));
+
 describe("the second sweep", () => {
   it("never starts a deletion", async () => {
     await expect(finalize()).rejects.toThrow("not being deleted");
@@ -443,6 +518,20 @@ describe("the second sweep", () => {
     },
   );
 
+  it("removes the files that were listed, also when the listing goes on with the same object", async () => {
+    const [own, sibling] = ["orders/ord-1/photo.jpg", "orders/ord-10/photo.jpg"];
+    const reusing: Partial<MediaBucket> = {
+      async *listMedia(prefix) {
+        const entry: StoredMedia = { kind: "object", key: "" };
+        for await (const { key } of media.listMedia(prefix)) yield Object.assign(entry, { key });
+        entry.key = sibling!;
+      },
+    };
+    for (const key of [own!, sibling!]) await media.putObject(key, "photo");
+    await fenceWith({}, { media: reusing }).initiateDeletion(ORDER);
+    expect(await media.keys()).toEqual([sibling]);
+  });
+
   it("covers each of several other buckets, and so does every other step", async () => {
     const others = [false, true, false].map((keepsVersions) => new InMemoryMediaBucket(() => new Date(nowMs), { keepsVersions }));
     const wide = new RaceFreeDeletionFence({ media, others }, store, { limits: LIMITS });
@@ -513,6 +602,25 @@ describe("receipts", () => {
     expect(await confirm(PRINT)).toEqual(await receipt());
     expect(await finalize()).toEqual(await receipt());
     expect(await store.listSweeps(ORDER)).toEqual(sweeps);
+  });
+
+  it("belong to the order whose copy was confirmed, whatever the request says when it is read again", async () => {
+    await waitedOut(PRINT);
+    await finalize();
+    const fields = { orderId: ORDER, copyId: PRINT.copyId, confirmedBy: "vendor", evidenceRef: "statement-1" };
+    const reads: string[] = [];
+    const request = new Proxy(fields, {
+      get(target, property: keyof typeof fields) {
+        const isFirst = !reads.includes(property);
+        reads.push(property);
+        return isFirst ? target[property] : "another";
+      },
+    });
+    expect(await fence.confirmExternalDeletion(request)).toMatchObject({ orderId: ORDER, status: "FINAL" });
+    expect(await store.listExternalCopies(ORDER)).toMatchObject({
+      copies: [{ copyId: PRINT.copyId, confirmation: { confirmedBy: "vendor", evidenceRef: "statement-1" } }],
+    });
+    expect(reads.sort()).toEqual(Object.keys(fields).sort());
   });
 
   it("never become FINAL through a confirmation before the second sweep", async () => {
