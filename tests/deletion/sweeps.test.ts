@@ -177,6 +177,9 @@ describe("DELETE_ORDER", () => {
     await store.recordDurableDeleteOrder(ORDER, 1);
     await expect(store.markDurableDeleteRecorded(ORDER)).rejects.toThrow("is not being deleted");
     await begin();
+    // The log hands out copies: changing one makes nothing durable.
+    for (const entry of store.durableDeleteLog) entry.orderGeneration = 2;
+    store.durableDeleteLog.push({ orderId: ORDER, orderGeneration: 2 });
     await expect(store.markDurableDeleteRecorded(ORDER)).rejects.toThrow("not in the durable log");
     expect((await order()).durableDeleteRecorded).toBe(false);
     await makeDurable();
@@ -389,7 +392,75 @@ describe("a call made while a sweep call reads the clock or its input comes firs
   });
 });
 
+describe("a clean second sweep while the clock is behind the receipt", () => {
+  it("is refused and recorded, so that the verification time is always the real one", async () => {
+    await begin();
+    await makeDurable();
+    await sweep("first");
+    nowMs += HORIZON_MS + 600_000;
+    await close(print("p1"));
+    nowMs -= 300_000;
+    const before = await everything();
+    const early = await ticket("second");
+    const refused = { ok: false, reason: "clock_behind_receipt" };
+    expect(await record(early)).toEqual(refused);
+    const after = await everything();
+    expect(after).toEqual({ ...before, sweeps: after.sweeps });
+    expect(after.sweeps.at(-1)?.result).toEqual({ leftovers: 0, recordedAtMs: nowMs, refusal: refused.reason });
+
+    nowMs += 300_000 - 1;
+    expect(await sweep("second")).toEqual(refused);
+    nowMs += 1;
+    // The clock is right again, but the refused result stays refused.
+    expect(await record(early)).toEqual({ ok: false, reason: "ticket_already_used" });
+    await sweep("second");
+    expect(await receipt()).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: iso(nowMs) });
+    expect(await order()).toMatchObject({ deletionState: "DELETED" });
+  });
+
+  it("cannot close a correction before the time at which that was opened", async () => {
+    await finalReceipt();
+    nowMs += 600_000;
+    await declare(print("p1"));
+    const { correctionOpenedAt } = await receipt();
+    nowMs -= 300_000;
+    await confirm("p1");
+    expect(await sweep("second")).toEqual({ ok: false, reason: "clock_behind_receipt" });
+    nowMs += 300_000;
+    await sweep("second");
+    expect(await receipt()).toMatchObject({
+      status: "FINAL",
+      internalPrefixEmptyVerifiedAt: correctionOpenedAt,
+      finalizedAt: correctionOpenedAt,
+    });
+  });
+
+  it("still counts if it found something, and does not hold up a first sweep", async () => {
+    await readyForSecondSweep();
+    nowMs += 600_000;
+    await declare(print("p1"));
+    nowMs -= 300_000;
+    expect(await sweep("second", 1)).toMatchObject({ ok: true });
+
+    store = new InMemoryDeletionStore(() => new Date(nowMs));
+    await store.createActiveOrder(ORDER);
+    await begin();
+    nowMs -= 1_000;
+    expect(await sweep("first")).toMatchObject({ ok: true });
+  });
+});
+
 describe("external copies and the receipt", () => {
+  it("a sweep that began before the last confirmation makes it FINAL, if its clean result is recorded after it", async () => {
+    // On purpose: the sweep speaks for our own storage, the confirmation for a copy elsewhere. Neither affects the other.
+    await readyForSecondSweep(print("p1"));
+    const begunBefore = await ticket("second");
+    await confirm("p1");
+    expect(await status()).toBe("PROVISIONAL");
+    await record(begunBefore);
+    expect(await status()).toBe("FINAL");
+  });
+
   it.each(["ai_vendor", "downloaded_print_composite", "print_vendor"] as const)(
     "one outstanding copy at %s prevents FINAL, and its confirmation alone does not give it",
     async (kind) => {
@@ -646,11 +717,13 @@ describe("the real email conversion", () => {
     await sweep("second");
     nowMs -= 30_000;
     await confirm("p1");
+    expect(await receipt()).toMatchObject({ status: "PROVISIONAL", issuedAt: iso(nowMs + 30_000) });
+    nowMs += 40_000;
     await sweep("second");
-    expect(await receipt()).toMatchObject({ status: "FINAL", finalizedAt: iso(nowMs + 30_000) });
     nowMs -= 10_000;
     await declare(print("p2"));
     await confirm("p2");
+    nowMs += 10_000;
     await sweep("second");
     expect(await status()).toBe("FINAL");
     expect(await sendable()).toHaveLength(4);

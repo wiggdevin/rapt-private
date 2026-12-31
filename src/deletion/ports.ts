@@ -78,9 +78,11 @@ export type StagingGrantDecision =
  * - Every method is ONE atomic step: reading the state and the write that depends on it cannot be separated by another
  *   call. The store's clock is the only clock, and it is read before the state.
  * - Input is read once, before the state, and copied. Results are copies too: changing either changes nothing here.
- * - A refusal, or an error about the input, the clock or the order, means that this call changed nothing. An error that
- *   leaves open whether the write was committed, such as a lost connection, means UNKNOWN. Repeat the call with the same
- *   input, or read the state. Each method says what a repeat does.
+ * - A refusal, or an error about the input, the clock or the order, means that this call changed nothing. The one
+ *   exception is `recordSweep`: a clean result that it refuses is recorded and uses the ticket up, unless the refusal is
+ *   `ticket_already_used`.
+ * - An error that leaves open whether the write was committed, such as a lost connection, means UNKNOWN. Repeat the call
+ *   with the same input, or read the state. Each method says what a repeat does.
  * - An unknown order gives `null` from `getOrder`, an empty list of grants or promotions, and the refusal
  *   `order_not_found` from the three calls that need an ACTIVE order. Releasing a promotion does nothing and reserves
  *   nothing. The rest throw.
@@ -156,9 +158,9 @@ export interface DeletionAuthorizationStore {
   listExternalCopies(orderId: string): Promise<ExternalCopyList>;
 
   /**
-   * ACTIVE -> DELETING, generation + 1, the start time, the horizon, the DELETE_ORDER request and receipt revision 1:
-   * all or nothing. The horizon ends at the latest of `horizonMs` after the start and the moment at which each grant
-   * ever given out has settled under its own limits.
+   * ACTIVE -> DELETING, generation + 1, the start time, the horizon, the DELETE_ORDER request and receipt revision 1,
+   * which is always PROVISIONAL: all or nothing. The horizon ends at the latest of `horizonMs` after the start and the
+   * moment at which each grant ever given out has settled under its own limits.
    *
    * On a DELETING order the generation and the start time stay, and only a later end of the horizon has an effect, so a
    * repeat changes nothing. On a DELETED order nothing has an effect.
@@ -170,6 +172,8 @@ export interface DeletionAuthorizationStore {
  * One revision of the receipt, with exactly the fields the deletion email accepts. A revision never changes and is
  * never deleted. The highest one is current. Every time in it is a time of this revision, except the verification time
  * and `correctionOpenedAt`, which may come from an earlier one.
+ *
+ * Issue times never go back. If the store's clock did, the new revision gets the issue time of the one before it.
  */
 export interface DeletionReceiptRecord {
   /** The same for all revisions. */
@@ -178,7 +182,10 @@ export interface DeletionReceiptRecord {
   orderGeneration: number;
   revision: number;
   status: "PROVISIONAL" | "FINAL";
-  /** When a second sweep first found our storage empty. Null before that, and after media was found again. */
+  /**
+   * When the result of the second sweep that first found our storage empty was recorded, by the store's clock and never
+   * adjusted. Null before that, and after media was found again. On a FINAL one it is the time of the sweep that made it.
+   */
   internalPrefixEmptyVerifiedAt: string | null;
   horizonSatisfied: boolean;
   externalCopies: ExternalCopiesState;
@@ -189,7 +196,10 @@ export interface DeletionReceiptRecord {
   correctionOpenedAt?: string;
 }
 
-/** Something was found after a FINAL receipt had said that nothing was left. */
+/**
+ * Something was found after a FINAL receipt had said that nothing was left. It outdates every ticket already given out:
+ * only a sweep that begins later can lead to a corrected FINAL.
+ */
 export interface DeletionIncident {
   contradictsRevision: number;
   detectedAtMs: number;
@@ -219,7 +229,12 @@ export type SweepRefusal =
 export type SweepDecision = { ok: true; ticket: SweepTicket } | { ok: false; reason: SweepRefusal };
 
 /** Why a result proves nothing. After `ticket_already_used` nothing was recorded either. */
-export type SweepResultRefusal = "ticket_already_used" | "horizon_moved" | "horizon_not_passed" | "older_than_a_finding";
+export type SweepResultRefusal =
+  | "ticket_already_used"
+  | "horizon_moved"
+  | "horizon_not_passed"
+  | "older_than_a_finding"
+  | "clock_behind_receipt";
 export type SweepResultDecision =
   | { ok: true; receipt: DeletionReceiptRecord }
   | { ok: false; reason: SweepResultRefusal };
@@ -247,10 +262,19 @@ export interface DeletionSweepStore {
    */
   beginSweep(request: { orderId: string; kind: SweepKind }): Promise<SweepDecision>;
   /**
-   * Uses the ticket up. `leftovers` counts what was still listed at the end of the sweep; the listing must be complete.
+   * Uses the ticket up, also when a clean result is refused: that result is recorded with the reason, and another try
+   * needs a new sweep. `leftovers` counts what was still listed at the end of the sweep; the listing must be complete.
+   * Throws for a ticket that this order does not have.
    *
    * Leftovers always count, even on a ticket whose horizon has moved. From then on, no sweep that had already begun can
    * prove anything. A clean second sweep makes the order DELETED, and it is the only thing that can make a receipt FINAL.
+   *
+   * A confirmation alone never makes a receipt FINAL: the clean result must be recorded after the last confirmation. The
+   * sweep itself may have begun before it. That our storage is empty and that a copy elsewhere is gone are separate facts,
+   * and nothing elsewhere can put media back into our storage.
+   *
+   * A clean second sweep is refused as `clock_behind_receipt` while the store's clock is behind the issue time of the
+   * current receipt. So a verification time is always the real one, and never before the correction that it closes.
    *
    * A repeat gives `ticket_already_used`. After a lost answer, `listSweeps` has the result and `getReceipt` the receipt.
    */

@@ -56,9 +56,14 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   /** Which order each external copy belongs to. An id is never used twice, not even by two orders. */
   private readonly externalCopyOwners = new Map<string, string>();
 
-  readonly durableDeleteLog: Array<{ orderId: string; orderGeneration: number }> = [];
+  private readonly deleteOrders: Array<{ orderId: string; orderGeneration: number }> = [];
 
   constructor(private readonly now: () => Date = () => new Date()) {}
+
+  /** A copy of the log. Changing it makes nothing durable. */
+  get durableDeleteLog(): Array<{ orderId: string; orderGeneration: number }> {
+    return structuredClone(this.deleteOrders);
+  }
 
   async getOrder(orderId: string): Promise<FencedOrderRecord | null> {
     const row = this.rows.get(orderId);
@@ -231,7 +236,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   async recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void> {
-    if (!this.isDeleteOrderDurable(orderId, orderGeneration)) this.durableDeleteLog.push({ orderId, orderGeneration });
+    if (!this.isDeleteOrderDurable(orderId, orderGeneration)) this.deleteOrders.push({ orderId, orderGeneration });
   }
 
   async markDurableDeleteRecorded(orderId: string): Promise<void> {
@@ -319,7 +324,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }
 
   private isDeleteOrderDurable(orderId: string, orderGeneration: number): boolean {
-    return this.durableDeleteLog.some((entry) => entry.orderId === orderId && entry.orderGeneration === orderGeneration);
+    return this.deleteOrders.some((entry) => entry.orderId === orderId && entry.orderGeneration === orderGeneration);
   }
 
   private nowMs(): number {
@@ -390,6 +395,8 @@ function cleanResultRefusal(row: OrderRow, sweep: SweepRecord, nowMs: number): S
   // The clock went back since the sweep began, so it may have begun too early.
   if (sweep.kind === "second" && nowMs < sweep.horizonExpiresAtMs) return "horizon_not_passed";
   if (sweep.seq <= row.outdatedUpToSeq) return "older_than_a_finding";
+  // The receipt would have to say that our storage was verified at a time that is not the real one.
+  if (sweep.kind === "second" && nowMs < Date.parse(currentReceipt(row).issuedAt)) return "clock_behind_receipt";
   return null;
 }
 

@@ -62,6 +62,7 @@ export function firstReceiptRevision(
  * The revision that follows `current`, or null if there is nothing new to say. `current` itself never changes.
  *
  * `secondSweep` is the accepted result of a second sweep, if that is what happened. Only a clean one can lead to FINAL.
+ * The store refuses a clean one while its clock is behind `current`, so the verification time is the real time.
  * What contradicts a FINAL revision leads to a PROVISIONAL one that names it, and stays named until the next FINAL.
  */
 export function nextReceiptRevision(
