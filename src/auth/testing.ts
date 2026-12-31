@@ -3,9 +3,9 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import type { PlaneCDatabase } from "../db/client.js";
 import { safeDbError } from "../db/errors.js";
 import { newId } from "../db/ids.js";
-import { auditLog, authEnrollmentInvites, authPasskeys, authSessions, authUsers } from "../db/schema.js";
+import { auditLog, authEnrollmentInvites, authPasskeys, authRateLimits, authSessions, authUsers } from "../db/schema.js";
 import { rolesFor, type ActionName } from "./actions.js";
-import { createGuard, type Guard } from "./guard.js";
+import { createGuard, refusalCounterKey, type Guard } from "./guard.js";
 import { CONSOLE_ROLES, type Handler } from "./principal.js";
 
 /**
@@ -16,7 +16,8 @@ import { CONSOLE_ROLES, type Handler } from "./principal.js";
  * session store has been tampered with to contain one. The guard must still refuse it, and record
  * that it did. A signed-in person who may take the action is the control: they must get through, or a
  * handler that refuses everyone would pass. Their passkey and session are real rows, because managing
- * users checks them. Everything the drill made is removed again, apart from audit rows.
+ * users checks them. Everything the drill made is removed again, apart from audit rows and the refusal
+ * counters that all strangers share, which run out after a minute.
  */
 export async function runAgentDenialDrill(options: {
   database: PlaneCDatabase;
@@ -108,6 +109,8 @@ export async function runAgentDenialDrill(options: {
     // Invites first: they name their issuer. Deleting a user takes their passkey and session.
     await database.db.delete(authEnrollmentInvites).where(or(inArray(authEnrollmentInvites.createdBy, users), inArray(authEnrollmentInvites.userId, users)));
     await database.db.delete(authPasskeys).where(inArray(authPasskeys.userId, users));
+    const counters = users.flatMap((id) => [refusalCounterKey({ id, kind: "human" }), refusalCounterKey({ id, kind: "agent" })]);
+    await database.db.delete(authRateLimits).where(inArray(authRateLimits.key, counters));
     for (const id of users) {
       await database.db
         .delete(authUsers)

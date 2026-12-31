@@ -34,6 +34,7 @@ const MACHINE_HEADERS = ["authorization", "proxy-authorization", "x-api-key"];
  */
 const DENIAL_AUDIT_LIMIT = { max: 60, windowSeconds: 60 };
 const DENIAL_KEY = "audit:denials:";
+export const refusalCounterKey = (actor: { id: string; kind: "human" | "agent" }): string => `${DENIAL_KEY}${actor.kind}:${actor.id}`;
 
 /** People use a browser with cookies on the console's own origin. Anything else is refused. */
 export function assertConsoleBrowser(request: Request, origin: string): void {
@@ -118,8 +119,8 @@ export async function auditDenial(
   error: AccessDeniedError,
   entry: { action: string; actor?: { id: string; kind: "human" | "agent"; role: string } },
 ): Promise<void> {
-  const bucket = entry.actor ? `${entry.actor.kind}:${entry.actor.id}` : `anonymous:${error.reason}`;
-  if (!(await countRefusal(database, `${DENIAL_KEY}${bucket}`))) return;
+  const counter = entry.actor ? refusalCounterKey(entry.actor) : `${DENIAL_KEY}anonymous:${error.reason}`;
+  if (!(await countRefusal(database, counter))) return;
   await writeAudit(database.db, { actor: entry.actor ?? null, action: entry.action, outcome: "denied", reasonCode: error.reason });
 }
 

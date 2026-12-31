@@ -17,7 +17,8 @@ describeWithDatabase("agent denial drill", (test) => {
   };
   const left = async () =>
     (await test.sql.query(`select (select count(*)::int from auth_passkeys) as passkeys, (select count(*)::int from auth_sessions) as sessions,
-      (select count(*)::int from auth_users) as users`)).rows[0];
+      (select count(*)::int from auth_users) as users,
+      (select count(*)::int from auth_rate_limits where key not like 'audit:denials:anonymous:%') as counters`)).rows[0];
 
   it("passes a guarded handler and leaves only audit rows", async () => {
     const target = await seedUser(test.sql, "operator");
