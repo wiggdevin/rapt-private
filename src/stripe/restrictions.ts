@@ -24,6 +24,17 @@ export function samePayment(a: PaymentReference, b: PaymentReference): boolean {
 }
 
 /**
+ * Whether two references name different payments with either id. A refund or dispute that shares one
+ * id with a payment and contradicts the other still holds the card, but does not go in the books.
+ */
+export function contradicts(a: PaymentReference, b: PaymentReference): boolean {
+  return (
+    (a.paymentIntentId !== null && b.paymentIntentId !== null && a.paymentIntentId !== b.paymentIntentId) ||
+    (a.chargeId !== null && b.chargeId !== null && a.chargeId !== b.chargeId)
+  );
+}
+
+/**
  * The same event and the same payment, both ids. Unlike in `samePayment`, two missing ids are equal
  * here, and one shared id is not enough: a restriction on less would no longer cover all of it.
  */
