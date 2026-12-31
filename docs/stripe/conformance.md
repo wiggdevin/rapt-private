@@ -75,9 +75,10 @@ may-play reads too, also for a delivery that has stored its event by then. These
 
 - **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
   dies and whichever statement fails. A repeat changes nothing that the kit can read, in any state, also
-  when it arrives in the middle of the first one. The kit compares `dueAtMs` immediately before and after
-  redelivery in each lane while the event awaits its first claim there, during a lease, after the lease
-  expires and during a retry delay. The accounting lane gets its events by handover, so only standard and
+  when it arrives in the middle of the first one. Redelivering a finished `needs_review` event keeps
+  its status, reason and hold. The kit compares `dueAtMs` immediately before and after redelivery
+  in each lane while the event awaits its first claim there, during a lease, after the lease expires
+  and during a retry delay. The accounting lane gets its events by handover, so only standard and
   restricting events start at attempt zero. The kit also checks which events a worker can claim.
 - **Repairing.** If the restriction was lost, the next delivery sets it again, and if that fails at any
   one statement, the one after it does, also if there is a permanent one of another event or for another
@@ -106,15 +107,17 @@ may-play reads too, also for a delivery that has stored its event by then. These
   same. A card refunded before it was paid never plays. If a payment and a withdrawal meet, the
   withdrawal does not wait and wins, whichever of them is held up.
 - **Sessions.** With or without a saved request, an unsaved session cannot pay or fail the order.
-  The answer is `unknown_session`, the order stays payable and its own session can still pay it.
+  After `unknown_session` the order stays payable, keeps any saved request and can take its own session.
   If another order owns the session, the open order without a session may also get
-  `session_bound_to_another_order`. The owner keeps its session. A failure naming another order's
-  session on a closed order without one must report that ownership conflict. A failure on a closed
-  order with no conflict is a duplicate.
+  `session_bound_to_another_order`. After either rejection, and after `order_bound_to_another_session`,
+  both open orders stay payable and keep their requests and session ids. A failure naming another
+  order's session on a closed order without one must report that ownership conflict. A failure on a
+  closed order with no conflict is a duplicate.
 - **Checkout.** Two workers race requests differing only in `cancelUrl`, then requests with different
   lines, quantities above one, return URLs and expiry times. The kit compares the contract fields with
   independent copies of the inputs. Both workers and a later attempt must agree on one whole request.
-  Another worker reads it back with the session after that session is saved.
+  Another worker reads it back with the saved session. A retry with a different request must then
+  return the same request and session id and leave both unchanged in the store.
 - **Paying.** An order takes only its own chargeable price. A late failure does not undo a payment,
   even when they meet. An order, payment intent, charge and session stay bound to one another.
   Repeating a payment with different facts is a conflict. Closing an order prevents payment and
@@ -125,7 +128,8 @@ may-play reads too, also for a delivery that has stored its event by then. These
   payments report that review on application and replay, whichever payment arrives first. The kit
   checks the other payment answers too, then uses refunds of known amounts to check both balances.
 - **Booking.** Refunds that do not fit are reported and the good ones still count. A later status wins
-  even when it ranks lower. For ties the kit exercises pairs and the sequence `pending`, `canceled`,
+  even when it ranks lower. After a pending refund succeeds or fails, a report from between those
+  two times cannot change the result. For ties the kit exercises pairs and the sequence `pending`, `canceled`,
   `succeeded` in both directions, before and after payment. None of these status changes calls for
   an excess refund review. Full and partial charge totals must not count on top of the same refunds.
   The kit checks the outcome and review on replay. True excess refunds stay on record and trigger
@@ -143,9 +147,10 @@ may-play reads too, also for a delivery that has stored its event by then. These
   one that turns away a dispute that names two payments and books it all the same. Of a total of
   `charge.refunded`, the kit sees that it does not count on top of the refunds, and not if it is on record.
   The Postgres adapter needs its own tests of the stored entries.
-- **Every checkout field or status sequence.** The checkout reads cover payability, the kept request and
-  session identity. They do not establish pricing or creation time. The refund cases sample the status
-  ordering rules and infer the result through later refunds.
+- **Every checkout field or status sequence.** The kit checks that `payable` stays true after the session
+  refusals above on open orders and is false after payment, failure, cancellation or the start of deletion.
+  It reads the saved request and session id. It does not establish pricing or creation time. The refund
+  cases sample the status ordering rules and infer the result through later refunds.
 - **Two later deliveries that name different payments, for an event that was stored without one.** The
   first one counts, and the kit checks that it stays. It does not say if the card of the second goes off
   too. With one restriction for each event it does not. Stripe does not send one id for two payments.

@@ -1201,8 +1201,11 @@ const CLAIMING: ConformanceCase[] = [
     ] as const) {
       const claimed = await mustClaim(ports, "accounting", event);
       assert.equal(await ports.inbox.complete(claimed, { status: "needs_review", reason, hold }), true);
-      const row = await store.inboxRow(event.eventId);
-      assert.deepEqual([row?.status, row?.note, row?.hold], ["needs_review", reason, hold]);
+      const before = await store.inboxRow(event.eventId);
+      assert.deepEqual([before?.status, before?.note, before?.hold], ["needs_review", reason, hold]);
+      assert.equal(await receive(await store.worker(), event), "duplicate");
+      const after = await store.inboxRow(event.eventId);
+      assert.deepEqual([after?.status, after?.note, after?.hold], ["needs_review", reason, hold], "a repeat changed the review");
     }
     const { paid } = purchase("c");
     await receive(ports, paid);
@@ -1746,6 +1749,24 @@ const closing = (store: StripeStore, orderId: string, why: "canceled" | "deletin
   return null;
 };
 
+/** A rejected command must leave checkout where it was, on both sides of a session conflict. */
+async function stillPayable(
+  orders: StripePorts["orders"],
+  { orderId, sessionId }: Purchase,
+  saved: "nothing" | "request" | "session",
+): Promise<void> {
+  const order = await orders.getCheckoutOrder(orderId);
+  assert.equal(order?.payable, true, `the rejected session changed ${orderId}`);
+  if (saved === "nothing") {
+    assert.equal(order.checkout, null);
+    return;
+  }
+  assert(order.checkout, `${orderId} lost its checkout request`);
+  assert.deepEqual(namedIn(order.checkout.request), requestOf(orderId));
+  if (saved === "session") assert.equal(order.checkout.session?.id, sessionId);
+  else assert.equal(order.checkout.session, null);
+}
+
 const PAYING: ConformanceCase[] = [
   conformanceCase("a session that was never saved cannot pay or fail its order", async (store) => {
     const { orders } = await store.worker();
@@ -1756,7 +1777,7 @@ const PAYING: ConformanceCase[] = [
         await store.addOrder({ orderId: bought.orderId, total: TOTAL });
         if (asked) await orders.saveCheckoutRequest(requestOf(bought.orderId));
         isRejected(await orders.apply(report(bought)), "unknown_session", report.name);
-        assert.equal((await orders.getCheckoutOrder(bought.orderId))?.payable, true, "the rejected session changed the order");
+        await stillPayable(orders, bought, asked ? "request" : "nothing");
         await orders.saveCheckoutRequest(requestOf(bought.orderId));
         const own = `${bought.sessionId}_own`;
         assert.equal(await orders.saveCheckoutSession(bought.orderId, pageOf(own)), true, "the order kept the other session");
@@ -1779,7 +1800,8 @@ const PAYING: ConformanceCase[] = [
       if (answer.outcome !== "rejected" || answer.reason !== "unknown_session") {
         isRejected(answer, "session_bound_to_another_order", command.kind);
       }
-      assert.equal((await orders.getCheckoutOrder(a.orderId))?.checkout?.session?.id, a.sessionId);
+      await stillPayable(orders, a, "session");
+      await stillPayable(orders, b, "request");
     }
     const owner = purchase("owner");
     await openOrder(store, ports, owner);
@@ -1789,7 +1811,8 @@ const PAYING: ConformanceCase[] = [
       await store.closeOrder(bare.orderId, why);
       const answer = await orders.apply(failure({ ...bare, sessionId: owner.sessionId }));
       isRejected(answer, "session_bound_to_another_order", why);
-      assert.equal((await orders.getCheckoutOrder(owner.orderId))?.checkout?.session?.id, owner.sessionId);
+      await stillPayable(orders, owner, "session");
+      assert.equal((await orders.getCheckoutOrder(bare.orderId))?.payable, false);
     }
     assert.equal(await orders.saveCheckoutSession(b.orderId, pageOf(b.sessionId)), true, "nothing took the order");
     const { session } = await orders.saveCheckoutRequest(requestOf(b.orderId));
@@ -1797,6 +1820,8 @@ const PAYING: ConformanceCase[] = [
     for (const command of [payment(b), failed]) {
       const other = { ...command, checkoutSessionId: "cs_other" };
       isRejected(await orders.apply(other), "order_bound_to_another_session", command.kind);
+      await stillPayable(orders, a, "session");
+      await stillPayable(orders, b, "session");
     }
     await isOff(ports, b, "though no session of its own had paid");
     assert.equal((await orders.apply(payment(b))).outcome, "applied");
@@ -1829,9 +1854,11 @@ const PAYING: ConformanceCase[] = [
     const ports = await store.worker();
     for (const bought of [a, b]) await openOrder(store, ports, bought);
     isDone(await ports.orders.apply(failure(a)), "applied");
+    assert.equal((await ports.orders.getCheckoutOrder(a.orderId))?.payable, false, "a failed order was still payable");
     isDone(await ports.orders.apply(failure(a)), "duplicate");
     await isOff(ports, a, "though its payment failed");
     isDone(await ports.orders.apply(payment(b)), "applied");
+    assert.equal((await ports.orders.getCheckoutOrder(b.orderId))?.payable, false, "a paid order was still payable");
     isRejected(await ports.orders.apply(failure(b)), "already_paid");
     assert.equal(await howManyPlay(ports, [b]), 1, "a late failure took a paid card off");
   }),
@@ -1921,9 +1948,11 @@ const PAYING: ConformanceCase[] = [
       assert.equal(checkout.session?.id, sessionId);
       const retry = await save(later)(await store.worker());
       assert.deepEqual(namedIn(retry.request), kept, "a retry after saving the session returned a different request");
+      assert.equal(retry.session?.id, sessionId, "the retry returned a different session");
       const saved = (await (await store.worker()).orders.getCheckoutOrder(orderId))?.checkout;
       assert(saved);
       assert.deepEqual(namedIn(saved.request), kept, "a retry after saving the session changed the request");
+      assert.equal(saved.session?.id, sessionId, "the retry changed the saved session");
     }
   }),
 
@@ -1933,6 +1962,7 @@ const PAYING: ConformanceCase[] = [
       const [unpaid, paid] = [purchase(`${why}_unpaid`), purchase(`${why}_paid`)];
       await openOrder(store, ports, unpaid);
       await store.closeOrder(unpaid.orderId, why);
+      assert.equal((await ports.orders.getCheckoutOrder(unpaid.orderId))?.payable, false, why);
       isRejected(await ports.orders.apply(payment(unpaid)), "order_closed");
       isDone(await ports.orders.apply(failure(unpaid)), "duplicate", undefined, "nobody has to look at that");
       isRejected(await ports.orders.apply(payment(unpaid)), "order_closed");
@@ -2073,9 +2103,11 @@ const BOOKING: ConformanceCase[] = [
   conformanceCase("the latest status of a refund counts, whichever report came first", async (store) => {
     const ports = await store.worker();
     const { orders } = ports;
-    // The second status wins by time or by rank. The optional third report ties both and ranks below the second.
+    // The second status wins by time or rank. The third, if present, falls between the two times or ties both.
     for (const [older, newer, apart, third] of [
       ["pending", "succeeded", 1],
+      ["pending", "failed", 2, "succeeded"],
+      ["pending", "succeeded", 2, "pending"],
       ["succeeded", "failed", 1],
       ["succeeded", "requires_action", 1],
       ["pending", "canceled", 0, "succeeded"],
@@ -2088,8 +2120,8 @@ const BOOKING: ConformanceCase[] = [
         for (const early of [true, false]) {
           const name = [older, newer, apart, inOrder ? "in_order" : "turned_round", early ? "early" : "late"].join("_");
           const bought = purchase(name);
-          const statuses = third ? [older, newer, third] : [older, newer];
-          const reports = statuses.map((status, at) => reported(name, "all", WHOLE, status, at * apart));
+          const reports = [reported(name, "all", WHOLE, older, 0), reported(name, "all", WHOLE, newer, apart)];
+          if (third) reports.push(reported(name, "all", WHOLE, third, apart / 2));
           await openOrder(store, ports, bought);
           if (!early) isDone(await orders.apply(payment(bought)), "applied");
           for (const report of inOrder ? reports : reports.reverse()) {
