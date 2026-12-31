@@ -63,6 +63,8 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
     ),
   );
 
+  // A copy found after a FINAL receipt is outstanding before anyone has been asked to delete it.
+  const statusLabels = isCorrection ? { ...STATUS_LABELS, outstanding: "Not yet confirmed deleted" } : STATUS_LABELS;
   const rows: Array<readonly [string, string]> = [
     ["Order number", data.orderId],
     ["Receipt number", data.receiptId],
@@ -73,8 +75,8 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
     ["Receipt status", isFinal ? "Final" : "Provisional"],
     ["Our storage verified empty", formatDateTime(data.internalPrefixEmptyVerifiedAt)],
   );
-  for (const key of COPY_ORDER) rows.push([COPY_LABELS[key], STATUS_LABELS[data.externalCopies[key]]]);
-  rows.push(["Receipt issued", formatDateTime(data.issuedAt)]);
+  for (const key of COPY_ORDER) rows.push([COPY_LABELS[key], statusLabels[data.externalCopies[key]]]);
+  rows.push([isCorrection ? "Revision issued" : "Receipt issued", formatDateTime(data.issuedAt)]);
   if (isFinal && data.finalizedAt) rows.push(["Finalized", formatDateTime(data.finalizedAt)]);
   blocks.push(details(rows));
 

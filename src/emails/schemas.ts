@@ -372,7 +372,11 @@ export const deletionReceiptSchema = z
     finalizedAt: isoTimestamp.optional(),
     externalCopies,
     refund: refundDetails.optional(),
-    /** Number of this receipt revision, shown in the email when given. */
+    /**
+     * Number of this receipt revision, shown in the email when given. With
+     * `correctsRevision`, `issuedAt` is when this revision was made, not when the
+     * receipt was first issued: on a FINAL one, pass `finalizedAt`.
+     */
     revision: revisionNumber.optional(),
     /**
      * Set on every revision that follows a FINAL one because another copy was
@@ -391,6 +395,12 @@ export const deletionReceiptSchema = z
           code: z.ZodIssueCode.custom,
           path: ["correctsRevision"],
           message: "must be lower than revision",
+        });
+      } else if (value.status === "FINAL" && value.revision - value.correctsRevision < 2) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctsRevision"],
+          message: "a corrected FINAL follows a PROVISIONAL revision, so it is at least two revisions later",
         });
       }
       // The earlier receipt stated the refund. Repeating it here would read as a second one.

@@ -16,8 +16,8 @@ Receipt status: Provisional
 Our storage verified empty: January 20, 2027 at 16:45 UTC
 AI image provider: Deleted and confirmed
 Downloaded print file: No copy was held
-Print partner: Deletion requested, awaiting confirmation
-Receipt issued: January 20, 2027 at 16:45 UTC
+Print partner: Not yet confirmed deleted
+Revision issued: February 3, 2027 at 10:00 UTC
 
 This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.
 

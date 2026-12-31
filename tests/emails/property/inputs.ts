@@ -215,7 +215,9 @@ export function deletionReceipt(s: Source): DeletionReceiptInput {
 export function correctedDeletionReceipt(s: Source): DeletionReceiptInput {
   const { refund: _refund, revision: _revision, ...data } = deletionReceipt(s);
   const correctsRevision = 1 + s.int(1000);
-  return { ...data, revision: correctsRevision + 1 + s.int(1000), correctsRevision };
+  // A new FINAL has a PROVISIONAL revision between it and the one it corrects.
+  const gap = data.status === "FINAL" ? 2 : 1;
+  return { ...data, revision: correctsRevision + gap + s.int(1000), correctsRevision };
 }
 
 export function refundIssued(s: Source): RefundIssuedInput {

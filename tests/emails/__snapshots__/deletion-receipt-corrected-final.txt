@@ -13,16 +13,16 @@ Receipt number: del-ord_test_1001-g2
 Receipt revision: 6
 Replaces final revision: 3
 Receipt status: Final
-Our storage verified empty: January 20, 2027 at 16:45 UTC
+Our storage verified empty: February 4, 2027 at 09:00 UTC
 AI image provider: Deleted and confirmed
 Downloaded print file: No copy was held
 Print partner: Deleted and confirmed
-Receipt issued: January 20, 2027 at 16:45 UTC
-Finalized: January 22, 2027 at 08:10 UTC
+Revision issued: February 5, 2027 at 11:30 UTC
+Finalized: February 5, 2027 at 11:30 UTC
 
 This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.
 
-Keep this email as your record. Our storage was verified empty on January 20, 2027 at 16:45 UTC, and we cannot restore the media.
+Keep this email as your record. Our storage was verified empty on February 4, 2027 at 09:00 UTC, and we cannot restore the media.
 
 --
 You are receiving this email because a deletion was requested for Rapt Cards order ord_test_1001.

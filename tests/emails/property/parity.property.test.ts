@@ -309,9 +309,11 @@ describe("what both bodies show matches the input", SUITE, () => {
           ["Our storage verified empty", dateTime(data.internalPrefixEmptyVerifiedAt)],
           ...(Object.keys(labels) as Array<keyof typeof labels>).map((key): [string, string] => [
             labels[key],
-            states[data.externalCopies[key]],
+            corrected && data.externalCopies[key] === "outstanding"
+              ? "Not yet confirmed deleted"
+              : states[data.externalCopies[key]],
           ]),
-          ["Receipt issued", dateTime(data.issuedAt)],
+          [corrected ? "Revision issued" : "Receipt issued", dateTime(data.issuedAt)],
           ["Finalized", data.finalizedAt !== undefined && dateTime(data.finalizedAt)],
         ]),
       );

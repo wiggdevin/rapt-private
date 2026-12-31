@@ -37,7 +37,9 @@ second record. Before rendering, the caller must make sure that:
 - `playback_turned_off` is for a dispute or a withdrawal, sent only once a card
   is off. A refund has its own email. `notificationId` is stable per change from
   playing to off (not per event or ledger record) and is not derived from the
-  card's code.
+  card's code;
+- `deletion_receipt` for a receipt that has already had a FINAL revision carries
+  `correctsRevision` (see below).
 
 ## Deletion receipts
 
@@ -52,7 +54,17 @@ fields cover this:
 
 - `revision`: the number of the revision being sent. Shown when given.
 - `correctsRevision`: the number of the FINAL revision being replaced. It must be
-  lower than `revision`, and a correction carries no `refund`.
+  lower than `revision`, by at least two on a new FINAL, and a correction carries
+  no `refund`.
+
+On a correction, `issuedAt` is when this revision was made, not when the receipt
+was first issued. On a FINAL one, pass `finalizedAt`. A store that keeps the
+first issue time would otherwise date the correction before the receipt it
+replaces, or be refused after a new verification.
+
+A correction can be open (PROVISIONAL) only for a copy held outside our storage.
+One found in our own storage is emailed after storage is verified empty again, as
+the new FINAL.
 
 Corrected receipts are off by default: rendering one throws unless the send
 config sets `allowCorrectedReceipts: true`. Whether customers are emailed a
@@ -65,8 +77,10 @@ same receipt gets its own.
 
 Once a receipt has had a FINAL revision, pass `correctsRevision` with every later
 one, and only for a copy found after it, which is what the email says happened.
-Without it the email reads as the first receipt and has the first receipt's key,
-so the mailer may drop it, or send it later as if nothing had changed.
+The renderer cannot know a receipt's history, so the setting cannot catch a
+missing one. Without it a reopened receipt reads as the first one: it can be sent
+even while corrections are off, or be refused by the mailer for reusing the first
+receipt's key.
 
 ## What is deliberately refused
 
