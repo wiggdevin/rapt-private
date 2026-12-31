@@ -4,7 +4,7 @@ import {
   type AtStep,
   type StripePorts,
   type StripeStore,
-} from "../../src/stripe/conformance.js";
+} from "./conformance-kit.js";
 import {
   InMemoryOrderCommands,
   InMemoryRestrictions,
@@ -12,6 +12,8 @@ import {
   ManualClock,
   refundFits,
   refundsExceed,
+  restrictionOf,
+  samePayment,
   type AccountingCommand,
   type ClaimedEvent,
   type CommandResult,
@@ -74,6 +76,19 @@ interface Insides {
   sessionConflict(state: object, sessionId: string): string | null;
 }
 const insidesOf = ({ orders }: Parts) => orders as unknown as Insides;
+/** The restrictions of an event as the working ports keep them. */
+const heldBy = ({ restrictions }: Pick<Parts, "restrictions">, eventId: string) => {
+  const { pending, permanent } = restrictions as unknown as Record<"pending" | "permanent", Map<string, Restriction>>;
+  return { pending: pending.get(eventId), permanent: permanent.get(eventId) };
+};
+/** Moves an event on if its lease is held, whatever became of its restriction. */
+const moveOn = (parts: Parts, { event, attempt }: ClaimedEvent): boolean => {
+  const [row, now] = [parts.row(event.eventId), parts.clock.now().getTime()];
+  if (row.status !== "leased" || row.attempt !== attempt || row.dueAtMs <= now) return false;
+  parts.restrictions.dropPending(event.eventId);
+  Object.assign(row, { lane: "accounting", status: "waiting", dueAtMs: now });
+  return true;
+};
 /** The same port with some of its checks replaced, as if they had been made at another time. */
 const checking = ({ orders }: Parts, checks: Partial<Insides>) =>
   Object.assign(Object.create(orders) as InMemoryOrderCommands, checks);
@@ -241,6 +256,9 @@ const VARIANTS: [variant: string, Breakage][] = [
 describe.each(VARIANTS)("an adapter that %s passes", (_, variant) => {
   it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(inMemoryStore(variant)), 30_000);
 });
+
+/** The price of every order in the kit. */
+const FULL: Money = { amountMinor: 1899, currency: "USD" };
 
 /** Plausible mistakes in an adapter, and the case that has to catch each one. */
 const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
@@ -1158,31 +1176,40 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     "a refund or dispute that names two payments",
     (parts) => breaking(parts, BOOKED, (command) => parts.orders.apply({ ...command, chargeId: null })),
   ],
-  [
-    "looks for early refunds before it takes the payment",
-    "a refund that comes in the middle of its payment",
-    (parts, atStep) =>
-      breaking(parts, ["mark_paid"], async (command) => {
-        const insides = insidesOf(parts);
-        const seen = [...insides.aside];
-        await atStep();
-        const missed = insides.aside.filter((entry) => !seen.includes(entry));
-        insides.aside = seen;
-        const result = await parts.orders.apply(command);
-        insides.aside = [...insides.aside, ...missed];
-        return result;
-      }),
-  ],
-  [
-    "looks for the payment and puts the refund aside in two steps",
-    "a payment that comes in the middle of its refund",
-    (parts, atStep) =>
-      breaking(parts, BOOKED, async (command) => {
-        const payment = insidesOf(parts).paymentOf(command);
-        await atStep();
-        return checking(parts, { paymentOf: () => payment }).apply(command);
-      }),
-  ],
+  // Commands that share the locked id wait for each other. The rest can come in between.
+  ...(
+    [
+      ["payment intent", "charge", "paymentIntentId"],
+      ["charge", "payment intent", "chargeId"],
+    ] as const
+  ).flatMap(([locked, missed, key]): (typeof MISTAKES)[number][] => [
+    [
+      `looks for early refunds and takes the payment in two steps, with a lock on the ${locked} only`,
+      `a refund by its ${missed} alone, in the middle of its payment`,
+      (parts, atStep) =>
+        breaking(parts, ["mark_paid"], async (command) => {
+          const insides = insidesOf(parts);
+          const seen = [...insides.aside];
+          await atStep();
+          const between = insides.aside.filter((entry) => !seen.includes(entry) && entry[key] === null);
+          insides.aside = insides.aside.filter((entry) => !between.includes(entry));
+          const result = await parts.orders.apply(command);
+          insides.aside = [...insides.aside, ...between];
+          return result;
+        }),
+    ],
+    [
+      `looks for the payment and puts the refund aside in two steps, with a lock on the ${locked} only`,
+      `a payment in the middle of a refund by its ${missed} alone`,
+      (parts, atStep) =>
+        breaking(parts, BOOKED, async (command) => {
+          if (command[key] !== null) return parts.orders.apply(command);
+          const payment = insidesOf(parts).paymentOf(command);
+          await atStep();
+          return checking(parts, { paymentOf: () => payment }).apply(command);
+        }),
+    ],
+  ]),
   [
     "adds up the refunds before it stores its own",
     "two refunds at the same moment",
@@ -1323,6 +1350,298 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
       }),
     ],
   ),
+  [
+    "replaces the pending restriction with the one of a repeat",
+    "the event as stored says which card is off",
+    (parts) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          if (!delivered || heldBy(parts, eventId).permanent) return parts.inbox.ensurePending(eventId, delivered);
+          parts.restrictions.dropPending(eventId);
+          parts.restrictions.addPending(delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "repairs a restriction from the delivery and not from the stored event",
+    "the event as stored says which card is off",
+    (parts) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          if (!parts.inbox.get(eventId)) throw new Error("event is not stored");
+          if (delivered && !heldBy(parts, eventId).permanent) parts.restrictions.addPending(delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "repairs nothing if the repeat names no payment",
+    "the event as stored says which card is off",
+    ({ inbox }) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          if (delivered || !inbox.get(eventId)) await inbox.ensurePending(eventId, delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "sets the restriction of a repeat again if the permanent one is for another payment",
+    "the event as stored says which card is off",
+    (parts) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          await parts.inbox.ensurePending(eventId, delivered);
+          if (delivered && !parts.restrictions.isPermanent(delivered)) parts.restrictions.addPending(delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "stores the latest delivery in place of the first",
+    "the event as stored says which card is off",
+    (parts) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const stored = await parts.inbox.insertIfNew(event, pending);
+          parts.row(event.eventId).event = event;
+          return stored;
+        },
+      },
+    }),
+  ],
+  [
+    "sets no restriction for an event that named no payment when it was stored",
+    "an event stored without a payment holds the one",
+    (parts) => ({ inbox: { ensurePending: (eventId: string) => parts.inbox.ensurePending(eventId, null) } }),
+  ],
+  [
+    "drops the restriction that a later delivery had to set",
+    "an event stored without a payment holds the one",
+    ({ inbox, restrictions }) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          const moved = await inbox.moveToAccounting(claimed);
+          if (moved) restrictions.dropPending(claimed.event.eventId);
+          return moved;
+        },
+      },
+    }),
+  ],
+  [
+    "says that all is well with an event it does not have",
+    "the restriction of an event that is not stored",
+    ({ inbox }) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          if (inbox.get(eventId)) await inbox.ensurePending(eventId, delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "sets the restriction before it looks for the event",
+    "the restriction of an event that is not stored",
+    ({ inbox, restrictions }) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          if (delivered && !inbox.get(eventId)) restrictions.addPending(delivered);
+          await inbox.ensurePending(eventId, delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "remembers that it has repaired a restriction before it has",
+    "a repair that fails at any one statement",
+    (parts, atStep) => {
+      const marks = parts as Parts & { repaired?: Set<string> };
+      const repaired = (marks.repaired ??= new Set());
+      return {
+        inbox: {
+          async ensurePending(eventId: string, delivered: Restriction | null) {
+            if (repaired.has(eventId) || heldBy(parts, eventId).pending) return;
+            repaired.add(eventId);
+            await atStep();
+            await parts.inbox.ensurePending(eventId, delivered);
+          },
+        },
+      };
+    },
+  ],
+  [
+    "sets the restriction of the delivery first and corrects it after",
+    "a repair that fails at any one statement",
+    (parts, atStep) => ({
+      inbox: {
+        async ensurePending(eventId: string, delivered: Restriction | null) {
+          if (delivered && !heldBy(parts, eventId).pending) {
+            parts.restrictions.addPending(delivered);
+            await atStep();
+            parts.restrictions.dropPending(eventId);
+          }
+          await parts.inbox.ensurePending(eventId, delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "looks if the event is new, and sets the restriction before it stores it",
+    "two deliveries with one id and different payments",
+    (parts, atStep) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const isNew = !parts.inbox.get(event.eventId);
+          await atStep();
+          if (isNew && pending) {
+            parts.restrictions.dropPending(event.eventId);
+            parts.restrictions.addPending(pending);
+          }
+          return parts.inbox.insertIfNew(event, null);
+        },
+      },
+    }),
+  ],
+  [
+    "leaves the restriction behind when it cannot store the event",
+    "a delivery that fails at any one statement is made good",
+    ({ inbox, restrictions }, atStep) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          if (pending && !inbox.get(event.eventId)) restrictions.addPending(pending);
+          await atStep();
+          return inbox.insertIfNew(event, null);
+        },
+      },
+    }),
+  ],
+  [
+    "takes any permanent restriction of the event for the right one",
+    "an event does not move on if its permanent restriction is for another payment",
+    (parts) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          if (!heldBy(parts, claimed.event.eventId).permanent) return parts.inbox.moveToAccounting(claimed);
+          return moveOn(parts, claimed);
+        },
+      },
+    }),
+  ],
+  [
+    "takes a permanent restriction that shares one id for the right one",
+    "an event does not move on if its permanent restriction is for another payment",
+    (parts) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          const { event } = parts.row(claimed.event.eventId);
+          const [needed, found] = [event.handled ? restrictionOf(event) : null, heldBy(parts, event.eventId).permanent];
+          if (needed && found && samePayment(needed, found)) return moveOn(parts, claimed);
+          return parts.inbox.moveToAccounting(claimed);
+        },
+      },
+    }),
+  ],
+  [
+    "compares the permanent restriction with what the worker hands in",
+    "an event does not move on if its permanent restriction is for another payment",
+    (parts) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          const needed = restrictionOf(claimed.event);
+          if (needed && parts.restrictions.isPermanent(needed)) return moveOn(parts, claimed);
+          return parts.inbox.moveToAccounting(claimed);
+        },
+      },
+    }),
+  ],
+  [
+    "moves an event on if the worker says that it names no payment",
+    "an event does not move on if its permanent restriction is for another payment",
+    (parts) => ({
+      inbox: {
+        moveToAccounting: async (claimed: ClaimedEvent) =>
+          restrictionOf(claimed.event) ? parts.inbox.moveToAccounting(claimed) : moveOn(parts, claimed),
+      },
+    }),
+  ],
+  [
+    "keeps the latest withdrawal of an event in place of the first",
+    "a withdrawal does not take the place of an earlier one",
+    (parts) =>
+      breaking(parts, ["withdraw_playback"], async (command) => {
+        const { eventId, paymentIntentId, chargeId, hold } = command;
+        const { permanent } = parts.restrictions as unknown as { permanent: Map<string, Restriction> };
+        const result = await parts.orders.apply(command);
+        if (result.outcome === "applied") permanent.set(eventId, { eventId, paymentIntentId, chargeId, hold });
+        return result;
+      }),
+  ],
+  [
+    "goes on with the handover although one statement of it failed",
+    "a handover that fails at any one statement",
+    (parts, atStep) => ({
+      inbox: {
+        async moveToAccounting(claimed: ClaimedEvent) {
+          const { eventId } = claimed.event;
+          const { pending } = heldBy(parts, eventId);
+          const moved = await parts.inbox.moveToAccounting(claimed);
+          // That took the pending restriction out. Here it stays if the statement for it fails.
+          await atStep().catch(() => pending && parts.restrictions.addPending(pending));
+          return moved;
+        },
+      },
+    }),
+  ],
+  [
+    "adds up refund events and not refunds",
+    "a refund counts once, only when it succeeded",
+    (parts) =>
+      breaking(parts, ["record_refund"], (command) =>
+        parts.orders.apply({ ...command, refundId: `${command.refundId}_${command.eventId}` }),
+      ),
+  ],
+  [
+    "counts a refund before it has succeeded",
+    "a refund counts once, only when it succeeded",
+    (parts) =>
+      breaking(parts, ["record_refund"], (command) =>
+        parts.orders.apply({ ...command, status: command.status === "pending" ? "succeeded" : command.status }),
+      ),
+  ],
+  [
+    "goes on counting a refund that failed in the end",
+    "a refund counts once, only when it succeeded",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) =>
+        command.status === "failed" ? { outcome: "applied" } : parts.orders.apply(command),
+      ),
+  ],
+  [
+    "does not say again that too much went back",
+    "a refund counts once, only when it succeeded",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const result = await parts.orders.apply(command);
+        return result.outcome === "duplicate" ? { outcome: "duplicate" } : result;
+      }),
+  ],
+  [
+    "takes back a refund that is too much, and only asks for a review",
+    "a refund counts once, only when it succeeded",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const result = await parts.orders.apply(command);
+        if (result.outcome === "applied" && result.review) delete insidesOf(parts).paymentOf(command)?.refunds[command.refundId];
+        return result;
+      }),
+  ],
+  [
+    "books the refunds of a charge that was not for this payment",
+    "a refund that cannot belong to its payment",
+    (parts) =>
+      breaking(parts, ["record_refund_total"], (command) => parts.orders.apply({ ...command, charged: { ...FULL } })),
+  ],
   [
     "acknowledges an event it could not store",
     "nothing is lost and nothing happens twice, whichever single statement fails",

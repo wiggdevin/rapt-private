@@ -1,22 +1,22 @@
 # Conformance kit for the Stripe ports
 
-`src/stripe/conformance.ts` checks that an implementation of `WebhookInbox` and `OrderCommands` keeps the
+`tests/stripe/conformance-kit.ts` checks that an implementation of `WebhookInbox` and `OrderCommands` keeps the
 promises in `ports.ts`. The in-memory ports pass it in `tests/stripe/conformance.test.ts`. The Postgres
 adapter has to pass the same list before it goes live.
 
 It needs no test framework. `STRIPE_PORT_CONFORMANCE` is a list of cases, each with a `name` and a
-`run` that throws. It is not part of `index.ts`, so import it by its path.
+`run` that throws. From another test file:
 
 ```ts
-import { STRIPE_PORT_CONFORMANCE } from "../../src/stripe/conformance.js";
+import { STRIPE_PORT_CONFORMANCE } from "../stripe/conformance-kit.js";
 
 it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(openStore), 120_000);
 ```
 
 `openStore` returns a new, empty `StripeStore`. Every case opens at least one and closes it. The ones
 that let a worker die at every step open one per step, so make it quick: truncate the tables instead of
-creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in 70 seconds, and the
-slowest case in 20.
+creating a database. A throwaway adapter on a local Postgres 16 ran the whole list in about a minute, and
+the slowest case in 10 to 20 seconds.
 
 ## What the store has to offer
 
@@ -55,9 +55,13 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
 ## What it checks
 
 - **Storing.** The event and its pending restriction appear together or not at all, wherever the worker
-  dies. A repeat changes nothing, in any state, also when it arrives in the middle of the first one. But
-  if the restriction was lost, or the first delivery failed at any one statement, the next delivery makes
-  it good. Every field comes back as it went in.
+  dies and whichever statement fails. A repeat changes nothing, in any state, also when it arrives in the
+  middle of the first one. Every field comes back as it went in.
+- **Repairing.** If the restriction was lost, the next delivery sets it again, and if that fails at any one
+  statement, the one after it does. The event as stored says for which payment. A repeat with the same id
+  that names another payment, none, or another type moves nothing, before the handover or after it, and
+  holds no other card. Only if the stored event names no payment does a later delivery decide, and then
+  its restriction stays. An event that is not stored cannot be repaired.
 - **Claiming.** Lanes, due times, order, limits, leases and retry delays. Two workers never get one
   event. A worker that lost its lease can change nothing, not even after the event has moved on. An event
   is never given up, however often it fails.
@@ -65,19 +69,24 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
   for as long as it takes. A withdrawal is never turned away, and says so if it failed. A dispute that was
   won or a refund that failed does not bring the card back. The card is off at every moment of the
   handover, also for a read that the handover happens in the middle of. A read that fails is never a yes.
-  An event does not move on without a permanent restriction of its own, and no pending one is left behind,
-  even if a repeat and the handover meet.
+- **Handing over.** An event moves on only if its own permanent restriction is in, for the same payment
+  intent and the same charge as in the stored event, whatever the worker hands in. A later withdrawal does
+  not take the place of the first. No pending restriction is left behind, even if a repeat and the handover
+  meet. If the handover dies or fails at any one statement, the card stays off and the next one finishes it.
 - **Arriving in any order.** All 24 orders of a payment, two refund events and a lost dispute end the
   same. A card refunded before it was paid never plays. If a payment and a withdrawal meet, the
   withdrawal does not wait and wins, whichever of them is held up.
 - **Paying.** Only the session that was saved for an order can pay or fail it, and only with the order's
-  own price, if Stripe can charge it. A late failure does not undo a payment. A payment intent, a charge and a session each count for one order, and an order for one of
-  each, also when two claims meet. A repeat with other facts is no repeat. An order that was canceled or is
-  being deleted is not paid and does not play, not even if that happens in the middle of its payment.
-- **Booking.** A refund that cannot belong to its payment, or that names two payments, is left out and a
-  person is asked, again for a repeat. So it is if the refunds come to more than the payment, also when they
-  came first. A payment and its refund never miss each other, and neither do two
-  refunds, even if each names the payment by another id.
+  own price, if Stripe can charge it. A late failure does not undo a payment. A payment intent, a charge
+  and a session each count for one order, and an order for one of each, also when two claims meet. A repeat
+  with other facts is no repeat. An order that was canceled or is being deleted is not paid and does not
+  play, not even if that happens in the middle of its payment.
+- **Booking.** A refund that cannot belong to its payment, a total from a charge that was not for this
+  payment, and a refund that names two payments are left out, and a person is asked, again for a repeat.
+  Refunds are added up by refund id, while they are successful. If they come to more than the payment, they
+  all stay on record and a person is asked, also when they came first. A payment and its refund never miss
+  each other, and neither do two refunds, even if each names the payment by another id. So the locks on the
+  payment intent, on the charge and on the order all have to be there.
 - **Crashing.** A payment, a refund and a dispute are stored as the intake does it, and the real
   processor works them off. At every step in turn the process dies, or that one statement fails. What
   Stripe saw no 2xx for is delivered again, and nothing is lost or done twice.
@@ -85,9 +94,11 @@ kit then tries again, as Stripe and the processor do. Only a withdrawal may not 
 ## What it does not check
 
 - **What is in the books.** The ports have no way to read them, so the kit only sees that a refund counts
-  towards the sum. Statuses, disputes, totals and `getCheckoutOrder` are tested in `tests/stripe` on the
-  in-memory ports only. The Postgres adapter needs its own tests for them.
-- **Two deliveries with one event id and different payments.** Stripe does not send them.
+  towards the sum. Disputes, the totals of `charge.refunded` and `getCheckoutOrder` are tested in
+  `tests/stripe` on the in-memory ports only. The Postgres adapter needs its own tests for them.
+- **Two later deliveries that name different payments, for an event that was stored without one.** The
+  first one counts, and the kit checks that it stays. It does not say if the card of the second goes off
+  too. With one restriction for each event it does not. Stripe does not send one id for two payments.
 - **The exact millisecond a lease ends.** A database clock does not stand still for a test.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
