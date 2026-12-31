@@ -99,7 +99,7 @@ export interface DeletionAuthorizationStore {
   /**
    * ACTIVE only. The link lives `limits.maxTokenLifeSeconds`, and the store keeps its expiry and its limits. A repeat
    * adds another record, also in the same millisecond. One too many is harmless: the deletion waits for all of them.
-   * Throws if a deletion that starts now could not outwait the link before the end of the year 9999.
+   * Throws if the limits add up to more than `MAX_DELETION_LIMITS_SUM_SECONDS`.
    */
   authorizeStagingGrant(request: {
     orderId: string;

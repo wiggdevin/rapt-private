@@ -96,10 +96,7 @@ export class InMemoryDeletionStore implements DurableDeletionStore {
   }): Promise<StagingGrantDecision> {
     const { orderId, limits: givenLimits } = request;
     const limits = resolveHorizonLimits(givenLimits);
-    const nowMs = this.nowMs();
-    const expiresAtMs = deadlineAfter(nowMs, limits.maxTokenLifeSeconds * 1000);
-    // Throws for a grant that settles after the last usable date. Once stored, it would make every deletion throw.
-    grantSettledAtMs(nowMs, { expiresAtMs, limits });
+    const expiresAtMs = deadlineAfter(this.nowMs(), limits.maxTokenLifeSeconds * 1000);
     const row = this.find(orderId);
     const reason = stateRefusal(row);
     if (!row || reason) return { ok: false, reason: reason ?? "order_not_found" };

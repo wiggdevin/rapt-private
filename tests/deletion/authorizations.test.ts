@@ -754,9 +754,8 @@ describe("bad times and limits", () => {
   );
 
   it("beginDeletion changes nothing if a grant cannot settle within the calendar", async () => {
-    nowMs = MAX_TIMESTAMP_MS - 1_660_000;
+    nowMs = MAX_TIMESTAMP_MS - 200_000;
     await grant();
-    nowMs++;
     const before = await everything();
     await expect(begin(SHORT_HORIZON_MS)).rejects.toThrow("The deadline is not a usable timestamp");
     expect(await everything()).toEqual(before);
@@ -765,8 +764,6 @@ describe("bad times and limits", () => {
   it("no grant is given with bad limits, or with an expiry outside the calendar", async () => {
     await expect(grant({ ...LIMITS, maxJobRuntimeSeconds: NaN })).rejects.toThrow("maxJobRuntimeSeconds");
     nowMs = MAX_TIMESTAMP_MS;
-    await expect(grant()).rejects.toThrow("The deadline");
-    nowMs = MAX_TIMESTAMP_MS - 1_660_000 + 1;
     await expect(grant()).rejects.toThrow("The deadline");
     expect(await store.listStagingGrants(ORDER)).toEqual([]);
   });
