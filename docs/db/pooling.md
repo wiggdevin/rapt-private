@@ -24,7 +24,7 @@ Keep `instances x DATABASE_POOL_MAX` below the pooler's client limit.
 ## Rules behind a transaction pooler
 
 - Nothing depends on the session: no `LISTEN`, session advisory locks, `SET` or named prepared
-  statements. Timeouts are set inside each transaction. A single statement on `database.db` gets a
+  statements. Timeouts and the date format are set inside each transaction. A single statement on `database.db` gets a
   short transaction of its own, so it runs under the same limits. That costs two more round trips:
   put several reads in one `withTransaction`.
 - Use `database.withTransaction(async (tx) => ...)` for two or more writes. It retries SQLSTATE
