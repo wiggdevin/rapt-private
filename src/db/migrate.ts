@@ -4,6 +4,7 @@ import pg from "pg";
 import { connectionConfigFromEnv } from "./config.js";
 import { DatabaseConfigError, safeDbError } from "./errors.js";
 import { checkMigration, loadMigrations, MigrationError, type MigrationFile } from "./migrations.js";
+import { watchQueries } from "./on-query.js";
 
 /** Any constant shared by every runner. Transaction-scoped, so a crash or a pooler cannot strand it. */
 const LOCK_KEY = 7_242_026_123;
@@ -26,12 +27,13 @@ export interface MigrationResult {
  */
 export async function runMigrations(
   connection: pg.ClientConfig,
-  options: { migrations?: MigrationFile[]; log?: (line: string) => void } & Partial<Timeouts> = {},
+  options: { migrations?: MigrationFile[]; log?: (line: string) => void; onQuery?: () => void } & Partial<Timeouts> = {},
 ): Promise<MigrationResult> {
   const migrations = options.migrations ?? loadMigrations();
   for (const file of migrations) checkMigration(file.tag, file.sql);
   const timeouts = timeoutsFrom(options);
   const client = new pg.Client({ ...connection, application_name: "rapt-plane-c-migrate", connectionTimeoutMillis: 10_000 });
+  watchQueries(client, options.onQuery);
   // An idle disconnect would otherwise crash the process; the next query reports it.
   client.on("error", () => {});
   // A migration can go on after something it could not do; whoever runs it has to know. The severity
