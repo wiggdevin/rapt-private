@@ -20,7 +20,8 @@ Three rules decide every trade-off here:
 A scan is **two GETs**: the head, then the one shard of that edition. More happen in three rare cases:
 
 - The CDN returned a head that has expired, or one older than this device has already seen. One more GET adds
-  `?fresh=…`, which is a different cache key and so reaches the bucket.
+  `?fresh=…`, which is a different cache key. That asks for a fresh copy. It does not prove that the bucket answered: a
+  second retry within ten seconds can have the same key.
 - The bytes of a shard do not match the head. One more GET, in the same way.
 - Another scan on the same device accepted a newer head while this one was waiting. The check then runs once more, so a
   slow scan cannot answer from before a withdrawal.
@@ -205,7 +206,8 @@ is what the monitor is for.
 
 ## Identity
 
-The player must say what the person is holding. There is no default.
+The player must say what the person is holding. There is no default. Pass a plain object: the check copies its own
+members, so a member that is a getter of a class is lost, and the answer is `unavailable`.
 
 | `identity` | Active when |
 |---|---|
@@ -433,6 +435,9 @@ const { verdict, card } = await checkCard({
 });
 ```
 
+If you pass a `fetch` of your own, it must follow its `signal`, also while the body is read. Otherwise a check can wait
+forever.
+
 | `verdict.status` | Do |
 |---|---|
 | `active` | See step 4 |
@@ -463,7 +468,8 @@ merges and writes in one `readwrite` transaction, and the browser runs those one
 |---|---|
 | There is no IndexedDB, or it does not open within a second | An answer. Only the memory of the page protects it, and older marks in `localStorage` |
 | It opens, but the marks cannot be read, also not on a new connection | `unavailable`, reason `storage`. Nothing is written. A stored mark may be higher than what the page knows |
-| The marks were read, but the write fails | An answer. The page keeps the mark in memory and tries again with the next save |
+| The marks were read, but the write fails | An answer. The page keeps the marks in memory and tries again with the next load or save |
+| It was read before, but closes and does not open again | An answer. The highest marks that the page has read or saved still count |
 
 In the first case a page cannot tell a first visit from a later one whose marks are out of reach. Then an old copy of the
 head can be accepted once more, but only until it expires.
@@ -474,7 +480,7 @@ If you write a store of your own:
 - **`save(marks)` must never lower or drop a stored mark**, also not one of a key that this build does not pin. Other tabs
   save to the same place, in any order, and may run an older build. Read what is stored, take `mergeSeen(stored, marks)`,
   and write that, as one step. In IndexedDB that is one `readwrite` transaction.
-- A store that throws makes the verdict `unavailable`.
+- A store that throws makes the verdict `unavailable`. `load` and `save` must settle: there is no time limit around them.
 
 ## API team: what to do
 

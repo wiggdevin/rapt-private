@@ -244,8 +244,10 @@ export async function verifyEdgeHead(
   bytes: Uint8Array,
   options: VerifyEdgeHeadOptions,
 ): Promise<Result<OpenedEdgeHead>> {
-  const opened = await openEdgeHead(bytes, options.keys);
-  return opened.ok ? checkHead(opened.value, options) : opened;
+  // Before the first wait: the caller may change its object during it.
+  const own = { ...options, seen: options.seen && { ...options.seen } };
+  const opened = await openEdgeHead(bytes, own.keys);
+  return opened.ok ? checkHead(opened.value, own) : opened;
 }
 
 function checkHead(opened: OpenedEdgeHead, options: VerifyEdgeHeadOptions): Result<OpenedEdgeHead> {
@@ -353,8 +355,9 @@ export interface CheckCardResult {
  * One scan: GET the head, GET one shard, decide. Never throws. Only `personalized` asks a live service.
  *
  * If the CDN hands back a head that has expired or is older than one already seen, or a shard with the wrong bytes, it
- * asks once more under a different cache key, which reaches the bucket. If another check on this device accepts a newer
- * head while this one is waiting, the whole check runs once more. Those are the only cases with more than two GETs.
+ * asks once more under a different cache key. That asks for a fresh copy, but it does not prove that the bucket answered.
+ * If another check on this device accepts a newer head while this one is waiting, the whole check runs once more. Those
+ * are the only cases with more than two GETs.
  */
 export async function checkCard(options: CheckCardOptions): Promise<CheckCardResult> {
   try {
@@ -589,7 +592,7 @@ async function askEntitlement(
 export function memoryRollbackStore(): EdgeRollbackStore {
   let memory: readonly EdgeSeenHead[] = [];
   return {
-    load: () => memory,
+    load: () => mergeSeen(memory, []),
     save: (marks) => {
       memory = mergeSeen(memory, marks);
     },
@@ -610,8 +613,9 @@ const OLDER_MARKS_KEY = "rapt.edge.seen.v2";
  *   time for all tabs, so no mark goes down.
  * - Marks that an older build left in `localStorage` are taken over if they are higher, on every load. That key is never
  *   written, and older builds do not know this database.
- * - Where there is no IndexedDB, or it does not open, a first visitor must still get an answer: only the verifier's copy
- *   in memory protects the page then. The same goes for a write that fails.
+ * - The highest marks that it has read or was given stay in the memory of the page, and every answer includes them.
+ * - Where there is no IndexedDB, or it does not open, a first visitor must still get an answer: only that memory protects
+ *   the page then. The same goes for a write that fails.
  * - A database that opens but cannot be read may hold a higher mark. Nothing is written, and the call throws.
  */
 export function indexedDbRollbackStore(
@@ -624,6 +628,7 @@ export function indexedDbRollbackStore(
   let patienceMs = timeoutMs;
   /** The database was there, and its marks are not known. */
   let unread = false;
+  let memory: readonly EdgeSeenHead[] = [];
 
   const open = (): Promise<IDBDatabase | null> => {
     const attempt = new Promise<IDBDatabase | null>((resolve) => {
@@ -675,18 +680,20 @@ export function indexedDbRollbackStore(
   };
 
   const raise = async (marks: readonly EdgeSeenHead[]): Promise<readonly EdgeSeenHead[]> => {
-    const wanted = mergeSeen(olderMarks(), marks);
+    memory = mergeSeen(memory, [...olderMarks(), ...marks]);
     // A phone can drop the connection of a page in the background, so the second try has a new one.
     for (let retry = false; ; retry = true) {
       const db = await connect();
       if (!db) {
         if (unread) throw STORAGE_FAILED;
-        return wanted;
+        return mergeSeen(memory, []);
       }
       try {
-        const all = await raiseStored(db, wanted, timeoutMs);
+        // Another tab may have written a higher mark since the last load.
+        const all = await raiseStored(db, memory, timeoutMs);
         unread = false;
-        return all;
+        memory = mergeSeen(memory, all);
+        return mergeSeen(memory, []);
       } catch (error) {
         unread = true;
         opening = null;
@@ -758,13 +765,13 @@ const higher = (a: EdgeSeenHead, b: EdgeSeenHead): EdgeSeenHead => ({
 
 /**
  * Joins two lists of marks. The marks of different keys never mix: whoever has a leaked key can sign any number, and
- * that must stop counting when the key is no longer pinned.
+ * that must stop counting when the key is no longer pinned. The result holds copies only.
  */
 export function mergeSeen(a: readonly EdgeSeenHead[], b: readonly EdgeSeenHead[]): EdgeSeenHead[] {
   const byKid = new Map<string, EdgeSeenHead>();
   for (const mark of [...a, ...b]) {
     const before = byKid.get(mark.kid);
-    byKid.set(mark.kid, before ? higher(before, mark) : mark);
+    byKid.set(mark.kid, before ? higher(before, mark) : { ...mark });
   }
   return [...byKid.values()];
 }
@@ -811,8 +818,8 @@ function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead): Promise<void> {
     const marks = mergeSeen(stored, remember(store, stored));
     if (marks.length === stored.length && marks.every((mark, i) => sameSeen(stored[i], mark))) return;
     try {
-      // Copies, so that a store that changes what it holds does not change what this page knows.
-      await store.save(seenHeads(marks));
+      // These are copies, so a store that changes what it holds does not change what this page knows.
+      await store.save(marks);
     } catch {
       throw STORAGE_FAILED;
     }

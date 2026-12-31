@@ -8,6 +8,7 @@ import {
   mergeSeen,
   openEdgeHead,
   replayCard,
+  verifyEdgeHead,
   verifyEdgeShard,
   webCryptoEs256Verify,
   type CheckCardOptions,
@@ -109,6 +110,27 @@ describe("edge verifier", () => {
     const other = { ...w.r2.objects.get(HEAD_PATH)!, body: Buffer.from(JSON.stringify(twin)) };
     w.r2.objects.set(HEAD_PATH, other);
     expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("active");
+  });
+
+  it("verifyEdgeHead decides with the time and the mark it was called with", async () => {
+    const w = await world();
+    const bytes = w.r2.objects.get(HEAD_PATH)!.body;
+    const opened = await openEdgeHead(bytes, w.keys);
+    if (!opened.ok) throw new Error(opened.reason);
+    const { head, kid, digest } = opened.value;
+    const seen = { kid, digest, generation: head.generation, ledgerEpoch: head.ledger_epoch, ledgerSeq: head.ledger_seq };
+    const options = { keys: w.keys, nowMs: T0, seen };
+
+    const later = verifyEdgeHead(bytes, options);
+    options.nowMs = Date.parse(head.expires_at);
+    expect((await later).ok).toBe(true);
+    options.nowMs = T0;
+    const newer = verifyEdgeHead(bytes, options);
+    seen.generation++;
+    expect((await newer).ok).toBe(true);
+    // Both changes do count for a call that is made after them.
+    expect(await verifyEdgeHead(bytes, options)).toEqual({ ok: false, reason: "rolled_back" });
+    expect(await verifyEdgeHead(bytes, { ...options, nowMs: Date.parse(head.expires_at) })).toEqual({ ok: false, reason: "expired" });
   });
 
   it("can be copied into a browser: no imports and nothing from Node", () => {
@@ -331,7 +353,7 @@ describe("edge verifier", () => {
       expect((await checkCard(w.options)).verdict).toEqual(no("expired"));
     });
 
-    it("a slow phone sees that a cached head has expired, and asks the bucket", async () => {
+    it("a slow phone sees that a cached head has expired, and asks for a fresh one", async () => {
       const w = await slowPhone(120_000, utc);
       const old = w.r2.objects.get(HEAD_PATH)!.body as Uint8Array<ArrayBuffer>;
       w.clock.ms += 600_000;
@@ -409,7 +431,7 @@ describe("edge verifier", () => {
   });
 
   describe("requests", () => {
-    it("asks the bucket once more, under another cache key, for an expired head and for damaged shard bytes", async () => {
+    it("asks once more, under another cache key, for an expired head and for damaged shard bytes", async () => {
       const w = await world();
       const old = w.r2.objects.get(HEAD_PATH)!.body as Uint8Array<ArrayBuffer>;
       w.clock.ms += 600_000;
@@ -725,6 +747,31 @@ describe("edge verifier", () => {
       expect(await store.load()).toEqual([mark({ generation: 6, ledgerSeq: 60, digest: "six" })]);
       await store.save([mark({ generation: 6, digest: "other" })]);
       expect(await store.load()).toMatchObject([{ digest: "six" }]);
+    });
+
+    it("no list of marks shares an object with another one", async () => {
+      const [a, b] = [mark(), mark({ kid: "b" })];
+      const merged = mergeSeen([a], [b]);
+      a.generation = b.generation = 0;
+      expect(merged).toEqual([mark(), mark({ kid: "b" })]);
+
+      const { db, rollback } = browser();
+      for (const store of [memoryRollbackStore(), rollback]) {
+        const given = mark();
+        const saved = store.save([given]);
+        given.generation = 0;
+        await saved;
+        // Up as well as down: a lower mark would be hidden by the one in the database.
+        for (const generation of [0, 99]) {
+          (await store.load())![0]!.generation = generation;
+          expect(await store.load()).toEqual([mark()]);
+        }
+      }
+      // The same when the answer comes from the memory of the page alone.
+      db.failOpen = "error";
+      for (const connection of db.connections) connection.onclose?.({});
+      (await rollback.load())![0]!.generation = 0;
+      expect(await rollback.load()).toEqual([mark()]);
     });
 
     it("the marks of two keys never mix", () => {

@@ -218,7 +218,7 @@ describe("the rollback store in IndexedDB", () => {
       expect(await store.load()).toEqual([mark(9)]);
       db.failOpen = "error";
       for (const connection of db.connections) connection.onclose?.({});
-      expect(await store.load()).toEqual([]);
+      expect(await store.load()).toEqual([mark(9)]);
     });
 
     it("leaves the page its highest marks, and the next save writes them", async () => {
@@ -339,22 +339,106 @@ describe("the rollback store in IndexedDB", () => {
     });
   });
 
+  describe("a mark that turns up during a save", () => {
+    /** Generation 7 plays. Generation 8 withdraws the edition, and only `meanwhile` knows it. */
+    async function scanDuringSave(
+      meanwhile: (b: ReturnType<typeof browser>, newer: readonly EdgeSeenHead[]) => Promise<void>,
+      afterwards: (b: ReturnType<typeof browser>) => void,
+    ) {
+      const w = setup();
+      await w.publisher().bootstrap({ generation: 7 });
+      const old = await w.cdn("https://edge.example.com/v2/head.json");
+      const scan = (rollback: EdgeRollbackStore, fetch: typeof globalThis.fetch) =>
+        checkCard({
+          baseUrl: "https://edge.example.com",
+          editionId: "alpha",
+          identity: PREVIEW,
+          keys: w.keys,
+          rollback,
+          now: w.clock.now,
+          elapsedMs: () => 0,
+          fetch,
+        }).then((result) => result.verdict);
+      w.ledger.current = snapshot({ seq: 11, withdrawnEditionIds: ["alpha"] });
+      await w.publisher().publish();
+      const elsewhere = browser().page();
+      expect(await scan(elsewhere, w.cdn as typeof fetch)).toEqual({ status: "withdrawn", scope: "edition" });
+
+      const b = browser();
+      const inner = b.page();
+      let saves = 0;
+      const store: EdgeRollbackStore = {
+        load: () => inner.load(),
+        save: async (marks) => {
+          if (saves++ > 0) return inner.save(marks);
+          await meanwhile(b, (await elsewhere.load()) ?? []);
+          await inner.save(marks);
+          afterwards(b);
+        },
+      };
+      const stale = (async (...request: Parameters<typeof fetch>) =>
+        String(request[0]).includes("head.json") ? old.clone() : w.cdn(...request)) as typeof fetch;
+      const verdict = await scan(store, stale);
+      expect(saves).toBeGreaterThan(0);
+      return verdict;
+    }
+
+    it("from another tab counts, also when the database is gone right after it", async () => {
+      const verdict = await scanDuringSave(
+        async (b, newer) => void (await b.page().save(newer)),
+        ({ db }) => {
+          db.failOpen = "error";
+          for (const connection of db.connections) connection.onclose?.({});
+        },
+      );
+      expect(verdict).toEqual({ status: "unavailable", reason: "rolled_back" });
+    });
+
+    it("from an older build counts, also when the database is full and that build lowers it again", async () => {
+      const verdict = await scanDuringSave(
+        async ({ db, localStorage }, newer) => {
+          db.failWrites = "error";
+          listBuild(() => localStorage).save(newer);
+        },
+        ({ items }) => items.clear(),
+      );
+      expect(verdict).toEqual({ status: "unavailable", reason: "rolled_back" });
+    });
+
+    it("from an older build counts, also when that save could not read the database", async () => {
+      const { db, items, localStorage, page } = browser();
+      const store = page();
+      await store.save([mark(7)]);
+      listBuild(() => localStorage).save([mark(9)]);
+      db.failReads = "error";
+      expect(await failure(store.save([mark(8)]))).toContain("rollback store failed");
+      items.clear();
+      db.failReads = undefined;
+      expect(await store.load()).toEqual([mark(9)]);
+      expect(db.stored()).toEqual([mark(9)]);
+    });
+  });
+
   it.each(["error", "hang"] as const)("a write that fails (%s) does not hide what was read", async (kind) => {
     const { db, page } = browser();
     await page().save([mark(9)]);
     db.failWrites = kind;
     const store = page(20);
-    expect(await failure(store.save([mark(10)]))).toBe("no error");
+    expect(await failure(store.save([mark(8)]))).toBe("no error");
     expect(await store.load()).toEqual([mark(9)]);
+    // What it was given counts too, for as long as the page lives.
+    expect(await failure(store.save([mark(10)]))).toBe("no error");
+    expect(await store.load()).toEqual([mark(10)]);
+    expect(await page().load()).toEqual([mark(9)]);
   });
 
-  it("makes way when another page deletes or upgrades the database", async () => {
+  it("makes way when another page deletes or upgrades the database, and keeps its marks", async () => {
     const { db, page } = browser();
     const store = page();
     await store.save([mark(9)]);
     (db.connections[0] as unknown as { onversionchange(event: unknown): void }).onversionchange({});
     db.databases.clear();
-    expect(await store.load()).toEqual([]);
+    expect(await store.load()).toEqual([mark(9)]);
     expect(db.opened).toBe(2);
   });
 });
