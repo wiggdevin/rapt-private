@@ -57,6 +57,8 @@ are reported as skipped; in CI that is an error.
   - A quoted name is never read as a keyword. Quote or rename a column called `drop` or `truncate`.
   - Strings and `DO` bodies are searched too, because `EXECUTE` could run the string. Reword it. The body
     of a `CREATE FUNCTION` is not searched when it is written as `AS $$ ... $$`.
+  - Escapes in strings are decoded roughly, so a harmless file that spells such words with escapes may be
+    refused. Write them out.
 - It refuses files that begin, commit or roll back a transaction, before it runs any of them. Such a
   file could be applied in part, or recorded without being applied. `ROLLBACK TO` a savepoint counts.
   `BEGIN ATOMIC` function bodies are refused too; write the body as a string (`AS $$ ... $$`).

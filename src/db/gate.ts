@@ -31,8 +31,8 @@ export class AdmissionGate {
     return this.waiters.length;
   }
 
-  async run<T>(work: () => Promise<T>): Promise<T> {
-    await this.enter();
+  async run<T>(work: () => Promise<T>, waitTimeoutMs = this.waitTimeoutMs): Promise<T> {
+    await this.enter(waitTimeoutMs);
     try {
       return await work();
     } finally {
@@ -40,7 +40,7 @@ export class AdmissionGate {
     }
   }
 
-  private enter(): Promise<void> {
+  private enter(waitTimeoutMs: number): Promise<void> {
     if (this.closed) return Promise.reject(new DatabaseBusyError("shutting_down"));
     if (this.running < this.limit) {
       this.running++;
@@ -57,7 +57,7 @@ export class AdmissionGate {
             this.waiters.splice(at, 1);
             reject(new DatabaseBusyError("wait_timeout"));
           }
-        }, this.waitTimeoutMs),
+        }, waitTimeoutMs),
       };
       this.waiters.push(waiter);
     });

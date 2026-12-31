@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import pg from "pg";
-import { connectionConfigFromEnv, poolMaxFromEnv, type Env } from "./config.js";
+import { connectionConfigFromEnv, isLocalHost, poolMaxFromEnv, type Env } from "./config.js";
 import {
   CommitOutcomeUnknownError,
   DatabaseBusyError,
@@ -69,6 +69,8 @@ const DEFAULTS = {
 const CLIENT_MARGIN_MS = 2_000;
 /** Longest delay a Node timer holds: a longer one fires at once. */
 const MAX_TIMEOUT_MS = 2_147_483_647 - CLIENT_MARGIN_MS;
+/** How long `close` waits for connections to end, after the work on them has. */
+const END_LIMIT_MS = 2_000;
 const MAX_ATTEMPTS = 20;
 const MAX_BACKOFF_MS = 1_000;
 
@@ -83,6 +85,23 @@ interface Checkout {
   broken: boolean;
 }
 const noAnswer = () => new PlaneCDatabaseError({ sqlState: null, constraint: null, table: null });
+
+/** Whether `done` succeeds within `ms`. */
+async function within(ms: number, done: Promise<unknown>): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  const succeeded = done.then(
+    () => true,
+    () => false,
+  );
+  try {
+    return await Promise.race([succeeded, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Sends on a checkout and notes a connection that must not be used again. */
 async function send(checkout: Checkout, ...args: unknown[]): Promise<unknown> {
@@ -150,6 +169,13 @@ export class PlaneCDatabase {
   private closing: Promise<{ drained: boolean }> | null = null;
 
   constructor(connection: pg.ClientConfig, options: PlaneCDatabaseOptions = {}) {
+    // The factories below check the URL. This stops settings that somebody put together by hand; a
+    // connectionString would replace the host and the TLS settings that are checked here.
+    const { host, ssl, connectionString } = connection;
+    const verified = typeof ssl === "object" && ssl.rejectUnauthorized === true && !ssl.checkServerIdentity;
+    if (connectionString !== undefined || !(isLocalHost(host ?? "") || verified)) {
+      throw new DatabaseUsageError("A remote database needs `ssl` with the certificate and host name checked, and no connectionString");
+    }
     const max = options.max ?? poolMaxFromEnv({});
     const limit = (name: keyof typeof DEFAULTS & keyof PlaneCDatabaseOptions) => checkedMs(name, options[name] ?? DEFAULTS[name]);
     const statement = limit("statementTimeoutMs");
@@ -176,7 +202,7 @@ export class PlaneCDatabase {
       if (this.inTransaction()) {
         return Promise.reject(new DatabaseUsageError("Inside withTransaction, use the transaction handle it passes in"));
       }
-      return this.single(...args);
+      return this.single(args);
     });
   }
 
@@ -186,19 +212,24 @@ export class PlaneCDatabase {
   }
 
   /** One statement, in a transaction of its own so that it runs under the same limits. */
-  private single(...args: unknown[]): Promise<unknown> {
-    return this.gate.run(() =>
-      this.withClient((checkout) =>
-        this.transaction(checkout, "read committed", this.timeouts.statement, () => send(checkout, ...args)),
-      ),
+  private single(args: unknown[], waitTimeoutMs?: number): Promise<unknown> {
+    return this.gate.run(
+      () =>
+        this.withClient((checkout) =>
+          this.transaction(checkout, "read committed", this.timeouts.statement, () => send(checkout, ...args)),
+        ),
+      waitTimeoutMs,
     );
   }
 
   /** Checks a connection out, where `close` can cut it off. */
   private async withClient<T>(use: (checkout: Checkout) => Promise<T>): Promise<T> {
-    const client = await this.pool.connect().catch((error: unknown) => {
+    let client: pg.PoolClient;
+    try {
+      client = await this.pool.connect(); // can also throw at once, and quote a setting it does not accept
+    } catch (error) {
       throw sanitizeQueryError(error);
-    });
+    }
     const checkout: Checkout = { client, broken: false };
     // A checked-out client that loses its connection emits 'error', which would crash the process.
     const onError = () => {
@@ -210,16 +241,17 @@ export class PlaneCDatabase {
       client.off("error", onError);
       client.release(checkout.broken);
     };
-    this.checkedOut.set(client, () => {
+    const cut = () => {
       checkout.broken = true;
       // Closing the socket makes a pending query fail. Releasing here as well means that `close`
       // does not wait for work that is busy with something other than the database.
       (client as unknown as { connection: { stream: { destroy(): void } } }).connection.stream.destroy();
       release();
-    });
+    };
+    this.checkedOut.set(client, cut);
     try {
       if (this.cutOff) {
-        checkout.broken = true; // it was still connecting when `close` ran out of patience
+        cut(); // it was still connecting when `close` ran out of patience
         throw new DatabaseBusyError("shutting_down");
       }
       return await use(checkout);
@@ -335,40 +367,26 @@ export class PlaneCDatabase {
   async health(timeoutMs = 2_000): Promise<DatabaseHealth> {
     checkedMs("timeoutMs", timeoutMs);
     const started = performance.now();
-    let timer: NodeJS.Timeout | undefined;
-    const probe = this.single("select 1").then(
-      () => true,
-      () => false,
-    );
-    const timeout = new Promise<false>((resolve) => {
-      timer = setTimeout(() => resolve(false), timeoutMs);
-    });
-    const ok = await Promise.race([probe, timeout]);
-    clearTimeout(timer);
+    // The probe leaves the queue at the same moment, so probes do not pile up in front of real work.
+    const ok = await within(timeoutMs, this.single(["select 1"], timeoutMs));
     return { ok, latencyMs: Math.round(performance.now() - started), pool: this.stats() };
   }
 
   /**
    * Refuses new work, lets running and queued work finish for up to `graceMs`, then closes every
-   * connection. `drained: false` means work was cut off: it was rolled back, unless it reports
-   * `CommitOutcomeUnknownError`. Idempotent.
+   * connection, which takes 2 seconds at most. `drained: false` means work was cut off: it was
+   * rolled back, unless it reports `CommitOutcomeUnknownError`. Idempotent.
    */
   close(graceMs = 10_000): Promise<{ drained: boolean }> {
     this.closing ??= (async () => {
-      let timer: NodeJS.Timeout | undefined;
-      const drained = await Promise.race([
-        this.gate.close().then(() => true),
-        new Promise<false>((resolve) => {
-          timer = setTimeout(() => resolve(false), graceMs);
-        }),
-      ]);
-      clearTimeout(timer);
+      const drained = await within(graceMs, this.gate.close());
       if (!drained) {
         this.cutOff = true;
         this.gate.rejectWaiting();
         for (const cut of [...this.checkedOut.values()]) cut();
       }
-      await this.pool.end();
+      // One that is still connecting is not in the list above. It gives up by itself.
+      await within(END_LIMIT_MS, this.pool.end());
       return { drained };
     })();
     return this.closing;
