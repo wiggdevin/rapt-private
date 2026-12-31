@@ -36,7 +36,10 @@ export interface PlaneCDatabaseOptions {
   lockTimeoutMs?: number;
   /** Receives safe facts about a connection that died while idle. */
   onIdleError?: (info: { sqlState: string | null }) => void;
-  /** Called before every query that goes to the server. A single statement on `db` is three: BEGIN, itself, COMMIT. */
+  /**
+   * Called before every query that goes to the server. A single statement on `db` is three: BEGIN, itself, COMMIT. It
+   * must be synchronous and must not throw, see `watchQueries`.
+   */
   onQuery?: () => void;
 }
 
@@ -198,7 +201,8 @@ export class PlaneCDatabase {
     });
     // Without a listener, an idle connection dropped by the pooler would crash the process.
     this.pool.on("error", (error) => options.onIdleError?.({ sqlState: safeDbError(error).sqlState }));
-    this.pool.on("connect", (client) => watchQueries(client, options.onQuery));
+    const { onQuery } = options;
+    if (onQuery) this.pool.on("connect", (client) => watchQueries(client, onQuery));
     this.gate = new AdmissionGate(
       max,
       options.maxWaiting ?? DEFAULTS.maxWaiting,
