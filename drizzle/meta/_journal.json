@@ -1,0 +1,7 @@
+{
+  "entries": [
+    { "idx": 0, "tag": "0000_shared_rules" },
+    { "idx": 1, "tag": "0001_deletion_fences" },
+    { "idx": 2, "tag": "0002_deletion_sweeps" }
+  ]
+}

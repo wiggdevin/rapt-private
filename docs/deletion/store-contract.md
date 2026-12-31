@@ -81,9 +81,14 @@ The kit checks these too. `ports.ts` does not state them, or only by example:
   `stale_generation`. Do not let the database convert it.
 - `detectedAtMs` of an incident is the real reading of the store's clock, also when the issue time of the receipt is
   held back.
+- One call adds at most one receipt revision, and none if status, verification time and external copies stay the same.
+- One call that finds something after a FINAL receipt adds one incident. It names every copy that is new in that call,
+  and none that was already known. This also holds while a correction is open: `contradictsRevision` is then still the
+  last FINAL revision.
 
-Free to choose: how tickets are numbered, the form of `receiptId`, the order of all lists except receipt revisions,
-and whether a call with an old generation on an order that is no longer ACTIVE is refused for the one or for the other.
+Free to choose: how tickets are numbered, the form of `receiptId`, the notation of the times in a receipt (ISO 8601 with
+`Z` or an offset such as `+00:00`, in whole milliseconds), the order of all lists except receipt revisions, and whether
+a call with an old generation on an order that is no longer ACTIVE is refused for the one or for the other.
 
 ## On Postgres
 
@@ -126,7 +131,7 @@ commit;
 
 The kit is in `tests/deletion/store-kit*.ts`. It uses the methods of the interface only, and never looks into a store. A
 store is done when every check passes. `store-kit.test.ts` runs the kit against the reference store and
-against another correct one. It also has eight faulty stores and eight useless harnesses that the kit must reject.
+against another correct one. It also has faulty stores and useless harnesses that the kit must reject.
 
 ```ts
 describeDeletionStore("Postgres", openFixture, [...ORDER_CHECKS, ...COPY_CHECKS, ...SWEEP_CHECKS]);
@@ -167,6 +172,8 @@ The kit fails with a message that starts with `Harness:` in these cases:
 - The second call did not start from inside the first one, or one of them was still running at the end.
 - The first call never waited at a pause point until the second one had ended.
 - A cut call still got its answer, or a write was not cut both before and after its commit.
+- `recordDurableDeleteOrder` was not cut both before the first log had the entry and after all of them had it. So the
+  writes to the logs need pause points too, also if they do not go through the database.
 
 It cannot see a point that is missing between two statements. So show first that the harness works: give it a
 store that commits between the lock and the write, and see the kit reject it.
