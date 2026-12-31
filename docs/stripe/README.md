@@ -244,8 +244,9 @@ How that maps to the ports:
   Otherwise a crash right after the commit would lose the review. `paymentConflict`, `refundFits`,
   `refundsExceed`, `refundSupersedes` and `disputeSupersedes` in `commands.ts` are the rules it needs.
   A refund or dispute command first calls `rapt_payments_lock` with the refund or dispute id alone and reads the stored
-  row. Then it calls it again with every payment id that the command and that row name. `mark_paid` and a refund total
-  only need the second call. Each call is a statement of its own. It locks the stored payment, and an id that has no
+  row. Then it calls it again with every payment id that the command and that row name. `mark_paid` does the same
+  with the ids of the kept refunds and disputes that it will write, and looks for them again after the second call. A
+  refund total only needs that one. Each call is a statement of its own. The second one locks the stored payment, and an id that has no
   stored payment yet. The steps are in [payments](../db/payments.md#two-connections-at-once).
   Two commands for a stored payment take turns even if each names only one of its ids, and a refund cannot miss a payment that is still being
   written. Then read the payment row by either id, and add up the refunds that have its payment intent **or** its

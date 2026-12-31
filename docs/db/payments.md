@@ -94,13 +94,14 @@ intent and the other one the charge. So a write to `refunds` or `disputes` locks
   1. `rapt_payments_lock(refund id)`, or the dispute id, alone.
   2. Read the stored row. Nobody else changes it until the end of the transaction.
   3. `rapt_payments_lock(…)` in one call with the payment intent and the charge of the report and of the stored row.
-  4. Read the payment and check the report against it, as above.
+  4. Read the payment. If there is none, keep the report and stop here. Otherwise check the report against it, as above.
   5. Compare with the stored row by `refundSupersedes` or `disputeSupersedes`. The winner writes everything. The loser
      writes only the two ids, also one from the same second: it may bring the id that is missing.
 - **A sum that can be trusted** takes three statements: the lock, the payment row by `stripe_payment_intent_id = … or
   stripe_charge_id = …`, and the rows with the payment intent **or** the charge of that payment row. One id is enough for
   the lock once the payment is stored. It is never enough for the sum: a refund that names only the other id would be
-  missing. If there is no payment row, there is no sum yet. Whoever stores the payment locks both ids and adds up then.
+  missing. If there is no payment row, there is no sum yet. Whoever stores the payment locks both ids, takes the
+  kept reports and adds up then.
 - **The order of locks** is refund or dispute, payment ids, payment, order, fence. Whoever takes them in another order can
   deadlock:
   - A transaction that locks an order first and then writes here.
