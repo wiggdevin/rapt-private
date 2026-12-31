@@ -8,7 +8,7 @@ select rapt_close('function rapt_close(text)');
 ALTER TABLE "order_fences" ADD COLUMN "durable_delete_recorded_at" timestamp (3) with time zone,
 	ADD COLUMN "first_sweep_done_at" timestamp (3) with time zone,
 	ADD COLUMN "outdated_up_to_seq" integer DEFAULT 0 NOT NULL,
-	ADD COLUMN "deleted_in_transaction" xid8,
+	ADD COLUMN "deleted_in_transaction" text,
 	ADD CONSTRAINT "order_fences_times_check" CHECK (least(deletion_started_at, horizon_expires_at, external_copies_closed_at, durable_delete_recorded_at, first_sweep_done_at) >= '1970-01-01 00:00:00+00' and greatest(deletion_started_at, horizon_expires_at, external_copies_closed_at, durable_delete_recorded_at, first_sweep_done_at) < '10000-01-01 00:00:00+00'),
 	ADD CONSTRAINT "order_fences_progress_check" CHECK (deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0 and deleted_in_transaction is null));
 --> statement-breakpoint
@@ -69,8 +69,8 @@ ALTER TABLE "media_promotions" ADD CONSTRAINT "media_promotions_times_check" CHE
 CREATE INDEX "deletion_incidents_order_idx" ON "deletion_incidents" USING btree ("order_id");
 --> statement-breakpoint
 -- A step is dated when it happens. The caller read the clock earlier in the same transaction, which takes less than a
--- minute.
-create function rapt_happens_now(stated timestamptz) returns void
+-- minute. Answers with the time it compared with.
+create function rapt_happens_now(stated timestamptz) returns timestamptz
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 declare
   now_at timestamptz := rapt_deletion_clock();
@@ -78,7 +78,15 @@ begin
   if stated > now_at or stated < now_at - interval '1 minute' then
     perform rapt_refuse('deletion_time', 'a step of a deletion is dated with the time at which it is written');
   end if;
+  return now_at;
 end $$;
+--> statement-breakpoint
+-- The number of the whole transaction, also inside a savepoint, and when it started. After a dump and a restore, another
+-- server can come to the same number again, but not with the same start.
+create function rapt_this_transaction() returns text
+language sql stable set search_path = pg_catalog, pg_temp as $$
+  select concat(pg_current_xact_id(), ' ', extract(epoch from transaction_timestamp()))
+$$;
 --> statement-breakpoint
 create function rapt_confirmed_now() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
@@ -143,9 +151,9 @@ begin
   end if;
   perform rapt_require_read_committed();
   if old.deletion_started_at is null then
-    perform rapt_happens_now(new.deletion_started_at);
-    -- Links are given until this moment, so an earlier start would make the wait too short. The horizon moves with it.
-    late := rapt_deletion_clock() - new.deletion_started_at;
+    -- Links are given until this moment, so an earlier start would make the wait too short. The horizon that comes with
+    -- the start moves with it. The store then sets a later one if a grant needs it.
+    late := rapt_happens_now(new.deletion_started_at) - new.deletion_started_at;
     new.deletion_started_at := new.deletion_started_at + late;
     new.horizon_expires_at := new.horizon_expires_at + late;
   end if;
@@ -179,7 +187,7 @@ begin
     perform rapt_refuse('fence_deleted', 'DELETED needs every condition of the second sweep, and its clean result');
   end if;
   if old.deletion_state <> new.deletion_state and new.deletion_state = 'DELETED' then
-    new.deleted_in_transaction := pg_current_xact_id();
+    new.deleted_in_transaction := rapt_this_transaction();
   end if;
   return new;
 end $$;
@@ -218,17 +226,17 @@ end $$;
 --> statement-breakpoint
 -- What was found makes every sweep that had begun by then too old to prove anything. With the rights of the owner: the
 -- application may not write the number itself.
--- So the transaction that made the order DELETED cannot record a finding too: its proof would be gone. The number of the
--- transaction is the same inside a savepoint, and what is rolled back takes it along. This runs at the end of the
--- statement whether constraints are deferred or not.
+-- So the transaction that made the order DELETED cannot record a finding too: its proof would be gone. What is rolled
+-- back takes the mark of that transaction along. This runs at the end of the statement whether constraints are deferred
+-- or not.
 create function rapt_outdate_sweeps() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
-  deleted_in xid8;
+  deleted_in text;
 begin
   perform public.rapt_require_read_committed();
   select deleted_in_transaction into deleted_in from public.order_fences where order_id = new.order_id for update;
-  if deleted_in = pg_current_xact_id() then
+  if deleted_in = public.rapt_this_transaction() then
     perform public.rapt_refuse('fence_deleted', 'DELETED and a finding that outdates its proof do not go together');
   end if;
   update public.order_fences set outdated_up_to_seq = last_seq

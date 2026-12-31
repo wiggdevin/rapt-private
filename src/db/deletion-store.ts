@@ -246,21 +246,24 @@ export class PostgresDeletionStore implements DurableDeletionStore {
     const { orderId, horizonMs } = request;
     return this.stepOnKnown(orderId, async ({ tx, fence, inFlight, nowMs }) => {
       if (fence.deletionState === "DELETED") return orderOf(fence, inFlight);
-      const startedAtMs = fence.deletionStartedAt?.getTime() ?? nowMs;
+      const isStart = fence.deletionState === "ACTIVE";
+      // The database dates the start with the moment of this write, and moves this horizon with it.
+      const started = isStart
+        ? await updateFence(tx, orderId, {
+            deletionState: "DELETING",
+            orderGeneration: fence.orderGeneration + 1,
+            deletionStartedAt: new Date(nowMs),
+            horizonExpiresAt: new Date(deadlineAfter(nowMs, horizonMs)),
+          })
+        : fence;
+      // So what the grants need is worked out from the start that was stored. The expiry of a grant does not move.
+      const [startedAtMs, storedMs] = [timeOf(started.deletionStartedAt!), timeOf(started.horizonExpiresAt!)];
       const horizonExpiresAtMs = (await readGrants(tx, orderId)).reduce(
         (latest, grant) => Math.max(latest, grantSettledAtMs(startedAtMs, grant)),
-        Math.max(fence.horizonExpiresAt?.getTime() ?? 0, deadlineAfter(startedAtMs, horizonMs)),
+        Math.max(storedMs, deadlineAfter(startedAtMs, horizonMs)),
       );
-      const isStart = fence.deletionState === "ACTIVE";
-      const changes = {
-        deletionState: "DELETING" as const,
-        orderGeneration: fence.orderGeneration + (isStart ? 1 : 0),
-        deletionStartedAt: new Date(startedAtMs),
-        horizonExpiresAt: new Date(horizonExpiresAtMs),
-      };
-      const isMoved = isStart || horizonExpiresAtMs !== fence.horizonExpiresAt?.getTime();
-      // As the database wrote it: it dates the start with the moment of this write, and moves the horizon with it.
-      const written = isMoved ? await updateFence(tx, orderId, changes) : fence;
+      const isLater = horizonExpiresAtMs > storedMs;
+      const written = isLater ? await updateFence(tx, orderId, { horizonExpiresAt: new Date(horizonExpiresAtMs) }) : started;
       const order = orderOf(written, inFlight);
       // A repeat also writes a first revision that is missing. Without one, no sweep could finish the deletion.
       if (isStart || !(await readReceipt(tx, orderId))) {

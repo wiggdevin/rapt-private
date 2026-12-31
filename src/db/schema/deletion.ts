@@ -1,11 +1,8 @@
 import { sql } from "drizzle-orm";
-import { bigint, boolean, check, customType, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
 import { DEFAULT_DELETION_HORIZON_LIMITS, type DeletionHorizonLimits } from "../../deletion/horizon.js";
 import { EXTERNAL_COPY_KINDS, type ExternalCopyStatus, type OrderDeletionState, type SweepResultRefusal } from "../../deletion/ports.js";
 import { hex64, oneOf, pathSafeId, reasonCode, tstzMs, usableTimes } from "./columns.js";
-
-/** The number of a transaction. It is only compared in the database. */
-const xid8 = customType<{ data: string }>({ dataType: () => "xid8" });
 
 const STATES = ["ACTIVE", "DELETING", "DELETED"] as const satisfies OrderDeletionState[];
 
@@ -30,8 +27,11 @@ export const orderFences = pgTable(
      * the results and the incidents set it, and the application may not.
      */
     outdatedUpToSeq: integer("outdated_up_to_seq").notNull().default(0),
-    /** The transaction that made the order DELETED. It may not record a finding too. Set by the database. */
-    deletedInTransaction: xid8("deleted_in_transaction"),
+    /**
+     * The transaction that made the order DELETED: its number and its start, as `rapt_this_transaction()` gives them. It
+     * may not record a finding too. Set by the database, which also is the only one to compare it.
+     */
+    deletedInTransaction: text("deleted_in_transaction"),
   },
   () => [
     check("order_fences_id_check", pathSafeId("order_id")),

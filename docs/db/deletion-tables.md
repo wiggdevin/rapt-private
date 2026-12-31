@@ -53,8 +53,10 @@ These times are compared with `rapt_deletion_clock()`: the start of the deletion
 sweep, a confirmation, an incident, and when a revision was issued and finalized. A time may not be ahead of it, and at
 most one minute behind, for the time that a transaction takes. A revision may repeat the time of the last one.
 
-The start of the deletion is then replaced by the time of the write itself, and the horizon moves with it. Links are
-given until that moment, so an earlier start would make the wait too short. Read the row back to know both.
+The start of the deletion is then replaced by the time of the write itself. Links are given until that moment, so an
+earlier start would make the wait too short. The horizon in the same write moves by the same time, so it has to be one
+that depends on the start alone. The expiry of a grant does not move. So read the row back, work out from the start in it
+until when every grant needs the order to wait, and write that horizon in the same transaction if it is later.
 
 The verification time does go back to null when media is found again after it. The horizon stays satisfied then.
 
@@ -69,7 +71,7 @@ constraints checked at once, it runs at the end of its statement instead.
 | DELETED has its proof | A finding: a result with leftovers, or an incident | `deletion_sweeps_finding` and `deletion_incidents_finding`, at the end of the statement in any case. They refuse it in the transaction that made the order DELETED |
 | | A finding before DELETED | `order_fences_rules`: that finding has outdated the sweep, so it needs a newer one |
 | | A grant, a promotion, an open list, a step taken back | Nothing has to: `order_not_active` and `write_once` refuse them |
-| | A later horizon | Nothing has to: no grant was added, so the old horizon was long enough. The next proof waits for the new one |
+| | Another horizon | Nothing has to: `fence_horizon` refuses every change of it after DELETED |
 | No verification time beside newer leftovers | The finding | `deletion_sweeps_holds` and `deletion_incidents_holds`, at the commit |
 | | A later revision that states a time again | `deletion_receipt_revisions_sweeps`: it needs a sweep that began after the finding |
 | A current FINAL has its proof, and every copy is confirmed | A finding | `deletion_sweeps_holds` and `deletion_incidents_holds`, at the commit |
@@ -79,8 +81,10 @@ constraints checked at once, it runs at the end of its statement instead.
 | An incident contradicts a FINAL revision | A revision in the same statement | `deletion_incidents_rules`, at the end of the statement. A revision never changes after that |
 
 The finding and the transition both lock the order, and the row of the order keeps the transaction that made it
-DELETED. That is the number of the whole transaction, also inside a savepoint. If the transition is rolled back, so is
-the number, and a finding is taken again. The application cannot write that number. So the refusal does not depend on when constraints are checked.
+DELETED: its number and when it started. Both are those of the whole transaction, also inside a savepoint. If the
+transition is rolled back, so are they, and a finding is taken again. The application cannot write them. So the refusal
+does not depend on when constraints are checked. After a dump and a restore, another server can come to the same number
+again, but not with the same start, so a restore needs no extra step.
 
 Two results are stricter than they have to be. In the transaction that made the order DELETED, no finding is taken. And
 with constraints checked at once, a finding on a FINAL order is refused, because its correction can only follow it.
@@ -92,7 +96,7 @@ The database does not check these. The conformance kit of the store does:
 - **Revision 1.** The store writes it in the transaction that starts the deletion. The database accepts an order that is
   DELETING or DELETED and has no receipt.
 - **The horizon when it is set.** The store works it out from every stored grant. The database only sees then that it is
-  not before the start and never moves earlier, and moves it along with the start. It compares it with the grants when a sweep has to prove something.
+  not before the start and never moves earlier. It compares it with the grants when a sweep has to prove something.
 - **The step after each write.** The database does not ask for DELETED after a clean second sweep, for a new revision
   after a confirmation or after a new copy beside a PROVISIONAL one, or for an incident while a correction is open.
 - **What a receipt says about external copies.** FINAL needs every copy confirmed. Which kinds are `not_applicable`,

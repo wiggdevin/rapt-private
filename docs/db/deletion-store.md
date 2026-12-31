@@ -67,8 +67,10 @@ any recorded confirmation of an external copy. That also holds when only a PROVI
 If the clock goes back between the read in step 2 and a write, the database refuses the write as dated ahead, and the
 call stores nothing. `violatesConstraint(error, "deletion_time")` tells this apart from other refusals: repeat the call.
 
-`beginDeletion` answers with the start and the horizon that the database wrote. They can be a little later than what it
-asked for, by the time between its read and its write.
+`beginDeletion` answers with the start and the horizon that the database stored. The start can be a little later than
+the clock it read, by the time between its read and its write. The horizon is worked out from the stored start: the
+later of the requested wait and what each grant needs. If a grant needs more, that is a second write in the same
+transaction.
 
 Deadlines work for database clocks up to the year 9998.
 

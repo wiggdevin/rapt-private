@@ -175,6 +175,40 @@ describeWithDatabase("the deletion store, beyond the kit", (t) => {
     expect(await store.beginDeletion({ orderId: "too-late", horizonMs: 1 })).toMatchObject({ deletionState: "DELETING" });
   });
 
+  it("starts a deletion near the end of 9999 if the stored start leaves room for every grant, and otherwise changes nothing", async () => {
+    const { store, clock, overlap } = await harness.open();
+    const year = MAX_DELETION_LIMITS_SUM_SECONDS;
+    const limits = { ...DEFAULT_DELETION_HORIZON_LIMITS, maxTokenLifeSeconds: 1, maxJobRuntimeSeconds: 0 };
+    limits.maxJobRuntimeSeconds = year - Object.values(limits).reduce((sum, seconds) => sum + seconds, 0);
+    const grantedAtMs = MAX_TIMESTAMP_MS - (year + 1) * 1000;
+    const seen = { fits: 0, late: 0 };
+    for (const [name, back] of [["fits", -1_001], ["late", 0]] as const) {
+      for (let point = 1, isReached = true; isReached; point++) {
+        const orderId = `${name}-${point}`;
+        await clock.advance(grantedAtMs - clock.nowMs());
+        await store.createActiveOrder(orderId);
+        await store.authorizeStagingGrant({ orderId, limits });
+        await clock.advance(back);
+        let failure: unknown;
+        const start = () => store.beginDeletion({ orderId, horizonMs: 1 }).then(() => {}, (error: unknown) => void (failure = error));
+        isReached = await overlap(start, () => clock.advance(1_001), point);
+        const order = (await store.getOrder(orderId))!;
+        if (failure === undefined) {
+          expect(order).toMatchObject({ deletionState: "DELETING", horizonExpiresAtMs: MAX_TIMESTAMP_MS - 1000 });
+          if (isReached && order.deletionStartedAtMs! > grantedAtMs + back) seen[name]++;
+          continue;
+        }
+        expect(name).toBe("late");
+        expect(String(failure)).toContain("The deadline is not a usable timestamp");
+        expect(order).toMatchObject({ deletionState: "ACTIVE", orderGeneration: 1 });
+        expect(order.deletionStartedAtMs).toBeUndefined();
+        expect(await store.listReceiptRevisions(orderId)).toEqual([]);
+        seen.late++;
+      }
+    }
+    expect(Math.min(seen.fits, seen.late)).toBeGreaterThan(1);
+  });
+
   it("states every change of the external copies in a new receipt revision", async () => {
     const { store, clock } = await harness.open();
     const orderId = "revised";

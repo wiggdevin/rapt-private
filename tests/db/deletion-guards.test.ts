@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { PlaneCDatabase, type PlaneCQueryable } from "../../src/db/client.js";
 import { receiptRow } from "../../src/db/deletion-rows.js";
@@ -167,6 +168,32 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
     await order.app(order.deleted);
     await order.app(order.result(late, 1));
     expect(await order.store.getOrder("undone")).toMatchObject({ deletionState: "DELETED" });
+  });
+
+  it("takes a finding in a transaction that shares only its number, or only its start, with the one that made the order DELETED", async () => {
+    // The number can come back after a restore into another server. The start is not unique among parallel transactions.
+    const [number, start] = [sql`split_part(deleted_in_transaction, ' ', 1)`, sql`split_part(deleted_in_transaction, ' ', 2)`];
+    const own = { number: sql`pg_current_xact_id()::text`, start: sql`extract(epoch from transaction_timestamp())::text` };
+    const cases = { number: [own.number, start], start: [number, own.start], both: [own.number, own.start] } as const;
+    for (const [shared, [first, second]] of Object.entries(cases)) {
+      const order = await prepare(`shared-${shared}`);
+      await order.ready();
+      await order.app(order.result(await order.begin("second")));
+      await order.app(order.deleted);
+      const owner = drizzle(t.sql);
+      const write = owner.transaction(async (tx) => {
+        // Only the owner can prepare such a row, and only past the triggers.
+        await tx.execute(sql`set local session_replication_role = replica`);
+        await tx.execute(sql`update order_fences set deleted_in_transaction = ${first} || ' ' || ${second} where order_id = ${`shared-${shared}`}`);
+        await tx.execute(sql`set local session_replication_role = origin`);
+        await tx.execute(sql`set local role rapt_app`);
+        await tx.execute(order.result(LATE, 1));
+      });
+      if (shared === "both") await expectRefused(write, "fence_deleted");
+      else await write;
+      const [late] = await order.store.listSweeps(`shared-${shared}`);
+      expect(late?.result?.leftovers).toBe(shared === "both" ? undefined : 1);
+    }
   });
 
   it("refuses FINAL together with a finding that outdates its proof", async () => {
@@ -483,6 +510,26 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
       horizon_expires_at = ${new Date(stated + HORIZON_MS)} where order_id = 'set-back'`);
     const nowMs = order.clock.nowMs();
     expect(await order.store.getOrder("set-back")).toMatchObject({ deletionStartedAtMs: nowMs, horizonExpiresAtMs: nowMs + HORIZON_MS });
+  });
+
+  it("reads the clock once to date the start of a deletion", async () => {
+    const order = await prepare("one-read");
+    const stated = order.now();
+    await t.sql.query("begin");
+    try {
+      // Each read is 1 ms earlier than the one before.
+      await t.sql.query("create temporary sequence reads");
+      await t.sql.query(`create or replace function rapt_deletion_clock() returns timestamptz language sql volatile
+        as $$ select now - nextval('pg_temp.reads') * interval '1 ms' + interval '1 ms' from test_clock $$`);
+      const { rows } = await t.sql.query(
+        `update order_fences set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = $1, horizon_expires_at = $1
+          where order_id = 'one-read' returning deletion_started_at, horizon_expires_at`,
+        [stated],
+      );
+      expect(rows).toEqual([{ deletion_started_at: stated, horizon_expires_at: stated }]);
+    } finally {
+      await t.sql.query("rollback");
+    }
   });
 
   it("refuses a clean result that was recorded before the horizon", async () => {

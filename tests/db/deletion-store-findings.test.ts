@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { violatesConstraint } from "../../src/db/errors.js";
 import { PostgresDeletionStore } from "../../src/db/deletion-store.js";
-import { DEFAULT_DELETION_HORIZON_LIMITS } from "../../src/deletion/horizon.js";
+import { DEFAULT_DELETION_HORIZON_LIMITS, grantSettledAtMs } from "../../src/deletion/horizon.js";
 import type { DurableDeletionStore, SweepKind } from "../../src/deletion/ports.js";
 import { openHarness, TestLedger, type Harness } from "./deletion-fixture.js";
 import { describeWithDatabase } from "./support.js";
@@ -186,6 +186,37 @@ describeWithDatabase("what is found late, or while the clock goes back", (t) => 
       moved++;
     });
     expect(moved).toBeGreaterThan(3);
+  });
+
+  it("waits for every grant from the start that was stored, whether the expiry of the grant or the start decides", async () => {
+    const { store, clock, overlap } = await harness.open();
+    const seen = { expiry: 0, start: 0 };
+    for (const [decides, back] of [["expiry", -4_000], ["start", 0]] as const) {
+      for (let point = 1, isReached = true; isReached; point++) {
+        const orderId = `${decides}-${point}`;
+        await store.createActiveOrder(orderId);
+        await store.authorizeStagingGrant({ orderId, limits: DEFAULT_DELETION_HORIZON_LIMITS });
+        const [grant] = await store.listStagingGrants(orderId);
+        await clock.advance(back);
+        const readAtMs = clock.nowMs();
+        let answer: unknown;
+        isReached = await overlap(async () => void (answer = await store.beginDeletion({ orderId, horizonMs: HORIZON_MS })), () => clock.advance(17), point);
+        const order = (await store.getOrder(orderId))!;
+        const horizonExpiresAtMs = grantSettledAtMs(order.deletionStartedAtMs!, grant!);
+        expect(order).toMatchObject({ deletionState: "DELETING", orderGeneration: 2, horizonExpiresAtMs });
+        expect(answer).toEqual(order);
+        expect(await store.listReceiptRevisions(orderId)).toMatchObject([{ revision: 1, issuedAt: new Date(order.deletionStartedAtMs!).toISOString() }]);
+        if (order.deletionStartedAtMs! > readAtMs && isReached) seen[decides]++;
+        // A repeat keeps both, and the second sweep can begin at that moment and not before.
+        const { begin } = await ready(store, orderId);
+        expect(await store.getOrder(orderId)).toMatchObject({ deletionStartedAtMs: order.deletionStartedAtMs, horizonExpiresAtMs });
+        await clock.advance(horizonExpiresAtMs - 1 - clock.nowMs());
+        await expect(begin("second")).rejects.toThrow("horizon_not_passed");
+        await clock.advance(1);
+        await begin("second");
+      }
+    }
+    expect(Math.min(seen.expiry, seen.start)).toBeGreaterThan(1);
   });
 
   it("changes nothing when a release is repeated after the clock moved", async () => {
