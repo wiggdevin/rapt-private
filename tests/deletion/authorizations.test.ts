@@ -234,11 +234,20 @@ describe("promotions", () => {
     expect(await store.registerPromotion(elsewhere)).toEqual({ ok: true });
   });
 
-  it("cannot be released under an invalid id, and a release for an unknown order does nothing", async () => {
+  it("cannot be released under an invalid id", async () => {
     await expect(store.releasePromotion(ORDER, "a b")).rejects.toThrow("Invalid promotion id");
-    await store.releasePromotion("ord_x", "p1");
-    expect(await store.getOrder("ord_x")).toBeNull();
-    expect(await promote()).toEqual({ ok: true });
+  });
+
+  it("are not touched by a release for an unknown order, which reserves nothing either", async () => {
+    await promote();
+    const before = await everything();
+    await store.releasePromotion("ord_2", "p1");
+    expect(await everything()).toEqual(before);
+    expect(await store.getOrder("ord_2")).toBeNull();
+
+    await store.createActiveOrder("ord_2");
+    const later = { orderId: "ord_2", generation: 1, promotionId: "p1", finalKey: "orders/ord_2/a.png" };
+    expect(await store.registerPromotion(later)).toEqual({ ok: true });
   });
 
   it.each([

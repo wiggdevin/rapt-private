@@ -82,7 +82,8 @@ export type StagingGrantDecision =
  *   leaves open whether the write was committed, such as a lost connection, means UNKNOWN. Repeat the call with the same
  *   input, or read the state. Each method says what a repeat does.
  * - An unknown order gives `null` from `getOrder`, an empty list of grants or promotions, and the refusal
- *   `order_not_found` from the three calls that need an ACTIVE order. Releasing a promotion does nothing. The rest throw.
+ *   `order_not_found` from the three calls that need an ACTIVE order. Releasing a promotion does nothing and reserves
+ *   nothing. The rest throw.
  */
 export interface DeletionAuthorizationStore {
   getOrder(orderId: string): Promise<FencedOrderRecord | null>;
@@ -113,9 +114,12 @@ export interface DeletionAuthorizationStore {
     finalKey: string;
   }): Promise<FenceDecision>;
   /**
-   * Call it when the copy can no longer write. Works in every state and changes neither state nor generation. The id is
-   * used up from then on, also if it was never registered: a later registration under it is refused. So a repeat does
-   * nothing and can never remove another promotion.
+   * Call it when the copy can no longer write. Works in every state and changes neither state nor generation. For an
+   * order the store knows, the id is used up from then on, also if it was never registered: a later registration under
+   * it is refused, so a repeat cannot remove another promotion.
+   *
+   * For an unknown order nothing happens and nothing is reserved: the id is still free once that order is created. So
+   * make up a `promotionId` only after its order exists. Then a repeated release cannot meet that case.
    */
   releasePromotion(orderId: string, promotionId: string): Promise<void>;
   listPromotions(orderId: string): Promise<PromotionRecord[]>;
