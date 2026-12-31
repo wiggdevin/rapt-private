@@ -30,7 +30,7 @@ the order's present generation.
 
 | Table | Holds | The application may |
 |---|---|---|
-| `order_fences` | One row per order: state, generation, start, horizon, when the list of external copies was closed, which steps are done, and up to which sweep a result proves nothing | insert, update all but the id and the outdated sweeps |
+| `order_fences` | One row per order: state, generation, start, horizon, when the list of external copies was closed, which steps are done, up to which sweep a result proves nothing, and which transaction made it DELETED | insert, update all but the id, the outdated sweeps and the transaction that made it DELETED |
 | `staging_grants` | Every upload link that was allowed, with its limits | insert |
 | `media_promotions` | Copies from staging to final. A row without a file is an id that was released before it was registered | insert, set the release |
 | `external_copies` | Copies outside our storage, by an id that is unique across all orders | insert, set the confirmation |
@@ -64,6 +64,12 @@ copies the order already has do not count. With more new copies, the call fails 
 A clean second sweep is refused with `clock_behind_receipt` while the clock is behind the current receipt or behind
 any recorded confirmation of an external copy. That also holds when only a PROVISIONAL receipt would result.
 
+If the clock goes back between the read in step 2 and a write, the database refuses the write as dated ahead, and the
+call stores nothing. `violatesConstraint(error, "deletion_time")` tells this apart from other refusals: repeat the call.
+
+`beginDeletion` answers with the start and the horizon that the database wrote. They can be a little later than what it
+asked for, by the time between its read and its write.
+
 Deadlines work for database clocks up to the year 9998.
 
 A repeated `beginDeletion` also writes revision 1 if it is missing, dated with the start of the deletion.
@@ -84,5 +90,5 @@ What the database refuses by itself, also for a connection that does not use the
 statement, and expects the kit to reject it. `tests/db/deletion-rules.test.ts` tests the names in deletion-tables.md,
 and `tests/db/deletion-guards.test.ts` what a faulty application could write as `rapt_app`.
 `tests/db/deletion-store-more.test.ts` tests what the kit does not: the ledger, contested ids, and receipt revisions.
-`tests/db/deletion-store-findings.test.ts` tests what is found late or while the clock goes back, calls that must
-change nothing, and damaged tables. `tests/db/deletion-rows.test.ts` tests the check of each rule on a row.
+`tests/db/deletion-store-findings.test.ts` tests what is found late, a clock that moves in the middle of a call, calls
+that must change nothing, and damaged tables. `tests/db/deletion-rows.test.ts` tests the check of each rule on a row.
