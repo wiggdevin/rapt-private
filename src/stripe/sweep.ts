@@ -7,7 +7,7 @@ import {
   UnexpectedEventShapeError,
   type HandledEventType,
 } from "./events.js";
-import { callPort, failureCodeOf, StripeApiError, type FailureCode } from "./failures.js";
+import { callPort, failureCodeOf, readClock, StripeApiError, type FailureCode } from "./failures.js";
 import { storeEvent, WrongStripeModeError } from "./intake.js";
 import { systemClock, type Clock, type WebhookInbox } from "./ports.js";
 
@@ -34,6 +34,12 @@ export interface StripeEventPage {
   events: ListedEvent[];
   hasMore: boolean;
 }
+
+/** What the port answers. What is in an event is checked later, one by one. */
+const AnsweredPage = z.object({
+  events: z.array(z.object({ id: z.string() }).passthrough()),
+  hasMore: z.boolean(),
+});
 
 /** A port of its own, because it needs more access to Stripe than `StripeApi` does. */
 export interface StripeEventsApi {
@@ -144,11 +150,11 @@ export class StripeEventSweep {
    * One run over the whole period, newest events first. It returns only if every event Stripe
    * listed is in the inbox, and throws `SweepIncompleteError` if not. The next run starts over, so
    * there is nothing to remember in between. Throws `WrongStripeModeError` if the API key is for
-   * the other mode.
+   * the other mode, and `PortError` if the clock fails before anything was done.
    */
   async run(): Promise<SweepReport> {
     const { lookbackDays, maxPages, maxDurationMs } = this.options;
-    const startMs = this.clock.now().getTime();
+    const startMs = await readClock(this.clock);
     const run: Run = {
       createdFrom: Math.floor(startMs / 1000) - lookbackDays * DAY_SECONDS,
       endMs: startMs + maxDurationMs,
@@ -171,20 +177,23 @@ export class StripeEventSweep {
   /** Throws if Stripe fails, and stops early if the inbox is down or a limit is reached. */
   private async pass(types: HandledEventType[], run: Run): Promise<void> {
     const { createdFrom, failures } = run;
-    const outOfTime = (): boolean => this.clock.now().getTime() >= run.endMs;
+    const outOfTime = async (): Promise<boolean> => (await readClock(this.clock)) >= run.endMs;
     let startingAfter: string | null = null;
     let failuresInARow = 0;
     let hasMore = true;
     while (hasMore) {
-      if (run.pagesLeft === 0 || outOfTime()) {
+      if (run.pagesLeft === 0 || (await outOfTime())) {
         failures.add("limit_reached");
         return;
       }
       run.pagesLeft -= 1;
-      const request: ListEventsRequest = { types, createdFrom, startingAfter, limit: PAGE_SIZE };
-      const page: StripeEventPage = await this.call(() => this.stripe.listEvents(request));
+      const request: ListEventsRequest = { types: [...types], createdFrom, startingAfter, limit: PAGE_SIZE };
+      // The clone reads every field here, where what the adapter throws turns into a code.
+      const page: StripeEventPage = await this.call(async () =>
+        AnsweredPage.parse(structuredClone(await this.stripe.listEvents(request))),
+      );
       for (const listed of page.events) {
-        if (outOfTime()) {
+        if (await outOfTime()) {
           failures.add("limit_reached");
           return;
         }

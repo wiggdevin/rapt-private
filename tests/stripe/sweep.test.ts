@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
   buildListEventsRequest,
@@ -484,6 +485,75 @@ describe("when something fails", () => {
     hungInbox.stripe.add(refunded());
     const { report } = await incomplete(hungInbox.sweep.run());
     expect(report.notStored).toMatchObject([{ failure: "call_timeout" }]);
+  });
+
+  it("tells nothing of what a broken adapter answers", async () => {
+    const forged = (): never => {
+      throw Object.assign(new WrongStripeModeError(), { detail: BUYER_EMAIL, cause: BUYER_EMAIL });
+    };
+    const trapped = (answer: object, key: string) =>
+      Object.defineProperty({ ...answer }, key, { get: forged, enumerable: true });
+    const event = refunded();
+    const page = { events: [event], hasMore: false };
+    for (const answer of [
+      trapped(page, "events"),
+      trapped(page, "hasMore"),
+      { ...page, events: [trapped(event, "id")] },
+      { ...page, events: [trapped(event, "livemode")] },
+      { ...page, events: [{ ...event, data: trapped(event.data, "object") }] },
+      { ...page, events: [{ ...event, data: { object: trapped(event.data.object, "payment_intent") } }] },
+      { ...page, events: BUYER_EMAIL },
+      { ...page, hasMore: BUYER_EMAIL },
+      BUYER_EMAIL,
+      undefined,
+    ]) {
+      const { h, stripe, sweep } = setup();
+      stripe.listEvents = async () => answer as StripeEventPage;
+      const error = await incomplete(sweep.run());
+      expect(error.failures).toEqual(["port_failed"]);
+      expect(error.cause).toBeUndefined();
+      expect(inspect(error, { depth: null })).not.toContain(BUYER_EMAIL);
+      expect(h.inbox.all()).toEqual([]);
+    }
+  });
+
+  it("reads a clock that fails as a failure of its own, before it asks for anything", async () => {
+    for (const now of [
+      () => new Date(Number.NaN),
+      () => {
+        throw new Error(BUYER_EMAIL);
+      },
+    ]) {
+      const { h, stripe } = setup();
+      const sweep = new StripeEventSweep({ livemode: false, inbox: h.inbox, stripe, clock: { now } });
+      const error: unknown = await sweep.run().catch((reason: unknown) => reason);
+      expect(error).toMatchObject({ name: "PortError", code: "port_failed" });
+      expect(inspect(error, { depth: null })).not.toContain(BUYER_EMAIL);
+      expect(stripe.requests).toEqual([]);
+    }
+    // Later on, there is a report to give.
+    const { h, stripe } = setup();
+    stripe.add(refunded());
+    let reads = 0;
+    const now = () => (++reads > 2 ? new Date(Number.NaN) : h.clock.now());
+    const error = await incomplete(new StripeEventSweep({ livemode: false, inbox: h.inbox, stripe, clock: { now } }).run());
+    expect(error.failures).toEqual(["port_failed"]);
+  });
+
+  it("lets no adapter change what the next run asks for", async () => {
+    const { stripe, newSweep } = setup();
+    const list = stripe.listEvents.bind(stripe);
+    const asked: string[][] = [];
+    stripe.listEvents = async (request) => {
+      asked.push([...request.types]);
+      const page = await list(request);
+      (request.types as string[]).length = 0;
+      return page;
+    };
+    await newSweep().run();
+    await newSweep().run();
+    expect(asked.slice(2)).toEqual(asked.slice(0, 2));
+    expect(asked.flat()).toHaveLength(2 * HANDLED_EVENT_TYPES.length);
   });
 
   it("stops at a page that is empty but says there is more", async () => {
