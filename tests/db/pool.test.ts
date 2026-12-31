@@ -1,15 +1,24 @@
 import net from "node:net";
 import { inspect } from "node:util";
 import { eq, sql } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import pg from "pg";
+import { describe, expect, it, vi } from "vitest";
 import { connectionConfigFromEnv, poolMaxFromEnv } from "../../src/db/config.js";
 import { CommitOutcomeUnknownError, DatabaseBusyError, DatabaseUsageError, PlaneCDatabaseError, violatesConstraint } from "../../src/db/errors.js";
 import { customers } from "../../src/db/schema.js";
-import { describeWithDatabase, expectRefused } from "./support.js";
+import { describeWithDatabase, expectRefused, type TestDatabase } from "./support.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // Assembled at runtime so no credential-shaped literal is committed.
 const url = (host: string, query = "") => `postgres://user:${"pw".repeat(4)}@${host}/db${query}`;
+
+/** Kills this database's connections of one application, leaving other test runs on the server alone. */
+const terminate = (t: TestDatabase, applicationName: string) =>
+  t.sql.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = $1", [
+    applicationName,
+  ]);
+const limits = sql`select current_setting('statement_timeout') as statement, current_setting('lock_timeout') as lock,
+  current_setting('idle_in_transaction_session_timeout') as idle`;
 
 describe("connection configuration", () => {
   it("requires verified TLS for a remote host and none for a local one", () => {
@@ -49,7 +58,7 @@ describe("connection configuration", () => {
 
 describeWithDatabase("pooled client", (t) => {
   it("runs 600 concurrent units through 4 connections without dropping one", async () => {
-    const applicationName = "pool-bound-test";
+    const applicationName = `bound-${t.name}`;
     const pooled = t.open({ max: 4, applicationName, connectTimeoutMs: 1_000 });
     await t.sql.query("create table units (n integer primary key); grant all on units to rapt_app");
     let peak = 0;
@@ -57,7 +66,7 @@ describeWithDatabase("pooled client", (t) => {
     const poll = (async () => {
       while (polling) {
         const { rows } = await t.sql.query<{ n: number }>(
-          "select count(*)::int as n from pg_stat_activity where application_name = $1",
+          "select count(*)::int as n from pg_stat_activity where datname = current_database() and application_name = $1",
           [applicationName],
         );
         peak = Math.max(peak, rows[0]?.n ?? 0);
@@ -97,7 +106,7 @@ describeWithDatabase("pooled client", (t) => {
     const inside = await pooled.withTransaction((tx) => tx.execute(sql`select current_setting('statement_timeout') as v`));
     expect(inside.rows).toEqual([{ v: "1234ms" }]);
     const after = await pooled.db.execute(sql`select current_setting('statement_timeout') as v`);
-    expect(after.rows).toEqual([{ v: "0" }]);
+    expect(after.rows).toEqual([{ v: "1234ms" }]);
     await expect(
       pooled.withTransaction((tx) => tx.execute(sql`select pg_sleep(5)`), { statementTimeoutMs: 50 }),
     ).rejects.toMatchObject({ sqlState: "57014" });
@@ -170,7 +179,7 @@ describeWithDatabase("pooled client", (t) => {
     await t.sql.query(`create table slow_commit (id integer);
       create function slow_commit() returns trigger language plpgsql as $$ begin perform pg_sleep(5); return null; end $$;
       create constraint trigger slow after insert on slow_commit deferrable initially deferred for each row execute function slow_commit();`);
-    const pooled = t.open({ max: 1, applicationName: "commit-test" });
+    const pooled = t.open({ max: 1, applicationName: `commit-${t.name}` });
     let runs = 0;
     const work = pooled.withTransaction(async (tx) => {
       runs++;
@@ -178,7 +187,7 @@ describeWithDatabase("pooled client", (t) => {
     });
     const outcome = work.catch((e: unknown) => e);
     await sleep(200);
-    await t.sql.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'commit-test'");
+    await terminate(t, `commit-${t.name}`);
     expect(await outcome).toBeInstanceOf(CommitOutcomeUnknownError);
     expect(runs).toBe(1);
     expect((await pooled.health()).ok).toBe(true); // the broken connection was replaced
@@ -301,10 +310,10 @@ describeWithDatabase("pooled client", (t) => {
   });
 
   it("says nothing about the statement when the connection drops under it", async () => {
-    const pooled = t.open({ max: 1, applicationName: "drop-test" });
+    const pooled = t.open({ max: 1, applicationName: `drop-${t.name}` });
     const outcome = pooled.db.execute(sql`select pg_sleep(5), ${"single@example.test"}::text`).then(() => null, (e: unknown) => e);
     await sleep(100);
-    await t.sql.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'drop-test'");
+    await terminate(t, `drop-${t.name}`);
     const failure = await outcome;
     expect(failure).toBeInstanceOf(PlaneCDatabaseError);
     expect(inspect(failure, { depth: 10, showHidden: true })).not.toMatch(/@example/);
@@ -331,10 +340,120 @@ describeWithDatabase("pooled client", (t) => {
     await pooled.close();
   });
 
-  it("refuses a timeout of 0, which would switch the limit off", async () => {
-    expect(() => t.open({ statementTimeoutMs: 0 })).toThrow(/statementTimeoutMs/);
-    expect(() => t.open({ lockTimeoutMs: 0 })).toThrow(/lockTimeoutMs/);
+  it("refuses a timeout of 0 or below, or too long for a timer", async () => {
+    for (const name of ["statementTimeoutMs", "lockTimeoutMs", "waitTimeoutMs", "connectTimeoutMs", "idleTimeoutMs"] as const) {
+      for (const bad of [0, -1, 1.5, 2 ** 31]) expect(() => t.open({ [name]: bad }), `${name} ${bad}`).toThrow(name);
+    }
     await expect(t.database.withTransaction(async () => 1, { statementTimeoutMs: 0 })).rejects.toThrow(/statementTimeoutMs/);
+    for (const bad of [0, -1, Infinity]) await expect(t.database.health(bad)).rejects.toThrow(DatabaseUsageError);
+  });
+
+  it("runs single statements, transactions and health under limits when the server has none", async () => {
+    for (const name of ["statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"]) {
+      expect((await t.sql.query(`show ${name}`)).rows).toEqual([{ [name]: "0" }]);
+    }
+    const pooled = t.open({ max: 1, statementTimeoutMs: 1_234, lockTimeoutMs: 567 });
+    const set = [{ statement: "1234ms", lock: "567ms", idle: "1234ms" }];
+    expect((await pooled.db.execute(limits)).rows).toEqual(set);
+    expect((await pooled.withTransaction((tx) => tx.execute(limits))).rows).toEqual(set);
+    const sent = vi.spyOn(pg.Client.prototype, "query");
+    try {
+      expect((await pooled.health()).ok).toBe(true);
+      expect(sent.mock.calls.map((call) => String(call[0]))).toEqual([
+        expect.stringMatching(/^begin .*'statement_timeout', '1234'.*'lock_timeout', '567'.*'idle_in_transaction_session_timeout', '1234'/),
+        "select 1",
+        "commit",
+      ]);
+    } finally {
+      sent.mockRestore();
+    }
+    await pooled.close();
+  });
+
+  it("cancels a single statement that runs or waits past its limit", async () => {
+    await t.sql.query("create table held (n integer); insert into held values (1); grant all on held to rapt_app");
+    const slow = t.open({ max: 1, statementTimeoutMs: 100 });
+    await expect(slow.db.execute(sql`select pg_sleep(5)`)).rejects.toMatchObject({ sqlState: "57014" });
+    const blocked = t.open({ max: 1, statementTimeoutMs: 2_000, lockTimeoutMs: 100 });
+    await t.sql.query("begin; update held set n = 2");
+    try {
+      await expect(blocked.db.execute(sql`update held set n = 3`)).rejects.toMatchObject({ sqlState: "55P03" });
+    } finally {
+      await t.sql.query("rollback");
+    }
+    await slow.close();
+    await blocked.close();
+  });
+
+  it("hands the connection on with no transaction open and no setting changed", async () => {
+    const applicationName = `clean-${t.name}`;
+    const pooled = t.open({ max: 1, applicationName, statementTimeoutMs: 100 });
+    const raw = (pooled as unknown as { pool: pg.Pool }).pool;
+    const work = [
+      () => pooled.db.execute(sql`select 1`),
+      () => pooled.db.execute(sql`select 1/0`),
+      () => pooled.db.execute(sql`select pg_sleep(5)`),
+      () => pooled.withTransaction((tx) => tx.execute(sql`select 1`)),
+    ];
+    for (const run of work) {
+      await run().then(undefined, () => {});
+      const { rows } = await t.sql.query("select state from pg_stat_activity where datname = current_database() and application_name = $1", [
+        applicationName,
+      ]);
+      expect(rows).toEqual([{ state: "idle" }]);
+      const session = await raw.query("select current_setting('statement_timeout') as statement, current_setting('lock_timeout') as lock");
+      expect(session.rows).toEqual([{ statement: "0", lock: "0" }]);
+    }
+    await pooled.close();
+  });
+
+  it("calls a single statement whose COMMIT got no answer an unknown outcome", async () => {
+    await t.sql.query(`create table slow_single (id integer); grant all on slow_single to rapt_app;
+      create function slow_single() returns trigger language plpgsql as $$ begin perform pg_sleep(5); return null; end $$;
+      create constraint trigger slow after insert on slow_single deferrable initially deferred for each row execute function slow_single();`);
+    const applicationName = `single-commit-${t.name}`;
+    const pooled = t.open({ max: 1, applicationName });
+    const outcome = pooled.db.execute(sql`insert into slow_single values (1)`).then(() => null, (e: unknown) => e);
+    await sleep(200);
+    await terminate(t, applicationName);
+    expect(await outcome).toBeInstanceOf(CommitOutcomeUnknownError);
+    expect((await pooled.health()).ok).toBe(true);
+    await pooled.close();
+  });
+
+  it("names the rule when a single statement is refused at COMMIT", async () => {
+    await t.sql.query("create table late_rule (n integer constraint late_rule_once unique deferrable initially deferred); grant all on late_rule to rapt_app");
+    await t.database.db.execute(sql`insert into late_rule values (1)`);
+    await expectRefused(t.database.db.execute(sql`insert into late_rule values (1)`), "late_rule_once");
+  });
+
+  it("bounds the number of retries and the wait between them", async () => {
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.9999);
+    const realTimeout = globalThis.setTimeout;
+    const waits: number[] = [];
+    // Only the randomised backoff has a fractional delay. It is recorded and skipped.
+    const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((done: () => void, ms = 0) => {
+      if (Number.isInteger(ms)) return realTimeout(done, ms);
+      waits.push(ms);
+      return realTimeout(done, 0);
+    }) as typeof setTimeout);
+    let runs = 0;
+    try {
+      await expect(
+        t.database.withTransaction(
+          async (tx) => {
+            if (++runs > 50) throw new Error("still retrying");
+            await tx.execute(sql`do $$ begin raise exception using errcode = '40001'; end $$`);
+          },
+          { maxAttempts: 1_000_000 },
+        ),
+      ).rejects.toMatchObject({ sqlState: "40001" });
+    } finally {
+      timers.mockRestore();
+      random.mockRestore();
+    }
+    expect(runs).toBe(20);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(1_000);
   });
 
   it("reports an unreachable server as unhealthy rather than throwing", async () => {
