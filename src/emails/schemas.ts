@@ -1,9 +1,19 @@
 import { z } from "zod";
 import { safeHttpsUrl } from "./escape.js";
+import { canonicalize, isScanLink } from "./scan-link.js";
+
+const SCAN_LINK_MESSAGE = "must not contain a card scan link";
+
+const CONTROL_CHARACTERS = /[\p{Cc}\u2028\u2029]/u;
+/** Bidirectional embedding, override and isolate controls. Ordinary right-to-left text does not need them. */
+const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/;
+/** Characters that draw nothing on their own. */
+const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{White_Space}\p{Cc}\p{Cf}\p{M}\u2800]/gu;
 
 /**
- * Free text that will be printed in an email. A scan link typed into a name,
- * an address line or any other field is refused just like one in a URL field.
+ * Single-line, customer-controlled text that will be printed in an email.
+ * It cannot carry a scan link, a web address, a forged extra line or reordering
+ * controls, and it must show something. Bare domain names are accepted.
  */
 const text = (max: number) =>
   z
@@ -11,7 +21,17 @@ const text = (max: number) =>
     .trim()
     .min(1)
     .max(max)
-    .refine((value) => !containsScanLink(value), { message: "must not contain a card scan link" });
+    .refine((value) => !isScanLink(value), { message: SCAN_LINK_MESSAGE })
+    .refine((value) => !CONTROL_CHARACTERS.test(value), { message: "must be a single line without control characters" })
+    .refine((value) => !BIDI_CONTROLS.test(value), { message: "must not contain bidirectional controls" })
+    .refine((value) => value.replace(INVISIBLE, "") !== "", { message: "must contain visible characters" })
+    .refine(
+      (value) => {
+        const canonical = canonicalize(value) ?? "";
+        return !canonical.includes("://") && !canonical.includes("www.");
+      },
+      { message: "must not contain a web address" },
+    );
 
 /** Hosts that count as "ours" for links back to the site. */
 export const RAPT_HOSTS: readonly string[] = ["raptcards.com", "www.raptcards.com"];
@@ -19,85 +39,46 @@ export const RAPT_HOSTS: readonly string[] = ["raptcards.com", "www.raptcards.co
 /** Currencies the store charges in. USD only at launch; anything else is refused. */
 export const SUPPORTED_CURRENCIES = ["USD"] as const;
 
-const SCAN_PATH = /^\/+(c|e)(\/|$)/i;
-const SCAN_LINK_ANYWHERE = /raptcards\.com(:\d+)?\/+(c|e)(\/|\?|#|$)/i;
-
-/** Undoes percent-encoding, repeatedly, without giving up on a stray `%`. */
-function decodeFully(value: string): string {
-  let current = value;
-  for (let i = 0; i < 3; i++) {
-    const next = current.replace(/%([0-9a-f]{2})/gi, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-    if (next === current) break;
-    current = next;
-  }
-  return current;
-}
-
-function isRaptHost(hostname: string): boolean {
-  // A trailing dot names the same host.
-  const host = hostname.toLowerCase().replace(/\.+$/, "");
-  return host === "raptcards.com" || host.endsWith(".raptcards.com");
-}
+const MAX_URL_LENGTH = 2048;
 
 /**
- * True when the URL is, or carries inside it, a card scan link
- * (`raptcards.com/c/...` or `/e/...`). A card's code is its key, so a scan
- * link must never be put into an email, directly or inside a redirect.
+ * Checks a URL field. The raw value, the normalised URL, every query value and
+ * the fragment all go through the one detector, so a nested link in `next=` is
+ * caught, including a path-only one on our own host.
  */
-export function isScanLink(value: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return false;
-  }
-  if (isRaptHost(url.hostname) && SCAN_PATH.test(decodeFully(url.pathname))) return true;
-  return SCAN_LINK_ANYWHERE.test(decodeFully(url.href));
+function urlHoldsScanLink(raw: string, safe: string): boolean {
+  const url = new URL(safe);
+  const nested = [...url.searchParams.values(), url.hash.slice(1)];
+  return [raw, safe, ...nested].some(
+    (part) => isScanLink(part) || (part.startsWith("/") && isScanLink(`${url.origin}${part}`)),
+  );
 }
 
-/**
- * True when free text holds a scan link, with or without a scheme, encoded or not.
- * Each word is also read as a URL, which resolves dot segments and odd host spellings.
- */
-export function containsScanLink(value: string): boolean {
-  const decoded = decodeFully(value);
-  if (SCAN_LINK_ANYWHERE.test(decoded)) return true;
-  return decoded.split(/[\s<>"'()[\]{},;]+/).some((word) => {
-    if (!word.includes("/")) return false;
-    return isScanLink(/^[a-z][a-z0-9+.-]*:\/\//i.test(word) ? word : `https://${word}`);
-  });
+function checkUrl(value: string, ctx: z.RefinementCtx): string | null {
+  const fail = (message: string) => {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+    return null;
+  };
+  const safe = safeHttpsUrl(value);
+  if (safe === null) return fail("must be an absolute https URL without credentials");
+  // Normalising percent-encodes, so the result is measured too.
+  if (safe.length > MAX_URL_LENGTH) return fail("is too long once normalised");
+  if (urlHoldsScanLink(value, safe)) return fail(SCAN_LINK_MESSAGE);
+  return safe;
 }
 
-const httpsUrlBase = z.string().max(2048);
+const httpsUrlBase = z.string().max(MAX_URL_LENGTH);
 
 /** Any absolute https URL without credentials, as long as it is not a scan link. Used for carrier tracking. */
-export const externalHttpsUrl = httpsUrlBase.transform((value, ctx) => {
-  const safe = safeHttpsUrl(value);
-  if (safe === null) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be an absolute https URL without credentials" });
-    return z.NEVER;
-  }
-  if (isScanLink(safe)) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must not be a card scan link" });
-    return z.NEVER;
-  }
-  return safe;
-});
+export const externalHttpsUrl = httpsUrlBase.transform((value, ctx) => checkUrl(value, ctx) ?? z.NEVER);
 
 /** An https URL on an allow-listed Rapt host that is not a scan link. Used for every link back to the site. */
 export const raptSiteUrl = httpsUrlBase.transform((value, ctx) => {
-  const safe = safeHttpsUrl(value);
-  if (safe === null) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be an absolute https URL without credentials" });
-    return z.NEVER;
-  }
+  const safe = checkUrl(value, ctx);
+  if (safe === null) return z.NEVER;
   const url = new URL(safe);
   if (!RAPT_HOSTS.includes(url.hostname.toLowerCase()) || url.port !== "") {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be on an allow-listed Rapt host" });
-    return z.NEVER;
-  }
-  if (isScanLink(safe)) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must not be a card scan link" });
     return z.NEVER;
   }
   return safe;
@@ -118,11 +99,21 @@ export const isoTimestamp = z
   .string()
   .max(40)
   .datetime({ offset: true })
-  .refine((value) => !Number.isNaN(Date.parse(value)), { message: "must be a real point in time" });
+  .refine((value) => !Number.isNaN(Date.parse(value)), { message: "must be a real point in time" })
+  // Date.parse drops anything past milliseconds, which would make order comparisons lie.
+  .refine((value) => !/\.\d{4,}/.test(value), { message: "must not be more precise than milliseconds" });
 
 const notBefore = (later: string, earlier: string): boolean => Date.parse(later) >= Date.parse(earlier);
 
-const minorUnits = z.number().int().nonnegative().max(100_000_000);
+const positiveMinorUnits = z.number().int().positive().max(100_000_000);
+
+const minorUnits = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(100_000_000)
+  // Turns -0 into 0, which would otherwise print as "-$0.00".
+  .transform((value) => value + 0);
 
 export const orderConfirmationSchema = z
   .object({
@@ -188,17 +179,17 @@ export const cardShippedSchema = z
   .superRefine((value, ctx) => {
     const window = value.estimatedDelivery;
     if (!window) return;
-    // Compared by UTC calendar day, which is what the email shows.
-    const end = Date.parse(window.latest ?? window.earliest);
+    const start = Date.parse(window.earliest);
     const shipped = Date.parse(value.shippedAt);
     // An unparseable timestamp already has its own issue.
-    if (Number.isNaN(end) || Number.isNaN(shipped)) return;
-    const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-    if (day(end) < day(shipped)) {
+    if (Number.isNaN(start) || Number.isNaN(shipped)) return;
+    // UTC calendar day, which is what the email shows. Numeric, so it holds past year 9999.
+    const day = (ms: number) => Math.floor(ms / 86_400_000);
+    if (day(start) < day(shipped)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["estimatedDelivery"],
-        message: "must not end before shippedAt",
+        message: "must not start before shippedAt",
       });
     }
   });
@@ -235,7 +226,7 @@ export const deletionReceiptSchema = z
     orderId,
     customerName: text(120).optional(),
     receiptId: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),
-    orderGeneration: z.number().int().positive(),
+    orderGeneration: z.number().int().positive().safe(),
     status: z.enum(["PROVISIONAL", "FINAL"]),
     issuedAt: isoTimestamp,
     internalPrefixEmptyVerifiedAt: isoTimestamp,
@@ -252,12 +243,18 @@ export const deletionReceiptSchema = z
       .strict(),
     refund: z
       .object({
-        amountCents: minorUnits.positive(),
+        amountCents: positiveMinorUnits,
+        /** What the order record says was paid. A refund can never be more. */
+        paidCents: positiveMinorUnits,
         currency,
         /** How the refund reaches the customer, for example "Visa ending 4242". */
         destination: text(80).optional(),
       })
       .strict()
+      .refine((refund) => refund.amountCents <= refund.paidCents, {
+        path: ["amountCents"],
+        message: "must not be more than paidCents",
+      })
       .optional(),
   })
   .strict()
@@ -313,7 +310,13 @@ export const deletionReceiptSchema = z
 export type OrderConfirmationInput = z.input<typeof orderConfirmationSchema>;
 export type CardShippedInput = z.input<typeof cardShippedSchema>;
 export type GiftReceivedInput = z.input<typeof giftReceivedSchema>;
-export type DeletionReceiptInput = z.input<typeof deletionReceiptSchema>;
+/**
+ * `horizonSatisfied` must be the literal `true` at compile time as well as at run
+ * time. A fence record declares a boolean: convert it with `toDeletionReceiptInput`.
+ */
+export type DeletionReceiptInput = Omit<z.input<typeof deletionReceiptSchema>, "horizonSatisfied"> & {
+  horizonSatisfied: true;
+};
 
 export type OrderConfirmationData = z.output<typeof orderConfirmationSchema>;
 export type CardShippedData = z.output<typeof cardShippedSchema>;

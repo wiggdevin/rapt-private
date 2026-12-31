@@ -17,6 +17,7 @@ import {
   formatDate,
   formatMoney,
   renderEmail as renderWithConfig,
+  toDeletionReceiptInput,
   toResendRequest,
 } from "../../src/emails/index.js";
 import type { EmailRequest, EmailSendConfig, RenderedEmail } from "../../src/emails/index.js";
@@ -374,7 +375,7 @@ describe("order confirmation", () => {
       validationError(() =>
         renderEmail({
           template: "deletion_receipt",
-          data: { ...provisionalReceiptFixture, refund: { amountCents: 100, currency } },
+          data: { ...provisionalReceiptFixture, refund: { amountCents: 100, paidCents: 100, currency } },
         }),
       );
     },
@@ -703,11 +704,11 @@ describe("receipts produced by the real deletion fence", () => {
     return { provisional, stillProvisional, final };
   }
 
-  it("renders the PROVISIONAL receipt exactly as the fence returns it", async () => {
+  it("renders the PROVISIONAL receipt from the fence record", async () => {
     const { provisional, stillProvisional } = await runFence();
     expect(provisional.status).toBe("PROVISIONAL");
 
-    const email = renderEmail({ template: "deletion_receipt", data: provisional });
+    const email = renderEmail({ template: "deletion_receipt", data: toDeletionReceiptInput(provisional) });
     expect(email.subject).toBe("Deletion receipt for order ord_fence_1 (provisional)");
     expect(email.text).toContain("Receipt number: del-ord_fence_1-g2");
     expect(email.text).toContain("Our storage verified empty: January 20, 2027 at 16:06 UTC");
@@ -715,15 +716,15 @@ describe("receipts produced by the real deletion fence", () => {
     expect(email.idempotencyKey).toBe("deletion_receipt/del-ord_fence_1-g2/provisional");
 
     expect(stillProvisional.status).toBe("PROVISIONAL");
-    const second = renderEmail({ template: "deletion_receipt", data: stillProvisional });
+    const second = renderEmail({ template: "deletion_receipt", data: toDeletionReceiptInput(stillProvisional) });
     expect(second.text).toContain("Deletion is not yet confirmed for: Print partner.");
   });
 
-  it("renders the FINAL receipt exactly as the fence returns it", async () => {
+  it("renders the FINAL receipt from the fence record", async () => {
     const { final } = await runFence();
     expect(final.status).toBe("FINAL");
 
-    const email = renderEmail({ template: "deletion_receipt", data: final });
+    const email = renderEmail({ template: "deletion_receipt", data: toDeletionReceiptInput(final) });
     expect(email.subject).toBe("Deletion receipt for order ord_fence_1 (final)");
     expect(email.text).toContain("Receipt status: Final");
     expect(email.text).toContain("Finalized: January 20, 2027 at 18:06 UTC");
@@ -734,7 +735,10 @@ describe("receipts produced by the real deletion fence", () => {
     const { final } = await runFence();
     const email = renderEmail({
       template: "deletion_receipt",
-      data: { ...final, customerName: "Sample Buyer", refund: { amountCents: 2400, currency: "USD" } },
+      data: toDeletionReceiptInput(final, {
+        customerName: "Sample Buyer",
+        refund: { amountCents: 2400, paidCents: 3114, currency: "USD" },
+      }),
     });
     expect(email.text).toContain("Hi Sample Buyer,");
     expect(email.text).toContain("We refunded $24.00 to your original payment method.");
@@ -761,12 +765,12 @@ describe("hostile input", () => {
   });
 
   it("cannot inject a header through a name used in the subject", () => {
-    const email = renderEmail({
-      template: "gift_received",
-      data: { notificationId: "gift_hostile", senderName: "Eve\r\nBcc: someone@example.com" },
-    });
-    expect(email.subject).not.toMatch(/[\r\n]/);
-    expect(email.subject.startsWith("Eve Bcc:")).toBe(true);
+    validationError(() =>
+      renderEmail({
+        template: "gift_received",
+        data: { notificationId: "gift_hostile", senderName: "Eve\r\nBcc: someone@example.com" },
+      }),
+    );
   });
 
   it("rejects an order id that is not a plain identifier", () => {
@@ -944,7 +948,7 @@ describe("scan links typed into free text", () => {
       (v) =>
         renderEmail({
           template: "deletion_receipt",
-          data: { ...provisionalReceiptFixture, refund: { amountCents: 100, currency: "USD", destination: v } },
+          data: { ...provisionalReceiptFixture, refund: { amountCents: 100, paidCents: 100, currency: "USD", destination: v } },
         }),
     ],
     ["brandName", (v) => renderEmail({ template: "card_shipped", data: shipped }, { ...TEST_CONFIG, brandName: v })],
@@ -979,15 +983,16 @@ describe("scan links typed into free text", () => {
 describe("dates and money that contradict each other", () => {
   const order = orderConfirmationFixture;
 
-  it("refuses a delivery window that ends before the shipment", () => {
+  it("refuses a delivery window that starts before the shipment", () => {
     for (const estimatedDelivery of [
       { earliest: "2027-01-09T00:00:00Z", latest: "2027-01-10T00:00:00Z" },
       { earliest: "2027-01-11T00:00:00Z" },
+      { earliest: "2027-01-09T00:00:00Z", latest: "2027-01-13T00:00:00Z" },
     ]) {
       const error = validationError(() =>
         renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, estimatedDelivery } }),
       );
-      expect(error.issues[0]?.message).toBe("must not end before shippedAt");
+      expect(error.issues[0]?.message).toBe("must not start before shippedAt");
     }
   });
 
@@ -1028,7 +1033,7 @@ describe("dates and money that contradict each other", () => {
     validationError(() =>
       renderEmail({
         template: "deletion_receipt",
-        data: { ...provisionalReceiptFixture, refund: { amountCents, currency: "USD" } },
+        data: { ...provisionalReceiptFixture, refund: { amountCents, paidCents: 3114, currency: "USD" } },
       }),
     );
   });
@@ -1048,15 +1053,16 @@ describe("rules pinned one by one", () => {
     const shippedAt = (length: number) => `2027-01-12T09:30:00.${"0".repeat(length - 21)}Z`;
     const render = (value: string) =>
       renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, shippedAt: value } });
-    expect(() => render(shippedAt(40))).not.toThrow();
-    expect(validationError(() => render(shippedAt(41))).issues[0]?.code).toBe("too_big");
+    const codes = (value: string) => validationError(() => render(value)).issues.map((issue) => issue.code);
+    expect(codes(shippedAt(40))).not.toContain("too_big");
+    expect(codes(shippedAt(41))).toContain("too_big");
   });
 
   it("reports the exact literal and missing-field errors for the horizon", () => {
     const receipt = (horizonSatisfied: unknown) => () =>
       renderEmail({
         template: "deletion_receipt",
-        data: { ...provisionalReceiptFixture, horizonSatisfied: horizonSatisfied as boolean },
+        data: { ...provisionalReceiptFixture, horizonSatisfied: horizonSatisfied as true },
       });
     expect(validationError(receipt(false)).issues).toEqual([
       { path: "horizonSatisfied", code: "invalid_literal", message: "is not an allowed value" },
@@ -1115,5 +1121,328 @@ describe("rules pinned one by one", () => {
     expect(html).not.toMatch(/<b>|<i>/);
     expect(html).toContain('href="https://example.com/?a=1&amp;b=&quot;&gt;&lt;i&gt;"');
     expect(html).toContain("&lt;b&gt;&quot;x&quot;&lt;/b&gt;</a>");
+  });
+});
+
+describe("one detector over every way a link can be written", () => {
+  const code = "TESTCODE";
+  const encodeTimes = (value: string, times: number): string =>
+    times === 0 ? value : encodeTimes(encodeURIComponent(value), times - 1);
+  const help = (next: string) => () =>
+    renderEmail(
+      { template: "gift_received", data: giftReceivedFixture },
+      { ...TEST_CONFIG, helpUrl: `https://raptcards.com/help?next=${next}` },
+    );
+  const sender = (senderName: string) => () =>
+    renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, senderName } });
+  const tracking = (trackingUrl: string) => () =>
+    renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl } });
+
+  const disguised: Array<[string, string]> = [
+    ["an encoded ideographic full stop", `raptcards%E3%80%82com/c/${code}`],
+    ["an ideographic full stop", `raptcards\u3002com/c/${code}`],
+    ["a fullwidth full stop", `raptcards\uff0ecom/c/${code}`],
+    ["a halfwidth full stop", `raptcards\uff61com/c/${code}`],
+    ["a fullwidth c", `raptcards.com/\uff43/${code}`],
+    ["a zero-width space", `raptcards.com/c\u200b/${code}`],
+    ["a soft hyphen in the host", `rapt\u00adcards.com/c/${code}`],
+    ["backslashes", `raptcards.com\\c\\${code}`],
+    ["an encoded question mark before dot segments", `raptcards.com/x%3F/../c/${code}`],
+    ["four layers of encoding", encodeTimes(`https://raptcards.com/c/${code}`, 4)],
+  ];
+
+  it.each(disguised)("sees through %s", (_name, value) => {
+    expect(isScanLink(value)).toBe(true);
+    validationError(sender(value));
+    validationError(help(encodeURIComponent(value)));
+    validationError(tracking(`https://tracking.example.com/r?u=${encodeURIComponent(value)}`));
+  });
+
+  it.each([SCAN_LINKS[5]!, SCAN_LINKS[13]!])("refuses %s nested in the help page's next parameter", (link) => {
+    validationError(help(encodeURIComponent(link)));
+  });
+
+  it("refuses a three-times-encoded link in the help URL", () => {
+    validationError(help(encodeTimes(`https://raptcards.com/c/${code}`, 3)));
+  });
+
+  it("refuses a path-only scan link nested on our own host", () => {
+    validationError(help("%2Fc%2FTESTCODE"));
+    validationError(help("%2Fx%2F..%2Fe%2FTESTCODE"));
+    expect(help("%2Forders")).not.toThrow();
+  });
+
+  it("reads five layers of encoding and refuses a sixth", () => {
+    expect(isScanLink(encodeTimes("hello world", 5))).toBe(false);
+    expect(isScanLink(encodeTimes("hello world", 6))).toBe(true);
+  });
+
+  it.each(["evilraptcards.com/c/x", "evil-raptcards.com/c/x", "raptcards.company/c/x", "raptcards.com.example.com/c/x"])(
+    "matches on a hostname boundary, so %s is not ours",
+    (value) => {
+      expect(isScanLink(value)).toBe(false);
+      expect(tracking(`https://${value}`)).not.toThrow();
+    },
+  );
+
+  it("does not detect look-alike letters from another script (documented limit)", () => {
+    // Cyrillic es in place of the Latin c. Not a working link, and the card is the sender's to share.
+    expect(isScanLink(`raptcards.com/\u0441/${code}`)).toBe(false);
+  });
+
+  it("checks the finished From name, which punctuation clean-up can change", () => {
+    const error = validationError(() =>
+      renderEmail(
+        { template: "card_shipped", data: cardShippedFixture },
+        { ...TEST_CONFIG, brandName: `rapt,cards.com/c/${code}` },
+      ),
+    );
+    expect(error.issues).toEqual([{ path: "output.from", code: "custom", message: "must not contain a card scan link" }]);
+  });
+});
+
+describe("customer text", () => {
+  const sender = (senderName: string) => () =>
+    renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, senderName } });
+
+  it.each([
+    "Test\nTotal paid: $0.01",
+    "Test\rmore",
+    "Test\tmore",
+    "Test\u0000more",
+    "Test\u0085more",
+    "Test\u2028more",
+    "Test\u2029more",
+    "Test\u202emore",
+    "Test\u202amore",
+    "Test\u2066more",
+    "Test\u2069more",
+    "\u200b",
+    "\u2800\u2800",
+    "\u3164",
+    "\u0301",
+    "see https://example.com",
+    "ftp://example.com",
+    "WWW.example.com",
+    "\uff57\uff57\uff57.example.com",
+  ])("refuses %j", (value) => {
+    validationError(sender(value));
+    validationError(() =>
+      renderEmail({ template: "order_confirmation", data: { ...orderConfirmationFixture, shipTo: [value] } }),
+    );
+  });
+
+  it.each(["\u05e9\u05dc\u05d5\u05dd", "\u0645\u0631\u062d\u0628\u0627", "Sam \u{1F389}", "\u{1F468}\u200d\u{1F469}\u200d\u{1F467}", "example.com"])(
+    "keeps %j legal",
+    (value) => {
+      expect(sender(value)).not.toThrow();
+    },
+  );
+
+  it("limits a name to 120 characters", () => {
+    expect(sender("S".repeat(120))).not.toThrow();
+    expect(validationError(sender("S".repeat(121))).issues[0]?.code).toBe("too_big");
+  });
+});
+
+describe("the fence record adapter", () => {
+  const record = { ...provisionalReceiptFixture, refund: undefined, customerName: undefined };
+
+  it("refuses a record whose horizon has not elapsed", () => {
+    validationError(() => toDeletionReceiptInput({ ...record, horizonSatisfied: false }));
+  });
+
+  it("does not let false be written as renderer input", () => {
+    const attempt = () =>
+      renderWithConfig(
+        {
+          template: "deletion_receipt",
+          // @ts-expect-error horizonSatisfied must be the literal true
+          data: { ...finalReceiptFixture, horizonSatisfied: false },
+        },
+        TEST_CONFIG,
+      );
+    validationError(attempt);
+  });
+});
+
+describe("boundaries", () => {
+  const receipt = provisionalReceiptFixture;
+  const refundOf = (amountCents: number, paidCents: number) => () =>
+    renderEmail({
+      template: "deletion_receipt",
+      data: { ...receipt, refund: { amountCents, paidCents, currency: "USD" } },
+    });
+
+  it("never refunds more than was paid", () => {
+    expect(refundOf(3114, 3114)).not.toThrow();
+    expect(validationError(refundOf(3115, 3114)).issues[0]?.path).toBe("refund.amountCents");
+    validationError(() =>
+      renderEmail({
+        template: "deletion_receipt",
+        data: { ...receipt, refund: { amountCents: 100, currency: "USD" } as never },
+      }),
+    );
+  });
+
+  it("caps money at 100,000,000 cents and refuses fractions", () => {
+    expect(refundOf(100_000_000, 100_000_000)).not.toThrow();
+    expect(validationError(refundOf(100_000_001, 100_000_001)).issues.map((i) => i.code)).toContain("too_big");
+    validationError(refundOf(1.5, 100));
+  });
+
+  it("refuses a receipt id outside its alphabet and an unsafe generation", () => {
+    validationError(() => renderEmail({ template: "deletion_receipt", data: { ...receipt, receiptId: "r/1" } }));
+    validationError(() =>
+      renderEmail({ template: "deletion_receipt", data: { ...receipt, orderGeneration: 2 ** 53 } }),
+    );
+  });
+
+  it("refuses timestamps finer than milliseconds", () => {
+    validationError(() =>
+      renderEmail({ template: "deletion_receipt", data: { ...receipt, issuedAt: "2027-01-20T16:45:00.0009Z" } }),
+    );
+  });
+
+  it("compares delivery days numerically past year 9999", () => {
+    validationError(() =>
+      renderEmail({
+        template: "card_shipped",
+        data: {
+          ...cardShippedFixture,
+          shippedAt: "9999-12-31T23:00:00-05:00",
+          estimatedDelivery: { earliest: "9999-12-31T00:00:00Z" },
+        },
+      }),
+    );
+  });
+
+  it("limits the URL length after normalisation too", () => {
+    const url = `https://tracking.example.com/${"\u{1F389}".repeat(500)}`;
+    expect(url.length).toBeLessThanOrEqual(2048);
+    validationError(() => renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl: url } }));
+  });
+
+  it("limits the brand name to 60 characters and the recipient to 254", () => {
+    const shipped: EmailRequest = { template: "card_shipped", data: cardShippedFixture };
+    validationError(() => renderEmail(shipped, { ...TEST_CONFIG, brandName: "B".repeat(61) }));
+    const address = (tail: number) =>
+      `${"a".repeat(64)}@${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(tail)}.com`;
+    const email = renderEmail(shipped);
+    expect(address(57)).toHaveLength(254);
+    expect(() => toResendRequest(email, address(57))).not.toThrow();
+    validationError(() => toResendRequest(email, address(58)));
+  });
+
+  it("refuses unknown config keys", () => {
+    validationError(() =>
+      renderEmail(
+        { template: "card_shipped", data: cardShippedFixture },
+        { ...TEST_CONFIG, extra: true } as EmailSendConfig,
+      ),
+    );
+  });
+
+  it("bounds the money formatter and keeps negative zero out of emails", () => {
+    expect(() => formatMoney(2 ** 53, "USD")).toThrow(/whole number of minor units/);
+    expect(() => formatMoney(Number.MAX_SAFE_INTEGER, "USD")).toThrow(/out of range/);
+    const email = renderEmail({
+      template: "order_confirmation",
+      data: { ...orderConfirmationFixture, shippingCents: -0, totalCents: 2615 },
+    });
+    expect(email.text).toContain("Shipping: $0.00");
+    expect(email.text).not.toContain("-$0.00");
+  });
+
+  it("formats dates in UTC whatever the host's time zone is", () => {
+    const before = process.env.TZ;
+    process.env.TZ = "America/Los_Angeles";
+    try {
+      expect(formatDate("2027-01-01T00:30:00Z")).toBe("January 1, 2027");
+    } finally {
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
+    }
+  });
+
+  it("says a card with no sender has arrived", () => {
+    const email = renderEmail({ template: "gift_received", data: { notificationId: "gift_anon" } });
+    expect(email.text).toContain("Your Rapt Cards card has arrived.");
+  });
+});
+
+/** Reads the HTML body back into the lines the plain-text body should have. */
+function linesFromHtml(html: string): string[] {
+  const unescape = (value: string) =>
+    value
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, "&");
+  const body = html
+    .slice(html.indexOf("<body"))
+    .replace(/<div style="display:none[\s\S]*?<\/div>/, "")
+    .replace(/<h1[^>]*>([\s\S]*?)<\/h1>/g, (_m, t: string) => `\n${unescape(t).toUpperCase()}\n`)
+    .replace(/<a href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/g, "\n$2: $1\n")
+    .replace(/<th[^>]*>([\s\S]*?)<\/th><td[^>]*>([\s\S]*?)<\/td>/g, "\n$1: $2\n")
+    .replace(/<ol[^>]*>([\s\S]*?)<\/ol>/g, (_m, items: string) => {
+      let n = 0;
+      return items.replace(/<li[^>]*>([\s\S]*?)<\/li>/g, (_i, item: string) => `\n${++n}. ${item}\n`);
+    })
+    .replace(/<\/(p|td|tr|table)>/g, "\n")
+    .replace(/<[^>]+>/g, "");
+  return body
+    .split("\n")
+    .map((line) => unescape(line).trim())
+    .filter((line) => line !== "");
+}
+
+describe("HTML and text say the same things", () => {
+  const variants: Array<[string, EmailRequest]> = [
+    ...CASES,
+    [
+      "discounted order with hostile text",
+      {
+        template: "order_confirmation",
+        data: { ...orderConfirmationFixture, customerName: `A & B <"C">`, discountCents: 500, totalCents: 2614 },
+      },
+    ],
+    [
+      "minimal shipment",
+      {
+        template: "card_shipped",
+        data: {
+          orderId: "ord_min",
+          shippedAt: "2027-01-12T00:00:00Z",
+          trackingUrl: "https://tracking.example.com/t?a=1&b=2",
+        },
+      },
+    ],
+    [
+      "refund without destination",
+      {
+        template: "deletion_receipt",
+        data: { ...provisionalReceiptFixture, refund: { amountCents: 1, paidCents: 3114, currency: "USD" } },
+      },
+    ],
+    ["bare gift", { template: "gift_received", data: { notificationId: "gift_bare" } }],
+  ];
+
+  it.each(variants)("%s", (_name, request) => {
+    const email = renderEmail(request, { ...TEST_CONFIG, footerLine: "1 Example Plaza" });
+    const fromText = email.text
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && line !== "--");
+    expect(linesFromHtml(email.html)).toEqual(fromText);
+  });
+
+  it("shows the discount in the HTML body", () => {
+    const email = renderEmail({
+      template: "order_confirmation",
+      data: { ...orderConfirmationFixture, discountCents: 500, totalCents: 2614 },
+    });
+    expect(email.html).toContain(">-$5.00</td>");
   });
 });

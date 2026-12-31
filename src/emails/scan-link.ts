@@ -1,0 +1,76 @@
+/**
+ * The one detector for card scan links (`raptcards.com/c/...` and `/e/...`).
+ * A card's code is its key, so no email may carry one. URL fields, free text and
+ * the finished email all go through `isScanLink`.
+ *
+ * What it is for:
+ *   1. one of our own systems passing a card link into any field by mistake;
+ *   2. a customer-controlled field being used to put a clickable card link into
+ *      mail sent under the store's name.
+ *
+ * Out of scope, on purpose: a customer disguising their own card link with
+ * look-alike letters from another script. The card is theirs to share, and such
+ * text is not a working link.
+ */
+
+const MAX_DECODE_PASSES = 5;
+
+const utf8 = new TextDecoder("utf-8");
+
+function percentDecodeOnce(value: string): string {
+  return value.replace(/(?:%[0-9a-f]{2})+/gi, (run) =>
+    utf8.decode(Uint8Array.from(run.slice(1).split("%"), (hex) => parseInt(hex, 16))),
+  );
+}
+
+/**
+ * Percent-decodes as UTF-8 until the text stops changing, applies NFKC, drops
+ * default-ignorable code points, reads ideographic full stops as dots and
+ * lowercases. Returns null when the decode limit is not enough.
+ */
+export function canonicalize(value: string): string | null {
+  let current = value;
+  for (let pass = 0; pass < MAX_DECODE_PASSES; pass++) {
+    const next = percentDecodeOnce(current);
+    if (next === current) break;
+    current = next;
+  }
+  if (percentDecodeOnce(current) !== current) return null;
+  return current
+    .normalize("NFKC")
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .replace(/[\u3002\uff0e\uff61]/g, ".")
+    .toLowerCase();
+}
+
+/**
+ * The store hostname or any subdomain of it, on a hostname boundary, with an
+ * optional trailing dot and port, followed by a path. The path is captured in a
+ * lookahead so a second link nested inside the first is still examined.
+ */
+const STORE_HOST_AND_PATH = /(?<![a-z0-9-])raptcards\.com\.*(?::\d*)?(?=[/\\]([^\s"'<>]*))/g;
+
+/** First path segment once empty and dot segments are resolved. */
+function firstSegment(path: string): string {
+  const kept: string[] = [];
+  for (const segment of path.split(/[/\\]/)) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") kept.pop();
+    else kept.push(segment);
+  }
+  return (kept[0] ?? "").split(/[?#]/)[0] ?? "";
+}
+
+/**
+ * True when the value holds a card scan link, with or without a scheme.
+ * A value encoded too deeply to read is refused as well.
+ */
+export function isScanLink(value: string): boolean {
+  const canonical = canonicalize(value);
+  if (canonical === null) return true;
+  for (const match of canonical.matchAll(STORE_HOST_AND_PATH)) {
+    const segment = firstSegment(match[1] ?? "");
+    if (segment === "c" || segment === "e") return true;
+  }
+  return false;
+}

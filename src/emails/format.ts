@@ -21,6 +21,8 @@ export function formatMoney(amountMinor: number, currency: string): string {
   if (!Number.isSafeInteger(amountMinor)) {
     throw new RangeError("Amount must be a whole number of minor units");
   }
+  // Past this, dividing into major units can lose a cent.
+  if (Math.abs(amountMinor) > 1_000_000_000_000) throw new RangeError("Amount is out of range");
   // Intl quotes a bad code in its own error, so check the shape and throw a fixed message.
   if (!/^[A-Za-z]{3}$/.test(currency)) throw new RangeError("Invalid currency code");
   const formatter = new Intl.NumberFormat("en-US", { style: "currency", currency: currency.toUpperCase() });

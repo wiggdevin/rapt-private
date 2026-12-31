@@ -1,13 +1,13 @@
 import { z } from "zod";
 import { singleLine } from "./escape.js";
 import { renderLayoutHtml, renderLayoutText } from "./layout.js";
+import { isScanLink } from "./scan-link.js";
 import type { LayoutInput } from "./layout.js";
 import {
   cardShippedSchema,
   deletionReceiptSchema,
   giftReceivedSchema,
   orderConfirmationSchema,
-  containsScanLink,
   raptSiteUrl,
 } from "./schemas.js";
 import type {
@@ -145,7 +145,7 @@ const onSendingDomain = (address: string): boolean => {
   return domain === SENDING_DOMAIN || domain.endsWith(`.${SENDING_DOMAIN}`);
 };
 
-const noScanLink = [(value: string) => !containsScanLink(value), { message: "must not contain a card scan link" }] as const;
+const noScanLink = [(value: string) => !isScanLink(value), { message: "must not contain a card scan link" }] as const;
 
 const configSchema = z
   .object({
@@ -188,6 +188,45 @@ function buildContent(request: EmailRequest, ctx: TemplateContext): TemplateCont
 }
 
 /**
+ * The last gate, over what actually leaves: input checks cannot see what
+ * joining or cleaning up values might produce.
+ */
+function assertNoScanLink(parts: Record<string, readonly string[]>): void {
+  const issues: z.ZodIssue[] = Object.entries(parts)
+    .filter(([, values]) => values.some(isScanLink))
+    .map(([part]) => ({
+      code: z.ZodIssueCode.custom,
+      path: ["output", part],
+      message: "must not contain a card scan link",
+    }));
+  if (issues.length > 0) throw new EmailValidationError("rendered email", new z.ZodError(issues));
+}
+
+/** What a fence hands back. Declared here so this module does not import the fence. */
+export interface FenceReceiptRecord {
+  receiptId: string;
+  orderId: string;
+  orderGeneration: number;
+  status: "PROVISIONAL" | "FINAL";
+  internalPrefixEmptyVerifiedAt: string;
+  horizonSatisfied: boolean;
+  externalCopies: DeletionReceiptInput["externalCopies"];
+  issuedAt: string;
+  finalizedAt?: string;
+}
+
+/**
+ * Checked conversion of a fence record into the renderer's input type.
+ * Throws `EmailValidationError` if the record is not sendable.
+ */
+export function toDeletionReceiptInput(
+  record: FenceReceiptRecord,
+  extras: Pick<DeletionReceiptInput, "customerName" | "refund"> = {},
+): DeletionReceiptInput {
+  return parse(deletionReceiptSchema, { ...record, ...extras }, "deletion_receipt data");
+}
+
+/**
  * Renders one transactional email to HTML and plain text.
  *
  * Pure and synchronous: no network, no clock, no randomness, no environment
@@ -215,16 +254,26 @@ export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig):
     footerLines,
   };
 
+  const displayName = brandName.replace(/[<>"\\,;:@]/g, "").trim();
+  const text = renderLayoutText(layout);
+  assertNoScanLink({
+    subject: [subject],
+    from: [displayName],
+    preheader: [layout.preheader],
+    text: [text],
+    href: content.blocks.flatMap((block) => ("href" in block ? [block.href] : [])),
+  });
+
   const tags: RenderedEmail["tags"] = [{ name: "template", value: request.template }];
   if (content.orderId) tags.push({ name: "order_id", value: content.orderId });
 
   return {
     template: request.template,
-    from: `${brandName.replace(/[<>"\\,;:@]/g, "").trim()} <${config.fromAddress}>`,
+    from: `${displayName} <${config.fromAddress}>`,
     replyTo: config.replyTo,
     subject,
     html: renderLayoutHtml(layout),
-    text: renderLayoutText(layout),
+    text,
     tags,
     idempotencyKey: content.idempotencyKey,
   };
