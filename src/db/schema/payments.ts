@@ -81,8 +81,8 @@ export const paymentRestrictions = pgTable(
 );
 
 /**
- * Each refund as Stripe last reported it, also when its payment is not known or it does not fit. Whose it is follows
- * from the two ids whenever somebody asks, so a refund that comes first needs no second step.
+ * The latest accepted report for each refund. The table itself permits unmatched reports. Order commands
+ * keep early reports in kept_stripe_commands until the payment arrives and each report can be checked.
  */
 export const refunds = pgTable(
   "refunds",

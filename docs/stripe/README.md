@@ -39,8 +39,8 @@ email and address. Read an event in the Stripe Dashboard by its id if you need t
 
 ## May this card play or print?
 
-Ask `OrderCommands.mayPlayOrPrint(orderId)`. It is yes when the order was paid, it has not been canceled
-or refunded since, its deletion has not started, and no restriction names its payment intent or its charge. It counts
+Ask `OrderCommands.mayPlayOrPrint(orderId)`. It is yes when the order was paid, it has not been canceled or refunded since,
+its deletion has not started, and no restriction names its payment intent or its charge. It counts
 both kinds of restriction:
 
 - **Pending**, written with the inbox row. It covers the time until the event is processed, however
@@ -194,10 +194,8 @@ closes. A page may exist all the same. Look for it in the Stripe Dashboard befor
 
 ## What the database adapter must guarantee
 
-The rules for each method are on the interfaces in `ports.ts`. This table is the contract for building
-them on Postgres. The adapter for `WebhookInbox` is there, see [the inbox](../db/stripe-inbox.md). The one
-for `OrderCommands` is not there yet. The [conformance kit](conformance.md) runs against an adapter and
-tests nearly all of it. It says what it leaves out.
+The interfaces in `ports.ts` define the rules. The [conformance kit](conformance.md) runs against
+[`PostgresWebhookInbox`](../db/stripe-inbox.md) and [`PostgresOrderCommands`](../db/payments.md#order-commands-and-checkout) together.
 
 | Area | Required behavior |
 |---|---|
@@ -215,7 +213,7 @@ tests nearly all of it. It says what it leaves out.
 | Restrictions | Independent payment/charge-keyed pending and permanent restriction records, each unique on the event id. Neither is ever replaced by another one of the same event. No foreign key requiring an existing order. No dependency on locks held by payment or grant processing. |
 | Handover | Delete a pending restriction only in a transaction that has found the permanent one of the same event for the same payment. Same payment means both ids as in the stored event, not in what the worker hands in. Without it, change nothing and return false. An event that names no payment, or whose type we ignored when it was stored, needs none. |
 | Repair | Every delivery sets the pending restriction of a stored refund or dispute again if it is missing, unless the permanent one of the same event for the same payment is there. The stored event says for which payment, even if the delivery names another or none. Never replace a pending restriction. Leave none behind when it meets the handover. |
-| Eligibility | Fresh paid-order check against pending and committed restrictions at playback, grant and print authorization. Never for an order that was canceled after it was paid, or whose deletion has started. Recheck in-flight work before irreversible publication or handoff. |
+| Eligibility | Fresh paid-order check against pending and committed restrictions at playback, grant and print authorization. Never for an order that was canceled or refunded after it was paid, or whose deletion has started. Recheck in-flight work before irreversible publication or handoff. |
 | Accounting | Unique provider refund and dispute IDs, retained currency, monotonic cumulative refund accounting, deferred reconciliation and safe handling of ambiguous status snapshots. The successful refunds of a payment are added up by refund id. No two of `mark_paid`, the refund commands and the dispute commands may miss each other for one payment: see `apply` below. |
 | Recovery | Separate restricting capacity and connection pool, bounded transaction timeouts, fair retry scheduling, durable review alerts and reconciliation for unresolved provider identities. |
 
@@ -248,19 +246,21 @@ How that maps to the ports:
   row. Then it calls it again with every payment id that the command and that row name. `mark_paid` does the same
   with the ids of the kept refunds and disputes that it will write, and looks for them again after the second call. It
   applies them in the order in which they were stored: of two reports with the same time and status but different amounts,
-  the first one counts. A refund total only needs that one. Each call is a statement of its own. The second one locks the stored payment, and an id that has no
+  the first one counts. If a new report id appeared during the wait, the transaction starts over.
+  A refund total needs only the payment lock. Each call is a statement of its own. The second one locks the stored payment, and an id that has no
   stored payment yet. The steps are in [payments](../db/payments.md#two-connections-at-once).
   Two commands for a stored payment take turns even if each names only one of its ids, and a refund cannot miss a payment that is still being
   written. Then read the payment row by either id, and add up the refunds that have its payment intent **or** its
-  charge, not only the id of the command. A lock on the payment row is not needed, and `rapt_app` has no right to
-  one. **`withdraw_playback` takes no such lock.**
+  charge, not only the id of the command. The function locks payment rows by ascending order id on behalf of `rapt_app`.
+  **`withdraw_playback` takes no such lock.**
 - **`mayPlayOrPrint`** is `select rapt_orders_may_play_or_print($1)`: the order has its payment, the status is not
   `canceled` or `refunded` and `deletion_state` is `ACTIVE`. Do not ask for the status `paid`, because it moves on to
   printing and delivery. It reads both restriction tables in **one statement**. Two statements could look at
   the permanent table just before the handover and at the pending table just after it, and miss the
   restriction in both. Do not store the answer. `mark_paid` and `withdraw_playback` can commit at the
   same moment without seeing each other.
-- **`saveCheckoutRequest`** is insert-if-absent and returns the row that won.
+- **`saveCheckoutRequest`** returns the first request in `order_checkouts`. **`saveCheckoutSession`** stores the
+  session there and sets `orders.stripe_checkout_session_id` atomically.
 - **Timeouts.** Set statement, lock and idle-in-transaction timeouts below `callTimeoutMs`.
 - **To run a reviewed event again,** set it back to waiting in the lane it is in, with no `hold`.
 
@@ -293,8 +293,8 @@ aside. An `or` over two indexed columns uses both indexes.
 
 ### Fitting it to the database
 
-The tables are there, except those for the ids of applied commands with their reviews, the refund and dispute commands
-that are kept, and the stored checkout request. Those are built with `OrderCommands`. The rules of the tables are in
+The adapter keeps finished commands and reviews in `stripe_commands`, early reports in `kept_stripe_commands`
+and checkout attempts in `order_checkouts`. The rules of the tables are in
 [the inbox](../db/stripe-inbox.md), [payments](../db/payments.md) and [orders](../db/orders.md). What the adapter has to do about them:
 
 | There | The adapter |
@@ -317,9 +317,9 @@ table yet. `mayPlayOrPrint` then has to weigh that record against the restrictio
 permanent restriction for it. A repeat delivery of the old event would find none, and take the card off
 again.
 
-The withdrawal has to go through the same ledger as every other one: Log A, Witness B and the single
-decision file per operation. `withdraw_playback` counts as applied only once that ledger has it. The
-pending restriction covers the time until then.
+The current adapter commits the database restriction only. Before live intake each withdrawal must also
+go through Log A, Witness B and the single decision file per operation. Keep the pending restriction
+until the ledger has the withdrawal and only then count `withdraw_playback` as applied.
 
 **Media deletion.** The plan is to delete customer media on a refund, and deletion cannot be undone.
 `fullyRefunded` means a full refund was issued, not that it arrived: it can be canceled within minutes

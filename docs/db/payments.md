@@ -1,6 +1,6 @@
 # Payments, refunds, disputes and restrictions
 
-`drizzle/0006_payments.sql` adds six tables. What Stripe's events mean is in [the Stripe contract](../stripe/README.md).
+`drizzle/0006_payments.sql` adds the payment tables. `drizzle/0008_stripe_commands.sql` adds command and checkout storage. What Stripe's events mean is in [the Stripe contract](../stripe/README.md).
 
 | Table | Class | Holds |
 |---|---|---|
@@ -10,7 +10,27 @@
 | `refunds`, `disputes` | `keep_rows` | One row per refund or dispute of Stripe, with its latest status |
 | `refund_totals` | `append_only` | How much of a charge has come back, one row per `charge.refunded` event. The highest counts |
 
-They hold Stripe's ids, amounts and words, and no personal data.
+## Order commands and checkout
+
+`PostgresOrderCommands` in `src/db/stripe-orders.ts` runs each operation under `READ COMMITTED` with a six-second
+statement limit. Use the [inbox pool limits](stripe-inbox.md#the-adapter) for these workers too.
+
+| Table | Class | Holds |
+|---|---|---|
+| `stripe_commands` | `append_only` | The command id, kind, event id, first review and, for a payment, the full facts needed to check a repeat |
+| `kept_stripe_commands` | `deletable` | Each early accounting command by event id, indexed by both payment ids, with its own identity sequence |
+| `order_checkouts` | `keep_rows` | One request and one session per order. Either may arrive first. Each can be set only once |
+
+A transaction locks its command id before checking for a repeat. Withdrawals use a separate advisory lock namespace.
+The effect and its command row commit together. A duplicate repeats the original review. A rejection writes nothing,
+so a corrected command can still succeed. A failed order is terminal under the [order rules](orders.md).
+A later payment on it gets `order_closed`, so a person can check the money.
+
+Checkout uses SKU descriptions and server prices in line order, with separate shipping and tax when present.
+An order-wide discount or more than 100 lines calls for one inclusive line at the server total. The first request
+survives concurrent retries. Saving the session sets `orders.stripe_checkout_session_id` in the same transaction.
+The unique order index settles races for one session. A conflict rolls both writes back. Keep checkout URLs private
+and never put recipient or gift data in a request.
 
 ## A payment
 
@@ -49,12 +69,11 @@ transaction gets the answer from when it began, and nothing refuses that.
 
 ## Refunds and disputes
 
-No rule compares them with a payment: a sum above what was paid, another currency, a status that goes back, an unknown
-status and a payment that is not there are all stored. A status and a reason are always there, because `planEvent` makes no
+The tables accept reports even without a payment. The command adapter checks each report before writing it. A status and a reason are always there, because `planEvent` makes no
 command without them. Nothing here changes the order, and no refund or dispute
 writes or removes a restriction.
 
-- **A newer report** updates the row, `on conflict (stripe_refund_id) do update`. `occurred_at` is when Stripe created the
+- **A newer report** updates the row. `occurred_at` is when Stripe created the
   event. For two reports of the same second, compare with `refundSupersedes` or `disputeSupersedes` first, in the steps
   below.
 - **An older report** counts for its ids only. One that was missing is added, and everything else stays as it was. If it
@@ -75,7 +94,9 @@ writes or removes a restriction.
   - **While the payment is not there,** keep each report by its event id and write no row here. Whoever stores the payment
     then takes the kept reports one by one, in the order in which they were stored, checks each, and lets the latest of
     those that fit win, as `memory.ts` does. Of two with the same time and status but different amounts, the first one
-    stored counts. The place where they are kept comes with [the order commands](#left-to-later-slices).
+    accepted counts. Replay follows `kept_stripe_commands.id` ascending. A contradictory reference stays for the other
+    payment to find. The remaining commands leave the queue, including refunds that did not fit. The payment reports a
+    reference conflict first, then an invalid refund, then an excess computed from the final successful refunds.
   - **Once it is there,** check the ids (`contradicts`) and `refundFits` before writing the row, also for an older report.
     One that fails goes to a review and not into the row.
   - `refund_totals` has a row per event, so nothing is replaced there.
@@ -114,13 +135,19 @@ This holds for every write to the two tables, also for one that comes before the
   - One that locks a payment first and then writes refunds or disputes, such as the one that stores the payment and takes
     the kept reports. It locks the ids of those reports first, all in one call.
 
-  `PlaneCDatabase.withTransaction` repeats a deadlock.
+  After locking the payment ids, `mark_paid` reads the queue again. If another report id appeared, it rolls back and
+  starts over with the complete set. A concurrent writer that arrives after the locks waits and then sees the payment.
+
+  `rapt_payments_lock` takes sorted advisory locks on unknown ids and then on matching payments. It also locks the
+  matching rows in `order_id` order with `FOR NO KEY UPDATE`. The function runs as its owner with a fixed search
+  path. The application can call it without gaining any right to update payments. It never holds an individual id
+  of an already known payment while waiting on that payment, so the current writer can still use both ids.
 - A restriction and a payment can commit at the same moment without seeing each other. Both are then stored, and the next
   question gets a no.
 
 ## What leaves a trace
 
-Every write of the application leaves an audit row in the same transaction, by `system` / `database`. An update that
+Every change to the six payment tables leaves an audit row in the same transaction, by `system` / `database`. An update that
 changes nothing leaves none.
 
 | Action | Target |
@@ -135,12 +162,8 @@ changes nothing leaves none.
 left out, so that the log never stops a restriction or a refund. `payment_id` is the payment intent, otherwise the charge.
 So a report that only adds the charge leaves a `.change` that does not show it. The row does.
 
-## Left to later slices
+## Other operations
 
-- **The order commands.** The ids of applied commands with their reviews, and the request that was sent to Stripe
-  (`saveCheckoutRequest`). Also every refund and dispute report that came before its payment, by event id and in the order
-  in which it was stored, until `mark_paid` has checked it.
-- **A second payment for an order** and one for an order that has ended are not stored here. The review has to name them.
-- **A refund that we ask for ourselves.** There is no table for the request yet, only its restriction.
-- **Turning a card back on,** with a record that names the restrictions it lifts, and the ledger entry of a withdrawal.
-- **Print jobs,** which have to ask `rapt_orders_may_play_or_print` when they are claimed and before the handoff.
+Rejected payment events go to inbox review. Merchant-initiated refunds still need a request record.
+Reinstatement and the external withdrawal ledger are separate from these database commands.
+Print workers must check eligibility again immediately before handoff.
