@@ -88,6 +88,28 @@ describeWithDatabase("shared rules", (t) => {
     expect((await q("select 1 from audit_log where action = 'test.ids'")).rowCount).toBe(5);
   });
 
+  it("audit log: takes listed kinds, outcomes and shapes only, and no role for nobody", async () => {
+    const usual = { actor_kind: "human", actor_id: "u1", actor_role: null, action: "test.shape", outcome: "denied", reason_code: null, details: "{}" };
+    const write = (change: Partial<Record<keyof typeof usual, string | null>>) => {
+      const row = { ...usual, ...change };
+      return [`insert into audit_log (${Object.keys(row).join(", ")}) values ($1, $2, $3, $4, $5, $6, $7)`, Object.values(row)] as const;
+    };
+    const nobody = { actor_kind: "anonymous", actor_id: null };
+    await refuse("audit_log_actor_kind_check", ...write({ actor_kind: "robot" }));
+    await refuse("audit_log_actor_check", ...write({ actor_id: null }));
+    await refuse("audit_log_actor_check", ...write({ actor_kind: "anonymous" }));
+    await refuse("audit_log_anonymous_check", ...write({ ...nobody, actor_role: "owner" }));
+    for (const action of ["", "test", "Test.shape", "test.", ".shape", "test shape", "test.shape\n"]) await refuse("audit_log_action_check", ...write({ action }));
+    await refuse("audit_log_outcome_check", ...write({ outcome: "maybe" }));
+    for (const reason of ["", "Jamie called", "a@example.test", "x".repeat(121)]) await refuse("audit_log_reason_check", ...write({ reason_code: reason }));
+    // Every key and value is a listed one, so only the length can refuse it.
+    const ids = ["user", "session", "passkey", "invite", "approval", "order", "order_item", "customer", "contact", "payment", "refund", "dispute", "event", "print_job", "mode_b_job", "copy", "batch", "edition", "receipt", "reinstatement", "reservation", "content", "email", "grant", "request"];
+    const long = (count: number) => JSON.stringify(Object.fromEntries(ids.slice(0, count).map((name) => [`${name}_id`, "x".repeat(128)])));
+    const tooLong = JSON.stringify({ ...JSON.parse(long(ids.length)), ...Object.fromEntries(["reason", "kind", "status", "vendor", "channel"].map((name) => [name, "x".repeat(64)])) });
+    await refuse("audit_log_details_check", ...write({ details: tooLong }));
+    for (const change of [{}, nobody, { reason_code: "a:b.c-1" }, { details: long(20) }]) await q(...write(change));
+  });
+
   it("audit log: the database gives the id, whatever the caller supplies", async () => {
     const connection = t.open({ max: 1 });
     const insert = async (client: Pick<typeof connection.db, "execute">, statement: string) =>
@@ -122,6 +144,21 @@ describeWithDatabase("shared rules", (t) => {
     const { rows } = await app(many);
     expect(new Set(rows.map(({ id }) => id)).size).toBe(50);
     await denied("select nextval('audit_log_id_seq')");
+  });
+
+  it("a function that runs as the owner uses nothing that somebody else put into the public schema", async () => {
+    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where prosecdef and pronamespace = 'public'::regnamespace order by 1");
+    expect(rows).toEqual(["rapt_generated_id", "rapt_outdate_sweeps"].map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
+    // It fits the call in rapt_generated_id better than the real one, which takes a regclass.
+    await q("create function public.nextval(text) returns bigint language sql as 'select 900000::bigint'");
+    const connection = t.open({ max: 1 }); // One that has not run the trigger yet, and so has no plan of it.
+    try {
+      const { rows: [row] } = await connection.db.execute("insert into audit_log (actor_kind, action, outcome) values ('anonymous', 'test.shadow', 'denied') returning id::int");
+      expect(row!.id).toBeLessThan(1_000);
+    } finally {
+      await connection.close(1_000);
+      await q("drop function public.nextval(text)");
+    }
   });
 
   it("the one row policy of each table is for rapt_app only", async () => {
@@ -178,6 +215,7 @@ describeWithDatabase("shared rules", (t) => {
     await denied("select * from theirs");
     await denied("select rapt_own_table('public.theirs', 'deletable')");
     await denied("select rapt_generated_id()");
+    await denied("select rapt_close('table audit_log')");
     const { rows } = await q("select relrowsecurity as rls, relacl::text as acl from pg_class where oid = 'theirs'::regclass");
     expect(rows).toEqual([{ rls: false, acl: null }]);
   });
@@ -249,7 +287,7 @@ describeWithDatabase("migrating on a server that has its own roles", (t) => {
            union all select c.relname || '.' || k.attname || ' ' || a.privilege_type from pg_class c join pg_attribute k on k.attrelid = c.oid, aclexplode(k.attacl) a
              where c.relnamespace = 'public'::regnamespace and a.grantee = r.name::regrole
            union all select p.proname from pg_proc p where p.pronamespace = 'public'::regnamespace
-             and (p.prosecdef or p.proname = 'rapt_own_table') and has_function_privilege(r.name, p.oid, 'execute')
+             and (p.prosecdef or p.proname in ('rapt_own_table', 'rapt_close')) and has_function_privilege(r.name, p.oid, 'execute')
          ) as found order by 1`,
         [everybody],
       );

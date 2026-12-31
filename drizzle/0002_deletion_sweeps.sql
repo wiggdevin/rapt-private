@@ -1,4 +1,12 @@
 -- The sweeps of a deletion, the durable DELETE_ORDER, and what has to be true for DELETED and FINAL.
+-- First, what the shared rules left open. Everything that `rapt_generated_id` calls is in pg_catalog, and it runs as
+-- the owner, so it does not look in a schema where somebody else might create a function.
+alter function rapt_generated_id() set search_path = pg_catalog, pg_temp;
+--> statement-breakpoint
+select rapt_close('function rapt_close(text)');
+--> statement-breakpoint
+ALTER TABLE "audit_log" ADD CONSTRAINT "audit_log_anonymous_check" CHECK (actor_kind <> 'anonymous' or actor_role is null);
+--> statement-breakpoint
 ALTER TABLE "order_fences" ADD COLUMN "durable_delete_recorded_at" timestamp (3) with time zone,
 	ADD COLUMN "first_sweep_done_at" timestamp (3) with time zone,
 	ADD COLUMN "outdated_up_to_seq" integer DEFAULT 0 NOT NULL,
@@ -46,7 +54,8 @@ ALTER TABLE "deletion_sweeps" ADD CONSTRAINT "deletion_sweeps_order_id_order_fen
 --> statement-breakpoint
 ALTER TABLE "deletion_incidents" ADD CONSTRAINT "deletion_incidents_revision_fk" FOREIGN KEY ("order_id","contradicts_revision") REFERENCES "public"."deletion_receipt_revisions"("order_id","revision") ON DELETE no action ON UPDATE no action;
 --> statement-breakpoint
-ALTER TABLE "deletion_receipt_revisions" ADD CONSTRAINT "deletion_receipt_revisions_finalized_check" CHECK (finalized_at >= issued_at);
+ALTER TABLE "deletion_receipt_revisions" ADD CONSTRAINT "deletion_receipt_revisions_finalized_check" CHECK (finalized_at >= issued_at),
+	ADD CONSTRAINT "deletion_receipt_revisions_verified_check" CHECK (internal_prefix_empty_verified_at is null or horizon_satisfied);
 --> statement-breakpoint
 CREATE INDEX "deletion_incidents_order_idx" ON "deletion_incidents" USING btree ("order_id");
 --> statement-breakpoint
@@ -123,12 +132,12 @@ end $$;
 -- What was found makes every sweep that had begun by then too old to prove anything. With the rights of the owner: the
 -- application may not write the number itself.
 create function rapt_outdate_sweeps() returns trigger
-language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
-  perform rapt_require_read_committed();
-  perform 1 from order_fences where order_id = new.order_id for update;
-  update order_fences set outdated_up_to_seq = last_seq
-    from (select max(seq) as last_seq from deletion_sweeps where order_id = new.order_id) as sweeps
+  perform public.rapt_require_read_committed();
+  perform 1 from public.order_fences where order_id = new.order_id for update;
+  update public.order_fences set outdated_up_to_seq = last_seq
+    from (select max(seq) as last_seq from public.deletion_sweeps where order_id = new.order_id) as sweeps
     where order_id = new.order_id and outdated_up_to_seq < last_seq;
   return null;
 end $$;
@@ -139,6 +148,11 @@ declare
   fence order_fences;
 begin
   select * into fence from order_fences where order_id = new.order_id for update;
+  -- `greatest` ignores a missing verification time. deletion_receipt_revisions_final_check refuses that.
+  if new.status = 'FINAL' and (fence.external_copies_closed_at is null
+    or new.finalized_at < greatest(fence.deletion_started_at, new.internal_prefix_empty_verified_at)) then
+    perform rapt_refuse('receipt_final', 'FINAL needs a closed list of external copies, and is not dated before the deletion or the verification');
+  end if;
   if new.status = 'FINAL' and (not rapt_has_clean_second_sweep(fence, new.internal_prefix_empty_verified_at)
     or exists (select 1 from external_copies where order_id = new.order_id and confirmed_at > new.internal_prefix_empty_verified_at)) then
     perform rapt_refuse('receipt_proof', 'FINAL needs a clean second sweep, recorded at its verification time and after every confirmation');
@@ -149,6 +163,12 @@ begin
   end if;
   return new;
 end $$;
+--> statement-breakpoint
+-- A promotion is registered when its row is written, on an ACTIVE order, or never. `rapt_write_once` alone would let
+-- an update register one under an id that was only released.
+create trigger media_promotions_registered before update on media_promotions
+  for each row when (old.final_key is null and num_nonnulls(new.final_key, new.order_generation, new.registered_at) > 0)
+  execute function rapt_append_only();
 --> statement-breakpoint
 create trigger deletion_sweeps_rules before insert on deletion_sweeps
   for each row execute function rapt_sweep_rules();

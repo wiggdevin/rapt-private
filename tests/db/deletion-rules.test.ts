@@ -152,6 +152,13 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
       await refuse("write_once", `update media_promotions set ${change} where order_id = 'k1'`);
     }
 
+    // An id that was only released stays without a file, also when the order is not ACTIVE any more.
+    await q(promotion, ["p2", null, null, null, "2027-01-01"]);
+    const registration = ["final_key = 'orders/k1/c.png'", "order_generation = 1", "registered_at = '2027-01-01'"];
+    for (const change of [...registration, registration.join(", ")]) {
+      await refuse("append_only", `update media_promotions set ${change} where order_id = 'k1' and promotion_id = 'p2'`);
+    }
+
     await addCopy("k1-c1", "k1");
     const copy = (change: string) => `update external_copies set ${change} where copy_id = 'k1-c1'`;
     await refuse("external_copies_confirmed_check", copy("confirmed_at = now()"));
@@ -407,6 +414,9 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await refuse("receipt_proof", ...of({ ...final, internal_prefix_empty_verified_at: "2027-01-05" }));
     await refuse("deletion_receipt_revisions_final_check", ...of({ ...proven, horizon_satisfied: false }));
     await refuse("deletion_receipt_revisions_finalized_check", ...of({ ...proven, finalized_at: "2027-01-04" }));
+    for (const finalized_at of ["2026-12-31", "2027-01-03 23:59:59.999"]) await refuse("receipt_final", ...of({ ...proven, finalized_at }));
+    await refuse("receipt_final", ...of({ ...proven, finalized_at: "2026-12-31", internal_prefix_empty_verified_at: null }));
+    await refuse("deletion_receipt_revisions_verified_check", ...of({ ...proven, status: "PROVISIONAL", finalized_at: null, horizon_satisfied: false }));
     await q(...of(proven));
     await refuse("fence_moves_forward", fence("e1", "deletion_state = 'DELETING'"));
     await refuse("fence_horizon", fence("e1", "horizon_expires_at = '2027-01-09'"));
@@ -436,6 +446,15 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await q(...begin("e1", 4, "second"));
     await q(...result("e1", 4, 0, null, "2027-02-02"));
     await q(...of({ ...again, internal_prefix_empty_verified_at: "2027-02-02" }));
+
+    // A list of copies that is still open: only a fence that went past its own rules can be DELETED with one.
+    await almostDeleted("e3", { closed: nothing });
+    await q(...receipt({ order_id: "e3", revision: 1, issued_at: "2027-01-01" }));
+    await seedDeleted("e3");
+    const open = receipt({ ...FINAL, order_id: "e3", issued_at: "2027-01-05", finalized_at: "2027-01-05" });
+    await refuse("receipt_final", ...open);
+    await q(fence("e3", CLOSED));
+    await q(...open);
 
     await almostDeleted("e2");
     await q(fence("e2", DELETED));

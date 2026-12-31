@@ -21,13 +21,14 @@ these names. A name that ends in `_check` is a constraint of its table.
 | `sweep_promotions` | A second sweep that begins while a promotion is not released |
 | `staging_grants_limits_check`, `staging_grants_expires_check` | A grant that `grantSettledAtMs` could not read. The limits are exactly the five of `DeletionHorizonLimits`, in whole seconds that are one year or less together, and the expiry is before the year 9999 |
 | `media_promotions_key_check` | A final key that `isFinalKeyOf` does not accept for this order |
-| `write_once`, `append_only` | Changing a time, a release, a confirmation or the result of a sweep that is set |
+| `write_once`, `append_only` | Changing a time, a release, a confirmation or the result of a sweep that is set, and registering a promotion under an id that was only released |
 | `receipt_revision_order`, `receipt_needs_deletion` | A revision that does not follow the last one of the same receipt, or belongs to another generation |
 | `receipt_first` | A revision 1 that is FINAL, or not issued at the start of the deletion |
 | `receipt_unproven` | A satisfied horizon or a verification time in revision 1 or while the order is not DELETED, and a verification time before the deletion started |
+| `deletion_receipt_revisions_verified_check` | A verification time without a satisfied horizon |
 | `receipt_horizon` | A horizon that was satisfied and no longer is |
 | `receipt_correction` | A revision after a FINAL one that does not name it, or that gives another opening time than the revision that opened the correction |
-| `receipt_final` | FINAL for an order that is not DELETED, or with a copy that is not confirmed |
+| `receipt_final` | FINAL for an order that is not DELETED, with an open list of external copies or a copy that is not confirmed, directly after another FINAL one, or finalized before the deletion started or before the verification time |
 | `receipt_proof`, `deletion_receipt_revisions_finalized_check` | FINAL without a clean second sweep that was recorded at the verification time and after every confirmation, or finalized before it was issued |
 | `receipt_incident` | A revision that corrects a FINAL one for which no incident is recorded |
 

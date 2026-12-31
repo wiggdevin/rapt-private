@@ -29,7 +29,8 @@ with `DATABASE_DIRECT_URL`.
    every role. A number that the insert supplies is replaced without an error, and `returning` gives the stored one.
    An insert loses the number that the column's default had drawn, so there are gaps. To load rows with their old
    ids, the owner disables that trigger first.
-   Call `rapt_close('function <name>(<types>)')` for a `security definer` function.
+   Call `rapt_close('function <name>(<types>)')` for a `security definer` function. Such a function has
+   `search_path = pg_catalog, pg_temp` and writes `public.` before everything of ours that it uses.
 
 3. Run `npm test` with a local `DATABASE_URL`. One test builds a database from the migrations and one from
    the TypeScript schema, and compares their tables, columns, constraints and indexes. Triggers, functions,

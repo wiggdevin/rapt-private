@@ -164,6 +164,7 @@ export const deletionReceiptRevisions = pgTable(
       sql`(status = 'FINAL') = (finalized_at is not null) and (status <> 'FINAL' or (horizon_satisfied and internal_prefix_empty_verified_at is not null and 'outstanding' not in (ai_vendor, downloaded_print_composite, print_vendor)))`,
     ),
     check("deletion_receipt_revisions_finalized_check", sql`finalized_at >= issued_at`),
+    check("deletion_receipt_revisions_verified_check", sql`internal_prefix_empty_verified_at is null or horizon_satisfied`),
     check(
       "deletion_receipt_revisions_correction_check",
       sql`num_nonnulls(corrects_revision, correction_opened_at) in (0, 2) and corrects_revision < revision`,
