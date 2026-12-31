@@ -8,7 +8,7 @@ const TARGET_TYPES = [
   "refund", "reinstatement", "reservation", "session", "sku", "upload_grant", "user",
 ] as const;
 
-/** The roles of a signed-in user or agent. A system actor has none, and the database refuses one for an anonymous actor. */
+/** The roles of a signed-in user or agent. A system actor has none. */
 export const ACTOR_ROLES = ["owner", "operator", "agent"] as const;
 
 /**
@@ -42,7 +42,6 @@ export const auditLog = pgTable(
     index("audit_log_request_idx").on(t.requestId),
     check("audit_log_actor_kind_check", oneOf("actor_kind", ["human", "agent", "system", "anonymous"])),
     check("audit_log_actor_check", sql`(actor_kind = 'anonymous') = (actor_id is null)`),
-    check("audit_log_anonymous_check", sql`actor_kind <> 'anonymous' or actor_role is null`),
     check("audit_log_actor_id_check", opaqueId("actor_id")),
     check("audit_log_actor_role_check", sql`actor_role is null or ${oneOf("actor_role", ACTOR_ROLES)}`),
     check("audit_log_action_check", sql`action ~ '^[a-z][a-z0-9_]*([.][a-z0-9_]+)+$'`),

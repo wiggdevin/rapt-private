@@ -88,7 +88,7 @@ describeWithDatabase("shared rules", (t) => {
     expect((await q("select 1 from audit_log where action = 'test.ids'")).rowCount).toBe(5);
   });
 
-  it("audit log: takes listed kinds, outcomes and shapes only, and no role for nobody", async () => {
+  it("audit log: takes listed kinds, outcomes and shapes only", async () => {
     const usual = { actor_kind: "human", actor_id: "u1", actor_role: null, action: "test.shape", outcome: "denied", reason_code: null, details: "{}" };
     const write = (change: Partial<Record<keyof typeof usual, string | null>>) => {
       const row = { ...usual, ...change };
@@ -98,7 +98,6 @@ describeWithDatabase("shared rules", (t) => {
     await refuse("audit_log_actor_kind_check", ...write({ actor_kind: "robot" }));
     await refuse("audit_log_actor_check", ...write({ actor_id: null }));
     await refuse("audit_log_actor_check", ...write({ actor_kind: "anonymous" }));
-    await refuse("audit_log_anonymous_check", ...write({ ...nobody, actor_role: "owner" }));
     for (const action of ["", "test", "Test.shape", "test.", ".shape", "test shape", "test.shape\n"]) await refuse("audit_log_action_check", ...write({ action }));
     await refuse("audit_log_outcome_check", ...write({ outcome: "maybe" }));
     for (const reason of ["", "Jamie called", "a@example.test", "x".repeat(121)]) await refuse("audit_log_reason_check", ...write({ reason_code: reason }));

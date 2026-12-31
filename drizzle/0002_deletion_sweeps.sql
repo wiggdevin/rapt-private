@@ -5,8 +5,6 @@ alter function rapt_generated_id() set search_path = pg_catalog, pg_temp;
 --> statement-breakpoint
 select rapt_close('function rapt_close(text)');
 --> statement-breakpoint
-ALTER TABLE "audit_log" ADD CONSTRAINT "audit_log_anonymous_check" CHECK (actor_kind <> 'anonymous' or actor_role is null);
---> statement-breakpoint
 ALTER TABLE "order_fences" ADD COLUMN "durable_delete_recorded_at" timestamp (3) with time zone,
 	ADD COLUMN "first_sweep_done_at" timestamp (3) with time zone,
 	ADD COLUMN "outdated_up_to_seq" integer DEFAULT 0 NOT NULL,
