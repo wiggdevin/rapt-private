@@ -11,8 +11,12 @@ have done.
 - **A missed payment marks its order paid** when a drain works it off, if the order accepts it.
 - **Refunds and disputes are asked for first.** If one of them cannot be read or stored, the run ends
   without asking for payments. The order of a payment could be the one that was refunded, and its card would
-  come on. A refund or dispute that is made during a run, and whose webhook is lost too, is found by the
-  next run. Until then its card can be on.
+  come on. A drain that runs before the restriction is stored, or after storing it failed, can still bring
+  the card on, and the next run that stores it takes the card off. A refund or dispute that is made during a
+  run, and whose webhook is lost too, is found by the next run. Until then its card can be on.
+- **Missed payments wait only during that first pass.** If a refund or dispute that we cannot read comes up
+  later, among the payments, then the payments of earlier pages are already stored, and a drain can bring
+  the card on.
 - **A list that does not add up ends the run.** The same event twice, a newer one after an older one, a
   type that was not asked for, or an empty page where there should be events: then others can be missing
   too. Of that page, only refunds and disputes are stored. Payments of earlier pages stay stored. If Stripe
@@ -62,7 +66,7 @@ if `from` is more than 30 days ago.
 | `replayed` has only events of the last minutes | Their webhooks may still be on the way | Nothing |
 | `checked: 0` | A quiet period. If the shop did sell, the key has no access, or is for another account or mode | Check the key |
 | `WrongStripeModeError` | A test key in production, or the other way round. Nothing of the other mode was stored | Change the key |
-| `SweepIncompleteError` with `event_unreadable` | We cannot read an event in `report.unreadable`. **Its card may still be on.** If it is a refund or dispute, missed payments wait until it can be read | Look it up in Stripe by its id, and fix the reader |
+| `SweepIncompleteError` with `event_unreadable` | We cannot read an event in `report.unreadable`. **Its card may still be on.** If it is a refund or dispute, missed payments wait until it can be read. But if it came up among the payments, those of earlier pages are already stored, and a drain can bring the card on | Look it up in Stripe by its id, and fix the reader |
 | `SweepIncompleteError` with `limit_reached` | The run used up its pages or its time | Raise the limits |
 | `SweepIncompleteError` with `list_inconsistent` | Stripe's list does not add up, or our client changes it. No payment after that is stored | The next run tries again. If it happens twice in a row, check the client |
 | `SweepIncompleteError` with anything else | Stripe, the inbox or the clock failed. `report.notStored` lists the events that the inbox failed on. The event can be in, and its restriction not. There can be more, because a run stops after five in a row | The next run tries again. Alert if it happens twice in a row |
