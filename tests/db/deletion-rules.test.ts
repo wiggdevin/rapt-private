@@ -243,7 +243,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
   });
 
   it("the application cannot change what identifies a row", async () => {
-    const changes = ["deletion_sweeps set began_at = now()", "order_fences set outdated_up_to_seq = 1", "order_fences set order_id = 'x'", "media_promotions set final_key = null", "external_copies set order_id = 'x'", "external_copies set registered_at = now()"];
+    const changes = ["deletion_sweeps set began_at = now()", "order_fences set outdated_up_to_seq = 1", "order_fences set deleted_in_transaction = null", "order_fences set order_id = 'x'", "media_promotions set final_key = null", "external_copies set order_id = 'x'", "external_copies set registered_at = now()"];
     for (const change of changes) {
       await expect(t.database.db.execute(`update ${change}`), change).rejects.toMatchObject({ sqlState: "42501" });
     }
@@ -323,6 +323,7 @@ describeWithDatabase("the guards of the deletion tables", (t) => {
     await active("m1");
     await refuse("fence_outdated", fence("m1", "outdated_up_to_seq = 1"));
     await refuse("order_fences_progress_check", "insert into order_fences (order_id, outdated_up_to_seq) values ('m0', 1)");
+    await refuse("order_fences_progress_check", "insert into order_fences (order_id, deleted_in_transaction) values ('m0', '7')");
     await q(fence("m1", DELETING));
     await refuse("fence_delete_order", fence("m1", DURABLE));
     await q(...deleteOrder("m1", 1));

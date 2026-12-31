@@ -10,7 +10,7 @@ ALTER TABLE "order_fences" ADD COLUMN "durable_delete_recorded_at" timestamp (3)
 	ADD COLUMN "outdated_up_to_seq" integer DEFAULT 0 NOT NULL,
 	ADD COLUMN "deleted_in_transaction" xid8,
 	ADD CONSTRAINT "order_fences_times_check" CHECK (least(deletion_started_at, horizon_expires_at, external_copies_closed_at, durable_delete_recorded_at, first_sweep_done_at) >= '1970-01-01 00:00:00+00' and greatest(deletion_started_at, horizon_expires_at, external_copies_closed_at, durable_delete_recorded_at, first_sweep_done_at) < '10000-01-01 00:00:00+00'),
-	ADD CONSTRAINT "order_fences_progress_check" CHECK (deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0));
+	ADD CONSTRAINT "order_fences_progress_check" CHECK (deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0 and deleted_in_transaction is null));
 --> statement-breakpoint
 CREATE TABLE "delete_orders" (
 	"order_id" text NOT NULL,
@@ -263,7 +263,7 @@ begin
       or new.internal_prefix_empty_verified_at is not null
         and new.internal_prefix_empty_verified_at is distinct from last.internal_prefix_empty_verified_at)
     and (new.internal_prefix_empty_verified_at is null or new.internal_prefix_empty_verified_at < last.issued_at
-      or not rapt_verification_proof(fence, new.internal_prefix_empty_verified_at)) then
+      or rapt_verification_proof(fence, new.internal_prefix_empty_verified_at) is not true) then
     perform rapt_refuse('receipt_proof', 'FINAL, a satisfied horizon and a verification time need a clean second sweep, recorded then, after every confirmation and not before the last revision');
   end if;
   if new.corrects_revision is not null
@@ -292,7 +292,7 @@ begin
   end if;
   -- Not in one condition: without a receipt, that would count the copies again for each one that was added.
   if receipt.status = 'FINAL' then
-    if not rapt_verification_proof(fence, receipt.internal_prefix_empty_verified_at)
+    if rapt_verification_proof(fence, receipt.internal_prefix_empty_verified_at) is not true
       or exists (select 1 from external_copies where order_id = new.order_id and confirmed_at is null) then
       perform rapt_refuse('receipt_proof', 'what contradicts a FINAL revision is recorded together with its correction');
     end if;

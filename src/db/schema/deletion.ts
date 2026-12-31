@@ -44,7 +44,7 @@ export const orderFences = pgTable(
     check("order_fences_horizon_check", sql`horizon_expires_at >= deletion_started_at`),
     check(
       "order_fences_progress_check",
-      sql`deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0)`,
+      sql`deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0 and deleted_in_transaction is null)`,
     ),
     check("order_fences_times_check", usableTimes("deletion_started_at", "horizon_expires_at", "external_copies_closed_at", "durable_delete_recorded_at", "first_sweep_done_at")),
   ],

@@ -66,7 +66,8 @@ export function checkFence(row: FenceRow): void {
   need("order_fences_closed_check", !isActive || isNull(externalCopiesClosedAt));
   need(
     "order_fences_progress_check",
-    !isActive || (isNull(row.durableDeleteRecordedAt) && isNull(row.firstSweepDoneAt) && row.outdatedUpToSeq === 0),
+    !isActive ||
+      (isNull(row.durableDeleteRecordedAt) && isNull(row.firstSweepDoneAt) && row.outdatedUpToSeq === 0 && isNull(row.deletedInTransaction)),
   );
   need("order_fences_horizon_check", !deletionStartedAt || !horizonExpiresAt || horizonExpiresAt >= deletionStartedAt);
 }

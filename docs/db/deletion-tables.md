@@ -80,7 +80,7 @@ constraints checked at once, it runs at the end of its statement instead.
 
 The finding and the transition both lock the order, and the row of the order keeps the transaction that made it
 DELETED. That is the number of the whole transaction, also inside a savepoint. If the transition is rolled back, so is
-the number, and a finding is taken again. So the refusal does not depend on when constraints are checked.
+the number, and a finding is taken again. The application cannot write that number. So the refusal does not depend on when constraints are checked.
 
 Two results are stricter than they have to be. In the transaction that made the order DELETED, no finding is taken. And
 with constraints checked at once, a finding on a FINAL order is refused, because its correction can only follow it.
@@ -92,7 +92,7 @@ The database does not check these. The conformance kit of the store does:
 - **Revision 1.** The store writes it in the transaction that starts the deletion. The database accepts an order that is
   DELETING or DELETED and has no receipt.
 - **The horizon when it is set.** The store works it out from every stored grant. The database only sees then that it is
-  not before the start and never moves earlier. It compares it with the grants when a sweep has to prove something.
+  not before the start and never moves earlier, and moves it along with the start. It compares it with the grants when a sweep has to prove something.
 - **The step after each write.** The database does not ask for DELETED after a clean second sweep, for a new revision
   after a confirmation or after a new copy beside a PROVISIONAL one, or for an incident while a correction is open.
 - **What a receipt says about external copies.** FINAL needs every copy confirmed. Which kinds are `not_applicable`,

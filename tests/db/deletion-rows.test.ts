@@ -86,6 +86,7 @@ const DAMAGED: Array<[rule: string, what: string, read: () => unknown]> = [
   ["order_fences_progress_check", "an ACTIVE order with a DELETE_ORDER", () => orderOf({ ...active, durableDeleteRecordedAt: at(1) }, 0)],
   ["order_fences_progress_check", "an ACTIVE order with a first sweep", () => orderOf({ ...active, firstSweepDoneAt: at(1) }, 0)],
   ["order_fences_progress_check", "an ACTIVE order with outdated sweeps", () => orderOf({ ...active, outdatedUpToSeq: 1 }, 0)],
+  ["order_fences_progress_check", "an ACTIVE order that some transaction made DELETED", () => orderOf({ ...active, deletedInTransaction: "7" }, 0)],
   ["order_fences_horizon_check", "a horizon before the start", () => orderOf({ ...deleting, deletionStartedAt: at(3) }, 0)],
   ["staging_grants_limits_check", "limits that no deletion could wait for", () => grantOf({ ...grant, limits: { ...grant.limits, maxJobRuntimeSeconds: MAX_DELETION_LIMITS_SUM_SECONDS } })],
   ["staging_grants_limits_check", "a limit that is missing", () => grantOf({ ...grant, limits: { ...grant.limits, clockSkewSeconds: undefined as never } })],
