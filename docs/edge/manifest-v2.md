@@ -3,23 +3,25 @@
 The public player reads this manifest from the CDN to decide whether a card may play. It never needs a secret and
 never needs the Plane C database. Code: `src/edge/`. Verifier to copy into the player: `src/edge/verifier.ts`.
 
-Two rules decide every trade-off here:
+Three rules decide every trade-off here:
 
 1. Withdrawal always wins.
 2. If something cannot be proven, the answer is "temporarily unavailable". It is never "active" and never "withdrawn".
+3. Generic cards play from the CDN alone. Only personalised media asks a live service.
 
 ## Objects
 
 | Key | What | Changes |
 |---|---|---|
 | `v2/head.json` | Signed pointer: generation, ledger position, times, SHA-256 of every shard | Every publish and every heartbeat |
-| `v2/shards/<sha256>.json` | Editions, withdrawn editions, keyed hashes of withdrawn copies and deleted orders | Never. New content gets a new key |
+| `v2/shards/<sha256>.json` | Editions, what is withdrawn or turned off, keyed hashes of withdrawn copies and deleted orders | Never. New content gets a new key |
 | `v2/jwks.json` | Public keys, for operators and for the player build | On key rotation |
 
-A scan is **two GETs**: the head, then the one shard of that edition. More happen in two rare cases:
+A scan is **two GETs**: the head, then the one shard of that edition. More happen in three rare cases:
 
-- The CDN returned a head that is expired or older than one this device has already seen. One more GET adds `?fresh=…`,
-  which is a different cache key and so reaches the bucket.
+- The CDN returned a head that has expired, or one older than this device has already seen. One more GET adds
+  `?fresh=…`, which is a different cache key and so reaches the bucket.
+- The bytes of a shard do not match the head. One more GET, in the same way.
 - Another scan on the same device accepted a newer head while this one was waiting. The check then runs once more, so a
   slow scan cannot answer from before a withdrawal.
 
@@ -27,22 +29,27 @@ A scan is **two GETs**: the head, then the one shard of that edition. More happe
 
 A flattened JWS (RFC 7515, 7.2.2) with the members `payload`, `protected` and `signature`. The signature covers the
 exact bytes, so there is no canonical JSON to get wrong. The protected header is
-`{"alg":"Ed25519","kid":"…","typ":"rapt-edge-head+jws"}`.
+`{"alg":"ES256","kid":"…","typ":"rapt-edge-head+jws"}`.
 
 | Payload field | Meaning |
 |---|---|
 | `v` | `2` |
-| `generation` | Goes up by one on every write. A client refuses a lower one than it has seen |
-| `ledger_epoch`, `ledger_seq` | The ledger position this content reflects |
-| `issued_at`, `expires_at` | Valid for 600 s. The verifier refuses more than 900 s, even if signed |
-| `max_stale_s` | 60. How long a client may reuse a head it verified before it fetches again. Never extends `expires_at` |
+| `generation` | Goes up by one on every write |
+| `ledger_epoch`, `ledger_seq` | The ledger position this content reflects. A client refuses a head in which this or the generation is lower than it has seen |
+| `issued_at`, `expires_at` | Valid for 600 s. The verifier refuses a longer life, even if signed |
+| `max_stale_s` | 60. How long a client may reuse a head it verified before it fetches again. The verifier never allows more than 60, and it never extends `expires_at` |
 | `shard_bits`, `shards` | The shard of an edition is the first `shard_bits` bits of SHA-256(`edition_id`) |
 
 ### Shard
 
-`editions` maps an edition id to its design, bundle hash, bundle URL, minimum shell version, `generic_public`,
-`publication_rev` and `release_epoch`. `withdrawn_editions` lists tombstones. `withdrawn_refs` maps an edition id to
-keyed hashes. Shards have no signature of their own, because the signed head pins their exact bytes.
+| Member | Meaning |
+|---|---|
+| `editions` | Edition id to design, bundle hash, bundle URL, minimum shell version, `generic_public`, `publication_rev` and `release_epoch` |
+| `withdrawn_editions` | Withdrawn for good reason: the player says so |
+| `unavailable_editions` | A restriction for this edition exists but could not be read. "Temporarily unavailable" until someone repairs it |
+| `withdrawn_refs` | Ref key id, then edition id, to keyed hashes of withdrawn copies and deleted orders |
+
+Shards have no signature of their own, because the signed head pins their exact bytes.
 
 ### What is never in it
 
@@ -51,12 +58,44 @@ No card code, QR secret, copy id, order id or personal data. A withdrawn copy or
 because order numbers can be guessed and hashed. The publisher also drops any edition whose bundle URL has a query,
 a fragment or credentials.
 
-The number of withdrawn copies of an edition is visible to anyone who reads the shard.
+A deleted order adds the hash of the order, and two hashes for each of its copies: the copy itself, and a mark that says
+"never lift this one". The number of these hashes per edition is visible to anyone who reads the shard.
 
 ## Signature scheme
 
-Ed25519. The old HMAC scheme (`src/edge/manifest.ts`) still works, but a player that can verify an HMAC can also forge
-one, so v1 must never be verified in a browser.
+ES256: ECDSA on P-256 with SHA-256 (RFC 7518, 3.4). The signature is the raw 64 bytes `r || s`, not DER. There is one
+algorithm and no fallback library. Every other `alg`, `none`, another `typ` and any `crit` are refused.
+
+### Why ES256 and not Ed25519
+
+A browser without the algorithm cannot verify anything, so every card on it would be "temporarily unavailable".
+
+| | Ed25519 | ES256 |
+|---|---|---|
+| Safari and iOS | 17.0 | 7 |
+| Chrome | 137 | 37 |
+| Edge | 137 | 79. Edge 12 to 18 had WebCrypto without ECDSA |
+| Firefox | 129 | 34 |
+| Global share | 90.26 % ([caniuse](https://caniuse.com/mdn-api_subtlecrypto_verify_ed25519)) | No separate figure found |
+
+The versions are for `SubtleCrypto.verify`, from the
+[MDN compatibility data](https://raw.githubusercontent.com/mdn/browser-compat-data/main/api/SubtleCrypto.json), read in
+December 2026. WebCrypto as a whole is at [97.53 %](https://caniuse.com/cryptography). That is an upper bound for ES256,
+not a measurement of it.
+
+What ES256 costs, and what we do about it:
+
+- **Signatures are malleable.** For every valid `(r, s)`, `(r, n - s)` is valid too, and anyone can compute it. So the
+  signature is never an id, a cache key or a dedup key. A head is named by generation, ledger position and the SHA-256
+  of its payload. A test makes the twin and checks that nothing changes.
+- **Signing needs a fresh random number each time.** A repeated one reveals the private key. Node (OpenSSL) makes it;
+  this code never does. Do not sign heads with other software.
+- **The key set has two numbers**, `x` and `y`. Pin both.
+
+The old HMAC scheme (`src/edge/manifest.ts`) still works, but a player that can verify an HMAC can also forge one, so v1
+must never be verified in a browser.
+
+### Keys
 
 **Keys are pinned in the player build**, as a map from `kid` to public key. The player must not load `jwks.json` at run
 time: whoever could replace the head in the bucket could replace the key set too.
@@ -64,7 +103,7 @@ time: whoever could replace the head in the bucket could replace the key set too
 To rotate a key:
 
 1. Create the new key and a new `kid`. Ship a player that pins both public keys.
-2. When that player has reached people, switch `EDGE_MANIFEST_ED25519_PRIVATE_KEY` and `EDGE_MANIFEST_KID`. Pass the old
+2. When that player has reached people, switch `EDGE_MANIFEST_ES256_PRIVATE_KEY` and `EDGE_MANIFEST_KID`. Pass the old
    public key as `previousKeys`.
 3. Remove `previousKeys` only after a publish with the new key returned `published`. Before that the head may still carry
    the old signature, and the publisher would stop with `pointer_untrusted`.
@@ -73,10 +112,11 @@ To rotate a key:
 If a key leaks, do step 4 as soon as possible: until then the thief's heads are accepted. Rollback memory written under
 a key that is no longer pinned is ignored, so a thief cannot lock devices out with a huge generation.
 
-Create a key without writing it to disk, and store the output directly as the secret:
+Create a key without writing it to disk, and store the output directly as the secret. It must be PKCS#8 on one line, or
+PEM:
 
 ```sh
-openssl genpkey -algorithm ed25519 -outform DER | base64
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -outform DER | openssl pkcs8 -topk8 -nocrypt -inform DER -outform DER | base64
 ```
 
 ## Cache rules
@@ -97,77 +137,191 @@ Cloudflare settings needed on the hostname in `EDGE_PUBLIC_BASE_URL`:
   JSON by default. Do not set a fixed edge TTL: it would override `s-maxage`.
 - Browser Cache TTL: "Respect Existing Headers". Otherwise Cloudflare may raise `max-age=0`.
 - Keep the query string in the cache key, or `?fresh=` stops working. Always Online off.
-- CORS on the bucket: `GET` from the player's origins.
+- CORS on the bucket: `GET` from the player's origins, and **`Date` in `ExposeHeaders`**. A browser hides `Date` from
+  other origins unless it is exposed ([MDN](https://developer.mozilla.org/en-US/docs/Glossary/CORS-safelisted_response_header)).
+  Purge the hostname's cache after a CORS change ([Cloudflare](https://developers.cloudflare.com/r2/buckets/cors/)).
 - No lifecycle rule on `v2/`. A shard can stay current for months.
 
 ## How long a withdrawal takes
 
-| Step | Normal worst case |
+### When everything works
+
+| Step | Worst case |
 |---|---|
-| Ledger commit to publish | Seconds if the API calls `publish()`, otherwise the 60 s heartbeat |
-| Edge cache | 30 s (allow 60 s with tiered cache, because each tier may hold its own copy) |
-| A device that verified just before | 60 s (`max_stale_s`) |
-| **Total** | **about 150 s, or 180 s with tiered cache** |
+| Ledger commit to a new head | A few seconds if `publishNow()` succeeds. Otherwise the next heartbeat: 60 s plus the run itself, which can add about 15 s when it has to retry |
+| Edge cache | 30 s. With tiered cache 60 s, because each tier may hold its own copy |
+| A device that verified just before | 60 s |
+| **Total through the heartbeat** | **165 s, or 195 s with tiered cache** |
 
-**Hard limit: 600 s** after the last head that still allowed the card was read from the ledger. It holds when the
-publisher is dead, the bucket is unreachable or a CDN keeps an old copy forever, because `expires_at` is signed.
+A device that scans any card and gets the new head drops everything it knew from older heads at once.
 
-Two honest exceptions:
+### The hard limit
 
-- A device whose clock is slow sees `expires_at` late by the same amount. It refuses a head that is issued more than
-  120 s after its own time. So a clock that is 10 minutes slow refuses a fresh head, but accepts one that is 8 minutes
-  old or more, if a cache serves it and the device has no newer memory.
+**600 s, plus clock errors.** It holds when the publisher is dead, the bucket is unreachable, or a cache keeps an old
+copy forever, because `expires_at` is signed. It counts from the ledger read behind the last head that still allowed the
+card. That read came before the commit, so the limit also holds from the commit.
+
+| Clock error | Adds |
+|---|---|
+| The device is slow, and it can read the response's `Date` | Nothing worth counting: `Date` has whole seconds |
+| The device is slow by E, and `Date` is hidden, or a cache kept the old `Date` | E. A phone 120 s slow can play until **720 s** |
+| The publisher **and** the database are fast by E | E |
+
+There is no upper bound for E in the second row. A phone that is very slow refuses a fresh head, because `issued_at` is
+more than 120 s ahead of it. But it accepts an old one if a cache still serves it and the phone has not seen a newer head.
+
+So between the ledger commit and these limits, **a withdrawn card can still play on a device that has not seen the new
+head**. That time is bounded. It is not zero. Making it zero needs a live check on every scan, which only personalised
+media has.
+
+Two more facts:
+
 - An animation that is already playing is not interrupted. The player decides again on the next play.
+- A phone whose clock is **fast** by more than about 9 minutes sees every head as expired: "temporarily unavailable".
 
-The other direction only costs playback: a phone whose clock is more than about 9 minutes **fast** sees every head as
-expired, so every card shows "temporarily unavailable".
+The price of the hard limit: **if the publisher stops for 10 minutes, every card shows "temporarily unavailable".** That
+is what the monitor is for.
 
-The price of the hard limit: **if the publisher stops for 10 minutes, every card shows "temporarily unavailable".**
-Alert when no publish has succeeded for 3 minutes.
+## Identity
+
+The player must say what the person is holding. There is no default.
+
+| `identity` | Active when |
+|---|---|
+| `{ kind: "public_preview" }` | The edition is generic and not withdrawn. For previews that are not tied to a card |
+| `{ kind: "physical_copy", copyRef }` | Also: this copy is not withdrawn, and its order is not deleted |
+| `{ kind: "personalized", entitlement }` | The live check says entitled, **and** neither its copy nor its order is withdrawn in the manifest |
+
+Anything missing, incomplete or malformed is `unavailable`, never `active`. If a copy cannot be identified, do not fall
+back to `public_preview`: a withdrawn copy would play.
+
+`copyRef` is `<ref key id>.<hash>`. A player cannot compute it, because it needs the server's key. **Open decision: where
+a printed card gets its `copyRef` without a server call.** The obvious way is to put it in the printed link. A printed
+ref never changes, so the key that made it (`EDGE_MANIFEST_SIGNING_KEY`) must then stay in `previousRefs` for as long as
+those cards exist.
+
+The live check for personalised media is `EdgeEntitlementPort.check({ editionId, signal })`. It must read the ledger's
+primary and return the copy ref, the order ref and the ledger position it read. An answer from an older position than
+the manifest's is refused. No answer within 4 s is `unavailable`. The manifest is checked first and again afterwards, so
+a withdrawal in either place wins.
 
 ## Publishing
 
-`EdgeManifestPublisher.publish()`, on each attempt:
+`publish()` is the 60 s heartbeat. `publishNow({ epoch, seq })` publishes a commit at once: when it resolves, the public
+head contains that position. **When it rejects, the commit is not public.** Try again, and leave the heartbeat running
+as the backstop. For a restriction that is blocking but not yet durable, pass the current position.
+
+On each attempt:
 
 1. GET the head through the S3 API, never the CDN, and check its signature.
-2. Read one ledger snapshot, after the head. Refuse if its epoch or sequence is lower than the head's.
-3. Build the shards. PUT the new ones with `If-None-Match: *`. A 412 means those exact bytes exist already.
-4. Sign the head with generation + 1 and PUT it with `If-Match: <etag from step 1>`.
-5. On 412, 429, 5xx or a lost reply: wait with jitter, then start again at step 1.
+2. Read one ledger snapshot, after the head. **Only a fresh read is signed**: from the primary, at most 10 s away from
+   this server's clock, and not behind the head in epoch or sequence.
+3. Build the shards. Read every published shard that would change, and carry its restrictions over.
+4. PUT the new shards with `If-None-Match: *`. On a 412, read the object back and replace it if the bytes are wrong.
+5. Sign the head with generation + 1 and PUT it with `If-Match: <etag from step 1>`.
+6. On 412, 429, 5xx or a lost reply: wait with jitter, then start again at step 1.
 
-Step 4 is why two publishers cannot move the head backwards. The loser gets 412, and it reads the ledger again before
+Step 5 is why two publishers cannot move the head backwards. The loser gets 412, and it reads the ledger again before
 it retries, so it cannot repeat its old view. If the reply to its own successful PUT was lost, it recognises its head by
-digest.
+the digest of the payload.
 
-After the head is out, it offers up to 8 of the unchanged shards again with `If-None-Match: *`, in turn. That puts back a
-shard someone deleted, within one heartbeat for up to 8 shards and within 32 minutes for 256. A storage error here never
-fails the publish.
+After the head is out, **every shard it names is read back and its digest checked**, also when nothing had to be
+published. A lost, cut or altered shard is replaced and reported. A storage error here never fails the publish, but it is
+reported too. The cost is one GET per shard and heartbeat: one a minute now, at most 256.
+
+### Restrictions stay
+
+What is restricted in one generation stays restricted in the next. A row that disappeared, or that turned unreadable,
+lifts nothing. Only a reinstatement in the snapshot does, and only when all of this is true:
+
+- it is `witnessed`, and names an operation;
+- its `commitSeq` is above the published sequence and not above the snapshot's;
+- it names exactly that edition, or exactly that copy;
+- the same snapshot does not restrict it again.
+
+**A deleted order is never lifted**, and neither are its copies.
+
+Two cases that surprise people: a pending restriction that was aborted, and a bad row that was repaired, both need a
+witnessed reinstatement as well. The publisher cannot tell them from a row that got lost.
 
 At an **unchanged** ledger position, content may only become more restrictive. That lets a withdrawal go out while it is
-still `pending_durable`, and it stops a stray database edit from granting playback. `generic_public` may go from true to false, never back. Held-back
-grants are counted.
+still `pending_durable`, and it stops a stray database edit from granting playback. `generic_public` may go from true to
+false, never back.
 
-| Refusal (`EdgePublishRefusedError.code`) | Meaning | What to do |
+### Rows that cannot be read
+
+| Row | Result |
+|---|---|
+| A bad grant, or two grants for one edition | That edition is left out |
+| A bad restriction that names its edition | The edition goes to `unavailable_editions`. Everything else is published |
+| A bad restriction that does not name its edition | **Nothing is published**, because it could be about any card. All cards stop when the head expires |
+
+A blank id is always a bad row. When rows contradict each other, the most restrictive one wins.
+
+### Refusals
+
+`EdgePublishRefusedError.code`. Nothing was published, and the old head runs out.
+
+| Code | Meaning | What to do |
 |---|---|---|
-| `ledger_behind_pointer` | The database is older than what is public | Read from the primary. After a restore, raise the ledger epoch and keep the sequence at or above the head's |
+| `ledger_unavailable` | The read failed or had no usable position | Repair the database. Its own error is not passed on, because it can quote a row |
+| `ledger_not_fresh` | A replica, a cached answer, or clocks more than 10 s apart | Read from the primary. Check the clocks |
+| `ledger_behind_pointer` | The database is older than what is public | After a restore, raise the epoch and keep the sequence **at or above** the head's. The sequence must never go back, not even in a new epoch |
+| `ledger_behind_commit` | `publishNow` read a ledger without that commit | Read from the primary, then try again |
+| `restriction_unreadable` | See above | Repair the row at once |
+| `published_shard_unreadable` | A shard that must change is gone or damaged, so nobody knows what was restricted in it | See below |
+| `ref_key_unknown` | The published refs were made with a key we do not have | Pass the old key in `previousRefs` |
 | `pointer_missing` | No head object | First launch or lost object: `bootstrap({ generation })` |
 | `pointer_exists` | `bootstrap` was called although a head exists | Call `publish()` |
-| `pointer_untrusted` | The head's signature does not verify | Someone or something else wrote it. Investigate before deleting it |
+| `pointer_untrusted` | The head's signature does not verify | Something else wrote it. Investigate before deleting it |
 | `signer_untrusted` | Our own key is missing from `trustedKeys` | Fix the configuration |
 
-After a lost head, bootstrap with a generation **above any that was ever published**. Devices refuse lower ones.
+After `published_shard_unreadable`: check that the ledger lists every restriction, because the carried ones are lost with
+the shard. Then delete the head and call `bootstrap` with a higher generation. The same goes for a lost head. Devices
+refuse a generation that is not above any they have seen.
 
-`warnings` in the result are counts. Alert on all of them:
+### Alerts
+
+`alert({ code, count })` is a required option. It gets every refusal, `publish_failed` and every warning below, as counts
+without ids. It must reach a person. The same warnings are in the result.
 
 | Warning | Meaning |
 |---|---|
-| `active_edition_rejected`, `withdrawn_edition_id_rejected`, `withdrawn_ref_rejected` | A row is malformed and was left out. For the last two, **a withdrawal is not published**: fix the row at once |
+| `restriction_malformed` | A restriction could not be read. Its edition is **off** until the row is repaired and reinstated |
+| `restriction_kept` | A published restriction is no longer in the ledger, and nothing reinstated it. It stays |
+| `restriction_unmatched` | During a ref key change, a kept hash has no name under the new key. Its edition is off |
+| `reinstatement_rejected` | A reinstatement has no witness, a bad id or a future sequence |
+| `active_edition_rejected` | A grant is malformed or doubled |
 | `grant_held_back` | A grant changed without a new ledger sequence |
-| `tombstone_kept` | A withdrawal disappeared from the ledger without a new sequence. It stays published. When the sequence did move, the ledger is believed and there is no warning |
-| `published_shard_unreadable` | A current shard is gone or altered |
-| `published_shard_restored` | A current shard was gone and is back. Find out who deleted it |
+| `published_shard_restored` | A shard was gone or altered and is right again. Find out why |
+| `published_shard_unverified` | Shards could not be read back |
 | `shard_over_target` | A shard is above 24 KB: slower, still correct |
-| `shard_refused_by_players` | A shard is too large or malformed. Its cards show "temporarily unavailable" |
+| `shard_refused_by_players` | A shard is above 4 MB, or malformed. Its cards are "temporarily unavailable" |
+
+### Changing the ref key
+
+`EDGE_MANIFEST_SIGNING_KEY` makes the refs. To change it, set the new key and pass the old one in `previousRefs`. Shards
+then carry hashes for both, and refs of either key work. Take the old key away only when no player holds a ref made with
+it. After that, old refs give `identity_outdated`.
+
+## Monitoring
+
+Alerts from the publisher do not help when the publisher is dead. So something else must look at what is public:
+
+```ts
+const health = await checkEdgeHealth({ store, trustedKeys });
+if (health.status === "alert") page(health.problems);
+```
+
+1. Run it every **60 s**, on a **different scheduler** than the publisher's, and with its own read-only credentials.
+2. It alerts when the head is older than **180 s**, which is three missed heartbeats. With one check a minute the alert
+   comes at most 240 s after the last head. That leaves 360 s before cards stop.
+3. It also alerts when the head or any shard is missing, altered or signed by an unknown key, when the clock is wrong,
+   and when the store does not answer.
+4. Send a ping to a dead man's switch after every check, whatever the result. That covers the monitor itself.
+5. Record `head.ageSeconds`, `head.generation` and `head.ledgerSeq`. An age that grows is the first sign of trouble.
+
+It reads the bucket, not the CDN. A check of the CDN copy from outside would be a useful second one.
 
 ## One manifest or shards
 
@@ -175,30 +329,35 @@ Decision: shards, starting with one. Measured by `tests/edge/content.test.ts`, b
 
 | Content | Shards | Head | Largest shard |
 |---|---|---|---|
-| 5 editions | 1 | 556 B | 1.7 KB |
+| 5 editions | 1 | 553 B | 1.8 KB |
 | 5,000 editions and 5,000 withdrawn copies | 128 | 11.9 KB | 20.0 KB |
-| 5 editions, one with 2,500 withdrawn copies | 4 | 0.8 KB | 47.9 KB |
+| 5 editions, one with 2,500 withdrawn copies | 4 | 0.8 KB | 48.0 KB |
 
 A single file for the second row would be over 1.5 MB on every scan. Shards split when one passes 24 KB, up to 256, and
-never merge back, so the layout cannot flap. One edition cannot be split, so an edition with thousands of withdrawn
-copies makes a larger shard and raises `shard_over_target`. It stays correct. Above about 20,000 withdrawn copies of one
-edition, change the format.
+never merge back, so the layout cannot flap.
 
-A heartbeat writes the head and offers up to 8 shards again: at most 9 PUTs a minute, or about 390,000 a month.
+One edition cannot be split. A withdrawn copy adds 19 bytes, and a deleted order 19 plus 38 for each copy. So 2,500
+withdrawn copies of one edition make a shard of 48 KB: `shard_over_target`, slower, still correct. There is a hard cap at
+4 MB, about 220,000 withdrawn copies. Above it, players refuse the shard, its cards are "temporarily unavailable" and
+`shard_refused_by_players` alerts. Change the format long before that, at about 20,000 in one edition.
+
+A heartbeat is one PUT, two GETs and one GET per further shard.
 
 ## Threat cases
 
 | Threat | Answer |
 |---|---|
-| Attacker forges a manifest | Ed25519 with pinned keys. `alg: none`, other algorithms, another `typ` and unknown `crit` are refused |
-| Attacker replays an old signed head | `expires_at`, and generation memory on the device |
+| Attacker forges a manifest | ES256 with pinned keys. `alg: none`, other algorithms, another `typ` and any `crit` are refused |
+| Someone changes the signature into its valid twin | The head keeps its name, so nothing changes |
+| Attacker replays an old signed head | `expires_at`, and the device remembers the highest generation and ledger position it has seen |
 | CDN serves a stale head after a withdrawal | Same, plus one retry that bypasses the cache |
-| Attacker or fault swaps a shard | The head pins its hash |
+| Attacker or fault swaps a shard | The head pins its hash. The next heartbeat repairs it |
 | Two publishers race | Compare-and-swap on the head, fresh ledger read on every attempt |
-| Publisher reads a lagging replica or a restored backup | Refused: `ledger_behind_pointer` |
-| Bad row in the database | Only that row is dropped, so it cannot block somebody else's withdrawal |
+| Publisher reads a lagging replica, a cached answer or a restored backup | Nothing is signed, and the old head runs out |
+| A restriction is unreadable or disappears | Its edition stays off, or nothing is published |
+| A copy cannot be identified | "Temporarily unavailable" |
 | Someone enumerates orders from the manifest | Refs are keyed, not plain hashes |
-| Device without Ed25519 in WebCrypto | `crypto_unavailable`, shown as "temporarily unavailable", unless a fallback is passed |
+| Device without WebCrypto | `crypto_unavailable`, shown as "temporarily unavailable" |
 
 Someone who controls the device or the player's origin can always skip the check. This manifest protects against stale
 and forged data, not against a modified player.
@@ -210,14 +369,14 @@ and forged data, not against a modified player.
 3. Create the rollback store **once** per page, then check each scan:
 
 ```ts
-const rollback = storageRollbackStore(localStorage);
+const rollback = storageRollbackStore(() => localStorage);
 
 const { verdict, card } = await checkCard({
   baseUrl: EDGE_PUBLIC_BASE_URL,
   editionId,
-  keys: PINNED_KEYS,
+  identity: { kind: "physical_copy", copyRef },
+  keys: PINNED_KEYS, // { [kid]: { x, y } }
   rollback,
-  copyRefs, // only if a live copy check returned them for this card
 });
 ```
 
@@ -225,34 +384,44 @@ const { verdict, card } = await checkCard({
 |---|---|
 | `active` | Check the bundle against `bundle_sha256`, then play |
 | `withdrawn` | Say the card was withdrawn |
-| `copy_check_required` | Ask the Plane C copy check. If it cannot answer, "temporarily unavailable" |
 | `unavailable` | "Temporarily unavailable", with a retry. Do not show `reason` to people |
 
-4. To play again without a fetch, call `decideCard(card, { nowMs: Date.now(), copyRefs })`. On `stale` or `expired`,
-   call `checkCard` again.
-5. Ed25519 in WebCrypto needs Safari 17, Chrome 137 or Firefox 129. Decide what older devices get: "temporarily
-   unavailable", or a small audited Ed25519 library passed as `ed25519Verify`.
+4. To play again without a fetch, call `replayCard(card, { identity, keys: PINNED_KEYS, rollback })` with the **same**
+   store. It answers `unavailable` once the card is 60 s old, has expired, or a newer head was seen. Then call
+   `checkCard` again. For personalised media it repeats the live check.
+5. Never cache a verdict yourself. If you cache a head, name it by generation, ledger sequence and `card.digest`, never by
+   its signature.
 
-Accessing `localStorage` can throw when storage is blocked. Leave `rollback` out in that case.
+`storageRollbackStore` falls back to memory when storage is blocked, full or damaged. The memory lasts as long as the
+page. A store of your own that throws makes every verdict `unavailable`.
 
 ## API team: what to do
 
-1. Implement `LedgerReadPort.readSnapshot()` in **one** REPEATABLE READ transaction on the **primary**. List as active
-   only rows whose grant is durable. List as withdrawn also `pending_durable` ones.
+1. Implement `LedgerReadPort.readSnapshot(published)` in **one** REPEATABLE READ transaction on the **primary**:
+   - `readAtMs` is the database's own time inside that transaction, and `primary` is `NOT pg_is_in_recovery()`. Never fill
+     in either from the application.
+   - Active: only rows whose grant is durable. Withdrawn: also `pending_durable` ones.
+   - Return bad rows as they are. A row that the adapter leaves out is a restriction nobody hears about.
+   - `reinstatements`: every one with a `commitSeq` above `published.seq`. `witnessed` is true only for a dual-witnessed
+     commit.
+   - `deletedOrders[].copyIds`: all copies of that order. An empty list means it had none.
 2. Raise the ledger sequence with every change that grants something. A grant without a new sequence is held back.
-3. Call `publish()` after each commit that changes entitlement, and from a job every 60 s.
-4. The live copy check returns `[refs.copyRef(copyId), refs.orderRef(orderId)]` next to its answer, from
-   `createEdgeRefDeriver(EDGE_MANIFEST_SIGNING_KEY)`. A player cannot compute refs. Return them only after the check
-   passed, and never put them in a URL.
-5. A changed `EDGE_MANIFEST_SIGNING_KEY` changes all refs. Players then get `copy_check_required` once and recover.
+3. Call `publishNow(position)` after each commit that changes entitlement, and `publish()` from a job every 60 s.
+4. Implement the live entitlement check for personalised media. It answers
+   `{ status: "entitled", editionId, copyRef: refs.copyRef(copyId), orderRef: refs.orderRef(orderId), ledgerEpoch, ledgerSeq }`,
+   `{ status: "withdrawn" }` or `{ status: "not_entitled" }`, from the primary. `refs` is
+   `createEdgeRefDeriver(EDGE_MANIFEST_SIGNING_KEY)`.
+5. Wire `alert` to something that wakes a person, and set up the monitor above.
 6. Before launch: run `bootstrap({ generation: 1 })` once and `publishEdgeJwks` once.
 
 Variables for the publisher: `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_EDGE`,
-`EDGE_MANIFEST_ED25519_PRIVATE_KEY`, `EDGE_MANIFEST_KID`, `EDGE_MANIFEST_SIGNING_KEY` (32 characters or more).
+`EDGE_MANIFEST_ES256_PRIVATE_KEY`, `EDGE_MANIFEST_KID`, `EDGE_MANIFEST_SIGNING_KEY` (32 characters or more).
 `EDGE_PUBLIC_BASE_URL` is for the player and for smoke checks only.
 
 ## Not tested against the real service
 
-- Cloudflare's caching of the head on the real hostname, including tiered cache.
+- Cloudflare's caching of the head on the real hostname, including tiered cache, and whether a cached reply keeps its old
+  `Date`. If it does, `Date` helps a slow phone less.
+- That browsers can read `Date` through the bucket's CORS policy.
 - The verifier on real phones. It runs in Node 22 (CI) and Node 24.
 - Latency at the edge. The 200 ms p95 target is not measured.
