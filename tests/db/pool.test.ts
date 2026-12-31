@@ -4,6 +4,7 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import { pgTable, text } from "drizzle-orm/pg-core";
 import pg from "pg";
 import { beforeAll, expect, it, vi } from "vitest";
+import { PlaneCDatabase, type PlaneCDatabaseOptions } from "../../src/db/client.js";
 import { CommitOutcomeUnknownError, DatabaseBusyError, DatabaseUsageError, PlaneCDatabaseError, violatesConstraint } from "../../src/db/errors.js";
 import { describeWithDatabase, expectRefused, type TestDatabase } from "./support.js";
 
@@ -14,6 +15,29 @@ const terminate = (t: TestDatabase, applicationName: string) =>
   t.sql.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and application_name = $1", [
     applicationName,
   ]);
+
+/**
+ * A pool that reaches the server through a proxy. The proxy opens the way after `openAfterMs`, drops every
+ * reply once the client has sent `muteAfter`, and never closes a connection by itself.
+ */
+async function throughProxy(t: TestDatabase, { openAfterMs = 0, muteAfter, ...options }: PlaneCDatabaseOptions & { openAfterMs?: number; muteAfter?: RegExp }) {
+  const { port, host } = t.connection();
+  const proxy = net.createServer({ allowHalfOpen: true }, (from) => {
+    let muted = false;
+    const to = net.connect(Number(port ?? 5432), String(host)).on("error", () => {});
+    from.on("error", () => {}).on("close", () => to.destroy());
+    to.on("data", (reply) => muted || from.write(reply));
+    setTimeout(() => {
+      from.on("data", (sent) => {
+        muted ||= muteAfter?.test(sent.toString("latin1").replace(/^[^]{5}/, "")) ?? false;
+        to.write(sent);
+      });
+    }, openAfterMs).unref();
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  proxy.unref();
+  return new PlaneCDatabase({ ...t.connection(), host: "127.0.0.1", port: (proxy.address() as net.AddressInfo).port }, { max: 1, ...options });
+}
 const limits = sql`select current_setting('statement_timeout') as statement, current_setting('lock_timeout') as lock,
   current_setting('idle_in_transaction_session_timeout') as idle`;
 
@@ -212,24 +236,88 @@ describeWithDatabase("pooled client", (t) => {
 
   it("does not start work on a connection that opens after the cut-off", async () => {
     await t.sql.query("create table opened_late (n integer)");
-    const { port, host } = t.connection();
-    const proxy = net.createServer((from) => {
-      from.on("error", () => {});
-      setTimeout(() => {
-        const to = net.connect(Number(port ?? 5432), String(host));
-        to.on("error", () => {});
-        from.pipe(to).pipe(from);
-      }, 300);
-    });
-    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-    const { PlaneCDatabase } = await import("../../src/db/client.js");
-    const pooled = new PlaneCDatabase({ ...t.connection(), host: "127.0.0.1", port: (proxy.address() as net.AddressInfo).port }, { max: 1 });
+    const pooled = await throughProxy(t, { openAfterMs: 300 });
     const outcome = pooled.db.execute(sql`insert into opened_late values (1)`).then(() => null, (e: unknown) => e);
     await sleep(50);
+    const started = Date.now();
     expect(await pooled.close(50)).toEqual({ drained: false });
+    // The proxy never closes a connection by itself, so this one was cut off and not asked to end.
+    expect(Date.now() - started).toBeLessThan(1_500);
     expect(await outcome).toBeInstanceOf(DatabaseBusyError);
     expect((await t.sql.query("select 1 from opened_late")).rowCount).toBe(0);
-    proxy.close();
+  });
+
+  it("closes, and answers for its health, on time while a server does not let it connect", async () => {
+    const pooled = await throughProxy(t, { openAfterMs: 60_000, max: 2 });
+    const outcome = pooled.db.execute(sql`select 1`).then(() => null, (e: unknown) => e);
+    const asked = Date.now();
+    expect((await pooled.health(50)).ok).toBe(false);
+    expect(Date.now() - asked).toBeLessThan(1_500);
+    const started = Date.now();
+    expect(await pooled.close(50)).toEqual({ drained: false });
+    expect(Date.now() - started).toBeLessThan(3_500); // the connect timeout is 5 s
+    expect(await outcome).toBeInstanceOf(PlaneCDatabaseError);
+  }, 15_000);
+
+  it("gives up on a server that stops answering, and never uses that connection again", async () => {
+    const [silent, noRollback] = await Promise.all([/'silent'/, /^rollback/].map((muteAfter) => throughProxy(t, { muteAfter, statementTimeoutMs: 100 })));
+    const started = Date.now();
+    const [first, second] = await Promise.all([
+      silent!.db.execute(sql`select 'silent'`).then(() => null, (e: unknown) => e),
+      noRollback!.db.execute(sql`select 1/0`).then(() => null, (e: unknown) => e),
+    ]);
+    // One client-side limit of 2.1 s. Asking the silent server for a rollback as well would take two.
+    expect(Date.now() - started).toBeLessThan(3_500);
+    expect(first).toMatchObject({ name: "PlaneCDatabaseError", sqlState: null });
+    expect(second).toMatchObject({ sqlState: "22012" });
+    for (const pooled of [silent!, noRollback!]) {
+      expect(pooled.stats().open).toBe(0);
+      expect((await pooled.db.execute(sql`select 1 as n`)).rows).toEqual([{ n: 1 }]);
+      await pooled.close();
+    }
+  }, 15_000);
+
+  it("keeps a setting that the driver refuses out of the error", async () => {
+    const pooled = t.open({ max: 1 });
+    vi.stubEnv("PGSSLNEGOTIATION", "not-a-mode");
+    try {
+      for (const work of [() => pooled.db.execute(sql`select 1`).then((r) => r), () => pooled.withTransaction(async () => 1)]) {
+        const failure = await work().catch((e: unknown) => e);
+        expect(failure).toBeInstanceOf(PlaneCDatabaseError);
+        expect(inspect(failure, { depth: 10, showHidden: true })).not.toContain("not-a-mode");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect((await pooled.health()).ok).toBe(true);
+    await pooled.close();
+  });
+
+  it("refuses a remote server without checked TLS", () => {
+    const remote = { host: "db.example.test", user: "u", database: "d" };
+    const open = (connection: pg.ClientConfig) => () => new PlaneCDatabase(connection);
+    for (const ssl of [undefined, false, true, {}, { rejectUnauthorized: false }, { rejectUnauthorized: true, checkServerIdentity: () => undefined }]) {
+      expect(open({ ...remote, ssl }), JSON.stringify(ssl)).toThrow(DatabaseUsageError);
+    }
+    expect(open({ user: "u" })).toThrow(DatabaseUsageError); // PGHOST would decide
+    expect(open({ host: "localhost", connectionString: "postgres://u@db.example.test/d" })).toThrow(DatabaseUsageError);
+    expect(open({ ...remote, ssl: { rejectUnauthorized: true } })).not.toThrow();
+  });
+
+  it("takes a unit that waited too long, or a health probe, out of the queue", async () => {
+    const pooled = t.open({ max: 1, waitTimeoutMs: 100 });
+    let finish = () => {};
+    const holding = pooled.withTransaction(() => new Promise<void>((resolve) => (finish = resolve)));
+    const late = pooled.db.execute(sql`select 1`).then(() => null, (e: unknown) => e);
+    expect(await pooled.health(20)).toMatchObject({ ok: false, pool: { active: 1, waiting: 1 } });
+    expect(await late).toMatchObject({ name: "DatabaseBusyError", reason: "wait_timeout" });
+    expect(pooled.stats()).toMatchObject({ active: 1, waiting: 0 });
+    finish();
+    await holding;
+    // The slot went to nobody who had already left.
+    expect(pooled.stats()).toMatchObject({ active: 0, waiting: 0 });
+    expect((await pooled.health()).ok).toBe(true);
+    await pooled.close();
   });
 
   it("calls a connection lost before COMMIT a rollback, not an unknown outcome", async () => {
@@ -253,7 +341,6 @@ describeWithDatabase("pooled client", (t) => {
       .withTransaction((tx) => tx.execute(sql`select 1/0`).then(() => {}, (cause: unknown) => Promise.reject(new OutOfStock("none left", { cause }))))
       .catch((e: unknown) => e);
     expect(own).toBeInstanceOf(OutOfStock);
-    const { PlaneCDatabase } = await import("../../src/db/client.js");
     const dead = new PlaneCDatabase({ host: "127.0.0.1", port: 1, user: "u", database: "d" }, { max: 1 });
     await expect(dead.withTransaction(async () => 1)).rejects.toBeInstanceOf(PlaneCDatabaseError);
     await expect(dead.db.execute(sql`select 1`)).rejects.toBeInstanceOf(PlaneCDatabaseError);
@@ -430,7 +517,6 @@ describeWithDatabase("pooled client", (t) => {
   });
 
   it("reports an unreachable server as unhealthy rather than throwing", async () => {
-    const { PlaneCDatabase } = await import("../../src/db/client.js");
     const dead = new PlaneCDatabase({ host: "127.0.0.1", port: 1, user: "u", database: "d" }, { max: 1 });
     expect((await dead.health()).ok).toBe(false);
     await dead.close();
