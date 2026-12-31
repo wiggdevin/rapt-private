@@ -20,7 +20,10 @@ export const orderFences = pgTable(
     externalCopiesClosedAt: tstzMs("external_copies_closed_at"),
     durableDeleteRecordedAt: tstzMs("durable_delete_recorded_at"),
     firstSweepDoneAt: tstzMs("first_sweep_done_at"),
-    /** Sweeps up to this number had begun when something was found. A clean result of theirs proves nothing. */
+    /**
+     * Sweeps up to this number had begun when something was found. A clean result of theirs proves nothing. Triggers on
+     * the results and the incidents set it, and the application may not.
+     */
     outdatedUpToSeq: integer("outdated_up_to_seq").notNull().default(0),
   },
   () => [
@@ -31,6 +34,7 @@ export const orderFences = pgTable(
       sql`(deletion_state = 'ACTIVE') = (deletion_started_at is null) and (deletion_state = 'ACTIVE') = (horizon_expires_at is null)`,
     ),
     check("order_fences_closed_check", sql`deletion_state <> 'ACTIVE' or external_copies_closed_at is null`),
+    check("order_fences_horizon_check", sql`horizon_expires_at >= deletion_started_at`),
     check(
       "order_fences_progress_check",
       sql`deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0)`,
@@ -43,10 +47,23 @@ const fencedOrderId = () =>
     .notNull()
     .references(() => orderFences.orderId);
 
-/** A grant with a missing limit would make it impossible to start the deletion. */
-const limitsAreComplete = sql.raw(
-  `jsonb_typeof(limits) = 'object' and limits ?& array[${Object.keys(DEFAULT_DELETION_HORIZON_LIMITS).map((name) => `'${name}'`).join(", ")}]`,
-);
+const LIMIT_NAMES = Object.keys(DEFAULT_DELETION_HORIZON_LIMITS);
+/** These two may be zero, as in src/deletion/horizon.ts. */
+const MAY_BE_ZERO = ["maxJobRuntimeSeconds", "clockSkewSeconds"];
+const limitNames = `array[${LIMIT_NAMES.map((name) => `'${name}'`).join(", ")}]`;
+
+/**
+ * Exactly the five limits, each in whole seconds. A grant is never changed, and the deletion has to add up every one,
+ * so one that `grantSettledAtMs` cannot read would block the deletion for good. The sum is one year at most: a deletion
+ * that waits for centuries never ends.
+ */
+const limitsAreWellFormed = [
+  `jsonb_typeof(limits) = 'object' and limits ?& ${limitNames} and limits - ${limitNames} = '{}'`,
+  ...LIMIT_NAMES.map((name) => `(limits -> '${name}')::text ~ '^${MAY_BE_ZERO.includes(name) ? "(0|[1-9][0-9]{0,7})" : "[1-9][0-9]{0,7}"}$'`),
+].join(" and ");
+const sumOfLimits = LIMIT_NAMES.map((name) => `(limits ->> '${name}')::integer`).join(" + ");
+// `case` settles the order: only limits that are whole numbers are added.
+const limitsAreUsable = sql.raw(`case when ${limitsAreWellFormed} then ${sumOfLimits} <= 31536000 else false end`);
 
 /** Every upload link that was allowed, with the limits it was given under. A deletion waits for all of them. */
 export const stagingGrants = pgTable(
@@ -58,7 +75,12 @@ export const stagingGrants = pgTable(
     expiresAt: tstzMs("expires_at").notNull(),
     limits: jsonb("limits").$type<DeletionHorizonLimits>().notNull(),
   },
-  (t) => [index("staging_grants_order_idx").on(t.orderId), check("staging_grants_limits_check", limitsAreComplete)],
+  (t) => [
+    index("staging_grants_order_idx").on(t.orderId),
+    check("staging_grants_limits_check", limitsAreUsable),
+    // Early enough that the limits can be added without leaving the calendar.
+    check("staging_grants_expires_check", sql`expires_at >= '1970-01-01 00:00:00+00' and expires_at < '9999-01-01 00:00:00+00'`),
+  ],
 );
 
 /** Copies from staging to final. A row without a file is an id that was released before anything used it. */
@@ -79,7 +101,11 @@ export const mediaPromotions = pgTable(
       "media_promotions_registered_check",
       sql`num_nonnulls(final_key, registered_at, order_generation) in (0, 3) and (final_key is not null or released_at is not null)`,
     ),
-    check("media_promotions_key_check", sql`starts_with(final_key, 'orders/' || order_id || '/')`),
+    // The same keys as `isFinalKeyOf`.
+    check(
+      "media_promotions_key_check",
+      sql`starts_with(final_key, 'orders/' || order_id || '/') and substr(final_key, length('orders/' || order_id || '/') + 1) ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'`,
+    ),
   ],
 );
 
@@ -129,12 +155,15 @@ export const deletionReceiptRevisions = pgTable(
   },
   (t) => [
     primaryKey({ columns: [t.orderId, t.revision] }),
+    // What the email schema accepts. Every revision has the id of the first one, so a bad one could not be corrected.
+    check("deletion_receipt_revisions_receipt_id_check", sql`"receipt_id" ~ '^[A-Za-z0-9_.:-]{1,128}$'`),
     check("deletion_receipt_revisions_status_check", oneOf("status", ["PROVISIONAL", "FINAL"])),
     ...EXTERNAL_COPY_KINDS.map((kind) => check(`deletion_receipt_revisions_${kind}_check`, oneOf(kind, COPY_STATUSES))),
     check(
       "deletion_receipt_revisions_final_check",
       sql`(status = 'FINAL') = (finalized_at is not null) and (status <> 'FINAL' or (horizon_satisfied and internal_prefix_empty_verified_at is not null and 'outstanding' not in (ai_vendor, downloaded_print_composite, print_vendor)))`,
     ),
+    check("deletion_receipt_revisions_finalized_check", sql`finalized_at >= issued_at`),
     check(
       "deletion_receipt_revisions_correction_check",
       sql`num_nonnulls(corrects_revision, correction_opened_at) in (0, 2) and corrects_revision < revision`,

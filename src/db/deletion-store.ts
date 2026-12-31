@@ -66,6 +66,7 @@ const clock = sql<Date>`rapt_deletion_clock()`.mapWith(externalCopies.registered
  *
  * Every write is one transaction that locks the order's row first, in a statement of its own, and reads after that.
  * Input is copied before the first `await`, because `withTransaction` may run its callback more than once.
+ * Every method checks the order id before it looks for it: Postgres would take the number 12345 for the text "12345".
  */
 export class PostgresDeletionStore implements DurableDeletionStore {
   constructor(
@@ -74,6 +75,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   ) {}
 
   async getOrder(orderId: string): Promise<FencedOrderRecord | null> {
+    assertFencedOrderId(orderId);
     return readOrder(this.database.db, orderId);
   }
 
@@ -102,6 +104,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   }
 
   async listStagingGrants(orderId: string): Promise<StagingGrantRecord[]> {
+    assertFencedOrderId(orderId);
     return readGrants(this.database.db, orderId);
   }
 
@@ -142,6 +145,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   }
 
   async listPromotions(orderId: string): Promise<PromotionRecord[]> {
+    assertFencedOrderId(orderId);
     const rows = await this.database.db
       .select()
       .from(mediaPromotions)
@@ -222,6 +226,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   }
 
   async listExternalCopies(orderId: string): Promise<ExternalCopyList> {
+    assertFencedOrderId(orderId);
     const rows = await this.database.db
       .select({ closedAt: orderFences.externalCopiesClosedAt, copy: externalCopies })
       .from(orderFences)
@@ -262,7 +267,8 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   /** No connection is held while the ledger is asked. Its answer is stored after it came, and never replaced. */
   async recordDurableDeleteOrder(orderId: string, orderGeneration: number): Promise<void> {
     assertFencedOrderId(orderId);
-    if (!isPositive(orderGeneration)) throw new Error("Invalid order generation");
+    // Before the ledger is asked: it would keep an entry that the column has no room for.
+    if (!isPositive(orderGeneration) || orderGeneration > MAX_INTEGER) throw new Error("Invalid order generation");
     const { ledgerSeq, headHash } = await this.appendDeleteOrder(orderId, orderGeneration);
     if (!isPositive(ledgerSeq) || typeof headHash !== "string" || !/^[0-9a-f]{64}$/.test(headHash)) {
       throw new Error("The ledger gave no usable answer for DELETE_ORDER");
@@ -295,7 +301,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       if (!horizonExpiresAt) throw new Error(`Order ${orderId} is ACTIVE; refusing to sweep its media`);
       const reason = kind === "first" ? firstSweepRefusal(fence) : secondSweepRefusal(order, horizonExpiresAt);
       if (reason) return { ok: false, reason };
-      const seq = sql`${lastSweep(orderId)} + 1`;
+      const seq = sql`(select coalesce(max(s.seq), 0) + 1 from deletion_sweeps s where s.order_id = ${orderId})`;
       const [begun] = await tx
         .insert(deletionSweeps)
         .values({ orderId, seq, kind, horizonExpiresAt, beganAt: new Date(nowMs) })
@@ -317,46 +323,51 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       const sweep = sweepOf(row);
       if (sweep.result) return { ok: false, reason: "ticket_already_used" };
 
-      const reason = leftovers > 0 ? null : cleanResultRefusal(fence, sweep, receipt, nowMs);
+      const copies = await readCopies(tx, orderId);
+      const reason = leftovers > 0 ? null : cleanResultRefusal(fence, sweep, receipt, copies, nowMs);
       await tx.update(deletionSweeps).set({ leftovers, recordedAt: new Date(nowMs), refusal: reason }).where(isThis);
       if (reason) return { ok: false, reason };
       if (leftovers > 0) {
-        await updateFence(tx, orderId, { outdatedUpToSeq: lastSweep(orderId) });
         const found = { externalCopyIds: [], leftovers };
-        return { ok: true, receipt: await reviseReceipt(order, receipt, await readCopies(tx, orderId), found, "dirty") };
+        return { ok: true, receipt: await reviseReceipt(order, receipt, copies, found, "dirty") };
       }
       if (sweep.kind === "first") {
         if (!fence.firstSweepDoneAt) await updateFence(tx, orderId, { firstSweepDoneAt: new Date(nowMs) });
         return { ok: true, receipt };
       }
       if (fence.deletionState !== "DELETED") await updateFence(tx, orderId, { deletionState: "DELETED" });
-      return { ok: true, receipt: await reviseReceipt(order, receipt, await readCopies(tx, orderId), null, "clean") };
+      return { ok: true, receipt: await reviseReceipt(order, receipt, copies, null, "clean") };
     });
   }
 
   async listSweeps(orderId: string): Promise<SweepRecord[]> {
+    assertFencedOrderId(orderId);
     const isOfOrder = eq(deletionSweeps.orderId, orderId);
     return (await this.database.db.select().from(deletionSweeps).where(isOfOrder).orderBy(asc(deletionSweeps.seq))).map(sweepOf);
   }
 
   async listIncidents(orderId: string): Promise<DeletionIncident[]> {
+    assertFencedOrderId(orderId);
     const isOfOrder = eq(deletionIncidents.orderId, orderId);
     const rows = await this.database.db.select().from(deletionIncidents).where(isOfOrder).orderBy(asc(deletionIncidents.id));
     return rows.map(incidentOf);
   }
 
   async getReceipt(orderId: string): Promise<DeletionReceiptRecord | null> {
+    assertFencedOrderId(orderId);
     return readReceipt(this.database.db, orderId);
   }
 
   async listReceiptRevisions(orderId: string): Promise<DeletionReceiptRecord[]> {
+    assertFencedOrderId(orderId);
     const { db } = this.database;
     const isOfOrder = eq(deletionReceiptRevisions.orderId, orderId);
     const rows = await db.select().from(deletionReceiptRevisions).where(isOfOrder).orderBy(asc(deletionReceiptRevisions.revision));
     return rows.map(receiptOf);
   }
 
-  private step<T>(orderId: string, work: (order: Locked) => Promise<T>): Promise<T> {
+  private async step<T>(orderId: string, work: (order: Locked) => Promise<T>): Promise<T> {
+    assertFencedOrderId(orderId);
     return this.database.withTransaction(async (tx) => {
       // On its own: a statement sees the other tables as they were before it waited for the lock.
       const [fence] = await tx.select().from(orderFences).where(eq(orderFences.orderId, orderId)).for("update");
@@ -403,22 +414,25 @@ function cleanResultRefusal(
   fence: FenceRow,
   sweep: SweepRecord,
   receipt: DeletionReceiptRecord,
+  copies: readonly ExternalCopyRecord[],
   nowMs: number,
 ): SweepResultRefusal | null {
   if (sweep.horizonExpiresAtMs !== fence.horizonExpiresAt?.getTime()) return "horizon_moved";
   // The clock went back since the sweep began, so it may have begun too early.
   if (sweep.kind === "second" && nowMs < sweep.horizonExpiresAtMs) return "horizon_not_passed";
   if (sweep.seq <= fence.outdatedUpToSeq) return "older_than_a_finding";
-  // The receipt would have to say that our storage was verified at a time that is not the real one.
-  if (sweep.kind === "second" && nowMs < Date.parse(receipt.issuedAt)) return "clock_behind_receipt";
+  // The receipt would have to say that our storage was verified at a time that is not the real one. Not every
+  // confirmation has a revision, so their times count as well.
+  const statedMs = Math.max(Date.parse(receipt.issuedAt), ...copies.map(({ confirmation }) => confirmation?.recordedAtMs ?? 0));
+  if (sweep.kind === "second" && nowMs < statedMs) return "clock_behind_receipt";
   return null;
 }
 
+/** Of the column type `integer`. */
+const MAX_INTEGER = 2 ** 31 - 1;
 const isPositive = (value: number) => Number.isSafeInteger(value) && value > 0;
 const isDeleteOrder = (orderId: string, orderGeneration: number) =>
   and(eq(deleteOrders.orderId, orderId), eq(deleteOrders.orderGeneration, orderGeneration));
-/** The number of the sweep that began last, or 0. */
-const lastSweep = (orderId: string) => sql`(select coalesce(max(s.seq), 0) from deletion_sweeps s where s.order_id = ${orderId})`;
 
 async function updateFence(tx: PlaneCTransaction, orderId: string, changes: PgUpdateSetSource<typeof orderFences>): Promise<void> {
   await tx.update(orderFences).set(changes).where(eq(orderFences.orderId, orderId));
@@ -487,6 +501,7 @@ const idIsTaken = () => new Error("An external copy id is already used for anoth
 
 /**
  * Appends a revision if there is something new to say, and an incident if a FINAL one had said that nothing was left.
+ * The incident comes first, because the database refuses to correct a FINAL one without it.
  * Returns the current revision.
  */
 async function reviseReceipt(
@@ -501,7 +516,6 @@ async function reviseReceipt(
   const contradictsRevision = current.status === "FINAL" ? current.revision : current.correctsRevision;
   if (found && contradictsRevision !== undefined) {
     await tx.insert(deletionIncidents).values({ orderId, contradictsRevision, detectedAt: new Date(nowMs), ...found });
-    await updateFence(tx, orderId, { outdatedUpToSeq: lastSweep(orderId) });
   }
   const next = nextReceiptRevision(current, copies, nowMs, secondSweep);
   if (next) await tx.insert(deletionReceiptRevisions).values(receiptRow(next));

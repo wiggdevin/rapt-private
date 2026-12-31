@@ -30,7 +30,7 @@ the order's present generation.
 
 | Table | Holds | The application may |
 |---|---|---|
-| `order_fences` | One row per order: state, generation, start, horizon, when the list of external copies was closed, which steps are done, and up to which sweep a result proves nothing | insert, update all but the id |
+| `order_fences` | One row per order: state, generation, start, horizon, when the list of external copies was closed, which steps are done, and up to which sweep a result proves nothing | insert, update all but the id and the outdated sweeps |
 | `staging_grants` | Every upload link that was allowed, with its limits | insert |
 | `media_promotions` | Copies from staging to final. A row without a file is an id that was released before it was registered | insert, set the release |
 | `external_copies` | Copies outside our storage, by an id that is unique across all orders | insert, set the confirmation |
@@ -58,34 +58,17 @@ COMMIT. Both mean UNKNOWN to the caller: repeat the call with the same input, or
 Two orders meet only at the id of an external copy. The unique key decides there, and the one that comes second
 is told that the id is used.
 
-## What the database refuses by itself
+One call can add at most 16,383 external copies, because a statement takes 65,535 values. A longer list fails as a
+whole and adds nothing.
 
-The rules below hold for every connection, also for one that does not use the store. Each refusal is SQLSTATE
-23514 with one of these names.
-
-| Name | Refuses |
-|---|---|
-| `fence_starts_active`, `fence_moves_forward`, `fence_generation` | Any other way than ACTIVE, DELETING, DELETED, with one new generation at the start of the deletion |
-| `fence_horizon` | An earlier horizon |
-| `order_not_active` | A grant or a promotion for an order that is not ACTIVE at that generation. The write locks the order, so it cannot slip past a deletion that is starting |
-| `fence_outdated` | Taking back that a sweep is outdated |
-| `fence_delete_order`, `fence_first_sweep` | Marking the step as done without the ledger's answer for this generation, or without a clean first sweep |
-| `fence_deleted` | DELETED without both of these, with an open list of external copies, with a promotion that is not released, or without a clean second sweep |
-| `sweep_begins` | A sweep that skips a number, has another horizon than its order, or already has a result |
-| `write_once`, `append_only` | Changing a time, a release, a confirmation or the result of a sweep that is set |
-| `receipt_revision_order`, `receipt_needs_deletion`, `receipt_correction` | A revision that does not follow the last one |
-| `receipt_proof` | FINAL without a clean second sweep that was recorded at the receipt's verification time |
-| `receipt_final` | FINAL for an order that is not DELETED, or with a copy that is not confirmed |
-
-A clean second sweep began after the horizon that holds now, found nothing, was not refused, and is not outdated.
-
-The database does not check that the horizon waits for every grant, or that a receipt states every copy. The
-store does.
+What the database refuses by itself, also for a connection that does not use the store, is in
+[deletion-tables.md](deletion-tables.md).
 
 ## Tests
 
 `tests/db/deletion-store.test.ts` runs the conformance kit on two connections as `rapt_app`.
 `tests/db/deletion-fixture.ts` holds or cuts the first connection before any statement and after COMMIT, and
 replaces `rapt_deletion_clock()` with a clock that the test moves. The same file gives the kit a store that commits
-after every statement, and expects the kit to reject it. `tests/db/deletion-rules.test.ts` tests the names above.
-`tests/db/deletion-store-more.test.ts` tests what the kit does not: the ledger, contested ids, and receipt revisions.
+after every statement, and expects the kit to reject it. `tests/db/deletion-rules.test.ts` tests the names in
+deletion-tables.md. `tests/db/deletion-store-more.test.ts` tests what the kit does not: the ledger, contested ids, and
+receipt revisions.

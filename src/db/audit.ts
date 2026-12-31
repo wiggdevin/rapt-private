@@ -1,8 +1,10 @@
 import type { PlaneCQueryable } from "./client.js";
-import { auditLog } from "./schema.js";
+import { ACTOR_ROLES, auditLog } from "./schema/audit.js";
+import { OPAQUE_ID } from "./schema/columns.js";
 
 export interface AuditEntry {
-  actor: { id: string; kind: "human" | "agent" | "system"; role?: string } | null;
+  /** `id` is the id of a user, an agent or a system job, never an address or a name. */
+  actor: { id: string; kind: "human" | "agent" | "system"; role?: (typeof ACTOR_ROLES)[number] } | null;
   /** Dotted verb: `order.refund`, `auth.sign_in`. */
   action: string;
   outcome: "allowed" | "denied" | "failed";
@@ -16,8 +18,14 @@ export interface AuditEntry {
 /**
  * Writes one audit row. Pass the transaction handle so the record commits with the change it
  * describes; pass `database.db` for denials, which have no change to join.
+ *
+ * Throws before it sends anything if an id or the role has the wrong shape. The database refuses the same values.
  */
 export async function writeAudit(db: PlaneCQueryable, entry: AuditEntry): Promise<void> {
+  assertOpaque(entry.actor?.id, "actor id");
+  assertOpaque(entry.target?.id, "target id");
+  assertOpaque(entry.requestId, "request id");
+  if (entry.actor?.role !== undefined && !ACTOR_ROLES.includes(entry.actor.role)) throw new Error("Invalid audit actor role");
   await db.insert(auditLog).values({
     actorId: entry.actor?.id ?? null,
     actorKind: entry.actor?.kind ?? "anonymous",
@@ -30,4 +38,9 @@ export async function writeAudit(db: PlaneCQueryable, entry: AuditEntry): Promis
     requestId: entry.requestId ?? null,
     details: entry.details ?? {},
   });
+}
+
+/** The value stays out of the message: it may be what must not be stored. */
+function assertOpaque(value: string | undefined, name: string): void {
+  if (value !== undefined && !(typeof value === "string" && OPAQUE_ID.test(value))) throw new Error(`Invalid audit ${name}`);
 }
