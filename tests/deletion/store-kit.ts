@@ -2,7 +2,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { resolveHorizonLimits, type DeletionHorizonLimits } from "../../src/deletion/horizon.js";
-import { finalPrefixFor } from "../../src/deletion/keys.js";
 import type { DurableDeletionStore, ExternalCopyKind, FencedOrderRecord, SweepKind } from "../../src/deletion/ports.js";
 
 /**
@@ -97,9 +96,11 @@ export async function runCheck(open: () => Promise<DeletionStoreFixture>, run: S
 export type OrderCalls = ReturnType<typeof callsFor>;
 
 /** An order id that no other check uses, also in a database that is not emptied. */
-export function newOrder(fixture: DeletionStoreFixture): { order: OrderCalls; other: OrderCalls } {
-  const orderId = `kit-${randomUUID()}`;
-  const tickets: number[] = [];
+export function newOrder(
+  fixture: DeletionStoreFixture,
+  orderId = `kit-${randomUUID()}`,
+  tickets: number[] = [],
+): { order: OrderCalls; other: OrderCalls } {
   return {
     order: callsFor(fixture, fixture.store, orderId, tickets),
     other: callsFor(fixture, fixture.other, orderId, tickets),
@@ -140,7 +141,7 @@ function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, or
       send((request) => store.authorizeStagingGrant(request), { orderId, limits: { ...limits } }),
     promote: (name = "p1", file = "a.png", generation = 1) => {
       named.generation = generation;
-      const finalKey = finalPrefixFor(orderId) + file;
+      const finalKey = `orders/${orderId}/${file}`;
       const request = { orderId, generation, promotionId: id(name), finalKey };
       return send((given) => store.registerPromotion(given), request);
     },
