@@ -112,6 +112,31 @@ kind that the provider cannot list is an error, not an empty answer. `removeMedi
 tries every item, and throws at the end if one could not be removed. Two listings that disagree prove nothing, and an
 empty one does not win.
 
+### S3 media buckets
+
+Import `S3MediaBucket` from `src/deletion/s3-bucket.ts`. The constructor copies the bucket, prefix and credentials.
+Set `keyPrefix` to a complete folder path when isolating a drill. The bucket adds it to requests and strips it from
+the keys returned to the fence.
+
+| Provider | Listings used by the fence |
+| --- | --- |
+| [Cloudflare R2](https://developers.cloudflare.com/r2/api/s3/api/) | R2 documents `ListObjectsV2` and `ListMultipartUploads`. Its S3 compatibility table does not list `ListObjectVersions`. Only R2 hosts ending in `.r2.cloudflarestorage.com` use the unversioned listing. |
+| Backblaze B2 | B2 documents [current objects](https://www.backblaze.com/apidocs/s3-list-objects-v2), [versions and delete markers](https://www.backblaze.com/apidocs/s3-list-object-versions) and [unfinished uploads](https://www.backblaze.com/apidocs/s3-list-multipart-uploads). The fence uses the latter two on every non-R2 host. Current objects alone would miss older versions. |
+
+**Evidence so far.** Tests use a local S3 fake for all four kinds. No live run of this adapter has yet verified either
+R2 listing or either B2 listing, including continuation markers, access permissions and actual response shapes.
+
+Grant list, delete and multipart abort permissions on each bucket, including version access where applicable. The
+primary bucket also needs permission to copy with a source ETag condition. An unavailable listing, inconsistent
+page, out-of-prefix key or unreadable XML fails the sweep. The adapter never falls back to a narrower listing.
+It tries all delete batches and aborts before reporting the first error. If retention prevents deletion, retry
+the sweep after retention ends. A copy may still finish after a timeout.
+
+Use stable Node.js 22.23+ on the 22 line or 24.17+ on the 24 line. Requests use identity encoding, reject
+redirects and have a 60-second default deadline including the body. Each response is limited to 16 MiB and each
+listing kind to 10,000 pages. The adapter checks any declared byte length. Errors report the operation, status
+and a fixed code. Keys containing characters that XML 1.0 cannot represent require separate cleanup.
+
 ## Media that turns up later
 
 After the second sweep, media can only come back if one of the limits did not hold. `scanForOrphans` looks for it in every
