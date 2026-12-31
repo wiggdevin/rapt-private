@@ -254,6 +254,8 @@ Step 5 is why two publishers cannot move the head backwards. The loser gets 412,
 it retries, so it cannot repeat its old view. If the reply to its own successful PUT was lost, it recognises its head by
 the digest of the payload.
 
+To try this against a real bucket, under a prefix of its own: [drill.md](drill.md).
+
 After the head is out, **every shard it names is read back and its digest checked**: the ones just written, the old ones,
 and also when nothing had to be published. A lost, cut or altered shard is replaced and reported. A storage error here never fails the publish, but it is
 reported too, and the other shards are still checked. After eight errors it stops and counts the rest as unverified. The cost is one GET per shard and heartbeat: one a minute now, at most 256.

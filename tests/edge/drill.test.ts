@@ -1,0 +1,256 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { describeDrillError, runEdgeDrill, type EdgeDrillOptions } from "../../src/edge/drill.js";
+import { ACCOUNT, CREDENTIALS, EDGE_BUCKET, setup, type World } from "./support.js";
+
+const PREFIX = "drills/123-1/providers/drill-10/";
+const ENV = {
+  CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+  R2_ACCESS_KEY_ID: CREDENTIALS.accessKeyId,
+  R2_SECRET_ACCESS_KEY: CREDENTIALS.secretAccessKey,
+  R2_BUCKET_EDGE: EDGE_BUCKET,
+  EDGE_PUBLIC_BASE_URL: "https://edge.example.com",
+};
+
+const hash = (id: string) => createHash("sha256").update(id).digest("hex");
+const card = (copy: string, edition: string, state: string, over: object = {}) => ({
+  copy_id: copy,
+  edition_id: edition,
+  state,
+  design_id: `design-${edition}`,
+  bundle_sha256: hash(edition),
+  bundle_url: `https://cdn.example.com/r/${hash(edition)}/`,
+  min_shell_version: "1.0.0",
+  publication_rev: 1,
+  release_epoch: 1,
+  ...over,
+});
+const request = (over: object = {}) => ({
+  prefix: PREFIX,
+  generation: 7,
+  ledger: { epoch: 2, seq: 41 },
+  cards: [card("copy-1", "alpha", "allowed"), card("copy-2", "beta", "withdrawn_edition")],
+  ...over,
+});
+
+describe("edge drill", () => {
+  let w: World;
+  let sent: string[];
+  let options: EdgeDrillOptions;
+  beforeEach(() => {
+    w = setup();
+    sent = [];
+    options = {
+      env: ENV,
+      now: w.clock.now,
+      elapsedMs: w.clock.now,
+      sleep: w.clock.sleep,
+      fetch: (async (url: string, init?: RequestInit) => {
+        const { host, pathname } = new URL(url);
+        expect(init?.redirect).toBe("error");
+        sent.push(`${init?.method ?? "GET"} ${host} ${pathname}`);
+        return host === "edge.example.com" ? w.cdn(url, init) : w.r2.fetch(url, init);
+      }) as typeof fetch,
+    };
+  });
+  const run = (over: object = {}) => runEdgeDrill(JSON.stringify(request(over)), options);
+  const failure = (attempt: Promise<unknown>) => attempt.then(() => "no error", describeDrillError);
+
+  it("reports an allowed and a withdrawn card as the public address serves them", async () => {
+    const answer = await run();
+    const seen = { generation: 7, ledger: { epoch: 2, seq: 41 }, requests: 2 };
+    expect(answer).toEqual({
+      requests: 8,
+      result: {
+        warnings: {},
+        cards: [
+          { copy_id: "copy-1", edition_id: "alpha", allowed: true, reason: "active", detail: null, bundle_sha256: hash("alpha"), ...seen },
+          { copy_id: "copy-2", edition_id: "beta", allowed: false, reason: "withdrawn_edition", detail: null, bundle_sha256: null, ...seen },
+        ],
+      },
+    });
+    expect(sent).toHaveLength(8);
+    expect(sent.filter((line) => line.includes("edge.example.com"))).toHaveLength(4);
+  });
+
+  it("tells two copies of one edition apart, and names no copy in public", async () => {
+    const { result } = await run({
+      cards: [card("copy-1", "alpha", "withdrawn_copy"), card("copy-2", "alpha", "allowed")],
+    });
+    expect(result.cards.map((c) => [c.allowed, c.reason])).toEqual([[false, "withdrawn_copy"], [true, "active"]]);
+    for (const path of w.r2.objects.keys()) expect(w.r2.text(path)).not.toContain("copy-1");
+  });
+
+  it("writes under its prefix only, with a new key for each run", async () => {
+    await run();
+    const kid = () => {
+      const { protected: header } = JSON.parse(w.r2.text(`/${EDGE_BUCKET}/${PREFIX}v2/head.json`));
+      return JSON.parse(Buffer.from(header, "base64url").toString()).kid as string;
+    };
+    const first = kid();
+    expect([...w.r2.objects.keys()].every((path) => path.startsWith(`/${EDGE_BUCKET}/${PREFIX}v2/`))).toBe(true);
+    w.r2.objects.clear();
+    await run();
+    expect(kid()).not.toBe(first);
+  });
+
+  it("refuses a prefix that was used before", async () => {
+    await run();
+    // The key of the first run is gone, so nobody can tell whose head this is.
+    const before = new Map(w.r2.objects);
+    expect(await failure(run())).toBe("Edge publish refused: pointer_untrusted");
+    expect(w.r2.objects).toEqual(before);
+  });
+
+  it("reports what the scan saw, not what it published", async () => {
+    const published = new Map(w.r2.objects);
+    await run();
+    // The public address still has the head of another run, so its key is unknown here.
+    for (const [path, object] of w.r2.objects) published.set(path, object);
+    w.r2.objects.clear();
+    const { fetch: send } = options;
+    options.fetch = (async (url: string, init?: RequestInit) => {
+      if (new URL(url).host !== "edge.example.com") return send!(url, init);
+      const object = published.get(`/${EDGE_BUCKET}${new URL(url).pathname}`);
+      return new Response(object!.body as Uint8Array<ArrayBuffer>);
+    }) as typeof fetch;
+    const { result } = await run({ generation: 9 });
+    expect(result.cards[0]).toEqual({
+      copy_id: "copy-1",
+      edition_id: "alpha",
+      allowed: false,
+      reason: "unavailable",
+      detail: "unknown_key",
+      bundle_sha256: null,
+      generation: null,
+      ledger: null,
+      requests: 1,
+    });
+  });
+
+  it("counts retries and requests without a reply", async () => {
+    let refusals = 2;
+    w.r2.before = (method) => {
+      if (method === "PUT" && refusals-- > 0) return new Response("", { status: 503 });
+    };
+    const { fetch: send } = options;
+    let drops = 1;
+    options.fetch = (async (url: string, init?: RequestInit) => {
+      if (new URL(url).host === "edge.example.com" && drops-- > 0) {
+        sent.push("dropped");
+        throw new TypeError("fetch failed");
+      }
+      return send!(url, init);
+    }) as typeof fetch;
+    const answer = await run();
+    expect(answer.requests).toBe(sent.length);
+    // Two more tries of the publisher, two requests each. The first scan ends at its first request.
+    expect(answer.requests).toBe(8 + 4 - 1);
+    expect(answer.result.cards.map((c) => [c.detail, c.requests])).toEqual([["network", 1], [null, 2]]);
+  });
+
+  it("passes on the publisher's warnings", async () => {
+    const { result } = await run({ cards: [card("copy-1", "alpha", "allowed", { bundle_sha256: "short" })] });
+    expect(result).toMatchObject({
+      warnings: { active_edition_rejected: 1 },
+      cards: [{ allowed: false, reason: "unavailable", detail: "unknown_edition", generation: 7 }],
+    });
+  });
+
+  it.each([
+    ["an empty prefix", { prefix: "" }, "prefix"],
+    ["the manifest that players read", { prefix: "v2/" }, "prefix"],
+    ["a prefix without its own folder", { prefix: "drills/" }, "prefix"],
+    ["a prefix without the last slash", { prefix: "drills/123-1" }, "prefix"],
+    ["a prefix that climbs out", { prefix: "drills/../" }, "prefix"],
+    ["generation 0", { generation: 0 }, "generation"],
+    ["no cards", { cards: [] }, "cards"],
+    ["an unknown state", { cards: [card("copy-1", "alpha", "gone")] }, "cards.0.state"],
+    ["a misspelt field", { ledgr: {} }, "request"],
+  ])("refuses %s before any request", async (_name, over, field) => {
+    expect(await failure(run(over))).toBe(`The request is not valid at: ${field}`);
+    expect(sent).toEqual([]);
+  });
+
+  it("refuses cards that contradict each other", async () => {
+    const twice = [card("copy-1", "alpha", "allowed"), card("copy-1", "beta", "allowed")];
+    expect(await failure(run({ cards: twice }))).toBe("The request names a copy twice");
+    for (const other of [
+      card("copy-2", "alpha", "withdrawn_edition"),
+      card("copy-2", "alpha", "allowed", { release_epoch: 2 }),
+    ]) {
+      const cards = [card("copy-1", "alpha", "allowed"), other];
+      expect(await failure(run({ cards }))).toBe("Two cards of the request disagree about their edition");
+    }
+    expect(sent).toEqual([]);
+  });
+
+  it("names a missing or wrong setting without its value", async () => {
+    options.env = { ...ENV, R2_BUCKET_EDGE: " ", R2_ACCESS_KEY_ID: undefined };
+    expect(await failure(run())).toBe("Missing environment: R2_ACCESS_KEY_ID, R2_BUCKET_EDGE");
+    options.env = { ...ENV, EDGE_PUBLIC_BASE_URL: "http://edge.example.com" };
+    expect(await failure(run())).toBe("EDGE_PUBLIC_BASE_URL must be a plain https URL");
+    expect(sent).toEqual([]);
+  });
+
+  it("shows no text of an error that is not its own", () => {
+    expect(describeDrillError(new TypeError("Invalid URL: https://user:pass@host"))).toBe("Unexpected error");
+    expect(describeDrillError("text")).toBe("Unexpected error");
+  });
+});
+
+describe("edge drill as a child process", () => {
+  /** A bucket and its public address, in the child's own memory. Signatures are checked in the tests above. */
+  const NETWORK = `
+    const objects = new Map();
+    globalThis.fetch = async (input, init = {}) => {
+      const url = new URL(input);
+      const path = url.host === "edge.example.com" ? "/${EDGE_BUCKET}" + url.pathname : url.pathname;
+      const etag = '"1"';
+      if (init.method === "PUT") return objects.set(path, init.body), new Response(null, { headers: { etag } });
+      const body = objects.get(path);
+      return body ? new Response(body, { headers: { etag } }) : new Response("<Code>NoSuchKey</Code>", { status: 404 });
+    };`;
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "edge-drill-"));
+    const root = fileURLToPath(new URL("../../", import.meta.url));
+    symlinkSync(join(root, "node_modules"), join(dir, "node_modules"));
+    writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+    writeFileSync(join(dir, "network.js"), NETWORK);
+    const { options: compiler } = ts.getParsedCommandLineOfConfigFile(join(root, "tsconfig.json"), {}, {
+      ...ts.sys,
+      onUnRecoverableConfigFileDiagnostic: () => {},
+    })!;
+    ts.createProgram([join(root, "src/drills/edge.ts")], { ...compiler, outDir: join(dir, "dist"), noCheck: true }).emit();
+  }, 60_000);
+  afterAll(() => rmSync(dir, { recursive: true }));
+  const start = (input: string, env: Record<string, string> = ENV) =>
+    spawnSync(process.execPath, ["--import", "./network.js", "dist/drills/edge.js"], { cwd: dir, env, input, encoding: "utf8" });
+
+  it("answers with one compact JSON object and nothing else", () => {
+    const { status, stdout, stderr } = start(JSON.stringify(request()));
+    expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
+    expect(stdout).toBe(JSON.stringify(JSON.parse(stdout)));
+    expect(JSON.parse(stdout)).toMatchObject({
+      requests: 8,
+      result: { warnings: {}, cards: [{ allowed: true }, { allowed: false, reason: "withdrawn_edition" }] },
+    });
+  }, 30_000);
+
+  it("writes nothing to stdout after an error, and no value to stderr", () => {
+    expect(start("{")).toMatchObject({ status: 1, stdout: "", stderr: "Edge drill failed: The request is not JSON\n" });
+    const { R2_BUCKET_EDGE: _, ...env } = ENV;
+    expect(start(JSON.stringify(request()), env)).toMatchObject({
+      status: 1,
+      stdout: "",
+      stderr: "Edge drill failed: Missing environment: R2_BUCKET_EDGE\n",
+    });
+  }, 30_000);
+});
