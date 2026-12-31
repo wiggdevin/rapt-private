@@ -173,17 +173,21 @@ describeWithDatabase("passkey enrolment and sign-in", (test) => {
       const waiting = "select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())";
       await expect.poll(async () => (await test.sql.query(waiting)).rows[0].n).toBe(count);
     };
-    const revoking = revokePasskey(test.database, ownerPrincipal, thief.passkeyId);
-    await queued(1);
-    const late = Promise.allSettled([
-      createEnrollmentInvite(test.database, thief.principal, target.userId),
-      disableUser(test.database, thief.principal, target.userId),
-      revokePasskey(test.database, thief.principal, target.passkeyId),
-    ]);
-    await queued(4);
-    await test.sql.query("commit");
-    await revoking;
-    for (const result of await late) expect(result).toMatchObject({ status: "rejected", reason: { reason: "not_signed_in" } });
+    const people = [revokePasskey(test.database, ownerPrincipal, thief.passkeyId)] as Promise<unknown>[];
+    try {
+      await queued(1);
+      people.push(
+        createEnrollmentInvite(test.database, thief.principal, target.userId),
+        disableUser(test.database, thief.principal, target.userId),
+        revokePasskey(test.database, thief.principal, target.passkeyId),
+      );
+      await queued(4);
+    } finally {
+      await test.sql.query("commit"); // or every later test would wait for this lock
+    }
+    const [revoked, ...late] = await Promise.allSettled(people);
+    expect(revoked).toMatchObject({ status: "fulfilled" });
+    for (const result of late) expect(result).toMatchObject({ status: "rejected", reason: { reason: "not_signed_in" } });
     const { rows } = await test.sql.query("select 1 from auth_enrollment_invites where user_id = $1 and consumed_at is null", [target.userId]);
     expect(rows).toEqual([]);
   });

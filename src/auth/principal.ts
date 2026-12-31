@@ -1,7 +1,10 @@
 export const CONSOLE_ROLES = ["owner", "operator"] as const;
 export type ConsoleRole = (typeof CONSOLE_ROLES)[number];
 
-/** A signed-in human. Only the guard creates one, from rows it has just read. */
+/**
+ * A signed-in human. Only the guard creates one, from rows it has just read. It is a snapshot for one
+ * request: do not keep it. Managing users checks the session again.
+ */
 export interface HumanPrincipal {
   readonly kind: "human";
   readonly userId: string;

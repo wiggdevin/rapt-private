@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { createGuard } from "../../src/auth/guard.js";
 import { runAgentDenialDrill } from "../../src/auth/testing.js";
+import { createEnrollmentInvite } from "../../src/auth/enrollment.js";
 import { json } from "../../src/auth/principal.js";
 import { seedUser } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
@@ -25,6 +26,19 @@ describeWithDatabase("console guard", (test) => {
     await expect(guardFor(userId).requireHuman(get())).rejects.toMatchObject({ reason: "not_human" });
     const { rows } = await test.sql.query("select actor_kind, outcome, reason_code from audit_log where actor_id = $1", [userId]);
     expect(rows).toEqual([{ actor_kind: "agent", outcome: "denied", reason_code: "not_human" }]);
+  });
+
+  it("answers and records a denial that happens inside the handler, and passes other errors on", async () => {
+    // The guard accepts this owner, but their session row is gone by the time the invite is made.
+    const userId = await seedUser(test.sql, "owner");
+    const guard = guardFor(userId);
+    const invite = guard.protect(["owner"], async (_request, person) => json(await createEnrollmentInvite(test.database, person, userId)));
+    const response = await invite(get());
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "not_signed_in" });
+    const { rows } = await test.sql.query("select actor_kind, outcome, reason_code from audit_log where actor_id = $1", [userId]);
+    expect(rows).toEqual([{ actor_kind: "human", outcome: "denied", reason_code: "not_signed_in" }]);
+    await expect(guard.protect(["owner"], () => Promise.reject(new Error("bug")))(get())).rejects.toThrow("bug");
   });
 
   it("caps denial rows for all strangers together and for each person", async () => {

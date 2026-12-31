@@ -94,7 +94,14 @@ export function createGuard(deps: { database: PlaneCDatabase; sessions: SessionR
         if (error instanceof AccessDeniedError) return deniedResponse(error);
         throw error;
       }
-      return handler(request, principal);
+      try {
+        return await handler(request, principal);
+      } catch (error) {
+        // Access that ended while the request ran, such as a session revoked before it could manage users.
+        if (!(error instanceof AccessDeniedError)) throw error;
+        await auditDenial(database, error, { action: "access.check", actor: { id: principal.userId, kind: "human", role: principal.role } });
+        return deniedResponse(error);
+      }
     },
   };
 }
