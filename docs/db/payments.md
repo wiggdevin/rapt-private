@@ -65,7 +65,8 @@ writes or removes a restriction.
   `update` also counts 0 when there is no such row.
   1 row does not say that its status was taken, because an older report may have added an id. For that, compare with
   `refundSupersedes` or `disputeSupersedes`, or read the row again.
-- **Set aside** are the rows whose payment is not there, or that contradict it. Look for the payment by
+- **Set aside** are the rows whose payment is not there, or that contradict it. The tables take such rows, but an
+  application that follows the rule below writes none. Look for the payment by
   `stripe_payment_intent_id = … or stripe_charge_id = …`. The row is in its books only if neither id differs from that of
   the payment, where a null does not differ, and if `refundFits` agrees.
 - **A row holds only the latest report.** The ones before it are gone, and an older one cannot take its place again. So
@@ -87,6 +88,7 @@ its payment that is being written, and the payment for its refund. These writes 
 
 The lock of the payment is not enough for two reports of one refund: while no payment is stored, one can name the payment
 intent and the other one the charge. So a write to `refunds` or `disputes` locks the id of the refund or dispute first.
+This holds for every write to the two tables, also for one that comes before the payment against the rule above.
 
 - **Read after the lock.** To decide before writing, call `rapt_payments_lock(…)` as a statement of its own at the start of
   the transaction. It takes any number of ids and skips nulls.

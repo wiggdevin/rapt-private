@@ -621,7 +621,7 @@ describeWithDatabase("payments", (t) => {
         for (const [early, late] of [[loser, winner], [winner, loser]]) {
           const [intent, charge] = [uid("pi"), uid("ch")];
           const row = make(null, null);
-          // The steps that the adapter follows, see docs/db/payments.md.
+          // The steps in docs/db/payments.md, except that these write a row without a payment, which the tables allow.
           const lock = (client: pg.Client) => client.query("select rapt_payments_lock($1)", [row[id]]);
           const finish = async (client: pg.Client, pi: string | null, ch: string | null, status: string) => {
             const stored = (await client.query(`select stripe_payment_intent_id as pi, stripe_charge_id as ch, status, occurred_at from ${table} where ${id} = $1`, [row[id]])).rows[0];
