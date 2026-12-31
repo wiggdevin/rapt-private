@@ -5,6 +5,11 @@ import { timestamp } from "drizzle-orm/pg-core";
 export const tstz = (name: string) => timestamp(name, { withTimezone: true });
 /** The same in whole milliseconds, for times that code compares: a JavaScript date holds no more. */
 export const tstzMs = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
+/** Refuses `infinity` and every other time that `assertTimestampMs` does not take. A missing time is not looked at. */
+export function usableTimes(...columns: [string, ...string[]]): SQL {
+  const [first, last] = columns.length === 1 ? [columns[0], columns[0]] : ["least", "greatest"].map((f) => `${f}(${columns.join(", ")})`);
+  return sql.raw(`${first} >= '1970-01-01 00:00:00+00' and ${last} < '10000-01-01 00:00:00+00'`);
+}
 export const createdAtColumn = () => tstz("created_at").notNull().defaultNow();
 /** Kept current by the `touch_updated_at` trigger, not by callers. */
 export const updatedAtColumn = () => tstz("updated_at").notNull().defaultNow();
@@ -13,7 +18,8 @@ export const updatedAtColumn = () => tstz("updated_at").notNull().defaultNow();
 export function oneOf(column: string, values: readonly string[]): SQL {
   return sql.raw(`"${column}" in (${values.map((v) => `'${v}'`).join(", ")})`);
 }
-export const hex64 = (column: string): SQL => sql.raw(`"${column}" ~ '^[0-9a-f]{64}$'`);
+export const HEX64 = /^[0-9a-f]{64}$/;
+export const hex64 = (column: string): SQL => sql.raw(`"${column}" ~ '${HEX64.source}'`);
 /** Order ids become storage path segments and email references, so the alphabet is closed. */
 export const pathSafeId = (column: string): SQL => sql.raw(`"${column}" ~ '^[A-Za-z0-9_-]{1,64}$'`);
 export const currencyCode = (column: string): SQL => sql.raw(`"${column}" ~ '^[A-Z]{3}$'`);

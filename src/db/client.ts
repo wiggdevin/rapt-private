@@ -12,6 +12,7 @@ import {
   sanitizeQueryError,
 } from "./errors.js";
 import { AdmissionGate } from "./gate.js";
+import { watchQueries } from "./on-query.js";
 import * as schema from "./schema.js";
 
 /**
@@ -35,6 +36,8 @@ export interface PlaneCDatabaseOptions {
   lockTimeoutMs?: number;
   /** Receives safe facts about a connection that died while idle. */
   onIdleError?: (info: { sqlState: string | null }) => void;
+  /** Called before every query that goes to the server. A single statement on `db` is three: BEGIN, itself, COMMIT. */
+  onQuery?: () => void;
 }
 
 export interface TransactionOptions {
@@ -115,6 +118,9 @@ async function send(checkout: Checkout, ...args: unknown[]): Promise<unknown> {
   }
 }
 
+/** Drizzle reads a timestamp with `new Date(text)`. In another DateStyle 1 February comes back as 2 January. */
+const ISO_DATES = "set_config('DateStyle', 'ISO, MDY', true)";
+
 function drizzleOn(query: Query): PlaneCQueryable {
   const db = drizzle({ query } as unknown as pg.PoolClient, { schema });
   Object.defineProperty(db, "transaction", {
@@ -154,7 +160,7 @@ function checkedMs(name: string, value: number): number {
 
 /**
  * A bounded pool that is safe behind a transaction pooler (pgBouncer, Supavisor): nothing depends
- * on session state, so timeouts are set with `set_config(..., true)` inside each transaction,
+ * on session state, so timeouts and the date format are set with `set_config(..., true)` inside each transaction,
  * single statements included, and there are no named prepared statements, LISTEN or session advisory locks.
  */
 export class PlaneCDatabase {
@@ -192,6 +198,7 @@ export class PlaneCDatabase {
     });
     // Without a listener, an idle connection dropped by the pooler would crash the process.
     this.pool.on("error", (error) => options.onIdleError?.({ sqlState: safeDbError(error).sqlState }));
+    this.pool.on("connect", (client) => watchQueries(client, options.onQuery));
     this.gate = new AdmissionGate(
       max,
       options.maxWaiting ?? DEFAULTS.maxWaiting,
@@ -317,7 +324,7 @@ export class PlaneCDatabase {
       // One round trip. Every value in the text is from a fixed list or a checked whole number.
       await send(
         checkout,
-        `begin isolation level ${mode}; select ${limit("statement_timeout", statementMs)}, ${limit("lock_timeout", this.timeouts.lock)}, ${limit("idle_in_transaction_session_timeout", statementMs)}`,
+        `begin isolation level ${mode}; select ${limit("statement_timeout", statementMs)}, ${limit("lock_timeout", this.timeouts.lock)}, ${limit("idle_in_transaction_session_timeout", statementMs)}, ${ISO_DATES}`,
       ).catch((error: unknown) => {
         throw sanitizeQueryError(error);
       });

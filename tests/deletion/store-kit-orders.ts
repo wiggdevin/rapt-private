@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { MAX_DELETION_LIMITS_SUM_SECONDS, resolveHorizonLimits } from "../../src/deletion/horizon.js";
+import { MAX_DELETION_LIMITS_SUM_SECONDS, MAX_TIMESTAMP_MS, resolveHorizonLimits } from "../../src/deletion/horizon.js";
 import {
   checksOf,
   HORIZON_MS,
@@ -162,6 +162,40 @@ const RULES: readonly StoreCheck[] = [
       await old.grant();
       await fixture.clock.advance(HORIZON_MS);
       expect((await old.begin(SHORT_MS)).horizonExpiresAtMs).toBe(fixture.clock.nowMs() + HORIZON_MS);
+    },
+  },
+  {
+    name: "each grant limit extends the settlement time independently",
+    async run(fixture) {
+      for (const key of Object.keys(LIMITS) as (keyof typeof LIMITS)[]) {
+        const { order, other } = await preparedOrder(fixture, [create]);
+        const limits = { ...LIMITS, [key]: LIMITS[key] + 60 };
+        const expiresAtMs = fixture.clock.nowMs() + limits.maxTokenLifeSeconds * 1000;
+        expect(await order.grant(limits), key).toEqual({ ok: true, generation: 1, expiresAtMs });
+        expect(await other.grants(), key).toEqual([{ generation: 1, expiresAtMs, limits }]);
+        // An old expiry cannot hide a store that ignores the token lifetime at the start of deletion.
+        await order.advance(HORIZON_MS);
+        const horizonExpiresAtMs = fixture.clock.nowMs() + HORIZON_MS + 60_000;
+        expect(await order.begin(SHORT_MS), key).toMatchObject({ horizonExpiresAtMs });
+        expect(await other.order(), key).toMatchObject({ horizonExpiresAtMs });
+      }
+    },
+  },
+  {
+    name: "an invalid horizon throws without starting or changing a deletion",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create]);
+      const overflow = MAX_TIMESTAMP_MS - fixture.clock.nowMs() + 1;
+      for (const state of ["ACTIVE", "DELETING"]) {
+        if (state === "DELETING") await order.begin();
+        const before = await other.look();
+        const logs = other.comparable(await other.logs());
+        for (const ms of [NaN, -1, 0.5, Infinity, Number.MAX_SAFE_INTEGER, overflow, null, "3000"] as number[]) {
+          await expect(order.begin(ms), `${state}, ${ms} ms`).rejects.toThrow();
+          expect(await other.look()).toEqual(before);
+          expect(other.comparable(await other.logs())).toEqual(logs);
+        }
+      }
     },
   },
   {
