@@ -3,6 +3,7 @@ export * from "./commands.js";
 export * from "./config.js";
 export * from "./events.js";
 export { FAILURE_CODES, PortError, StripeApiError, type FailureCode, type StripeApiErrorKind } from "./failures.js";
+export * from "./http.js";
 export * from "./intake.js";
 export * from "./memory.js";
 export * from "./ports.js";
