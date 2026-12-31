@@ -184,12 +184,20 @@ Calibration compares the same values and refuses the record. Only `vendorVerifie
 
 What the gate still does **not** detect:
 
-- A stored `print.sku` or `print.printArea` that was changed to another print area with the same settings.
-- A stored measurement that was changed, if the row still agrees with itself. Stored thresholds are the
-  same case and are on the checklist below.
-- Any other change of the configuration, such as a threshold, after a person decided or the gate rejected.
-  Those results still count, on purpose. Automatic approvals do not, because `config_version` holds a hash
-  of the whole configuration.
+- **Another print area with the same settings** in a stored `print.sku` or `print.printArea`.
+- **Any other stored value that was changed so that the row still agrees with itself**, such as a measurement
+  or a threshold (see the checklist below), `decided_at`, or the `config_version` or model name of an
+  exception or a rejection. The values in the first table are always compared. For an exception the copy of
+  the decision in its queue row must have been changed the same way, or the answer is `needs_reevaluation`.
+- **A changed `input_fingerprint`**, in `disposition()`. It does not get the original input, so it has
+  nothing to compare with. `evaluate()` does, and throws `idempotency_conflict`.
+- **A changed queue row that is still valid**, such as a `resolution` that went from `reject` to `approve`.
+  The gate does not compare it with the review events.
+- **Any other change of the configuration, the rules, the model or the QR verifier** after an exception or a
+  rejection was stored. On purpose, these results still count. So an exception that waits while a threshold
+  changes can still be approved, without a new measurement. Automatic approvals do not survive this: they
+  need the same setup, and `config_version` holds a hash of the whole configuration.
+- **Another expected QR payload** for the order. See [Idempotency](#idempotency).
 
 A row in an older shape, without one of these fields, does not validate and answers `needs_reevaluation`.
 Never fill a missing field from today's configuration: that would claim a measurement nobody made. Make

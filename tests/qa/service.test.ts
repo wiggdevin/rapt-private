@@ -6,6 +6,7 @@ import { isConsistentQaDecision } from "../../src/qa/approval.js";
 import { evaluateQaCalibration, sweepEachQaThreshold, sweepQaThresholds, withQaThresholds, type QaCalibrationRecord } from "../../src/qa/calibration.js";
 import { QA_DEFAULT_CONFIG, QaConfigSchema, qaConfigVersion, type QaConfig, type QaPrintArea } from "../../src/qa/config.js";
 import { measureQaPixels } from "../../src/qa/measure.js";
+import { qaMeasuredAsConfigured } from "../../src/qa/measured-against.js";
 import { InMemoryExceptionQueue, InMemoryQaDecisionStore, InMemoryQaOrderState } from "../../src/qa/memory.js";
 import type { MediaReadPort, QaLogEvent, QaMediaSource, QaOrderState, QaOrderStatePort, QrVerifier, VisionModelPort } from "../../src/qa/ports.js";
 import { PixelQrVerifier } from "../../src/qa/qr.js";
@@ -221,7 +222,9 @@ describe("evaluate", () => {
       await expect(service.evaluate({ ...photo(good), expectedFaces } as QaEvaluateInput)).rejects.toEqual(gateError("invalid_input"));
     }
     await expect(service.evaluate({ ...composite(good), qrReadabilityScore: 1 } as QaEvaluateInput)).rejects.toEqual(gateError("invalid_input"));
-    await expect(service.evaluate(composite(good, { sku: "constructor" }))).rejects.toEqual(gateError("unknown_print_area"));
+    for (const unknown of [{ sku: "constructor" }, { sku: "TEST-OTHER" }, { printArea: "constructor" }, { printArea: "back" }]) {
+      await expect(service.evaluate(composite(good, unknown)), JSON.stringify(unknown)).rejects.toEqual(gateError("unknown_print_area"));
+    }
     expect(media.reads).toBe(0);
   });
 });
@@ -1172,14 +1175,28 @@ describe("what a result was measured against", () => {
   it.each([["photo", sharp.bytes, sharp.input], ["composite", good, composite(good)]] as const)("does not accept a stored %s of the shape before the blur reference was kept", async (_name, bytes, input) => {
     const { service, decisions } = setup(bytes);
     const { decision } = await service.evaluate(input);
-    const older = structuredClone(decision) as { measurements: Partial<QaDecisionRecord["measurements"]> };
+    const older = structuredClone(decision) as Omit<QaDecisionRecord, "measurements"> & { measurements: Partial<QaDecisionRecord["measurements"]> };
+    expect(qaMeasuredAsConfigured(decision, SMALL)).toBe(true);
     delete older.measurements.blurReferenceLongSidePx;
+    expect(qaMeasuredAsConfigured(older as QaDecisionRecord, SMALL)).toBe(false); // not only the schema refuses it
     vi.spyOn(decisions, "find").mockResolvedValue(older as never);
     expect(await service.disposition(keyOf(input))).toBe("needs_reevaluation");
     expect((await service.evaluate(input)).outcome).toBe("needs_reevaluation");
     expect(isConsistentQaDecision(older)).toBe(false);
     expect(qaMeasurementProblems(older.measurements)).toEqual(["blurReferenceLongSidePx"]);
     expect(() => evaluateQaCalibration([{ source: "synthetic", label: "good", measurements: older.measurements } as never], SMALL)).toThrow("invalid: measurements.blurReferenceLongSidePx");
+  });
+
+  it.each(["sku", "printArea"] as const)("refuses a stored composite whose %s is not a string, and does not throw", async (name) => {
+    for (const value of [{ toString: null }, [SKU], ["front"], 7, null, undefined]) {
+      const change = (d: QaDecisionRecord) => void Object.assign(d.measurements.print!, { [name]: value });
+      expect(await storedAndApproved(good, composite(good), change), JSON.stringify(value)).toMatchObject(withdrawn);
+      const { service, decisions } = setup(good);
+      const { decision } = await service.evaluate(composite(good));
+      change(decision);
+      vi.spyOn(decisions, "find").mockResolvedValue(decision);
+      expect(await service.disposition(keyOf(composite(good))), JSON.stringify(value)).toBe("needs_reevaluation");
+    }
   });
 
   it("sweeps under one reading of the configuration, also when it answers differently later", async () => {

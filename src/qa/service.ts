@@ -23,7 +23,7 @@ import {
 import { QaDeadlineError, withQaDeadline } from "./deadline.js";
 import { decodeQaImage, inspectQaImage, type QaImageHeader, type QaRaster } from "./decode.js";
 import { measureQaPixels, measureQaRegions } from "./measure.js";
-import { qaChangedPrintSettings, qaPrintAreaOf } from "./measured-against.js";
+import { qaMeasuredAsConfigured, qaPrintAreaOf } from "./measured-against.js";
 import {
   QaOrderStateSchema,
   VisionModelResultSchema,
@@ -217,13 +217,14 @@ export class QaGateService {
     const key = parsed.data;
     const decision = await this.persist(key, (options) => this.deps.decisions.find(key, options));
     if (!decision) return "not_evaluated";
-    if (qaDecisionKey(decision) !== qaDecisionKey(key) || decision.assetKind !== key.assetKind) return "needs_reevaluation";
+    // Validated before any field is used, so a damaged row is refused and cannot throw.
+    if (!isConsistentQaDecision(decision) || qaDecisionKey(decision) !== qaDecisionKey(key) || decision.assetKind !== key.assetKind) return "needs_reevaluation";
     const exception =
       decision.outcome === "exception"
         ? await this.persist(key, (options) => this.deps.exceptions.findByDecision(decision.decisionId, options))
         : null;
     if (!(await this.orderIsCurrent(key))) return "order_not_current"; // read last, so it is the freshest
-    if (!this.approvedByThisSetup(decision) || !this.measuredAsConfigured(decision)) return "needs_reevaluation";
+    if (!this.approvedByThisSetup(decision) || !qaMeasuredAsConfigured(decision, this.config)) return "needs_reevaluation";
     return qaAssetDisposition(decision, exception, this.policy);
   }
 
@@ -267,7 +268,7 @@ export class QaGateService {
       isConsistentQaDecision(decision) &&
       qaDecisionKey(decision) === qaDecisionKey(input) &&
       this.approvedByThisSetup(decision) &&
-      this.measuredAsConfigured(decision) &&
+      qaMeasuredAsConfigured(decision, this.config) &&
       (decision.outcome !== "auto_approve" || unmetQaApprovalConditions(decision, this.policy).length === 0);
     if (!trusted) return { outcome: "needs_reevaluation", reasonCodes: decision.reasonCodes, decision, replayed };
     if (decision.outcome === "exception") await this.persist(input, (options) => this.deps.exceptions.enqueue(decision, options));
@@ -289,18 +290,6 @@ export class QaGateService {
         decision.visionAdapterVersion === vision?.adapterVersion &&
         (decision.qrVerifierId === null || decision.qrVerifierId === qr?.verifier.verifierId))
     );
-  }
-
-  /**
-   * A result means something only next to what it was measured against: the blur reference for a photo,
-   * the print area for a composite. So nothing that was measured against other values is used again,
-   * whatever the result was and whoever approved it. Both kinds need the exact value, because a person
-   * can approve a row that contradicts itself. The row may not have been validated yet.
-   */
-  private measuredAsConfigured({ assetKind, measurements }: QaDecisionRecord): boolean {
-    const composite = assetKind === "print_composite";
-    if (measurements?.blurReferenceLongSidePx !== (composite ? null : this.config.blurReferenceLongSidePx)) return false;
-    return !composite || qaChangedPrintSettings(measurements, this.config)?.length === 0;
   }
 
   /** Reserves memory for the largest allowed file before the first byte is read, then gives back what is not needed. */
