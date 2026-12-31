@@ -7,7 +7,7 @@ import { describeDeletionStore, runCheck, type DeletionStoreFixture } from "./st
 
 /** Counts the pause points of one call and does something at one of them. */
 class PausePoints {
-  passed = 0;
+  private passed = 0;
   private at = 0;
   private action: (() => Promise<void> | void) | undefined;
 
@@ -30,31 +30,42 @@ class PausePoints {
 type OpenStore = (now: () => Date, points: PausePoints) => InMemoryDeletionStore;
 
 /**
- * One process has no second connection, so both are the same store. Point 1 starts both calls in the same instant. The
- * others are where the store reads the clock, and where a faulty store waits between two steps.
+ * One process has no second connection, so both are the same store. The first point is before the store gets the call,
+ * the last one after its write and before the answer. Between them are the points where the store reads the clock, and
+ * where a faulty store waits between two steps.
  */
-function inMemory(open: OpenStore = (now) => new InMemoryDeletionStore(now)): () => Promise<DeletionStoreFixture> {
+function inMemory(
+  open: OpenStore = (now) => new InMemoryDeletionStore(now),
+  startsAt = "2027-01-20T16:00:00.000Z",
+): () => Promise<DeletionStoreFixture> {
   return async () => {
-    let nowMs = Date.parse("2027-01-20T16:00:00.000Z");
+    let nowMs = Date.parse(startsAt);
     const points = new PausePoints();
-    const store = open(() => {
+    const inner = open(() => {
       void points.pause();
       return new Date(nowMs);
     }, points);
+    const store: DurableDeletionStore = new Proxy(inner, {
+      get(_, property) {
+        const method = Reflect.get(inner, property) as (...args: unknown[]) => Promise<unknown>;
+        return async (...args: unknown[]) => {
+          void points.pause();
+          const answer = await method.apply(inner, args);
+          void points.pause();
+          return answer;
+        };
+      },
+    });
     return {
       store,
-      other: store satisfies DurableDeletionStore,
+      other: store,
       clock: {
         nowMs: () => nowMs,
         advance: async (ms) => void (nowMs += ms),
       },
       async overlap(call, meanwhile, point) {
-        if (point === 1) {
-          await Promise.all([call(), meanwhile()]);
-          return true;
-        }
         let running: Promise<void> | undefined;
-        points.arm(point - 1, () => (running = meanwhile()));
+        points.arm(point, () => (running = meanwhile()));
         await call();
         points.disarm();
         await running;
@@ -68,11 +79,8 @@ function inMemory(open: OpenStore = (now) => new InMemoryDeletionStore(now)): ()
         });
         await call();
         points.disarm();
-        return isCut || points.passed === point - 1;
+        return isCut;
       },
-      deleteOrderLogs: async (orderId) => [
-        store.durableDeleteLog.filter((entry) => entry.orderId === orderId).map((entry) => entry.orderGeneration),
-      ],
     };
   };
 }
@@ -80,6 +88,7 @@ function inMemory(open: OpenStore = (now) => new InMemoryDeletionStore(now)): ()
 const CHECKS = [...ORDER_CHECKS, ...COPY_CHECKS];
 
 describeDeletionStore("The in-memory store", inMemory(), CHECKS);
+describeDeletionStore("The in-memory store in 1971", inMemory(undefined, "1971-01-20T16:00:00.000Z"), CHECKS);
 
 /** Stores that do in two steps what has to be one. Between the two they wait, as a second statement would. */
 class FaultyStore extends InMemoryDeletionStore {
@@ -163,5 +172,56 @@ describe("the kit finds a store that", () => {
     for (const { name, run } of CHECKS) await runCheck(open, run).catch((error: unknown) => failures.set(name, error));
     // A crash of the harness is not a find.
     expect(failures.get(failed)).toMatchObject({ name: "AssertionError" });
+  });
+});
+
+const OVERLAPS = [
+  ": ends as if one call had come after the other",
+  ": is seen by another connection as a whole or not at all",
+];
+const CUTS = [": is all or nothing when the connection is lost, and can be repeated"];
+type Harness = Pick<DeletionStoreFixture, "overlap" | "cut">;
+interface UselessHarness {
+  replace(real: Harness): Partial<Harness>;
+  checks: string[];
+  says: RegExp;
+}
+
+/** Each of them would let every store pass, faulty or not. */
+const USELESS_HARNESSES: Record<string, UselessHarness> = {
+  "never pauses a call": {
+    replace: () => ({
+      overlap: (call) => call().then(() => false),
+      cut: (call) => call().then(() => false),
+    }),
+    checks: [...OVERLAPS, ...CUTS],
+    says: /^Harness: the call has no pause point/,
+  },
+  "starts the second call after the first one": {
+    replace: () => ({ overlap: (call, meanwhile, point) => call().then(meanwhile).then(() => point === 1) }),
+    checks: OVERLAPS,
+    says: /^Harness: at pause point 1 the two calls did not overlap/,
+  },
+  "reports a cut and still gives the answer": {
+    replace: () => ({ cut: (call, point) => call().then(() => point === 1) }),
+    checks: CUTS,
+    says: /^Harness: the call got its answer after the cut/,
+  },
+  "never cuts between the commit and the answer": {
+    replace: (real) => ({ cut: (call, point) => (point === 1 ? real.cut(call, 1) : call().then(() => false)) }),
+    checks: CUTS,
+    says: /^Harness: the call has to be cut before and after its commit/,
+  },
+};
+
+describe("the kit refuses a harness that", () => {
+  it.each(Object.entries(USELESS_HARNESSES))("%s", async (_, { replace, checks, says }) => {
+    const open = async () => {
+      const real = await inMemory()();
+      return { ...real, ...replace(real) };
+    };
+    const affected = CHECKS.filter(({ name }) => checks.some((ending) => name.endsWith(ending)));
+    expect(affected.length).toBeGreaterThan(0);
+    for (const { run } of affected) await expect(runCheck(open, run)).rejects.toThrow(says);
   });
 });

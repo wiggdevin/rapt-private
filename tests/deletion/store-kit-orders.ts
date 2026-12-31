@@ -9,6 +9,7 @@ import {
   type Step,
   type StoreCase,
   type StoreCheck,
+  WHOLE_DELETION,
 } from "./store-kit.js";
 
 /** Far shorter than any grant needs. */
@@ -48,7 +49,7 @@ const CASES: readonly StoreCase[] = [
 
 const RULES: readonly StoreCheck[] = [
   {
-    name: "an order starts ACTIVE at generation 1, and is created once",
+    name: "an order starts ACTIVE at generation 1, and creating it again changes nothing, whatever its state",
     async run(fixture) {
       const { order, other } = newOrder(fixture);
       const active = {
@@ -61,8 +62,14 @@ const RULES: readonly StoreCheck[] = [
       expect(await order.create()).toEqual(active);
       await order.promote();
       expect(await other.create()).toEqual({ ...active, inFlightPromotions: 1 });
-      await order.begin();
-      expect(await order.create()).toEqual(await other.order());
+      await order.release();
+      const [start, ...rest] = WHOLE_DELETION;
+      for (const [deletionState, steps] of [["DELETING", [start!]], ["DELETED", rest]] as const) {
+        for (const step of steps) await step(order);
+        const before = await order.look();
+        expect(await other.create()).toMatchObject({ deletionState, orderGeneration: 2 });
+        expect(await order.look()).toEqual(before);
+      }
       await expect(fixture.store.createActiveOrder("a/b")).rejects.toThrow();
     },
   },
@@ -111,6 +118,7 @@ const RULES: readonly StoreCheck[] = [
     name: "the horizon waits for every grant under its own limits, however old it is and whatever the clock did",
     async run(fixture) {
       const { order } = await preparedOrder(fixture, [create]);
+      await order.grant();
       await order.grant(resolveHorizonLimits({ maxJobRuntimeSeconds: 5_000 }));
       await order.grant();
       const startMs = fixture.clock.nowMs();
@@ -148,7 +156,7 @@ const RULES: readonly StoreCheck[] = [
       const longer = { ...deleting, horizonExpiresAtMs: startMs + HORIZON_MS + 1 };
       expect(await order.begin(HORIZON_MS + 1)).toEqual(longer);
       expect(await other.order()).toEqual(longer);
-      expect(await order.revisions()).toHaveLength(1);
+      expect(await order.revisions()).toMatchObject([{ revision: 1, status: "PROVISIONAL" }]);
     },
   },
 ];
