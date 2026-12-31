@@ -69,8 +69,24 @@ const greeting = (name: string | undefined): string => (name ? `Hi ${name},` : "
 
 const normalised = (url: string): string => new URL(url).toString();
 
-describe.each(Object.entries(GENERATORS))("%s with generated input", SUITE, (_name, generate) => {
-  const cases = (s: Source): Case => ({ request: generate(s), config: inputs.config(s) });
+/** Corrected receipts render only when the send config allows them. */
+const correctionsOn = (s: Source): EmailSendConfig => ({ ...inputs.config(s), allowCorrectedReceipts: true });
+
+const CASES: Array<[name: string, cases: (s: Source) => Case]> = [
+  ...Object.entries(GENERATORS).map(([name, generate]): [string, (s: Source) => Case] => [
+    name,
+    (s) => ({ request: generate(s), config: inputs.config(s) }),
+  ]),
+  [
+    "corrected deletion_receipt",
+    (s) => ({
+      request: { template: "deletion_receipt", data: inputs.correctedDeletionReceipt(s) },
+      config: correctionsOn(s),
+    }),
+  ],
+];
+
+describe.each(CASES)("%s with generated input", SUITE, (_name, cases) => {
 
   it("has a text body that is exactly what the HTML body says", () => {
     forAll(
@@ -221,7 +237,13 @@ describe("what both bodies show matches the input", SUITE, () => {
     });
   });
 
-  it("deletion receipt: status, times, every copy, the refund and no link", () => {
+  it.each([
+    ["deletion receipt", caseOf(inputs.deletionReceipt)],
+    [
+      "corrected deletion receipt",
+      (s: Source) => ({ data: inputs.correctedDeletionReceipt(s), config: correctionsOn(s) }),
+    ],
+  ])("%s: status, revisions, times, every copy, the refund and no link", (_name, cases) => {
     const labels = {
       ai_vendor: "AI image provider",
       downloaded_print_composite: "Downloaded print file",
@@ -232,19 +254,30 @@ describe("what both bodies show matches the input", SUITE, () => {
       outstanding: "Deletion requested, awaiting confirmation",
       not_applicable: "No copy was held",
     } as const;
-    forAll(caseOf(inputs.deletionReceipt), ({ data, config }) => {
+    forAll(cases, ({ data, config }) => {
       const rendered = render({ request: { template: "deletion_receipt", data }, config });
       const { read } = rendered;
       const final = data.status === "FINAL";
-      const lead = data.refund ? "Refund and deletion receipt" : "Deletion receipt";
+      const corrects = data.correctsRevision;
+      const corrected = corrects !== undefined;
+      const receiptLead = data.refund ? "Refund and deletion receipt" : "Deletion receipt";
+      const lead = corrected ? "Corrected deletion receipt" : receiptLead;
       const suffix = final ? "final" : "provisional";
       expectFrame(rendered, config, {
         subject: `${lead} for order ${data.orderId} (${suffix})`,
         fallback: `${lead} (${suffix})`,
-        heading: final ? "Your digital files are deleted" : "Your deletion is in progress",
-        preheader: final
-          ? "Every digital copy listed in this receipt is accounted for. This is your final receipt."
-          : "Your media is deleted from our storage. A final receipt will follow.",
+        heading: corrected
+          ? "Correction to your deletion receipt"
+          : final
+            ? "Your digital files are deleted"
+            : "Your deletion is in progress",
+        preheader: corrected
+          ? final
+            ? "This replaces an earlier final receipt. Every digital copy it lists is accounted for."
+            : "This replaces an earlier final receipt. A corrected final receipt will follow."
+          : final
+            ? "Every digital copy listed in this receipt is accounted for. This is your final receipt."
+            : "Your media is deleted from our storage. A final receipt will follow.",
         reason: `You are receiving this email because a deletion was requested for ${brandOf(config)} order ${data.orderId}.`,
         kind: ORDER_KIND,
       });
@@ -254,18 +287,24 @@ describe("what both bodies show matches the input", SUITE, () => {
       const listed =
         outstanding.length > 1 ? `${outstanding.slice(0, -1).join(", ")} and ${outstanding.at(-1)}` : outstanding[0];
       const said = paragraphs(read).join("\n");
+      const finalName = corrected ? "corrected final receipt" : "final receipt";
       expect(said).toContain(
         final
-          ? "every digital copy listed below is accounted for. This is your final receipt."
-          : `Deletion is not yet confirmed for: ${listed}. We will send a final receipt`,
+          ? `every digital copy listed below is accounted for. This is your ${finalName}.`
+          : `Deletion is not yet confirmed for: ${listed}. We will send a ${finalName}`,
       );
-      expect(said).toContain(
-        `Our storage was verified empty on ${dateTime(data.internalPrefixEmptyVerifiedAt)}, and we cannot restore the media.`,
+      const verified = `Our storage was verified empty on ${dateTime(data.internalPrefixEmptyVerifiedAt)}`;
+      expect(said).toContain(corrected && !final ? `${verified}. No action` : `${verified}, and we cannot restore the media.`);
+      expect(said.includes(`(revision ${corrects})`)).toBe(corrected);
+      expect(rendered.email.idempotencyKey).toBe(
+        `deletion_receipt/${data.receiptId}/${final ? "final" : "provisional"}${corrected ? `/corrects-${corrects}` : ""}`,
       );
       expect(rows(read)).toEqual(
         present([
           ["Order number", data.orderId],
           ["Receipt number", data.receiptId],
+          ["Receipt revision", data.revision !== undefined && String(data.revision)],
+          ["Replaces final revision", corrected && String(corrects)],
           ["Receipt status", data.status === "FINAL" ? "Final" : "Provisional"],
           ["Our storage verified empty", dateTime(data.internalPrefixEmptyVerifiedAt)],
           ...(Object.keys(labels) as Array<keyof typeof labels>).map((key): [string, string] => [

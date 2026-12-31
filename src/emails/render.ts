@@ -75,6 +75,12 @@ export interface EmailSendConfig {
    * carrier hosts when given. A link on any other host is left out of the email.
    */
   trackingHosts?: readonly string[];
+  /**
+   * Lets a corrected deletion receipt (one with `correctsRevision`) be rendered.
+   * Off unless set to `true`: whether customers are emailed a correction is the
+   * owner's decision.
+   */
+  allowCorrectedReceipts?: boolean;
 }
 
 const DEFAULT_BRAND_NAME = "Rapt Cards";
@@ -207,6 +213,7 @@ const configSchema = z
       .min(1)
       .max(50)
       .default([...DEFAULT_TRACKING_HOSTS]),
+    allowCorrectedReceipts: z.boolean().default(false),
   })
   .strict();
 
@@ -214,6 +221,15 @@ function parse<S extends z.ZodTypeAny>(schema: S, value: unknown, what: string):
   const result = schema.safeParse(value);
   if (!result.success) throw new EmailValidationError(what, result.error);
   return result.data as z.output<S>;
+}
+
+function correctionsAreOff(): EmailValidationError {
+  const issue: z.ZodIssue = {
+    code: z.ZodIssueCode.custom,
+    path: ["correctsRevision"],
+    message: "corrected receipts are off: the send config does not set allowCorrectedReceipts",
+  };
+  return new EmailValidationError("deletion_receipt data", new z.ZodError([issue]));
 }
 
 /** A known carrier's host, on the default port. */
@@ -225,7 +241,7 @@ function isCarrierLink(trackingUrl: string, allowed: readonly string[]): boolean
 function buildContent(
   request: EmailRequest,
   ctx: TemplateContext,
-  trackingHosts: readonly string[],
+  config: z.output<typeof configSchema>,
 ): TemplateContent {
   switch (request.template) {
     case "order_confirmation":
@@ -233,13 +249,16 @@ function buildContent(
     case "card_shipped": {
       const { trackingUrl, ...data } = parse(cardShippedSchema, request.data, "card_shipped data");
       // A link elsewhere is left out, and the customer still hears that the card shipped.
-      const usable = trackingUrl !== undefined && isCarrierLink(trackingUrl, trackingHosts);
+      const usable = trackingUrl !== undefined && isCarrierLink(trackingUrl, config.trackingHosts);
       return cardShipped(usable ? { ...data, trackingUrl } : data, ctx);
     }
     case "gift_received":
       return giftReceived(parse(giftReceivedSchema, request.data, "gift_received data"), ctx);
-    case "deletion_receipt":
-      return deletionReceipt(parse(deletionReceiptSchema, request.data, "deletion_receipt data"), ctx);
+    case "deletion_receipt": {
+      const data = parse(deletionReceiptSchema, request.data, "deletion_receipt data");
+      if (data.correctsRevision !== undefined && !config.allowCorrectedReceipts) throw correctionsAreOff();
+      return deletionReceipt(data, ctx);
+    }
     case "refund_issued":
       return refundIssued(parse(refundIssuedSchema, request.data, "refund_issued data"), ctx);
     case "order_cancelled":
@@ -310,7 +329,7 @@ export interface FenceReceiptRecord {
  */
 export function toDeletionReceiptInput(
   record: FenceReceiptRecord,
-  extras: Pick<DeletionReceiptInput, "customerName" | "refund"> = {},
+  extras: Pick<DeletionReceiptInput, "customerName" | "refund" | "revision" | "correctsRevision"> = {},
 ): DeletionReceiptInput {
   return parse(deletionReceiptSchema, { ...record, ...extras }, "deletion_receipt data");
 }
@@ -325,7 +344,7 @@ export function toDeletionReceiptInput(
 export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig): RenderedEmail {
   const config = parse(configSchema, sendConfig, "send config");
   const brandName = singleLine(config.brandName);
-  const content = buildContent(request, { brandName, helpUrl: config.helpUrl }, config.trackingHosts);
+  const content = buildContent(request, { brandName, helpUrl: config.helpUrl }, config);
 
   const fullSubject = singleLine(content.subject);
   const subject = fullSubject.length <= MAX_SUBJECT_LENGTH ? fullSubject : content.fallbackSubject;

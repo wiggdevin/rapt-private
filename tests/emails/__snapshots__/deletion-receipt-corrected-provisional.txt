@@ -1,0 +1,30 @@
+Rapt Cards
+
+CORRECTION TO YOUR DELETION RECEIPT
+
+Hi Sample Buyer,
+
+This replaces the final receipt issued earlier for this order (revision 3). After that receipt, we learned of a copy that it did not account for.
+
+The photos and personalized media for this order have been deleted from our storage. Deletion is not yet confirmed for: Print partner. We will send a corrected final receipt once every digital copy listed below is confirmed.
+
+Order number: ord_test_1001
+Receipt number: del-ord_test_1001-g2
+Receipt revision: 4
+Replaces final revision: 3
+Receipt status: Provisional
+Our storage verified empty: January 20, 2027 at 16:45 UTC
+AI image provider: Deleted and confirmed
+Downloaded print file: No copy was held
+Print partner: Deletion requested, awaiting confirmation
+Receipt issued: January 20, 2027 at 16:45 UTC
+
+This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.
+
+Keep this email as your record. Our storage was verified empty on January 20, 2027 at 16:45 UTC. No action is needed from you.
+
+--
+You are receiving this email because a deletion was requested for Rapt Cards order ord_test_1001.
+This is a service message about your order, not marketing.
+Questions? Email help@example.com.
+Rapt Cards · https://raptcards.com/

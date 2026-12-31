@@ -44,6 +44,30 @@ second record. Before rendering, the caller must make sure that:
 Pass a fence record through `toDeletionReceiptInput(record, extras)`. It returns
 the renderer's input type, or throws if the record is not sendable.
 
+### Corrected receipts
+
+A FINAL revision is never edited. When a copy is found after one, a new
+PROVISIONAL revision supersedes it and a new FINAL one follows. Two optional
+fields cover this:
+
+- `revision`: the number of the revision being sent. Shown when given.
+- `correctsRevision`: the number of the FINAL revision being replaced. It must be
+  lower than `revision`, and a correction carries no `refund`.
+
+Corrected receipts are off by default: rendering one throws unless the send
+config sets `allowCorrectedReceipts: true`. Whether customers are emailed a
+correction is the owner's decision.
+
+A corrected receipt's idempotency key is
+`deletion_receipt/{receiptId}/{provisional|final}/corrects-{correctsRevision}`,
+so it cannot collide with the receipt it replaces, and a second correction of the
+same receipt gets its own.
+
+Once a receipt has had a FINAL revision, pass `correctsRevision` with every later
+one, and only for a copy found after it, which is what the email says happened.
+Without it the email reads as the first receipt and has the first receipt's key,
+so the mailer may drop it, or send it later as if nothing had changed.
+
 ## What is deliberately refused
 
 No email may carry a card link, because a card's code is its key.

@@ -207,7 +207,15 @@ export function deletionReceipt(s: Source): DeletionReceiptInput {
       currency: s.pick(["USD", "usd"]),
       destination: s.optional(() => text(s, 80)),
     })),
+    revision: s.optional(() => 1 + s.int(1000)),
   };
+}
+
+/** A receipt that replaces an earlier FINAL one. It carries no refund. */
+export function correctedDeletionReceipt(s: Source): DeletionReceiptInput {
+  const { refund: _refund, revision: _revision, ...data } = deletionReceipt(s);
+  const correctsRevision = 1 + s.int(1000);
+  return { ...data, revision: correctsRevision + 1 + s.int(1000), correctsRevision };
 }
 
 export function refundIssued(s: Source): RefundIssuedInput {

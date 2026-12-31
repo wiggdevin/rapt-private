@@ -322,6 +322,8 @@ export const giftReceivedSchema = z
   })
   .strict();
 
+const revisionNumber = z.number().int().positive().safe();
+
 const externalCopyStatus = z.enum(["not_applicable", "outstanding", "confirmed"]);
 
 const externalCopies = z
@@ -370,9 +372,32 @@ export const deletionReceiptSchema = z
     finalizedAt: isoTimestamp.optional(),
     externalCopies,
     refund: refundDetails.optional(),
+    /** Number of this receipt revision, shown in the email when given. */
+    revision: revisionNumber.optional(),
+    /**
+     * Set on every revision that follows a FINAL one because another copy was
+     * found: the number of that FINAL revision. It turns the email into a
+     * correction, which renders only if the send config allows it.
+     */
+    correctsRevision: revisionNumber.optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
+    if (value.correctsRevision !== undefined) {
+      if (value.revision === undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["revision"], message: "required with correctsRevision" });
+      } else if (value.correctsRevision >= value.revision) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["correctsRevision"],
+          message: "must be lower than revision",
+        });
+      }
+      // The earlier receipt stated the refund. Repeating it here would read as a second one.
+      if (value.refund !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["refund"], message: "must be absent on a correction" });
+      }
+    }
     const outstanding = Object.values(value.externalCopies).includes("outstanding");
     if (value.status === "FINAL" && outstanding) {
       ctx.addIssue({
