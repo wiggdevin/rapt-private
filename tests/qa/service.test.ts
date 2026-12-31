@@ -574,6 +574,8 @@ describe("approval policy", () => {
       (r: typeof row) => (r.configVersion = "unknown"),
       (r: typeof row) => (r.assetSha256 = "b".repeat(64)),
       (r: typeof row) => (r.visionModelVersion = "test-2"),
+      (r: typeof row) => (r.thresholds.minSafeMarginIn = -1),
+      (r: typeof row) => (r.thresholds.rejectBelowShortSidePx = r.thresholds.minShortSidePx + 1),
       (r: typeof row) => (r.visionModelId = null),
       (r: typeof row) => (r.qrVerifierId = "another"),
       (r: typeof row) => (r.qrVerifierId = null),
