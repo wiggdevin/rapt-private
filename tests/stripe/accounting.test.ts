@@ -11,6 +11,7 @@ import {
   CHARGE_ID,
   dispute,
   harness,
+  openPage,
   order,
   ORDER_ID,
   PAYMENT_ID,
@@ -242,6 +243,82 @@ describe("refund accounting", () => {
       },
     });
     expect(h.orders.unmatched()).toHaveLength(1);
+  });
+
+  describe("with the intent of one payment and the charge of another", () => {
+    const SECOND = "ord_200";
+    const mixed = { payment_intent: PAYMENT_ID, charge: "ch_200" };
+    const other = { id: "cs_test_200", payment_intent: "pi_200", metadata: { order_id: SECOND } };
+    const twoOrders = () => {
+      const h = harness();
+      h.orders.addOrder(order({ orderId: SECOND }));
+      void openPage(h.orders, SECOND, other.id);
+      return h;
+    };
+    /** The other way round. Now the first payment on record matches by its charge. */
+    const crossed = { payment_intent: "pi_200", charge: CHARGE_ID };
+    /** With the whole charge in it, which Stripe can send in place of the id. */
+    const expanded = { payment_intent: PAYMENT_ID, charge: { id: "ch_200", object: "charge" } };
+    const events: [string, string, Record<string, unknown>, string][] = [
+      ["a refund total", "charge.refunded", charge({ id: "ch_200" }), "refund"],
+      ["a crossed refund total", "charge.refunded", charge({ payment_intent: "pi_200" }), "refund"],
+      ["an expanded refund total", "charge.refunded", charge({ payment_intent: { id: "pi_200" } }), "refund"],
+      ["one refund", "refund.updated", refund(mixed), "refund"],
+      ["one crossed refund", "refund.updated", refund(crossed), "refund"],
+      ["one expanded refund", "refund.created", refund(expanded), "refund"],
+      ["a dispute", "charge.dispute.created", dispute(mixed), "dispute"],
+      ["a crossed dispute", "charge.dispute.created", dispute(crossed), "dispute"],
+      ["an expanded dispute", "charge.dispute.updated", dispute(expanded), "dispute"],
+    ];
+    const emptyBooks = { refundedTotal: null, fullyRefunded: false, refunds: {}, disputes: {} };
+
+    it.each(events)("holds both cards for %s and books it for neither", async (_, type, object, hold) => {
+      const h = twoOrders();
+      for (const event of [paid(), paid(other)]) await h.deliver(event);
+      await h.processor.drain();
+      expect([await h.playable(), await h.playable(SECOND)]).toEqual([true, true]);
+      const event = stripeEvent(type, object);
+      await h.deliver(event);
+      expect((await h.processor.drain()).needsReview).toEqual([
+        { eventId: event.id, reason: "payment_reference_conflict", hold },
+      ]);
+      for (const orderId of [ORDER_ID, SECOND]) {
+        expect(await h.playable(orderId)).toBe(false);
+        expect(h.orders.payment(orderId)).toMatchObject(emptyBooks);
+      }
+      expect(h.orders.unmatched()).toEqual([]);
+    });
+
+    it.each(events)("says so on both payments when %s came first, and keeps it aside", async (_, type, object) => {
+      const h = twoOrders();
+      // One that is plainly about the first payment, one that does not fit it, and the mixed one.
+      const fits = stripeEvent("refund.updated", refund({ id: "re_fits", amount: 400 }));
+      const misfit = stripeEvent("refund.updated", refund({ id: "re_misfit", amount: 1900 }));
+      for (const event of [stripeEvent(type, object), fits, misfit]) await h.deliver(event);
+      expect(await h.processor.drain()).toMatchObject({ processed: 3, needsReview: [] });
+      for (const [event, orderId] of [
+        [paid(), ORDER_ID],
+        [paid(other), SECOND],
+      ] as const) {
+        await h.deliver(event);
+        expect((await h.processor.drain()).needsReview).toEqual([
+          { eventId: event.id, reason: "payment_reference_conflict", hold: null },
+        ]);
+        expect(await h.playable(orderId)).toBe(false);
+      }
+      expect(h.orders.payment(ORDER_ID)).toMatchObject({ ...emptyBooks, refunds: { re_fits: { amount: usd(400) } } });
+      expect(h.orders.payment(SECOND)).toMatchObject(emptyBooks);
+      expect(h.orders.unmatched()).toHaveLength(1);
+    });
+
+    it("is not suspected when the refund names only one of the two", async () => {
+      const h = harness();
+      await h.deliver(paid());
+      await h.deliver(stripeEvent("refund.updated", refund({ charge: null })));
+      await h.deliver(stripeEvent("refund.updated", refund({ id: "re_2", amount: 1, status: "pending" })));
+      expect((await h.processor.drain()).needsReview).toEqual([]);
+      expect(Object.keys(h.orders.payment(ORDER_ID)?.refunds ?? {})).toEqual(["re_100", "re_2"]);
+    });
   });
 
   it("only ever raises the refunded total", async () => {
