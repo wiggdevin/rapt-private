@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { bigint, boolean, check, index, integer, jsonb, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import type { ApiVersionIndicator, HandledEvent, InboxLane, StripeFacts } from "../../stripe/events.js";
 import type { HoldKind } from "../../stripe/restrictions.js";
-import { codeWord, createdAtColumn, HOLD_KINDS, oneOf, stripeId, tstz, usableTimes } from "./columns.js";
+import { codeWord, createdAtColumn, HOLD_KINDS, oneOf, stripeId, tstz } from "./columns.js";
 
 /** What `claim` can hand out. The index below serves only a query that says it in the same words. */
 export const claimable = sql`status in ('waiting', 'leased')`;
@@ -45,18 +45,25 @@ export const stripeEvents = pgTable(
     index("stripe_events_claim_idx").on(t.lane, t.dueAt, t.id).where(claimable),
     index("stripe_events_intent_idx").on(t.stripePaymentIntentId),
     index("stripe_events_charge_idx").on(t.stripeChargeId),
-    check("stripe_events_event_check", stripeId("event_id")),
+    check("stripe_events_event_check", sql`"event_id" ~ '^evt_[A-Za-z0-9_]{1,250}$'`),
     check("stripe_events_type_check", sql`type ~ '^[a-z0-9_.]{1,120}$'`),
-    check("stripe_events_times_check", sql`${usableTimes("occurred_at")} and isfinite(due_at)`),
+    check(
+      "stripe_events_times_check",
+      sql`occurred_at >= '1970-01-01 00:00:01+00' and occurred_at < '10000-01-01 00:00:00+00' and occurred_at = date_trunc('second', occurred_at) and isfinite(due_at)`,
+    ),
     check("stripe_events_version_check", oneOf("api_version", ["pinned", "other", "missing"])),
     check("stripe_events_handled_check", sql`num_nonnulls(facts, start_lane, lane) = case status when 'ignored' then 0 else 3 end`),
     check(
       "stripe_events_facts_check",
-      sql`jsonb_typeof(facts) = 'object' and (stripe_payment_intent_id, stripe_charge_id) is not distinct from (facts ->> 'paymentIntentId', facts ->> 'chargeId') and ${stripeId("stripe_payment_intent_id")} and ${stripeId("stripe_charge_id")}`,
+      sql`jsonb_typeof(facts) = 'object' and coalesce(jsonb_typeof(facts -> 'paymentIntentId'), 'null') in ('string', 'null') and coalesce(jsonb_typeof(facts -> 'chargeId'), 'null') in ('string', 'null') and (stripe_payment_intent_id, stripe_charge_id) is not distinct from (facts ->> 'paymentIntentId', facts ->> 'chargeId') and ${stripeId("stripe_payment_intent_id")} and ${stripeId("stripe_charge_id")}`,
     ),
     check(
       "stripe_events_lane_check",
       sql`${oneOf("start_lane", ["restricting", "standard"])} and (lane = start_lane or (start_lane = 'restricting' and lane = 'accounting'))`,
+    ),
+    check(
+      "stripe_events_kind_lane_check",
+      sql`status = 'ignored' or start_lane = 'restricting' or (coalesce(facts ->> 'kind', '') not in ('charge_refunded', 'refund', 'dispute') and type not in ('charge.refunded', 'refund.created', 'refund.updated', 'refund.failed', 'charge.dispute.created', 'charge.dispute.updated', 'charge.dispute.closed'))`,
     ),
     check("stripe_events_status_check", oneOf("status", ["waiting", "leased", "ignored", "processed", "needs_review"])),
     check("stripe_events_attempt_check", sql`case status when 'ignored' then attempt = 0 when 'waiting' then attempt >= 0 else attempt > 0 end`),

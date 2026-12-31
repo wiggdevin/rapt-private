@@ -27,14 +27,14 @@ never change, and it cannot delete a row.
 | Refused with | When |
 |---|---|
 | `stripe_events_starts_new` | An event is not stored as new in its first lane, or as `ignored` |
-| `stripe_events_steps` | A step that the inbox does not have. A claim adds one attempt, only a leased event is finished or put back, and a finished one stays as it is, except that a review can wait again |
+| `stripe_events_steps` | A step that the inbox does not have. A claim adds one attempt, only a leased event is finished or put back, a restricting event cannot become `processed` before moving to `accounting`, a review requeue keeps its lane, the application cannot move `due_at` without a step, and a finished event stays as it is, except that a review can wait again |
 | `stripe_events_restricted` | A refund or dispute that names a payment has no restriction of its own, pending or permanent, for the same two ids when the transaction commits |
 | `stripe_events_handover` | An event goes to `accounting` before its permanent restriction, for the same two ids, is in |
-| `stripe_events_…_check` | Parts that do not belong together, such as an ignored event with a lane, a review without a reason, or a hold without a review |
+| `stripe_events_…_check` | Parts that do not belong together, such as an ignored event with a lane, a refund or dispute starting in `standard`, non-string payment references in `facts`, a review without a reason, or a hold without a review |
 
-The parser and the tables accept the same dates and ids: a creation time from 1 to the last second of the year 9999, event
-ids of up to 254 characters, other Stripe ids of up to 255, and an order id that starts with a letter or a digit. Change
-both together.
+The parser and the tables accept the same dates and ids: a creation time in whole seconds from 1 to the last second of the
+year 9999, event ids starting with `evt_` of up to 254 characters, other Stripe ids of up to 255, and an order id that starts
+with a letter or a digit. Change both together.
 
 ## The adapter
 
@@ -45,8 +45,10 @@ both together.
 - `claim` skips rows that are locked, and reads `stripe_events_claim_idx` in the order of `due_at` and `id`.
 - None of them takes a lock that a payment, a refund, a dispute or an order takes.
 - **Timeouts.** A statement gets 6 seconds, and a wait for a lock the 5 seconds of the pool. Both are below the 10 seconds
-  of `callTimeoutMs`. A wait for a free connection is not: the default of `waitTimeoutMs` is 15 seconds. Whoever builds the
-  pool sets it lower. The restricting lane needs a pool of its own.
+  of `callTimeoutMs`. A wait for a free connection is not: the default of `waitTimeoutMs` is 15 seconds. Nor is the pool's
+  client-side `query_timeout` (default 12 seconds), which per-transaction `statementTimeoutMs` does not shorten. Whoever
+  builds an inbox pool sets `waitTimeoutMs` lower than `callTimeoutMs` and `statementTimeoutMs` to 6,000 ms or less. The
+  restricting lane needs a pool of its own.
 - **To run a review again,** set `status` to `waiting`, `hold` to null and `due_at` to now. It stays in its lane.
 
 `atStep`, an option of `PlaneCDatabase`, is for [the conformance kit](../stripe/conformance.md). It is awaited before every

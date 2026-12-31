@@ -17,13 +17,14 @@ CREATE TABLE "stripe_events" (
 	"note" text,
 	"hold" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "stripe_events_event_check" CHECK ("event_id" ~ '^[A-Za-z0-9_]{1,255}$'),
+	CONSTRAINT "stripe_events_event_check" CHECK ("event_id" ~ '^evt_[A-Za-z0-9_]{1,250}$'),
 	CONSTRAINT "stripe_events_type_check" CHECK (type ~ '^[a-z0-9_.]{1,120}$'),
-	CONSTRAINT "stripe_events_times_check" CHECK (occurred_at >= '1970-01-01 00:00:00+00' and occurred_at < '10000-01-01 00:00:00+00' and isfinite(due_at)),
+	CONSTRAINT "stripe_events_times_check" CHECK (occurred_at >= '1970-01-01 00:00:01+00' and occurred_at < '10000-01-01 00:00:00+00' and occurred_at = date_trunc('second', occurred_at) and isfinite(due_at)),
 	CONSTRAINT "stripe_events_version_check" CHECK ("api_version" in ('pinned', 'other', 'missing')),
 	CONSTRAINT "stripe_events_handled_check" CHECK (num_nonnulls(facts, start_lane, lane) = case status when 'ignored' then 0 else 3 end),
-	CONSTRAINT "stripe_events_facts_check" CHECK (jsonb_typeof(facts) = 'object' and (stripe_payment_intent_id, stripe_charge_id) is not distinct from (facts ->> 'paymentIntentId', facts ->> 'chargeId') and "stripe_payment_intent_id" ~ '^[A-Za-z0-9_]{1,255}$' and "stripe_charge_id" ~ '^[A-Za-z0-9_]{1,255}$'),
+	CONSTRAINT "stripe_events_facts_check" CHECK (jsonb_typeof(facts) = 'object' and coalesce(jsonb_typeof(facts -> 'paymentIntentId'), 'null') in ('string', 'null') and coalesce(jsonb_typeof(facts -> 'chargeId'), 'null') in ('string', 'null') and (stripe_payment_intent_id, stripe_charge_id) is not distinct from (facts ->> 'paymentIntentId', facts ->> 'chargeId') and "stripe_payment_intent_id" ~ '^[A-Za-z0-9_]{1,255}$' and "stripe_charge_id" ~ '^[A-Za-z0-9_]{1,255}$'),
 	CONSTRAINT "stripe_events_lane_check" CHECK ("start_lane" in ('restricting', 'standard') and (lane = start_lane or (start_lane = 'restricting' and lane = 'accounting'))),
+	CONSTRAINT "stripe_events_kind_lane_check" CHECK (status = 'ignored' or start_lane = 'restricting' or (coalesce(facts ->> 'kind', '') not in ('charge_refunded', 'refund', 'dispute') and type not in ('charge.refunded', 'refund.created', 'refund.updated', 'refund.failed', 'charge.dispute.created', 'charge.dispute.updated', 'charge.dispute.closed'))),
 	CONSTRAINT "stripe_events_status_check" CHECK ("status" in ('waiting', 'leased', 'ignored', 'processed', 'needs_review')),
 	CONSTRAINT "stripe_events_attempt_check" CHECK (case status when 'ignored' then attempt = 0 when 'waiting' then attempt >= 0 else attempt > 0 end),
 	CONSTRAINT "stripe_events_result_check" CHECK ("note" ~ '^[a-z_]{1,64}$' and case when status = 'needs_review' then note is not null when status in ('processed', 'ignored') then note is null else true end),
@@ -52,12 +53,17 @@ begin
     return new;
   end if;
   if (new.lane, new.status, new.attempt, new.note, new.hold) is not distinct from (old.lane, old.status, old.attempt, old.note, old.hold) then
+    if new.due_at is distinct from old.due_at
+       and not (select pg_has_role(current_user, relowner, 'usage') from pg_class where oid = tg_relid) then
+      perform public.rapt_refuse('stripe_events_steps', 'a due time changes only with a step');
+    end if;
     return new;
   end if;
   if (old.status, new.status) not in (('waiting', 'leased'), ('leased', 'leased'), ('leased', 'waiting'), ('leased', 'processed'),
       ('leased', 'needs_review'), ('needs_review', 'waiting'))
+     or (old.lane = 'restricting' and new.status = 'processed')
      or new.attempt <> old.attempt + (new.status = 'leased')::integer
-     or (new.lane <> old.lane and (new.lane, new.status) <> ('accounting', 'waiting')) then
+     or (new.lane <> old.lane and (old.status, new.lane, new.status) <> ('leased', 'accounting', 'waiting')) then
     perform public.rapt_refuse('stripe_events_steps', 'an event is claimed, and then finished or put back');
   end if;
   if new.lane <> old.lane and num_nonnulls(new.stripe_payment_intent_id, new.stripe_charge_id) > 0

@@ -97,8 +97,10 @@ describeWithDatabase("the Stripe inbox", (t) => {
     it("takes no row whose parts do not belong together", async () => {
       const wrong: Array<[rule: string, overrides: Row]> = [
         ["event_check", { event_id: "evt-1" }], ["event_check", { event_id: "" }], ["event_check", { event_id: `${long("evt_")}x` }],
+        ["event_check", { event_id: "pi_1" }], ["event_check", { event_id: "evt_" }],
         ["type_check", { type: "Refund" }], ["type_check", { type: "" }], ["type_check", { type: "a".repeat(121) }],
-        ["times_check", { occurred_at: "1969-12-31T23:59:59Z" }], ["times_check", { occurred_at: "10000-01-01 00:00:00+00" }],
+        ["times_check", { occurred_at: "1969-12-31T23:59:59Z" }], ["times_check", { occurred_at: "1970-01-01T00:00:00Z" }],
+        ["times_check", { occurred_at: "2026-01-01T00:00:00.500Z" }], ["times_check", { occurred_at: "10000-01-01 00:00:00+00" }],
         ["times_check", { occurred_at: "infinity" }], ["times_check", { due_at: "infinity" }], ["times_check", { due_at: "-infinity" }],
         ["version_check", { api_version: "2026-01-01" }],
         ["handled_check", { facts: null, stripe_payment_intent_id: null }], ["handled_check", { status: "ignored" }],
@@ -107,7 +109,15 @@ describeWithDatabase("the Stripe inbox", (t) => {
         ["facts_check", { stripe_payment_intent_id: "pi_2" }], ["facts_check", { stripe_charge_id: "ch_1" }],
         ["facts_check", { facts: { paymentIntentId: "pi-1" }, stripe_payment_intent_id: "pi-1" }],
         ["facts_check", { facts: { chargeId: "ch-1" }, stripe_payment_intent_id: null, stripe_charge_id: "ch-1" }],
+        ["facts_check", { facts: { paymentIntentId: 123 }, stripe_payment_intent_id: "123" }],
+        ["facts_check", { facts: { chargeId: true }, stripe_payment_intent_id: null, stripe_charge_id: "true" }],
         ["lane_check", { start_lane: "accounting", lane: "accounting" }], ["status_check", { status: "done", attempt: 1 }],
+        ["kind_lane_check", { facts: { kind: "refund", paymentIntentId: "pi_1" } }],
+        ["kind_lane_check", { facts: { kind: "dispute", paymentIntentId: "pi_1" } }],
+        ["kind_lane_check", { facts: { kind: "charge_refunded", paymentIntentId: "pi_1" } }],
+        ["kind_lane_check", { type: "refund.created", facts: { kind: "checkout_session", paymentIntentId: "pi_1" } }],
+        ["kind_lane_check", { type: "charge.dispute.updated", facts: { kind: "checkout_session", paymentIntentId: "pi_1" } }],
+        ["kind_lane_check", { type: "charge.refunded", facts: { kind: "checkout_session", paymentIntentId: "pi_1" } }],
       ];
       for (const [rule, overrides] of wrong) {
         await trial(() => expectRefused(insert(t.sql, "stripe_events", row(overrides)), `stripe_events_${rule}`), "off");
@@ -197,8 +207,13 @@ describeWithDatabase("the Stripe inbox", (t) => {
           });
         }
         await withdraw(event);
+        await refuse("stripe_events_steps", "update stripe_events set status = 'processed' where event_id = $1", [event.eventId]);
         await refuse("stripe_events_steps", "update stripe_events set lane = 'accounting', status = 'processed' where event_id = $1", [event.eventId]);
         await refuse("stripe_events_steps", "update stripe_events set lane = 'accounting' where event_id = $1", [event.eventId]);
+        await trial(async () => {
+          await q("update stripe_events set status = 'needs_review', note = 'inconsistent_event', hold = 'refund' where event_id = $1", [event.eventId]);
+          await refuse("stripe_events_steps", "update stripe_events set lane = 'accounting', status = 'waiting', note = null, hold = null where event_id = $1", [event.eventId]);
+        });
         expect(await inbox.moveToAccounting(claim)).toBe(true);
         await claimed(inbox, event, "accounting");
         await refuse("stripe_events_steps", "update stripe_events set lane = 'restricting', status = 'waiting' where event_id = $1", [event.eventId]);
@@ -235,6 +250,9 @@ describeWithDatabase("the Stripe inbox", (t) => {
           await expect(database.db.execute(sql.raw(`update stripe_events set ${column} = ${column}`)), column).rejects.toMatchObject({ sqlState: "42501" });
         }
         await expect(database.db.execute(sql`delete from stripe_events`)).rejects.toMatchObject({ sqlState: "42501" });
+        const claim = await claimed(inbox, event, "restricting");
+        await expect(inbox.complete(claim, { status: "processed" })).rejects.toThrow("stripe_events_steps");
+        await expect(database.db.execute(sql`update stripe_events set due_at = clock_timestamp() + interval '1 hour' where event_id = ${event.eventId}`)).rejects.toThrow("stripe_events_steps");
         // Nor does its owner by mistake.
         const others: Row = { event_id: "'evt_x'", type: "'x'", occurred_at: "now()", livemode: "true", api_version: "'other'", facts: "'{}'", stripe_payment_intent_id: "'pi_x'", stripe_charge_id: "'ch_x'", start_lane: "'standard'", created_at: "'2001-01-01'" };
         expect(Object.keys(others).sort()).toEqual(columns.filter((name) => name !== "id" && !may.includes(name)).sort());
@@ -341,10 +359,10 @@ describeWithDatabase("the Stripe inbox", (t) => {
         };
         for (const [name, method] of Object.entries(finish)) {
           for (const leaseMs of [400, MINUTE]) {
-            const event = refunded();
+            const event = name === "complete" ? paid() : refunded();
             await store(inbox, event);
-            await withdraw(event);
-            const claim = await claimed(inbox, event, "restricting", leaseMs);
+            if (name !== "complete") await withdraw(event);
+            const claim = await claimed(inbox, event, name === "complete" ? "standard" : "restricting", leaseMs);
             const before = await stored(event);
             let answer: Promise<boolean> | undefined;
             await twoConnections(t, async (holder: pg.Client) => {
@@ -470,20 +488,23 @@ describeWithDatabase("the Stripe inbox", (t) => {
   it("hands events out by due time and then by number, wherever their rows are", async () => {
     // The index would hide a missing order: it is sorted that way itself.
     await q(`alter database ${t.name} set enable_indexscan = off`);
-    await withInbox(async (inbox) => {
-      const events = Array.from({ length: 4 }, () => paid());
-      for (const event of events) await store(inbox, event);
-      const ids = events.map(({ eventId }) => eventId);
-      const claim = async () => (await inbox.claim({ lane: "standard", limit: 4, leaseMs: MINUTE })).map(({ event }) => event.eventId);
-      await q("update stripe_events set due_at = clock_timestamp() + interval '1 day' where status in ('waiting', 'leased')");
-      // One by one from the last to the first, so that their rows lie that way too.
-      for (const id of [...ids].reverse()) await q("update stripe_events set due_at = '2026-01-01T00:00:00Z' where event_id = $1", [id]);
-      expect(await claim()).toEqual(ids);
-      // All in one statement, so that their rows stay in the order of their numbers.
-      await q("update stripe_events set due_at = '2026-01-02T00:00:00Z'::timestamptz - id * interval '1 second' where event_id = any ($1)", [ids]);
-      expect(await claim()).toEqual([...ids].reverse());
-    });
-    await q(`alter database ${t.name} reset enable_indexscan`);
+    try {
+      await withInbox(async (inbox) => {
+        const events = Array.from({ length: 4 }, () => paid());
+        for (const event of events) await store(inbox, event);
+        const ids = events.map(({ eventId }) => eventId);
+        const claim = async () => (await inbox.claim({ lane: "standard", limit: 4, leaseMs: MINUTE })).map(({ event }) => event.eventId);
+        await q("update stripe_events set due_at = clock_timestamp() + interval '1 day' where status in ('waiting', 'leased')");
+        // One by one from the last to the first, so that their rows lie that way too.
+        for (const id of [...ids].reverse()) await q("update stripe_events set due_at = '2026-01-01T00:00:00Z' where event_id = $1", [id]);
+        expect(await claim()).toEqual(ids);
+        // All in one statement, so that their rows stay in the order of their numbers.
+        await q("update stripe_events set due_at = '2026-01-02T00:00:00Z'::timestamptz - id * interval '1 second' where event_id = any ($1)", [ids]);
+        expect(await claim()).toEqual([...ids].reverse());
+      });
+    } finally {
+      await q(`alter database ${t.name} reset enable_indexscan`);
+    }
   });
 
   it("drops the note of the last failure when an event moves on", async () => {

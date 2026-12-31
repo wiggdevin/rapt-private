@@ -7,8 +7,9 @@ export interface QueryWatch {
    */
   onQuery?: (() => void) | undefined;
   /**
-   * For tests of what a lost connection leaves behind. Awaited before every query goes out and again when its reply is
-   * in. If it throws, the connection counts as lost at that moment: nothing more is sent on it, not even ROLLBACK.
+   * @internal For tests of what a lost connection leaves behind. Awaited before every query goes out and again when its
+   * reply is in. If it throws, the connection counts as lost at that moment: nothing more is sent on it, not even
+   * ROLLBACK.
    */
   atStep?: (() => Promise<void>) | undefined;
 }
