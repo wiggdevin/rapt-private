@@ -189,8 +189,9 @@ What the gate still does **not** detect:
   or a threshold (see the checklist below), `decided_at`, or the `config_version` or model name of an
   exception or a rejection. The values in the first table are always compared. For an exception the copy of
   the decision in its queue row must have been changed the same way, or the answer is `needs_reevaluation`.
-- **A changed `decision_version`** on an exception or a rejection. The gate cannot work out the ruling of
-  another rules version again, so such a row may also hold measurements that contradict its result.
+- **A `decision_version` that was changed to another valid one** (a positive whole number) on an exception or
+  a rejection. The gate cannot work out the ruling of another rules version again, so such a row may also
+  hold measurements that contradict its result.
 - **A changed `input_fingerprint`**, in `disposition()`. It does not get the original input, so it has
   nothing to compare with. `evaluate()` does, and throws `idempotency_conflict`.
 - **A changed queue row that is still valid**, such as a `resolution` that went from `reject` to `approve`.
