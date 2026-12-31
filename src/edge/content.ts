@@ -2,7 +2,7 @@ import { z } from "zod";
 import { EdgePublishRefusedError } from "./refusal.js";
 import { isLedgerId, type EdgeRefDeriver } from "./refs.js";
 import { sha256Hex } from "./sigv4.js";
-import { EDGE_MAX_SHARD_BITS, type EdgeEdition, type EdgeShard } from "./verifier.js";
+import { EDGE_MAX_SHARD_BITS, EDGE_MAX_SHARD_BYTES, type EdgeEdition, type EdgeShard } from "./verifier.js";
 
 /** An edition that may play, with its current pointer. */
 export interface LedgerActiveEdition {
@@ -164,13 +164,15 @@ function identifyEdition(row: unknown): string | null {
  * - A bad restriction turns its edition off. If it does not say which edition, nothing is published at all, because
  *   the card it was meant to stop could be any card.
  *
- * `refs`: the current key first, then older ones that players may still hold refs from.
+ * `refs`: the current key first, then older ones that players may still hold refs from. Without any key it refuses:
+ * a copy or an order would have no name, so its restriction would be lost without a trace.
  */
 export function buildEdgeContent(
   snapshot: LedgerSnapshot,
   refs: readonly EdgeRefDeriver[],
   warnings: EdgeWarnings = {},
 ): EdgeContent {
+  if (refs.length === 0) throw new EdgePublishRefusedError("ref_key_unknown");
   const withdrawnEditions = new Set<string>();
   const unavailableEditions = new Set<string>();
   const unreadableRows = new Set<string>();
@@ -278,6 +280,8 @@ function* eachRef(all: RefHashes): Generator<RefPath> {
  * What was restricted stays restricted, unless the snapshot carries a witnessed reinstatement that is newer than what
  * is published. A row that merely disappeared from the ledger lifts nothing. A deleted order is never lifted.
  *
+ * This needs the ref key. Without any key, or when refs are published and none of the keys made them, it refuses.
+ *
  * Reinstating an edition lifts what was said about the edition itself, never a restriction on one of its copies or
  * orders. An unresolved one keeps the edition off in every later generation until its row is back, or its copy is
  * reinstated. A row that could not be read keeps it off until a `rows_repaired`.
@@ -320,7 +324,7 @@ export function carryRestrictions(
 
   const shared = refs.filter((r) => published.withdrawnRefs.has(r.refKid));
   const hasRefs = [...published.withdrawnRefs.values()].some((byEdition) => byEdition.size > 0);
-  if (hasRefs && shared.length === 0) throw new EdgePublishRefusedError("ref_key_unknown");
+  if (refs.length === 0 || (hasRefs && shared.length === 0)) throw new EdgePublishRefusedError("ref_key_unknown");
   const addsKey = shared.length < refs.length;
   const wasRestricted = (deriver: EdgeRefDeriver, editionId: string, ref: string): boolean =>
     [published.withdrawnRefs, published.unresolvedRefs].some((all) => hasRef(all, deriver.refKid, editionId, hashOf(ref)));
@@ -469,6 +473,9 @@ export const EDGE_SHARD_TARGET_BYTES = 24 * 1024;
 
 /** The 2^bits shards of this content. Same content, same bytes: keys are sorted and nothing is time-dependent. */
 export function edgeShardsAt(content: EdgeContent, bits: number): Array<EdgeShardObject & { shard: EdgeShard }> {
+  if (!Number.isInteger(bits) || bits < 0 || bits > EDGE_MAX_SHARD_BITS) {
+    throw new RangeError(`Shard bits must be a whole number from 0 to ${EDGE_MAX_SHARD_BITS}`);
+  }
   const refKids = [...content.withdrawnRefs.keys()].sort();
   const shards: EdgeShard[] = Array.from({ length: 2 ** bits }, () => ({
     v: 2,
@@ -511,6 +518,8 @@ export function edgeShardsAt(content: EdgeContent, bits: number): Array<EdgeShar
 /**
  * Splits content by the leading bits of SHA-256(edition_id), using the fewest bits that keep every shard under the
  * target. `minBits` is the current count, so shards split but never merge back and flap.
+ *
+ * Refuses with `shard_too_large` when a shard cannot be split any further and players would not take it.
  */
 export function buildEdgeShards(
   content: EdgeContent,
@@ -523,7 +532,8 @@ export function buildEdgeShards(
     // More shards cannot help an edition that is too big on its own.
     const splittable = large.some((s) => shardIdCount(s.shard) > 1);
     if (!splittable || bits >= EDGE_MAX_SHARD_BITS) {
-      // Too big is slow, not unsafe, so it is reported and still published.
+      if (large.some((s) => s.body.length > EDGE_MAX_SHARD_BYTES)) throw new EdgePublishRefusedError("shard_too_large");
+      // Above the target but within the limit of players is slow, not unsafe, so it is reported and still published.
       warn(warnings, "shard_over_target", large.length);
       return { shardBits: bits, shards: shards.map(({ sha256, body }) => ({ sha256, body })) };
     }
