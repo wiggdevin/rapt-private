@@ -51,7 +51,7 @@ export const inventoryReservations = pgTable(
     id: text("id").primaryKey(),
     sku: text("sku")
       .notNull()
-      .references(() => printInventory.sku),
+      .references(() => printInventory.sku, { onDelete: "restrict" }),
     /** Order id or checkout reference this hold belongs to. One unreleased hold per (reference, sku). */
     reference: text("reference").notNull(),
     quantity: integer("quantity").notNull(),
@@ -73,14 +73,17 @@ export const inventoryReservations = pgTable(
   ],
 );
 
-/** Append-only stock ledger. Inserting a row changes `on_hand_qty` in the same transaction. A trigger sets `created_at`. */
+/**
+ * Append-only stock ledger. Inserting a row changes `on_hand_qty` in the same transaction. A trigger sets `created_at`.
+ * Ids with `mov_` and keys with `reservation:` belong to the movements of committed holds; any other insert of one is refused.
+ */
 export const inventoryMovements = pgTable(
   "inventory_movements",
   {
     id: text("id").primaryKey(),
     sku: text("sku")
       .notNull()
-      .references(() => printInventory.sku),
+      .references(() => printInventory.sku, { onDelete: "restrict" }),
     delta: integer("delta").notNull(),
     kind: text("kind").notNull(), // received | sold | damaged | adjustment | returned
     /** Makes a repeated delivery or count idempotent. */

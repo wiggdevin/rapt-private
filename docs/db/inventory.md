@@ -14,16 +14,24 @@
 - Stock changes only by inserting a movement, or by inserting or settling a reservation. Triggers then
   update the two quantities in the same transaction. A direct update is refused.
 - A reservation that would exceed the stock fails on `print_inventory_quantities_check`, also when
-  many arrive at once. Answer "sold out".
+  many arrive at once. Answer "sold out". A movement that would leave too little stock for the holds, or
+  more than an integer takes, fails on the same check.
 - Settle a reservation by its `status`; the database sets `settled_at`. `committed` writes the `sold` movement
-  itself, with the key `reservation:<id>`. Do not insert one as well.
+  itself, with the id `mov_<id>` and the key `reservation:<id>`. Do not insert one as well.
+- Ids that begin with `mov_` and keys that begin with `reservation:` belong to those movements. Any other
+  movement with one of them is refused with `inventory_movements_reserved_names`. Use another prefix.
 - A reference has one unreleased hold per SKU. A settled hold is final.
 - Only SKUs with `stock_mode = 'physical_stock'` have stock. Print-on-demand SKUs take no movements or holds.
-- The database dates movements and reservations itself, whatever the caller sends.
+- The database dates new SKUs, movements and reservations itself, whatever the caller sends.
 - **Several SKUs in one transaction:** lock them first, in one order:
   `select from print_inventory where sku in (…) order by sku for no key update`. Without that, two carts with
-  the same SKUs in another order can deadlock. PostgreSQL then ends one of them with `40P01`; nothing of it is
-  stored, and it can be repeated.
+  the same SKUs in another order can deadlock.
+- **Holds before SKUs:** a transaction that locks SKUs and settles holds locks the holds first, with
+  `select from inventory_reservations where id in (…) order by id for no key update`. Settling a hold takes the
+  hold and then its SKU. In the other order it can deadlock with somebody who settles the same hold.
+- PostgreSQL ends one side of a deadlock with `40P01`. Under `REPEATABLE READ` or `SERIALIZABLE`, writers of
+  the same SKU or hold can also fail with `40001`. Nothing of such a transaction is stored, and it has to be
+  repeated as a whole. `PlaneCDatabase.withTransaction` does that.
 - `expires_at` releases nothing by itself. A job has to settle holds that have run out.
 
 `rapt_app` may update `edition_id`, `vendor`, `stock_mode`, `reorder_threshold`, `unit_cost_cents`,
@@ -43,7 +51,8 @@ because the database does not know the person. The application has to record who
 A change of only `unit_cost_cents` or `reorder_threshold` writes no row, because the audit log has no key for
 them. Nor does a new `expires_at` of a hold.
 
-A SKU can be removed only while it has no movements and no reservations. Set `active` to false otherwise.
+A SKU can be removed only while it has no movements and no reservations, also when the same statement adds
+it again. Set `active` to false otherwise.
 
 ## Ids
 

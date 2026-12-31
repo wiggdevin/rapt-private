@@ -56,9 +56,9 @@ CREATE TABLE "inventory_movements" (
 	CONSTRAINT "inventory_movements_reason_check" CHECK (("reason_code" is null or "reason_code" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
 );
 --> statement-breakpoint
-ALTER TABLE "inventory_reservations" ADD CONSTRAINT "inventory_reservations_sku_print_inventory_sku_fk" FOREIGN KEY ("sku") REFERENCES "public"."print_inventory"("sku") ON DELETE no action ON UPDATE no action;
+ALTER TABLE "inventory_reservations" ADD CONSTRAINT "inventory_reservations_sku_print_inventory_sku_fk" FOREIGN KEY ("sku") REFERENCES "public"."print_inventory"("sku") ON DELETE restrict ON UPDATE no action;
 --> statement-breakpoint
-ALTER TABLE "inventory_movements" ADD CONSTRAINT "inventory_movements_sku_print_inventory_sku_fk" FOREIGN KEY ("sku") REFERENCES "public"."print_inventory"("sku") ON DELETE no action ON UPDATE no action;
+ALTER TABLE "inventory_movements" ADD CONSTRAINT "inventory_movements_sku_print_inventory_sku_fk" FOREIGN KEY ("sku") REFERENCES "public"."print_inventory"("sku") ON DELETE restrict ON UPDATE no action;
 --> statement-breakpoint
 CREATE INDEX "print_inventory_edition_idx" ON "print_inventory" USING btree ("edition_id");
 --> statement-breakpoint
@@ -84,6 +84,7 @@ begin
     if new.on_hand_qty <> 0 or new.reserved_qty <> 0 then
       perform public.rapt_refuse('print_inventory_quantities_derived', 'a new SKU starts at 0; insert a received movement');
     end if;
+    new.created_at := clock_timestamp(); new.updated_at := new.created_at;
     return new;
   end if;
   -- Depth 1 is a direct UPDATE; the movement and reservation triggers run it at depth 2 or more.
@@ -116,10 +117,27 @@ create trigger inventory_movements_stamp before insert on inventory_movements
 create trigger inventory_reservations_stamp before insert or update on inventory_reservations
   for each row execute function rapt_inventory_stamp();
 --> statement-breakpoint
+-- The movement of a committed hold has a name of its own, so that nothing can be in its way. Only the
+-- function that settles holds may use it: that one runs as the owner, inside another trigger.
+create function rapt_inventory_reserved_names() returns trigger
+language plpgsql set search_path = pg_catalog, pg_temp as $$
+begin
+  if pg_trigger_depth() < 2 or not (select pg_has_role(current_user, relowner, 'usage') from pg_class where oid = tg_relid) then
+    perform public.rapt_refuse('inventory_movements_reserved_names', 'ids with mov_ and keys with reservation: belong to committed holds');
+  end if;
+  return new;
+end $$;
+--> statement-breakpoint
+create trigger inventory_movements_reserved_names before insert on inventory_movements
+  for each row when (new.id like 'mov\_%' or new.idempotency_key like 'reservation:%')
+  execute function rapt_inventory_reserved_names();
+--> statement-breakpoint
+-- A sum in the two functions below could exceed an integer. What does not fit becomes -1 instead, which
+-- print_inventory_quantities_check refuses.
 create function rapt_apply_inventory_movement() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
-  update public.print_inventory set on_hand_qty = on_hand_qty + new.delta
+  update public.print_inventory set on_hand_qty = case when new.delta > 2147483647 - on_hand_qty then -1 else on_hand_qty + new.delta end
     where sku = new.sku and stock_mode = 'physical_stock';
   if not found then
     perform public.rapt_refuse('inventory_physical_stock_only', 'only physical_stock SKUs have stock');
@@ -139,7 +157,8 @@ begin
     if new.status <> 'held' then
       perform public.rapt_refuse('inventory_reservations_start_held', 'a reservation starts as held');
     end if;
-    update public.print_inventory set reserved_qty = reserved_qty + new.quantity
+    update public.print_inventory
+      set reserved_qty = case when new.quantity > on_hand_qty - reserved_qty then -1 else reserved_qty + new.quantity end
       where sku = new.sku and stock_mode = 'physical_stock';
     if not found then
       perform public.rapt_refuse('inventory_physical_stock_only', 'only physical_stock SKUs are reserved');

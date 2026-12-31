@@ -151,7 +151,7 @@ describeWithDatabase("shared rules", (t) => {
 
   it("a function that runs as the owner or guards the sign-in or inventory tables uses nothing that somebody else put into the public schema", async () => {
     const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory)_') and pronamespace = 'public'::regnamespace order by 1");
-    const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_stamp", "rapt_outdate_sweeps"];
+    const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp", "rapt_outdate_sweeps"];
     expect(rows).toEqual(names.map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
     // It fits the call in rapt_generated_id better than the real one, which takes a regclass.
     await q("create function public.nextval(text) returns bigint language sql as 'select 900000::bigint'");
