@@ -116,6 +116,12 @@ const media = new S3MediaBucket({ host: `${accountId}.r2.cloudflarestorage.com`,
   lock has ended.
 - **It never repeats a request.** An error ends the step, and a repeat of the step goes on. Its errors hold the operation,
   the status and a known error code, never a key.
+- **An unclear listing is an error, never an empty one.** A page is refused when it has an element that the S3 API does not
+  describe there, contradicts the request or itself, is not UTF-8, or names a key outside the prefix. It may leave out
+  what only repeats the request, such as `Prefix` or `KeyCount`. Fields of an entry that we do not know are ignored.
+- **A key with a character that XML 1.0 does not allow** makes every listing of its folder fail. Our own keys have none.
+  Remove such an object by hand.
+- **It copies its options.** To use other credentials or another bucket, make a new one.
 - **It was tested against a server written from the documentation, not against real storage.**
 
 ## Media that turns up later

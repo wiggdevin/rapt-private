@@ -8,6 +8,8 @@ export interface XmlElement {
 const DECLARATION = /^\s*(?:<\?xml[^<>]*\?>)?\s*/;
 const TOKEN =
   /<\/([A-Za-z][\w.-]*)\s*>|<([A-Za-z][\w.-]*)((?:\s+[A-Za-z][\w:.-]*="[^"<]*")*)\s*(\/?)>|([^<]+)/y;
+/** Everything that XML 1.0 does not allow, not even as a reference. Half of a surrogate pair is one of them. */
+const NOT_ALLOWED = /[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/u;
 const NAMED: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 
 /**
@@ -58,10 +60,16 @@ export function escapeXml(text: string): string {
 }
 
 function decode(text: string): string {
-  return text.replace(/&(?:#(\d{1,7})|#x([0-9A-Fa-f]{1,6})|([a-z]{1,4}));|&/g, (_, decimal, hex, name) => {
-    if (decimal || hex) return String.fromCodePoint(decimal ? Number(decimal) : parseInt(hex, 16));
+  return allowed(text).replace(/&(?:#(\d{1,7})|#x([0-9A-Fa-f]{1,6})|([a-z]{1,4}));|&/g, (_, decimal, hex, name) => {
+    // Each one alone: two references to half a pair would otherwise become one valid character.
+    if (decimal || hex) return allowed(String.fromCodePoint(decimal ? Number(decimal) : parseInt(hex, 16)));
     const character = NAMED[name];
     if (character === undefined) throw new Error("Malformed XML");
     return character;
   });
+}
+
+function allowed(text: string): string {
+  if (NOT_ALLOWED.test(text)) throw new Error("Malformed XML");
+  return text;
 }

@@ -52,9 +52,9 @@ describe("a listing", () => {
     s3.startUpload(ODD);
     const kinds = (await listed(bucket, "tmp/")).map(({ kind, key }) => [kind, key]);
     expect(kinds).toEqual([
-      ["version", ODD],
-      ["version", ODD],
       ["delete_marker", ODD],
+      ["version", ODD],
+      ["version", ODD],
       ["multipart_upload", ODD],
     ]);
   });
@@ -68,20 +68,80 @@ describe("a listing", () => {
     expect(s3.requests).toHaveLength(6);
   });
 
+  it.each([1, 2, 3])("has every version and upload of one key, %i to a page", async (pageSize) => {
+    const { s3, bucket } = open({ ...VERSIONED, pageSize });
+    // The newest first, so with one to a page the first two pages have delete markers only.
+    for (const bytes of ["1", "2", null, null]) s3.put("tmp/ord-1/a", bytes);
+    s3.put("tmp/ord-1/b");
+    for (const key of ["a", "a", "a", "b"]) s3.startUpload(`tmp/ord-1/${key}`);
+    const all = await listed(bucket, "tmp/ord-1/");
+    const ids = [...s3.entries, ...s3.uploads].map(({ id }) => id);
+    expect(all.map((item) => ("id" in item ? item.id : "")).sort()).toEqual(ids.sort());
+    expect(all.slice(0, 5).map(({ kind }) => kind)).toEqual([
+      "delete_marker",
+      "delete_marker",
+      "version",
+      "version",
+      "version",
+    ]);
+  });
+
+  it("goes on after a page that has nothing on it", async () => {
+    const none = tag("IsTruncated", "true") + tag("NextKeyMarker", "tmp/ord-1/");
+    const versions = () => xml("ListVersionsResult", none + tag("NextVersionIdMarker", "null"));
+    const emptyUploads = () => xml("ListMultipartUploadsResult", none + tag("NextUploadIdMarker", "none"));
+    const objects = tag("IsTruncated", "true") + tag("KeyCount", "0") + tag("NextContinuationToken", "after tmp/ord-1/");
+    for (const [server, first] of [
+      [VERSIONED, versions],
+      [R2, () => xml("ListBucketResult", objects)],
+    ] as const) {
+      const { s3, bucket } = open(server);
+      s3.put("tmp/ord-1/a");
+      s3.startUpload("tmp/ord-1/b");
+      s3.answerNext(first);
+      s3.answerNext(emptyUploads, 2);
+      expect((await listed(bucket, "tmp/ord-1/")).map(({ key }) => key)).toEqual(["tmp/ord-1/a", "tmp/ord-1/b"]);
+      expect(s3.requests).toHaveLength(4);
+    }
+  });
+
   const page = (content: string) => () => xml("ListBucketResult", content);
-  const uploads = (content: string) => () => xml("ListMultipartUploadsResult", content);
   const truncated = tag("IsTruncated", "true");
+  const complete = tag("IsTruncated", "false");
+  const object = (key: string, more = "") => `<Contents>${tag("Key", key)}${more}</Contents>`;
   it.each([
     ["is refused", () => error(403, "AccessDenied"), 403, "AccessDenied"],
     ["is refused inside a 200", () => error(200, "InternalError"), 200, "InternalError"],
     ["is refused with a code we do not know", () => error(500, "ord1"), 500, "Unknown"],
-    ["has another root", () => xml("ListVersionsResult", tag("IsTruncated", "false")), 200, "UnusableReply"],
+    ["has another root", () => xml("ListVersionsResult", complete), 200, "UnusableReply"],
     ["does not say whether it is the last page", page(""), 200, "UnusableReply"],
     ["says it in another way", page(tag("IsTruncated", "False")), 200, "UnusableReply"],
+    ["says it twice", page(complete + complete), 200, "UnusableReply"],
+    ["repeats another element", page(`${complete}<Prefix/><Prefix/>`), 200, "UnusableReply"],
     ["is truncated and does not say where to go on", page(truncated), 200, "UnusableReply"],
     ["names an empty place to go on", page(`${truncated}<NextContinuationToken/>`), 200, "UnusableReply"],
-    ["has an object without a key", page(`${tag("IsTruncated", "false")}<Contents/>`), 200, "UnusableReply"],
-    ["leaves keys out", page(`${tag("IsTruncated", "false")}<CommonPrefixes/>`), 200, "UnusableReply"],
+    ["is the last and says where to go on", page(complete + tag("NextContinuationToken", "a")), 200, "UnusableReply"],
+    ["counts a key that it does not have", page(complete + tag("KeyCount", "1")), 200, "UnusableReply"],
+    ["has a key that it does not count", page(complete + tag("KeyCount", "0") + object("a")), 200, "UnusableReply"],
+    ["has an error beside the entries", page(`${complete}<Error><Code>SlowDown</Code></Error>`), 200, "UnusableReply"],
+    ["has its entries inside something else", page(`${complete}<Page>${object("a")}</Page>`), 200, "UnusableReply"],
+    ["has its entries inside a known element", page(`${complete}<Prefix>${object("a")}</Prefix>`), 200, "UnusableReply"],
+    ["has an entry inside an entry", page(complete + object("a", object("b"))), 200, "UnusableReply"],
+    ["has an entry further inside an entry", page(complete + object("a", `<X>${object("b")}</X>`)), 200, "UnusableReply"],
+    ["has a second key inside an entry", page(complete + object("a", `<X>${tag("Key", "b")}</X>`)), 200, "UnusableReply"],
+    ["has an error inside an entry", page(complete + object("a", "<Error/>")), 200, "UnusableReply"],
+    ["has text beside the entries", page(`${complete}a`), 200, "UnusableReply"],
+    ["has text beside the fields of an entry", page(complete + object("a", "b")), 200, "UnusableReply"],
+    ["has an entry of another kind", page(`${complete}<Upload>${tag("Key", "a")}</Upload>`), 200, "UnusableReply"],
+    ["answers for another prefix", page(complete + tag("Prefix", "tmp/ord-2/")), 200, "UnusableReply"],
+    ["answers for another bucket", page(complete + tag("Name", "backup")), 200, "UnusableReply"],
+    ["answers for another page", page(complete + tag("ContinuationToken", "b")), 200, "UnusableReply"],
+    ["starts after a key", page(complete + tag("StartAfter", "b")), 200, "UnusableReply"],
+    ["groups its keys", page(complete + tag("Delimiter", "/")), 200, "UnusableReply"],
+    ["has a limit that is no number", page(complete + tag("MaxKeys", "all")), 200, "UnusableReply"],
+    ["writes its keys in an encoding", page(complete + tag("EncodingType", "url")), 200, "UnusableReply"],
+    ["has an object without a key", page(`${complete}<Contents/>`), 200, "UnusableReply"],
+    ["leaves keys out", page(`${complete}<CommonPrefixes/>`), 200, "UnusableReply"],
     ["breaks off", () => new Response("<ListBucketResult><IsTruncated>false</IsTruncated>"), 200, "UnusableReply"],
     ["is empty", () => new Response(""), 200, "UnusableReply"],
     ["does not come", () => Promise.reject(new Error("https://host/tmp/ord-1")), null, "NetworkError"],
@@ -96,11 +156,77 @@ describe("a listing", () => {
     }
   });
 
+  it("takes a reply that repeats nothing of the request, and one with empty or unknown fields", async () => {
+    const { s3, bucket } = open(R2);
+    s3.answerNext(page(complete + object("a", "<Mine><ID>1</ID></Mine>")));
+    const empty = "<Prefix/><Delimiter/><StartAfter/><ContinuationToken/><NextContinuationToken/>";
+    s3.answerNext(page(`\n ${complete}\n ${empty}`), 2);
+    expect(await listed(bucket)).toEqual([{ kind: "object", key: "a" }]);
+    expect(await listed(bucket)).toEqual([]);
+  });
+
+  it("may name the last upload on the last page, and nothing else", async () => {
+    const upload = (id: string) => `<Upload>${tag("Key", "a")}${tag("UploadId", id)}</Upload>`;
+    const next = (key: string, id: string) => tag("NextKeyMarker", key) + tag("NextUploadIdMarker", id);
+    const answer = (content: string) => {
+      const { s3, bucket } = open(R2);
+      s3.answerNext(() => xml("ListMultipartUploadsResult", complete + content), 1);
+      return listed(bucket);
+    };
+    const both = [1, 2].map((id) => ({ kind: "multipart_upload", key: "a", id: String(id) }));
+    expect(await answer(upload("1") + upload("2") + next("a", "2"))).toEqual(both);
+    expect(await answer(upload("1") + upload("2") + next("", ""))).toEqual(both);
+    expect(await answer(next("", ""))).toEqual([]);
+    for (const [key, id] of [["a", "1"], ["b", "2"], ["a", ""], ["", "2"]] as const) {
+      const wrong = answer(upload("1") + upload("2") + next(key, id));
+      await expect(wrong).rejects.toEqual(failure("list", 200, "UnusableReply"));
+    }
+    await expect(answer(next("a", "1"))).rejects.toEqual(failure("list", 200, "UnusableReply"));
+
+    const { s3, bucket } = open(VERSIONED);
+    const version = `<Version>${tag("Key", "a")}${tag("VersionId", "1")}</Version>`;
+    const marks = tag("NextKeyMarker", "a") + tag("NextVersionIdMarker", "1");
+    s3.answerNext(() => xml("ListVersionsResult", complete + version + marks));
+    await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "UnusableReply"));
+  });
+
+  it("is an error when it has a key that was not asked for, before anything on that page is passed on", async () => {
+    const versioned = (key: string) => `<Version>${tag("Key", key)}${tag("VersionId", "1")}</Version>`;
+    const upload = (key: string) => `<Upload>${tag("Key", key)}${tag("UploadId", "1")}</Upload>`;
+    for (const [server, root, entry, skip] of [
+      [R2, "ListBucketResult", object, 0],
+      [VERSIONED, "ListVersionsResult", versioned, 0],
+      [R2, "ListMultipartUploadsResult", upload, 1],
+    ] as const) {
+      const { s3, bucket } = open(server);
+      s3.answerNext(() => xml(root, complete + entry("orders/ord-1/file") + entry("orders/ord-10/file")), skip);
+      const seen: StoredMedia[] = [];
+      const listing = (async () => {
+        for await (const item of bucket.listMedia("orders/ord-1/")) seen.push(item);
+      })();
+      await expect(listing).rejects.toEqual(failure("list", 200, "KeyOutsidePrefix"));
+      expect(seen).toEqual([]);
+    }
+  });
+
+  it("is an error when a reply is not UTF-8", async () => {
+    const bytes = (status: number) => () => {
+      const [before = "", after] = `<ListBucketResult>${complete}${object("a|")}</ListBucketResult>`.split("|");
+      return new Response(Buffer.concat([Buffer.from(before), Buffer.from([0xff]), Buffer.from(after!)]), { status });
+    };
+    const { s3, bucket } = open(R2);
+    s3.answerNext(bytes(200));
+    await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "UnusableReply"));
+    s3.answerNext(bytes(503));
+    await expect(listed(bucket)).rejects.toEqual(failure("list", 503, "Unknown"));
+  });
+
   it("is an error when the uploads or the versions cannot be listed, although the objects can", async () => {
     const { s3, bucket } = open(R2);
     s3.answerNext(() => error(501, "NotImplemented"), 1);
     await expect(listed(bucket)).rejects.toEqual(failure("list", 501, "NotImplemented"));
-    s3.answerNext(uploads(tag("IsTruncated", "false") + "<Upload><Key>a</Key></Upload>"), 1);
+    const withoutId = `${complete}<Upload>${tag("Key", "a")}</Upload>`;
+    s3.answerNext(() => xml("ListMultipartUploadsResult", withoutId), 1);
     await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "UnusableReply"));
     const versioned = open({ ...R2, host: VERSIONED.host });
     await expect(listed(versioned.bucket)).rejects.toEqual(failure("list", 501, "NotImplemented"));
@@ -132,7 +258,7 @@ describe("removing", () => {
     s3.put("tmp/ord-1/a", "old");
     s3.put("tmp/ord-1/a", "new");
     await bucket.removeMedia((await listed(bucket)).slice(0, 1));
-    expect(s3.entries.map(({ bytes }) => bytes)).toEqual(["new"]);
+    expect(s3.entries.map(({ bytes }) => bytes)).toEqual(["old"]);
   });
 
   it("sends at most 1,000 keys in one request, and no request for nothing", async () => {
@@ -181,11 +307,41 @@ describe("removing", () => {
     }
   });
 
-  it("is an error when the reply cannot be read", async () => {
+  it.each([
+    ["is another document", () => new Response("<html>ok</html>")],
+    ["has its error inside something else", () => xml("DeleteResult", "<Page><Error><Code>SlowDown</Code></Error></Page>")],
+    ["has text beside its elements", () => xml("DeleteResult", "failed")],
+  ])("is an error when the reply %s", async (_, reply) => {
     const { s3, bucket } = open(R2);
-    s3.answerNext(() => new Response("<html>ok</html>"));
+    s3.answerNext(reply);
     const removal = bucket.removeMedia([{ kind: "object", key: "tmp/ord-1/a" }]);
     await expect(removal).rejects.toEqual(failure("remove", 200, "UnusableReply"));
+  });
+
+  it("takes a reply that names what was removed, although it asked for errors only", async () => {
+    const { s3, bucket } = open(R2);
+    s3.answerNext(() => xml("DeleteResult", `<Deleted>${tag("Key", "a")}</Deleted>`));
+    await bucket.removeMedia([{ kind: "object", key: "a" }]);
+    s3.answerNext(() => xml("DeleteResult", `<Deleted>${tag("Key", "a")}</Deleted><Error><Code>SlowDown</Code></Error>`));
+    const removal = bucket.removeMedia([{ kind: "object", key: "a" }]);
+    await expect(removal).rejects.toEqual(failure("remove", 200, "SlowDown"));
+  });
+
+  it("takes a 200 for an aborted upload only when it says nothing", async () => {
+    const { s3, bucket } = open(R2);
+    const abort = () => bucket.removeMedia([{ kind: "multipart_upload", key: "tmp/ord-1/a", id: "1" }]);
+    s3.answerNext(() => new Response(""));
+    await abort();
+    for (const [reply, code] of [
+      [() => error(200, "InternalError"), "InternalError"],
+      [() => error(200, "NoSuchUpload"), "NoSuchUpload"],
+      [() => new Response("<Error><Code>InternalError</Code>"), "UnusableReply"],
+      [() => new Response("<html>ok</html>"), "UnusableReply"],
+      [() => new Response(Buffer.from([0xff])), "UnusableReply"],
+    ] as const) {
+      s3.answerNext(reply);
+      await expect(abort()).rejects.toEqual(failure("abort", 200, code));
+    }
   });
 });
 
@@ -231,7 +387,7 @@ describe("the bucket", () => {
     s3.startUpload("drills/42/tmp/ord-1/b");
     await bucket.copyObject("tmp/ord-1/a", "orders/ord-1/a", { sourceEtag });
     const all = await listed(bucket);
-    expect(all.map(({ key }) => key)).toEqual(["tmp/ord-1/a", "orders/ord-1/a", "tmp/ord-1/b"]);
+    expect(all.map(({ key }) => key)).toEqual(["orders/ord-1/a", "tmp/ord-1/a", "tmp/ord-1/b"]);
     await bucket.removeMedia(all);
     expect(s3.entries.map(({ key }) => key)).toEqual(["tmp/ord-1/outside"]);
     expect(s3.uploads).toEqual([]);
@@ -239,6 +395,26 @@ describe("the bucket", () => {
     const outside = `<Version>${tag("Key", "tmp/ord-1/a")}${tag("VersionId", "1")}</Version>`;
     s3.answerNext(() => xml("ListVersionsResult", tag("IsTruncated", "false") + outside));
     await expect(listed(bucket)).rejects.toEqual(failure("list", 200, "KeyOutsidePrefix"));
+  });
+
+  it("keeps its own copy of its options", async () => {
+    const media = open(R2);
+    const backup = open(VERSIONED);
+    media.s3.put("drills/1/a");
+    backup.s3.put("drills/2/b");
+    const { host, region, bucket } = R2;
+    const own = { ...credentials };
+    const now = () => NOW_MS;
+    const options = { host, region, bucket, credentials: own, keyPrefix: "drills/1/", fetch: media.s3.fetch, now };
+    const first = new S3MediaBucket(options);
+    const { host: otherHost, region: otherRegion, bucket: otherBucket } = VERSIONED;
+    Object.assign(options, { host: otherHost, region: otherRegion, bucket: otherBucket });
+    Object.assign(options, { keyPrefix: "drills/2/", fetch: backup.s3.fetch });
+    const second = new S3MediaBucket(options);
+    expect((await listed(second)).map(({ key }) => key)).toEqual(["b"]);
+    Object.assign(own, { accessKeyId: "other", secretAccessKey: "other" });
+    expect((await listed(first)).map(({ key }) => key)).toEqual(["a"]);
+    expect((await listed(second)).map(({ key }) => key)).toEqual(["b"]);
   });
 
   it("refuses a key prefix that is not made of whole folders, and a bad bucket name", () => {

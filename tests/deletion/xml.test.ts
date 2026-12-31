@@ -30,9 +30,21 @@ describe("parseXml", () => {
     ["an entity it does not know", "<a>&nbsp;</a>"],
     ["a bare ampersand", "<a>b & c</a>"],
     ["a character that does not exist", "<a>&#x110000;</a>"],
+    ["half of a surrogate pair", "<a>&#xD83D;</a>"],
+    ["both halves of a pair, one by one", "<a>&#55357;&#56832;</a>"],
+    ["a control character", "<a>&#1;</a>"],
+    ["a null character", "<a>&#x0;</a>"],
+    ["U+FFFE", "<a>&#xFFFE;</a>"],
+    ["U+FFFF", "<a>&#65535;</a>"],
+    ["a control character that is not escaped", "<a>\u0001</a>"],
   ])("refuses %s", (_, source) => {
     expect(() => parseXml(source)).toThrow();
   });
+});
+
+it("reads every character that XML allows as a reference", () => {
+  const source = "<a>&#9;&#10;&#13;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;</a>";
+  expect(parseXml(source).text).toBe("\t\n\r \ud7ff\ue000\ufffd\u{10000}\u{10ffff}");
 });
 
 describe("textOf", () => {

@@ -4,6 +4,7 @@ import { createHash, createHmac } from "node:crypto";
 export const credentials = { accessKeyId: sha("test id").slice(0, 20), secretAccessKey: sha("test secret") };
 export const NOW_MS = Date.UTC(2027, 0, 10, 12, 0, 0);
 const DATE = "20270110T120000Z";
+const OWNER = "<Owner><ID>75aa57f0</ID><DisplayName>owner</DisplayName></Owner>";
 
 export interface FakeS3Options {
   host: string;
@@ -13,9 +14,11 @@ export interface FakeS3Options {
   pageSize?: number;
 }
 
-interface Entry {
+interface Item {
   key: string;
   id: string;
+}
+interface Entry extends Item {
   /** Null for a delete marker. */
   bytes: string | null;
 }
@@ -27,7 +30,7 @@ interface Entry {
  */
 export class FakeS3 {
   entries: Entry[] = [];
-  uploads: Array<{ key: string; id: string }> = [];
+  uploads: Item[] = [];
   readonly requests: string[] = [];
   /** Keys whose delete answers with an error inside a 200. */
   readonly locked = new Set<string>();
@@ -74,45 +77,85 @@ export class FakeS3 {
     return error(400, "InvalidRequest");
   };
 
+  /** In the order of S3: by key, then the newest version first, or the oldest upload. */
   private list(query: Map<string, string>): Response {
     const prefix = query.get("prefix") ?? "";
-    const under = <T extends { key: string }>(all: T[]) => all.filter(({ key }) => key.startsWith(prefix));
+    const inOrder = <T extends Item>(all: T[]) =>
+      all.filter(({ key }) => key.startsWith(prefix)).sort((a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)));
+    const { bucket } = this.options;
     if (query.has("uploads")) {
-      return this.page("ListMultipartUploadsResult", under(this.uploads), query.get("upload-id-marker"), (last) => [
-        ["NextKeyMarker", last.key],
-        ["NextUploadIdMarker", last.id],
-      ], ({ key, id }) => `<Upload>${tag("Key", key)}${tag("UploadId", id)}</Upload>`);
+      // Without a key marker, S3 ignores the other one.
+      const keyMarker = query.get("key-marker");
+      const idMarker = keyMarker === undefined ? undefined : query.get("upload-id-marker");
+      const page = this.page(inOrder(this.uploads), keyMarker, idMarker);
+      if (!page) return error(400, "InvalidArgument");
+      return xml("ListMultipartUploadsResult", [
+        tag("Bucket", bucket),
+        tag("KeyMarker", keyMarker ?? ""),
+        tag("UploadIdMarker", idMarker ?? ""),
+        ...(page.next ? [tag("NextKeyMarker", page.next.key), tag("NextUploadIdMarker", page.next.id)] : []),
+        tag("Prefix", prefix),
+        tag("MaxUploads", "1000"),
+        tag("IsTruncated", String(page.next !== undefined)),
+        ...page.items.map(({ key, id }) => `<Upload>${tag("Key", key)}${tag("UploadId", id)}${OWNER}</Upload>`),
+      ].join(""));
     }
     if (query.has("versions")) {
       if (!this.options.keepsVersions) return error(501, "NotImplemented");
-      return this.page("ListVersionsResult", under(this.entries), query.get("version-id-marker"), (last) => [
-        ["NextKeyMarker", last.key],
-        ["NextVersionIdMarker", last.id],
-      ], ({ key, id, bytes }) => {
-        const name = bytes === null ? "DeleteMarker" : "Version";
-        return `<${name}>${tag("Key", key)}${tag("VersionId", id)}<IsLatest>true</IsLatest></${name}>`;
-      });
+      const keyMarker = query.get("key-marker");
+      const idMarker = query.get("version-id-marker");
+      const page = this.page(inOrder([...this.entries].reverse()), keyMarker, idMarker);
+      if (!page || (idMarker !== undefined && keyMarker === undefined)) return error(400, "InvalidArgument");
+      return xml("ListVersionsResult", [
+        tag("Name", bucket),
+        tag("Prefix", prefix),
+        tag("KeyMarker", keyMarker ?? ""),
+        tag("VersionIdMarker", idMarker ?? ""),
+        ...(page.next ? [tag("NextKeyMarker", page.next.key), tag("NextVersionIdMarker", page.next.id)] : []),
+        tag("MaxKeys", "1000"),
+        tag("IsTruncated", String(page.next !== undefined)),
+        ...page.items.map(({ key, id, bytes }) => {
+          const name = bytes === null ? "DeleteMarker" : "Version";
+          return `<${name}>${tag("Key", key)}${tag("VersionId", id)}<IsLatest>true</IsLatest>${OWNER}</${name}>`;
+        }),
+      ].join(""));
     }
     if (query.get("list-type") !== "2") return error(400, "InvalidRequest");
-    return this.page("ListBucketResult", under(this.entries), query.get("continuation-token"), (last) => [
-      ["NextContinuationToken", last.id],
-    ], ({ key }) => `<Contents>${tag("Key", key)}<Size>1</Size></Contents>`);
+    const token = query.get("continuation-token");
+    const after = token === undefined ? undefined : /^after (.*)$/s.exec(token)?.[1];
+    const page = this.page(inOrder(this.entries), after, undefined);
+    if (!page || (token !== undefined && after === undefined)) return error(400, "InvalidArgument");
+    return xml("ListBucketResult", [
+      tag("Name", bucket),
+      tag("Prefix", prefix),
+      ...(token === undefined ? [] : [tag("ContinuationToken", token)]),
+      ...(page.next ? [tag("NextContinuationToken", `after ${page.next.key}`)] : []),
+      tag("KeyCount", String(page.items.length)),
+      tag("MaxKeys", "1000"),
+      tag("IsTruncated", String(page.next !== undefined)),
+      ...page.items.map(({ key }) => `<Contents>${tag("Key", key)}<Size>1</Size></Contents>`),
+    ].join(""));
   }
 
-  private page<T extends { id: string }>(
-    root: string,
+  /**
+   * What follows the markers. The id only counts inside its key: with the key alone, everything else that has that key
+   * is skipped. Null for an id that its key does not have.
+   */
+  private page<T extends Item>(
     all: T[],
-    after: string | undefined,
-    next: (last: T) => Array<[string, string]>,
-    show: (item: T) => string,
-  ): Response {
-    const start = after === undefined ? 0 : all.findIndex(({ id }) => id === after) + 1;
-    if (after !== undefined && start === 0) return error(400, "InvalidArgument");
-    const items = all.slice(start, start + (this.options.pageSize ?? 1_000));
-    const isTruncated = start + items.length < all.length;
-    const markers = isTruncated ? next(items.at(-1)!).map(([name, value]) => tag(name, value)) : [];
-    const parts = ["<Prefix/>", tag("IsTruncated", String(isTruncated)), ...markers, ...items.map(show)];
-    return xml(root, parts.join(""));
+    keyMarker = "",
+    idMarker: string | undefined,
+  ): { items: T[]; next: T | undefined } | null {
+    const sameKey = all.filter(({ key }) => key === keyMarker);
+    const isAfter = ({ key }: T) => Buffer.compare(Buffer.from(key), Buffer.from(keyMarker)) > 0;
+    let rest = all.filter(isAfter);
+    if (idMarker !== undefined && sameKey.length > 0) {
+      const index = sameKey.findIndex(({ id }) => id === idMarker);
+      if (index < 0) return null;
+      rest = [...sameKey.slice(index + 1), ...rest];
+    }
+    const items = rest.slice(0, this.options.pageSize ?? 1_000);
+    return { items, next: items.length < rest.length ? items.at(-1) : undefined };
   }
 
   private deleteObjects(headers: Record<string, string>, body: string): Response {
