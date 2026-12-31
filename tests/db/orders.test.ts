@@ -524,6 +524,8 @@ describeWithDatabase("orders", (t) => {
         ["23514", "insert into customers (id, email, name) values ('new', 'Jamie@example.test', 'Jamie Example')"],
         ["23502", "insert into customers (id, name) values ('new', 'Jamie Example')"],
         ["23514", `update customers set email = 'JAMIE@example.test' where id = '${customer}'`],
+        ["23514", `update orders set status = 'jamie@example.test' where id = '${id}'`],
+        ["23514", `update orders set stripe_checkout_session_id = 'jamie@example.test' where id = '${id}'`],
         ["23514", recipient("usa", "'Testville'")],
         ["23502", recipient("US", "null")],
         ["23514", recipient("US", "'Testville'").replace(id, "unknown")],

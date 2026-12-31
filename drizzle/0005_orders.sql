@@ -152,7 +152,8 @@ begin
       when 'canceled' then new.status = 'refunded'
       else false
     end) then
-      perform public.rapt_refuse('orders_status_transition', format('an order does not go from %s to %s', old.status, new.status));
+      -- Without the new status: it is not checked yet, so it can be any text.
+      perform public.rapt_refuse('orders_status_transition', format('an order that is %s does not go there', old.status));
     end if;
     -- Always from the lines, so that no write can leave another subtotal behind.
     select coalesce(sum(quantity * unit_price_cents::bigint), 0) into subtotal from public.order_items where order_id = old.id;
