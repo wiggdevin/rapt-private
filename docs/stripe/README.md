@@ -323,10 +323,12 @@ pending restriction covers the time until then.
 `fullyRefunded` means a full refund was issued, not that it arrived: it can be canceled within minutes
 or fail weeks later. Decide how long to wait. Starting it belongs to the adapter.
 
-**`StripeApi`** is `fetch` between a `build...Request` and its `parse...` function in `checkout.ts`, plus
-the `Authorization` header. Map timeouts, 401, 403, 409, 429 and 5xx to `unavailable` first, whatever the
-error type: none of them says that nothing was created. Then map `idempotency_error` to
-`idempotency_mismatch` and any other 4xx to `rejected`.
+**`StripeApi`** comes from `createStripeApi({ apiKey, livemode })`. Use the checkout config’s `livemode`.
+The client checks the key’s mode, sends one request to `https://api.stripe.com` and refuses redirects.
+The default `timeoutMs` is 8,000 including the body, with a 1 MiB reply limit. Timeouts, connection
+failures, unreadable replies, 401, 403, 409, 429 and 5xx mean `unavailable` regardless of error type.
+For remaining 4xx replies, `idempotency_error` means `idempotency_mismatch` and other Stripe errors mean
+`rejected`. A `StripeApiError` can include a validated `requestId`. Retry through `start()` for the same order.
 
 ## Interface changes
 

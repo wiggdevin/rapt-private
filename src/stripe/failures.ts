@@ -11,8 +11,10 @@ export type StripeApiErrorKind =
 
 export class StripeApiError extends Error {
   override readonly name = "StripeApiError";
-  constructor(readonly kind: StripeApiErrorKind) {
+  readonly requestId?: string;
+  constructor(readonly kind: StripeApiErrorKind, requestId?: string | null) {
     super(`Stripe request failed: ${kind}`);
+    if (typeof requestId === "string" && /^req_[A-Za-z0-9]{1,64}$/.test(requestId)) this.requestId = requestId;
   }
 }
 

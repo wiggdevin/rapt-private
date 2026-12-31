@@ -76,10 +76,10 @@ fixed codes. The listed events hold the buyer's name, email and address: never l
 
 ## The client
 
-`StripeEventsApi` has one method, `listEvents`. It is `fetch` between `buildListEventsRequest` and
-`parseEventPage`, plus the `Authorization` header. Map failures as for `StripeApi` in the
-[README](README.md). The sweep trusts what it gets, because the answer comes from Stripe over TLS to our
-own request. There is no signature to check.
+Create `StripeEventsApi` with `createStripeEventsApi({ apiKey, livemode })`, using the sweep’s mode
+and its own restricted key. Its only method, `listEvents`, reads up to 8 MiB per page. It uses the
+same deadline and [failure rules](README.md) as `StripeApi` and makes one attempt per call.
+The sweep reads Stripe’s reply over TLS. There is no webhook signature to check.
 
 - **Give it a key of its own,** separate from the one for checkout, with read access only: `event_read`,
   `checkout_session_read`, `charge_read` and `dispute_read`. Stripe asks for access to the resource behind
