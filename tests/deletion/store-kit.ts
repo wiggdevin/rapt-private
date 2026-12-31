@@ -5,8 +5,13 @@ import { finalPrefixFor } from "../../src/deletion/keys.js";
 import type { DurableDeletionStore, ExternalCopyKind, SweepKind } from "../../src/deletion/ports.js";
 
 /**
- * What a store has to bring to be checked: docs/deletion/store-contract.md. The kit only calls the methods of
- * `DurableDeletionStore`, and never looks inside a store.
+ * What a store has to bring to be checked. The kit only calls the methods of `DurableDeletionStore`, and never looks
+ * inside a store.
+ *
+ * `overlap` and `cut` need pause points inside the calls of a store. On SQL, wrap the function through which `store`
+ * sends its statements. There is one point before each statement of the call, BEGIN and COMMIT included, and one more
+ * when the last statement has been answered and the method has not returned yet. At its point the wrapper either starts
+ * `meanwhile` and waits, or ends the connection and throws. The kit fails if a call was never held or never cut.
  */
 export interface DeletionStoreFixture {
   store: DurableDeletionStore;
@@ -18,6 +23,8 @@ export interface DeletionStoreFixture {
    * Holds `call` at its pause point number `point`, counted from 1, and starts `meanwhile`. `call` goes on when
    * `meanwhile` has ended or waits for a lock that `call` holds. Resolves when both have ended. False means that `call`
    * has fewer points, and that `meanwhile` was not started. Neither of the two ever rejects.
+   *
+   * On Postgres, `pg_blocking_pids` tells whether `meanwhile` waits for a lock.
    */
   overlap(call: () => Promise<void>, meanwhile: () => Promise<void>, point: number): Promise<boolean>;
   /**
@@ -25,8 +32,6 @@ export interface DeletionStoreFixture {
    * means that `call` has fewer points, and ended normally.
    */
   cut(call: () => Promise<void>, point: number): Promise<boolean>;
-  /** For each durable log, the generations of the DELETE_ORDER entries it has for this order. Read from the logs. */
-  deleteOrderLogs(orderId: string): Promise<number[][]>;
   dispose?(): Promise<void>;
 }
 
@@ -48,6 +53,21 @@ export interface StoreCase {
 
 export const HORIZON_MS = 1_660_000;
 export const LIMITS = resolveHorizonLimits();
+/** On a real database a check runs a call once for every pause point of it, each time with an order of its own. */
+const TIME_LIMIT_MS = 60_000;
+
+/** Every step from ACTIVE to DELETED. */
+export const WHOLE_DELETION: readonly Step[] = [
+  (order) => order.begin(),
+  (order) => order.log(),
+  (order) => order.mark(),
+  (order) => order.ticket("first"),
+  (order) => order.record(1),
+  (order) => order.close(),
+  (order) => order.advance(HORIZON_MS),
+  (order) => order.ticket("second"),
+  (order) => order.record(2),
+];
 
 export function describeDeletionStore(
   name: string,
@@ -55,7 +75,7 @@ export function describeDeletionStore(
   checks: readonly StoreCheck[],
 ): void {
   describe(`${name} keeps the deletion store contract`, () => {
-    for (const check of checks) it(check.name, () => runCheck(open, check.run));
+    for (const check of checks) it(check.name, () => runCheck(open, check.run), TIME_LIMIT_MS);
   });
 }
 
@@ -145,7 +165,6 @@ function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, or
       return send((request) => store.recordSweep(request), { orderId, seq, leftovers });
     },
     advance: (ms: number) => fixture.clock.advance(ms),
-    logs: () => fixture.deleteOrderLogs(orderId),
     /** One read after the other, the order first, in a form that can be compared between orders. */
     look: async () => {
       const seen: Record<string, unknown> = {};
@@ -157,13 +176,13 @@ function callsFor(fixture: DeletionStoreFixture, store: DurableDeletionStore, or
 
   /** Without what may differ between orders: ids, ticket numbers, the time of day, and the order of plain lists. */
   function comparable(value: unknown, field = ""): unknown {
-    if (typeof value === "number") return value > 1e11 ? `ms ${value - startMs}` : value;
+    if (typeof value === "number") return field.endsWith("AtMs") ? `ms ${value - startMs}` : value;
     if (typeof value === "string") {
-      return /^\d{4}-.*Z$/.test(value) ? `iso ${Date.parse(value) - startMs}` : value.replaceAll(orderId, "ORDER");
+      return field.endsWith("At") ? `iso ${Date.parse(value) - startMs}` : value.replaceAll(orderId, "ORDER");
     }
     if (Array.isArray(value)) {
       const entries = value.map((entry) => comparable(entry));
-      if (["answers", "sweeps", "revisions"].includes(field)) return entries;
+      if (["answers", "revisions"].includes(field)) return entries;
       return entries.sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1));
     }
     if (typeof value !== "object" || value === null) return value;
@@ -214,13 +233,14 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
           for (const step of meanwhile.slice(0, position)) others.push(await outcome(() => step(order)));
           const own = await outcome(() => call(order));
           for (const step of meanwhile.slice(position)) others.push(await outcome(() => step(order)));
-          allowed.push(order.comparable({ own, answers: others, state: await order.look() }));
+          allowed.push([order.comparable({ own, answers: others }), await order.look()]);
         }
         await atEveryPoint(async (point) => {
           const { order, other } = await preparedOrder(fixture, prepare);
           const others: unknown[] = [];
           let own: unknown;
-          const reached = await fixture.overlap(
+          const reached = await overlapped(
+            fixture,
             async () => void (own = await outcome(() => call(order))),
             async () => {
               for (const step of meanwhile) others.push(await outcome(() => step(other)));
@@ -228,7 +248,7 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
             point,
           );
           if (!reached) return false;
-          expect(allowed).toContainEqual(order.comparable({ own, answers: others, state: await order.look() }));
+          expect(allowed).toContainEqual([order.comparable({ own, answers: others }), await order.look()]);
           return true;
         });
       },
@@ -242,17 +262,21 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
         const once = await whole.look();
         await outcome(() => call(whole));
         const twice = await whole.look();
+        const cuts = { beforeCommit: 0, afterCommit: 0 };
         await atEveryPoint(async (point) => {
           const { order } = await preparedOrder(fixture, prepare);
-          let own: unknown;
-          const reached = await fixture.cut(async () => void (own = await outcome(() => call(order))), point);
+          const reached = await cutOff(fixture, () => call(order), point);
           const after = await order.look();
-          const isWritten = own !== "throws" || !isSame(after, before);
+          const isWritten = !reached || !isSame(after, before);
           expect(after).toEqual(isWritten ? once : before);
           await outcome(() => call(order));
           expect(await order.look()).toEqual(isWritten ? twice : once);
+          if (reached) cuts[isWritten ? "afterCommit" : "beforeCommit"]++;
           return reached;
         });
+        if (!cuts.beforeCommit || !cuts.afterCommit) {
+          throw new Error(`Harness: the call has to be cut before and after its commit: ${JSON.stringify(cuts)}`);
+        }
       },
     },
     {
@@ -262,7 +286,8 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
           const { order, other } = await preparedOrder(fixture, prepare);
           const before = await order.look();
           let seen: Record<string, unknown> = {};
-          const reached = await fixture.overlap(
+          const reached = await overlapped(
+            fixture,
             async () => void (await outcome(() => call(order))),
             async () => void (seen = await other.look()),
             point,
@@ -286,9 +311,54 @@ export function checksOf({ name, prepare, call, meanwhile }: StoreCase): StoreCh
 /** Both sides come from `comparable`, which sorts fields and lists. */
 const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/** `overlap` of the fixture. What it says is not believed: `meanwhile` has to start while `call` is running. */
+export async function overlapped(
+  fixture: DeletionStoreFixture,
+  call: () => Promise<void>,
+  meanwhile: () => Promise<void>,
+  point: number,
+): Promise<boolean> {
+  const seen = { isRunning: false, startedDuring: 0, startedOutside: 0, ended: 0 };
+  const reached = await fixture.overlap(
+    async () => {
+      seen.isRunning = true;
+      await call();
+      seen.isRunning = false;
+      seen.ended++;
+    },
+    async () => {
+      seen[seen.isRunning ? "startedDuring" : "startedOutside"]++;
+      await meanwhile();
+      seen.ended++;
+    },
+    point,
+  );
+  const started = reached ? 1 : 0;
+  if (seen.startedDuring !== started || seen.startedOutside > 0 || seen.ended !== 1 + started) {
+    throw new Error(`Harness: at pause point ${point} the two calls did not overlap as reported`);
+  }
+  return reached;
+}
+
+/** `cut` of the fixture. A call that was cut must not get its answer, also when it was committed before. */
+export async function cutOff(
+  fixture: DeletionStoreFixture,
+  call: () => Promise<unknown>,
+  point: number,
+): Promise<boolean> {
+  let own: unknown;
+  const reached = await fixture.cut(async () => void (own = await outcome(call)), point);
+  if (reached && own !== "throws") throw new Error(`Harness: the call got its answer after the cut at point ${point}`);
+  if (!reached) expect(own, "the answer of a call that was not cut").not.toBe("throws");
+  return reached;
+}
+
+/** Runs once for every pause point, until `run` says that there is no such point. */
 export async function atEveryPoint(run: (point: number) => Promise<boolean>): Promise<void> {
   for (let point = 1; point <= 100; point++) {
-    if (!(await run(point))) return;
+    if (await run(point)) continue;
+    if (point === 1) throw new Error("Harness: the call has no pause point, so nothing was checked");
+    return;
   }
-  throw new Error("The call has too many pause points");
+  throw new Error("Harness: the call has too many pause points");
 }
