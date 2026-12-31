@@ -547,4 +547,4 @@ describeWithDatabase("pooled client", (t) => {
   it("names the refusing constraint through Drizzle's error wrapper", async () => {
     await expectRefused(t.database.db.insert(people).values({ id: "c-up", email: "UPPER@example.test" }), "people_email_lowercase_check");
   });
-});
+}, { migrate: false });

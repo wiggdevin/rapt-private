@@ -119,11 +119,16 @@ folded, invisible, format and control characters removed, and percent escapes an
 HTML character references (every numeric one, and every named one in the HTML
 standard that reads as ASCII or as nothing) decoded until nothing changes, at most
 five rounds. A value that needs more is refused. The older names that HTML also
-reads with no semicolon are read both ways, and either reading can refuse. So is a
-numeric reference with no semicolon, which ends where its digits end as written,
-whatever letter comes after it. If `raptcards.com` appears anywhere in the
-result, accents and other marks ignored, the value is refused, whatever stands
-before or after it.
+reads with no semicolon are read both ways.
+
+There is one more reading, for a numeric reference with no semicolon. It
+lower-cases the value, then decodes its references before its percent escapes for
+up to 11 steps, then applies the same five rounds. So a decimal reference ends at
+its last decimal digit and a hexadecimal one at its last hexadecimal digit, as
+written, whatever letter comes after it.
+
+If `raptcards.com` appears anywhere in the result of any reading, accents and
+other marks ignored, the value is refused, whatever stands before or after it.
 
 Free text must be well-formed Unicode. It also may not hold an encoded mail header
 word (`=?utf-8?b?...`), which a mail client would decode in the subject or the

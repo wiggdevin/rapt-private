@@ -155,6 +155,9 @@ describe("free text never names the store", SUITE, () => {
       // The reference itself is percent encoded, once with an upper case X.
       "raptcards%26%23x2e\uff43om",
       "raptcards%26%23%582e\uff43om",
+      // Each needs one of the two ways of reading names, in this reading too.
+      "&macraptcards&#x2e%63om",
+      "r&aacuteptcards&#x2e%63om",
     ];
     for (const value of layered) {
       for (const field of TEXT_FIELDS) expectRefused(field, value);
