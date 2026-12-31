@@ -9,14 +9,15 @@ export interface MailSuppressionPort {
    * `start`. If not, calls `start` once and resolves to true. Unlocks at the end.
    *
    * `start` begins the request and returns at once. Call it in the same step in which the answer of the read arrived,
-   * with no `await` in between, and never after the lock was lost.
+   * with no `await` in between, and never after the lock was lost. It is never `async`: the lock would be gone before
+   * the request began.
    *
    * While the address is locked, NO suppression of it may be committed: `MailWebhookStorePort.record` takes the same
    * lock. So a complaint is stored either before the read, which then stops the email, or after the request began.
    *
    * Reject when the list cannot be read, and when the lock and the read together take longer than a few seconds.
    */
-  whileNotSuppressed(address: string, start: () => void): Promise<boolean>;
+  whileNotSuppressed(address: string, start: () => undefined): Promise<boolean>;
 }
 
 /**
@@ -24,7 +25,8 @@ export interface MailSuppressionPort {
  * limit of its own: a task that never ends keeps its addresses locked.
  */
 export class InMemoryMailSuppression implements MailSuppressionPort {
-  private readonly entries = new Map<string, MailSuppressionReason>();
+  /** Replaced as a whole by each transaction, never changed in place. */
+  private entries: ReadonlyMap<string, MailSuppressionReason> = new Map<string, MailSuppressionReason>();
   /** The last one in the queue for each locked address. */
   private readonly queues = new Map<string, Promise<void>>();
 
@@ -36,10 +38,12 @@ export class InMemoryMailSuppression implements MailSuppressionPort {
     return this.reasonFor(address) !== undefined;
   }
 
-  whileNotSuppressed(address: string, start: () => void): Promise<boolean> {
+  whileNotSuppressed(address: string, start: () => undefined): Promise<boolean> {
     return this.locked([address], async () => {
       if (await this.isSuppressed(address)) return false;
-      start();
+      // An `async` start that got past the types keeps the address locked until it is done, and its error arrives here.
+      const begun: unknown = start();
+      if (isThenable(begun)) await begun;
       return true;
     });
   }
@@ -52,24 +56,43 @@ export class InMemoryMailSuppression implements MailSuppressionPort {
   /**
    * Runs `task` while all of these addresses are locked, then stores what it added: everything, or nothing if it throws.
    * `add` throws for any other address, and after `task` has ended, because then nothing keeps an email from starting.
+   * A task that returns no promise has ended when it returns.
+   *
+   * `alsoCommit` takes one assignment that makes other prepared data visible in the same step. It must not throw.
    */
   transaction<T>(
     addresses: readonly string[],
-    task: (add: (address: string, reason: MailSuppressionReason) => void) => T | Promise<T>,
+    task: (
+      add: (address: string, reason: MailSuppressionReason) => void,
+      alsoCommit: (publish: () => void) => void,
+    ) => T | Promise<T>,
   ): Promise<T> {
     return this.locked(addresses, async (names) => {
       const added = new Map<string, MailSuppressionReason>();
+      let publish = (): void => {};
       let open = true;
+      let result: T;
       try {
-        const result = await task((address, reason) => {
-          if (!open || !names.has(address)) throw new Error("This suppression transaction does not hold that address");
-          added.set(address, reason);
-        });
-        for (const [name, reason] of added) this.entries.set(name, reason);
-        return result;
+        const running = task(
+          (address, reason) => {
+            if (!open || !names.has(address)) throw new Error("This suppression transaction does not hold that address");
+            added.set(address, reason);
+          },
+          (other) => {
+            if (!open) throw new Error("This suppression transaction has ended");
+            publish = other;
+          },
+        );
+        // No `await` for a plain result: it would leave time for another `add`.
+        result = isThenable(running) ? await running : running;
       } finally {
         open = false;
       }
+      // Everything that can fail comes first. Then both become visible in one step.
+      const entries = new Map([...this.entries, ...added]);
+      publish();
+      this.entries = entries;
+      return result;
     });
   }
 
@@ -93,8 +116,12 @@ export class InMemoryMailSuppression implements MailSuppressionPort {
   }
 }
 
+function isThenable<T>(value: T | Promise<T>): value is Promise<T> {
+  return typeof (value as { then?: unknown } | null | undefined)?.then === "function";
+}
+
 /** Throws for any other form: a complaint stored under a second spelling would stop nothing. */
-function stored(address: string): string {
+function stored(address: unknown): string {
   const name = normalizeMailAddress(address);
   if (name === null) throw new Error("The suppression list takes addresses in the stored form only");
   return name;

@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { InMemoryMailSuppression, MailSuppressionReason } from "./suppression.js";
-import { normalizeMailAddress } from "./types.js";
+import { isFilled, normalizeMailAddress } from "./types.js";
 
 const TOLERANCE_S = 5 * 60;
 /** Resend keeps retrying one event for about 28 hours: https://resend.com/docs/webhooks/retries-and-replays */
@@ -17,7 +17,18 @@ export class MailWebhookError extends Error {
   }
 }
 
-/** The three `svix-*` request headers. */
+/**
+ * The event was not stored, or we cannot tell. Answer 500, so the provider sends it again. The error of the store is left
+ * out on purpose: the detail of a database error can hold the address. The store logs its own failures, without it.
+ */
+export class MailWebhookStoreError extends Error {
+  constructor() {
+    super("Email webhook not stored");
+    this.name = "MailWebhookStoreError";
+  }
+}
+
+/** The three `svix-*` request headers. The route refuses a request that repeats one of them, see the doc. */
 export interface SvixHeaders {
   id: string | null | undefined;
   timestamp: string | null | undefined;
@@ -28,8 +39,9 @@ export interface SvixHeaders {
 export function verifySvixSignature(rawBody: string, headers: SvixHeaders, secret: string, nowMs: number): void {
   const key = decodeSvixSecret(secret);
   const { id, timestamp, signature } = headers;
-  if (!id || !timestamp || !signature) throw new MailWebhookError("missing_header");
-  if (!/^\d{1,12}$/.test(timestamp) || Math.abs(nowMs / 1000 - Number(timestamp)) > TOLERANCE_S) {
+  if (!isFilled(id) || !isFilled(timestamp) || !isFilled(signature)) throw new MailWebhookError("missing_header");
+  // A clock that gives NaN would be within any tolerance.
+  if (!Number.isFinite(nowMs) || !/^\d{1,12}$/.test(timestamp) || Math.abs(nowMs / 1000 - Number(timestamp)) > TOLERANCE_S) {
     throw new MailWebhookError("stale_timestamp");
   }
   const expected = createHmac("sha256", key).update(`${id}.${timestamp}.${rawBody}`, "utf8").digest();
@@ -88,18 +100,23 @@ export interface MailWebhookStorePort {
 
 /** For tests and local runs. */
 export class InMemoryMailWebhookStore implements MailWebhookStorePort {
-  private readonly events = new Map<string, { event: MailWebhookEvent; expiresAtMs: number }>();
+  /** Replaced as a whole, together with the suppressions, never changed in place. */
+  private events: ReadonlyMap<string, { event: MailWebhookEvent; expiresAtMs: number }> = new Map<string, { event: MailWebhookEvent; expiresAtMs: number }>();
 
   constructor(private readonly suppression: InMemoryMailSuppression) {}
 
   record(entry: MailWebhookRecord): Promise<{ recorded: boolean; event: MailWebhookEvent }> {
-    const { eventId, nowMs, expiresAtMs, event, suppress } = entry;
-    return this.suppression.transaction(suppress?.addresses ?? [], (add) => {
+    const { eventId, nowMs, expiresAtMs, suppress } = entry;
+    // Copies on the way in and out, so that a caller cannot change what the next repeat gets.
+    const event = { ...entry.event };
+    const addresses = [...(suppress?.addresses ?? [])];
+    return this.suppression.transaction(addresses, (add, alsoCommit) => {
       const known = this.events.get(eventId);
-      if (known && known.expiresAtMs > nowMs) return { recorded: false, event: known.event };
-      if (suppress) for (const address of suppress.addresses) add(address, suppress.reason);
-      this.events.set(eventId, { event, expiresAtMs });
-      return { recorded: true, event };
+      if (known && known.expiresAtMs > nowMs) return { recorded: false, event: { ...known.event } };
+      if (suppress) for (const address of addresses) add(address, suppress.reason);
+      const events = new Map([...this.events, [eventId, { event, expiresAtMs }]]);
+      alsoCommit(() => (this.events = events));
+      return { recorded: true, event: { ...event } };
     });
   }
 }
@@ -134,8 +151,8 @@ export class ResendWebhookHandler {
   }
 
   /**
-   * `rawBody` must be the body exactly as received. Throws `MailWebhookError` for anything unproven. Any other error
-   * means the store failed: answer 500 so the provider sends the event again.
+   * `rawBody` must be the body exactly as received. Throws `MailWebhookError` for anything unproven or unreadable, and
+   * `MailWebhookStoreError` when the store failed: answer 500 so the provider sends the event again.
    */
   async handle(rawBody: string, headers: SvixHeaders): Promise<MailWebhookResult> {
     const nowMs = this.now();
@@ -143,14 +160,18 @@ export class ResendWebhookHandler {
     const parsed = parseEvent(rawBody);
     if (!parsed) return { status: "ignored" };
     const reason = suppressionReason(parsed.event);
-    const { recorded, event } = await this.#options.store.record({
-      eventId: headers.id ?? "",
-      nowMs,
-      expiresAtMs: nowMs + REPLAY_RETENTION_MS,
-      event: parsed.event,
-      suppress: reason && { addresses: parsed.recipients, reason },
-    });
-    return { status: recorded ? "handled" : "duplicate", event };
+    try {
+      const { recorded, event } = await this.#options.store.record({
+        eventId: headers.id ?? "",
+        nowMs,
+        expiresAtMs: nowMs + REPLAY_RETENTION_MS,
+        event: parsed.event,
+        suppress: reason && { addresses: parsed.recipients, reason },
+      });
+      return { status: recorded ? "handled" : "duplicate", event };
+    } catch {
+      throw new MailWebhookStoreError();
+    }
   }
 }
 

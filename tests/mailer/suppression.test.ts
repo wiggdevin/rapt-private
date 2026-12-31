@@ -38,7 +38,7 @@ describe("suppression lock", () => {
     log = [];
   });
   const send = (address: string, name = `start ${address}`) =>
-    list.whileNotSuppressed(address, () => log.push(name));
+    list.whileNotSuppressed(address, () => void log.push(name));
   const complain = (...addresses: string[]) =>
     list
       .transaction(addresses, (add) => addresses.forEach((address) => add(address, "complaint")))
@@ -146,6 +146,57 @@ describe("suppression lock", () => {
   });
 });
 
+describe("start", () => {
+  it("runs in the same step in which the answer of the read arrives", async () => {
+    let answer = (_suppressed: boolean): void => {};
+    class Answering extends InMemoryMailSuppression {
+      override isSuppressed(): Promise<boolean> {
+        return new Promise((resolve) => (answer = resolve));
+      }
+    }
+    const log: string[] = [];
+    const email = new Answering().whileNotSuppressed(PAT, () => void log.push("start"));
+    await idle();
+    answer(false);
+    queueMicrotask(() => log.push("next step"));
+    await email;
+    expect(log).toEqual(["start", "next step"]);
+  });
+
+  it("must not be async; if one gets past the types, the address stays locked until it is done", async () => {
+    const list = new InMemoryMailSuppression();
+    const log: string[] = [];
+    let open = (): void => {};
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const slow = async () => {
+      await gate;
+      log.push("request");
+    };
+    // @ts-expect-error An async start is refused by the types.
+    const email = list.whileNotSuppressed(PAT, slow);
+    const storing = list.suppress(PAT, "complaint").then(() => log.push("stored"));
+    await idle();
+    expect(list.reasonFor(PAT)).toBeUndefined();
+    open();
+    expect(await email).toBe(true);
+    await storing;
+    expect(log).toEqual(["request", "stored"]);
+  });
+
+  it("an async one that fails is reported to the caller and unlocks the address", async () => {
+    // Vitest fails the run when a rejected promise is left unhandled.
+    const list = new InMemoryMailSuppression();
+    const failing = async () => {
+      await idle();
+      throw new Error("start failed");
+    };
+    // @ts-expect-error An async start is refused by the types.
+    await expect(list.whileNotSuppressed(PAT, failing)).rejects.toThrow("start failed");
+    await list.suppress(PAT, "complaint");
+    expect(list.reasonFor(PAT)).toBe("complaint");
+  });
+});
+
 describe("suppression transaction", () => {
   type Add = (address: string, reason: MailSuppressionReason) => void;
   const refusal = "This suppression transaction does not hold that address";
@@ -158,7 +209,7 @@ describe("suppression transaction", () => {
   /** Runs `attack` while an email to Sam has passed no check yet but holds the address. It must still start. */
   const whileSamIsReading = async (attack: () => Promise<void>) => {
     const read = list.holdRead(SAM);
-    const email = list.whileNotSuppressed(SAM, () => started.push(SAM));
+    const email = list.whileNotSuppressed(SAM, () => void started.push(SAM));
     await read.entered;
     await attack();
     expect(list.reasonFor(SAM)).toBeUndefined();
@@ -192,6 +243,25 @@ describe("suppression transaction", () => {
     });
   });
 
+  it("ends a task that returns no promise as soon as it returns", async () => {
+    const late: string[] = [];
+    await list.transaction([PAT, SAM], (add, alsoCommit) => {
+      add(PAT, "complaint");
+      queueMicrotask(() => {
+        for (const write of [() => add(SAM, "complaint"), () => alsoCommit(() => late.push("published"))]) {
+          try {
+            write();
+          } catch (error) {
+            late.push((error as Error).message);
+          }
+        }
+      });
+    });
+    await idle();
+    expect(late).toEqual([refusal, "This suppression transaction has ended"]);
+    expect([list.reasonFor(PAT), list.reasonFor(SAM)]).toEqual(["complaint", undefined]);
+  });
+
   it("accepts writes until a slow task ends, and shows none of them before that", async () => {
     await list.transaction([PAT, SAM], async (add) => {
       add(PAT, "hard_bounce");
@@ -202,12 +272,23 @@ describe("suppression transaction", () => {
     expect([list.reasonFor(PAT), list.reasonFor(SAM)]).toEqual(["hard_bounce", "complaint"]);
   });
 
+  it("refuses anything but a string, also when it would read as an address", async () => {
+    const message = "The suppression list takes addresses in the stored form only";
+    for (const value of [[PAT], { toString: () => PAT }, new String(PAT), null, undefined, 1]) {
+      const address = value as string;
+      await expect(list.suppress(address, "complaint")).rejects.toThrow(new Error(message));
+      await expect(list.isSuppressed(address)).rejects.toThrow(new Error(message));
+      await expect(list.whileNotSuppressed(address, () => void started.push("x"))).rejects.toThrow(new Error(message));
+    }
+    expect(started).toEqual([]);
+  });
+
   it("refuses every spelling but the stored one, and does not quote it", async () => {
     const message = "The suppression list takes addresses in the stored form only";
     for (const address of ["Pat@example.com", " pat@example.com", "\u212Aim@example.com", "nobody"]) {
       await expect(list.suppress(address, "complaint")).rejects.toThrow(new Error(message));
       await expect(list.transaction([address], () => {})).rejects.toThrow(new Error(message));
-      await expect(list.whileNotSuppressed(address, () => started.push(address))).rejects.toThrow(new Error(message));
+      await expect(list.whileNotSuppressed(address, () => void started.push(address))).rejects.toThrow(new Error(message));
       await expect(list.transaction([PAT], (add) => add(address, "complaint"))).rejects.toThrow(new Error(refusal));
     }
     expect(started).toEqual([]);

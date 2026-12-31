@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { isRecipientAddress } from "../emails/recipient.js";
 
+export interface MailTag {
+  name: string;
+  value: string;
+}
+
 /**
  * One rendered email to one person. The output of the templates in `src/emails` plus `to` fits this shape; extra
  * members such as `from` are ignored, because the sender comes from configuration only.
@@ -14,7 +19,7 @@ export interface MailMessage {
   template: string;
   /** One value per real-world event, for example `order_confirmation/<order>`. `null` is refused at run time. */
   idempotencyKey: string | null;
-  tags?: ReadonlyArray<{ name: string; value: string }>;
+  tags?: readonly MailTag[];
 }
 
 /** A message that passed validation: address in the stored form, non-null key. */
@@ -25,7 +30,7 @@ export interface QueuedMail {
   text: string;
   template: string;
   idempotencyKey: string;
-  tags: ReadonlyArray<{ name: string; value: string }>;
+  tags: readonly MailTag[];
 }
 
 export type MailResult =
@@ -66,32 +71,39 @@ export class MailInvalidError extends Error {
 
 /**
  * The address as it is when it has the form that checkout stores, else null. The rule is the one the templates use, see
- * `docs/stripe/recipient-addresses.md`. Nothing is trimmed, lower-cased or repaired.
+ * `docs/stripe/recipient-addresses.md`. Nothing is trimmed, lower-cased or repaired. Anything but a string is refused
+ * first, because a pattern would read the array `["pat@example.com"]` as that address.
  */
-export function normalizeMailAddress(value: string): string | null {
-  return isRecipientAddress(value) ? value : null;
+export function normalizeMailAddress(value: unknown): string | null {
+  return typeof value === "string" && isRecipientAddress(value) ? value : null;
 }
 
+/** A string with more than white space. */
+export const isFilled = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
+const matches = (pattern: RegExp, value: unknown): value is string => typeof value === "string" && pattern.test(value);
+
 export function validateMail(message: MailMessage): QueuedMail {
-  const to = typeof message.to === "string" ? normalizeMailAddress(message.to) : null;
+  const to = normalizeMailAddress(message.to);
   if (!to) throw new MailInvalidError("to");
-  if (!message.subject?.trim() || message.subject.length > 500 || /\p{Cc}/u.test(message.subject)) {
+  if (!isFilled(message.subject) || message.subject.length > 500 || /\p{Cc}/u.test(message.subject)) {
     throw new MailInvalidError("subject");
   }
-  if (!message.html?.trim() || !message.text?.trim()) throw new MailInvalidError("body");
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(message.template)) throw new MailInvalidError("template");
+  if (!isFilled(message.html) || !isFilled(message.text)) throw new MailInvalidError("body");
+  if (!matches(/^[A-Za-z0-9_-]{1,64}$/, message.template)) throw new MailInvalidError("template");
   const key = message.idempotencyKey;
   // Resend accepts 1-256 characters. Printable ASCII only, because it travels in a header.
-  if (typeof key !== "string" || !/^[\x21-\x7e]{1,256}$/.test(key)) throw new MailInvalidError("idempotencyKey");
+  if (!matches(/^[\x21-\x7e]{1,256}$/, key)) throw new MailInvalidError("idempotencyKey");
 
+  const given: unknown = message.tags ?? [];
+  if (!Array.isArray(given) || !given.every((t) => typeof t === "object" && t !== null)) throw new MailInvalidError("tags");
   const tags = [
-    ...(message.tags ?? []).filter((t) => t.name !== "template").map(({ name, value }) => ({ name, value })),
+    ...(given as MailTag[]).filter((t) => t.name !== "template").map(({ name, value }) => ({ name, value })),
     { name: "template", value: message.template },
   ];
   const tagText = /^[A-Za-z0-9_-]{1,256}$/;
   if (
     new Set(tags.map((t) => t.name)).size !== tags.length ||
-    !tags.every((t) => tagText.test(t.name) && tagText.test(t.value))
+    !tags.every((t) => matches(tagText, t.name) && matches(tagText, t.value))
   ) {
     throw new MailInvalidError("tags");
   }
