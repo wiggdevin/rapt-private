@@ -310,7 +310,21 @@ export class QaGateService {
     const measurements: QaMeasurements = {
       assetKind: input.assetKind,
       file: { format: null, byteLength: 0, widthPx: null, heightPx: null, exifOrientation: null, fault: null },
-      print: area ? { requiredDpi: area.requiredDpi, rejectBelowDpi: area.rejectBelowDpi, vendorVerified: area.vendorVerified } : null,
+      print:
+        composite && area
+          ? {
+              sku: composite.sku,
+              printArea: composite.printArea,
+              trimWidthIn: area.trimWidthIn,
+              trimHeightIn: area.trimHeightIn,
+              bleedIn: area.bleedIn,
+              safeInsetIn: area.safeInsetIn,
+              requiredDpi: area.requiredDpi,
+              rejectBelowDpi: area.rejectBelowDpi,
+              minQrModuleIn: area.minQrModuleIn,
+              vendorVerified: area.vendorVerified,
+            }
+          : null,
       pixels: null,
       regions: null,
       vision: noVision("skipped"),

@@ -82,6 +82,20 @@ function seeded(seed: number): () => number {
   };
 }
 
+/** The product face the composites are made up for. */
+const PRINT: NonNullable<QaMeasurements["print"]> = {
+  sku: "GLOBAL-GRE-MOH-7X5-BLA",
+  printArea: "front",
+  trimWidthIn: 7,
+  trimHeightIn: 5,
+  bleedIn: 0.125,
+  safeInsetIn: 0.125,
+  requiredDpi: 300,
+  rejectBelowDpi: 150,
+  minQrModuleIn: 0.013,
+  vendorVerified: true,
+};
+
 function goodRecord(random: () => number, assetKind: QaMeasurements["assetKind"]): QaMeasurements {
   const between = (min: number, max: number): number => min + random() * (max - min);
   const composite = assetKind === "print_composite";
@@ -105,7 +119,7 @@ function goodRecord(random: () => number, assetKind: QaMeasurements["assetKind"]
       highlightClipFraction: between(0, 0.3),
       dominantColorFraction: between(0.05, 0.6),
     },
-    print: composite ? { requiredDpi: 300, rejectBelowDpi: 150, vendorVerified: true } : null,
+    print: composite ? { ...PRINT } : null,
     regions: { declaredCount: composite ? 3 : 0, faceCount: faces, minSafeMarginIn: composite ? between(0.02, 1) : null, minLaplacianVariance: between(45, 700) },
     vision: {
       status: "ok",

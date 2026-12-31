@@ -128,6 +128,7 @@ describe("qaAssetDisposition", () => {
       ["no creation time", { createdAt: undefined }],
       ["resolved but still open", { status: "open" }],
       ["resolved but still claimed", { status: "claimed" }],
+      ["an empty exception id", { exceptionId: "" }],
       ["another decision id", { decisionId: "qad_other" }],
       ["another decision", { decision: { ...blurry, reasonCodes: [] } }],
       ["an unknown field", { overridden: true }],

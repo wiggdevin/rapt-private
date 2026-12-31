@@ -412,8 +412,15 @@ Records are JSON lines:
 `visionAdapterVersion`, `visionModelId`, `visionModelVersion`, `qrVerifierId`) are copied from the stored
 decision. A physical proof without `measuredBy` is refused. Keep the file out of this public repository.
 
-The command stops at a record that contradicts itself, and at one measured under another product
-configuration, such as a 300 dpi record against a 600 dpi product. Evidence is stricter: every record must
+A composite says what it was measured on: `measurements.print` holds the `sku`, the `printArea` and that
+area's settings (trim size, bleed, safe inset, required and rejection DPI, smallest QR module), and
+`measurements.qr.requiredCount` holds its number of QR codes.
+
+The command stops at a record that contradicts itself, and at a composite whose own SKU and print area
+are missing from the configuration or have any other setting there now. A 300 dpi record is refused once
+its product asks for 600 dpi, even if another product still asks for 300. `vendorVerified` may differ,
+because it changes no measurement. The thresholds may differ too, which is what a sweep needs.
+Evidence is stricter: every record must
 name exactly the configuration being qualified. So after choosing the thresholds, run the gate again on the
 held-out files with the final configuration and use those records. After changing
 thresholds, change the `label` in `config.ts` too, and run the tests.

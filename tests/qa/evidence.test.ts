@@ -14,6 +14,7 @@ describe("approval cannot be switched on without evidence", () => {
     ["no evidence record", []],
     ["zero proofs", [{ ...evidence, badProofs: 0 }]],
     ["one proof too few", [{ ...evidence, badProofs: 298 }]],
+    ["more proofs than anybody prints", [{ ...evidence, badProofs: 100_001 }]],
     ["one bad card approved", [{ ...evidence, falseApproved: 1 }]],
     ["more misses than proofs", [{ ...evidence, falseApproved: 300 }]],
     ["an older checklist", [{ ...evidence, checklistRevision: QA_APPROVAL_CHECKLIST_REVISION - 1 }]],
@@ -23,6 +24,7 @@ describe("approval cannot be switched on without evidence", () => {
     ["nobody who approved it", [{ ...evidence, approvedBy: "" }]],
     ["no approval time", [{ ...evidence, approvedAt: "soon" }]],
     ["no trace of the records", [{ ...evidence, recordsSha256: "" }]],
+    ["a trace that is not a SHA-256", [{ ...evidence, recordsSha256: "a" }]],
     ["a QR verifier for photos", [{ ...evidenceFor(QA_DEFAULT_CONFIG, "customer_image"), qrVerifierId: "x" }]],
     ["an unknown field", [{ ...evidence, meetsBound: true }]],
     ["one good and one bad record", [evidence, { ...evidence, badProofs: 0 }]],
@@ -39,6 +41,7 @@ describe("approval cannot be switched on without evidence", () => {
     expect(QaApprovalPolicySchema.safeParse({ enabled: true, evidence: [evidence] }).success).toBe(true);
     expect(QaApprovalPolicySchema.safeParse({ enabled: true, evidence: [{ ...evidence, badProofs: 473, falseApproved: 1 }] }).success).toBe(true);
     expect(QaApprovalPolicySchema.safeParse({ enabled: true, evidence: [{ ...evidence, badProofs: 472, falseApproved: 1 }] }).success).toBe(false);
+    expect(QaApprovalPolicySchema.safeParse({ enabled: true, evidence: [{ ...evidence, badProofs: 100_000 }] }).success).toBe(true);
   });
 });
 

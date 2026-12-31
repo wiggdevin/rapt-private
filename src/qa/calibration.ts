@@ -8,6 +8,7 @@ import {
   qaMeasurementContradictions,
   type QaAssetKind,
   type QaMeasuredBy,
+  type QaMeasurements,
 } from "./types.js";
 
 /** One labelled example. "bad" means a person would not have mailed this card. */
@@ -59,24 +60,35 @@ export interface QaCalibrationReport {
 }
 
 /**
+ * Whether a composite was measured on a face of this configuration, with every setting it has now.
+ * vendorVerified is left out: it says who confirmed the numbers and changes none of them. A setting
+ * that is added to the print area and not to the measurements makes every composite fail here.
+ */
+function measuredAsConfigured({ print, qr }: QaMeasurements, { products }: QaConfig): boolean {
+  if (!print) return true; // a customer image has no product
+  const product = Object.hasOwn(products, print.sku) ? products[print.sku] : undefined;
+  const area = product && Object.hasOwn(product, print.printArea) ? product[print.printArea] : undefined;
+  if (!area) return false;
+  const { vendorVerified: _, ...settings } = area;
+  const measured: Record<string, unknown> = { ...print, qrCodes: qr?.requiredCount };
+  return Object.entries(settings).every(([name, value]) => measured[name] === value);
+}
+
+/**
  * Checks every record and returns private copies, so nothing the caller does afterwards can change a
  * record that already passed. Throws on the first one that is invalid, that contradicts itself, or
- * whose product limits this configuration does not have: its result would say nothing about it.
+ * that was measured on a product face this configuration does not have or has set up differently:
+ * its result would say nothing about this configuration.
  */
 function checkedCopies(records: readonly QaCalibrationRecord[], config: QaConfig): QaCalibrationRecord[] {
-  const areas = Object.values(config.products).flatMap((product) => Object.values(product));
   return records.map((record) => {
     const parsed = QaCalibrationRecordSchema.safeParse(record);
     if (!parsed.success) {
       throw new Error(`calibration record is invalid: ${[...new Set(parsed.error.issues.map((i) => i.path.join(".") || "record"))].join(", ")}`);
     }
-    const { print, qr } = parsed.data.measurements;
     const problems = qaMeasurementContradictions(parsed.data.measurements);
     if (problems.length > 0) throw new Error(`calibration record contradicts itself: ${problems.join(", ")}`);
-    const known =
-      !print ||
-      areas.some((a) => a.requiredDpi === print.requiredDpi && a.rejectBelowDpi === print.rejectBelowDpi && a.qrCodes === qr?.requiredCount);
-    if (!known) throw new Error("calibration record was measured under another product configuration");
+    if (!measuredAsConfigured(parsed.data.measurements, config)) throw new Error("calibration record was measured under another product configuration");
     return parsed.data;
   });
 }

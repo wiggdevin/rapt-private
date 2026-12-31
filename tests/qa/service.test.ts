@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QaAdmission } from "../../src/qa/admission.js";
-import { QA_DEFAULT_CONFIG, QaConfigSchema, qaConfigVersion, type QaConfig } from "../../src/qa/config.js";
+import { evaluateQaCalibration, sweepEachQaThreshold, sweepQaThresholds, withQaThresholds, type QaCalibrationRecord } from "../../src/qa/calibration.js";
+import { QA_DEFAULT_CONFIG, QaConfigSchema, qaConfigVersion, type QaConfig, type QaPrintArea } from "../../src/qa/config.js";
 import { InMemoryExceptionQueue, InMemoryQaDecisionStore, InMemoryQaOrderState } from "../../src/qa/memory.js";
 import type { MediaReadPort, QaLogEvent, QaMediaSource, QaOrderState, QaOrderStatePort, QrVerifier, VisionModelPort } from "../../src/qa/ports.js";
 import { PixelQrVerifier } from "../../src/qa/qr.js";
@@ -939,5 +940,81 @@ describe("privacy", () => {
   it("a logger that throws does not lose the decision", async () => {
     const { service } = setup(good, { logger: () => { throw new Error("sink down"); } });
     expect((await service.evaluate(composite(good))).outcome).toBe("auto_approve");
+  });
+});
+
+describe("a stored composite as a calibration record", () => {
+  const REFUSED = "calibration record was measured under another product configuration";
+  /** Two products with the same settings, so only the name tells whose measurements a record holds. */
+  const twoProducts = (config: QaConfig, a: Partial<QaPrintArea> = {}): QaConfig => {
+    const front = { ...config.products[SKU]!.front!, vendorVerified: true };
+    return QaConfigSchema.parse({ ...config, products: { [SKU]: { front: { ...front, ...a } }, "TEST-OTHER": { front } } });
+  };
+  const recordOf = async (bytes: Uint8Array, config: QaConfig, over: Partial<Composite> = {}): Promise<QaCalibrationRecord> => {
+    const { decision } = await setup(bytes, { config }).service.evaluate(composite(bytes, over));
+    expect(decision.outcome).toBe("auto_approve");
+    return { source: "synthetic", label: "good", measurements: decision.measurements };
+  };
+  const expectRefused = (record: QaCalibrationRecord, config: QaConfig): void => {
+    expect(() => evaluateQaCalibration([record], config)).toThrow(REFUSED);
+    expect(() => sweepQaThresholds([record], config, "print_composite", { minTrackability: [0.5, 0.7] })).toThrow(REFUSED);
+    expect(() => sweepEachQaThreshold([record], config, "print_composite")).toThrow(REFUSED);
+  };
+
+  it("counts for its own product only: A moves to 600 dpi while B stays at 300", async () => {
+    const { image, box } = withQr(mosaic(2175, 1575), CARD_KEY, { x: 1500, y: 900, module: 12 });
+    const bytes = toPng(image);
+    const over = { criticalRegions: [TEXT_REGION, { kind: "qr" as const, box }] };
+    const before = twoProducts(QA_DEFAULT_CONFIG);
+    const after = twoProducts(QA_DEFAULT_CONFIG, { requiredDpi: 600 });
+    const ofA = await recordOf(bytes, before, over);
+    const ofB = await recordOf(bytes, before, { ...over, sku: "TEST-OTHER" });
+    expect(evaluateQaCalibration([ofA, ofB], before)).toMatchObject({ records: 2, autoApproved: 2 });
+
+    // The same file is no longer good enough for A, so its old result must not count.
+    const { service } = setup(bytes, { config: after });
+    expect(await service.evaluate(composite(bytes, over))).toMatchObject({ outcome: "exception", reasonCodes: ["dpi_below_minimum"] });
+    expectRefused(ofA, after);
+    expect(evaluateQaCalibration([ofB], after)).toMatchObject({ records: 1, autoApproved: 1 });
+  });
+
+  const changes: [keyof QaPrintArea, number][] = [
+    ["trimWidthIn", 14],
+    ["trimHeightIn", 6],
+    ["bleedIn", 0.25],
+    ["safeInsetIn", 0.25],
+    ["requiredDpi", 41],
+    ["rejectBelowDpi", 21],
+    ["qrCodes", 2],
+    ["minQrModuleIn", 0.02],
+  ];
+  it.each(changes)("is refused after %s of its product changed to %d", async (setting, value) => {
+    const record = await recordOf(good, twoProducts(SMALL));
+    expectRefused(record, twoProducts(SMALL, { [setting]: value }));
+  });
+
+  it("the changes above cover every setting but vendorVerified, which measures nothing", async () => {
+    expect([...changes.map(([setting]) => setting), "vendorVerified"].sort()).toEqual(Object.keys(SMALL.products[SKU]!.front!).sort());
+    const record = await recordOf(good, twoProducts(SMALL));
+    expect(evaluateQaCalibration([record], twoProducts(SMALL, { vendorVerified: false })).records).toBe(1);
+  });
+
+  it("is refused when its product or its print area is gone", async () => {
+    const record = await recordOf(good, twoProducts(SMALL));
+    const front = twoProducts(SMALL).products[SKU]!.front!;
+    expectRefused(record, { ...SMALL, products: { "TEST-OTHER": { front } } });
+    expectRefused(record, { ...SMALL, products: { [SKU]: { back: front } } });
+    const builtIn = structuredClone(record);
+    Object.assign(builtIn.measurements.print!, { sku: "constructor", printArea: "prototype" });
+    expectRefused(builtIn, twoProducts(SMALL));
+  });
+
+  it("still counts when only a threshold changed", async () => {
+    const config = twoProducts(SMALL);
+    const record = await recordOf(good, config);
+    const points = sweepQaThresholds([record], config, "print_composite", { minTrackability: [0.7, 1] });
+    expect(points.map((p) => p.report.autoApproved)).toEqual([1, 0]);
+    expect(sweepEachQaThreshold([record], config, "print_composite").length).toBeGreaterThan(50);
+    expect(evaluateQaCalibration([record], withQaThresholds(config, "print_composite", { minTrackability: 1 }))).toMatchObject({ records: 1, autoApproved: 0 });
   });
 });

@@ -24,6 +24,9 @@ export const QaCriticalRegionSchema = z
   .strict();
 export type QaCriticalRegion = z.infer<typeof QaCriticalRegionSchema>;
 
+const SkuSchema = z.string().min(1).max(80);
+const PrintAreaNameSchema = z.string().min(1).max(40);
+
 const FaceCountSchema = z
   .object({ min: z.number().int().min(0).max(50), max: z.number().int().min(0).max(50) })
   .strict()
@@ -41,8 +44,8 @@ export const QaEvaluateInputSchema = z
       .object({
         ...key,
         assetKind: z.literal("print_composite"),
-        sku: z.string().min(1).max(80),
-        printArea: z.string().min(1).max(40),
+        sku: SkuSchema,
+        printArea: PrintAreaNameSchema,
         orientation: z.enum(["landscape", "portrait"]),
         /** True when the card promises a picture of a person. */
         personalized: z.boolean(),
@@ -71,6 +74,7 @@ export const QA_ASSET_KINDS = ["print_composite", "customer_image"] as const;
 const measured = <T extends z.ZodNumber>(domain: T): z.ZodNullable<T> => domain.nullable();
 const fraction = z.number().min(0).max(1);
 const nonNegative = z.number().finite().min(0);
+const positive = z.number().finite().positive();
 const count = z.number().int().min(0);
 
 export const QaVisionMeasurementsSchema = z
@@ -142,7 +146,7 @@ export const QaQrMeasurementsSchema = z
 export type QaQrMeasurements = z.infer<typeof QaQrMeasurementsSchema>;
 
 /**
- * Everything the rules look at, and nothing that identifies a person: numbers and enums only.
+ * Everything the rules look at, and nothing that identifies a person: numbers, enums and product names.
  * The same record is stored with the decision, shown in the console and fed to calibration.
  */
 export const QaMeasurementsSchema = z
@@ -159,9 +163,23 @@ export const QaMeasurementsSchema = z
         fault: z.enum(QA_REASON_CODES).nullable(),
       })
       .strict(),
-    /** The product's own print limits at the time. Null for a customer image. */
+    /**
+     * Which product face was measured, and its settings at the time. The number of QR codes is
+     * `qr.requiredCount`. Null for a customer image.
+     */
     print: z
-      .object({ requiredDpi: z.number().finite().positive(), rejectBelowDpi: z.number().finite().positive(), vendorVerified: z.boolean() })
+      .object({
+        sku: SkuSchema,
+        printArea: PrintAreaNameSchema,
+        trimWidthIn: positive,
+        trimHeightIn: positive,
+        bleedIn: nonNegative,
+        safeInsetIn: nonNegative,
+        requiredDpi: positive,
+        rejectBelowDpi: positive,
+        minQrModuleIn: positive,
+        vendorVerified: z.boolean(),
+      })
       .strict()
       .nullable(),
     pixels: QaPixelMeasurementsSchema.nullable(),
