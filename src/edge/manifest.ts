@@ -6,7 +6,8 @@ export const EdgeEditionEntrySchema = z.object({
   edition_id: z.string().min(1),
   design_id: z.string().min(1),
   bundle_sha256: z.string().regex(/^[a-f0-9]{64}$/i),
-  bundle_url: z.string().url(),
+  // Checks the text as it came and keeps it: `z.url()` would trim it first, and so accept more than a URL parser does.
+  bundle_url: z.string().refine((value) => URL.canParse(value)),
   min_shell_version: z.string().min(1),
   generic_public: z.boolean(),
   status: z.enum(["active", "withdrawn"]),
