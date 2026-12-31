@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tests/emails/tsconfig.json",
     "build": "tsc",
     "test": "vitest run",
     "db:generate": "drizzle-kit generate",
@@ -17,12 +17,16 @@
     "@simplewebauthn/server": "^13.3.3",
     "better-auth": "^1.7.32",
     "drizzle-orm": "^0.45.4",
+    "jpeg-js": "0.4.4",
     "pg": "^8.23.1",
+    "pngjs": "7.0.0",
+    "qr": "0.7.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
     "@types/pg": "^8.23.1",
+    "@types/pngjs": "6.0.5",
     "drizzle-kit": "^0.31.11",
     "typescript": "^5.7.3",
     "vitest": "^5.1.2"
