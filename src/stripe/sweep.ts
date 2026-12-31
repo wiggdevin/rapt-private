@@ -35,11 +35,10 @@ export interface StripeEventPage {
   hasMore: boolean;
 }
 
-/** What the port answers. What is in an event is checked later, one by one. */
-const AnsweredPage = z.object({
-  events: z.array(z.object({ id: z.string() }).passthrough()),
-  hasMore: z.boolean(),
-});
+/** The id goes into the report as it is, so it has to be one. The rest is checked later, one by one. */
+const ListedEvents = z.array(z.object({ id: z.string().regex(/^evt_[A-Za-z0-9_]{1,250}$/) }).passthrough());
+/** What the port answers. */
+const AnsweredPage = z.object({ events: ListedEvents, hasMore: z.boolean() });
 
 /** A port of its own, because it needs more access to Stripe than `StripeApi` does. */
 export interface StripeEventsApi {
@@ -255,10 +254,7 @@ export function buildListEventsRequest(request: ListEventsRequest): StripeHttpRe
 }
 
 const EventPageSchema = z
-  .object({
-    data: z.array(z.object({ id: z.string().regex(/^evt_[A-Za-z0-9_]{1,250}$/) }).passthrough()),
-    has_more: z.boolean(),
-  })
+  .object({ data: ListedEvents, has_more: z.boolean() })
   .transform((page): StripeEventPage => ({ events: page.data, hasMore: page.has_more }));
 
 /** Reads Stripe's reply to `buildListEventsRequest`. The events are checked one by one later. */

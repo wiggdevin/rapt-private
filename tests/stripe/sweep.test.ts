@@ -508,6 +508,9 @@ describe("when something fails", () => {
       trapped(page, "hasMore"),
       { ...page, events: [trapped(event, "id")] },
       { ...page, events: [trapped(event, "livemode")] },
+      // The report would name both of these as unreadable, by their ids.
+      { ...page, events: [{ id: BUYER_EMAIL }] },
+      { ...page, events: [{ id: { email: BUYER_EMAIL } }] },
       { ...page, events: [{ ...event, data: trapped(event.data, "object") }] },
       { ...page, events: [{ ...event, data: { object: trapped(event.data.object, "payment_intent") } }] },
       { ...page, events: BUYER_EMAIL },
