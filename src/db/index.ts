@@ -24,3 +24,4 @@ export {
 } from "./errors.js";
 export { newId } from "./ids.js";
 export { PostgresWebhookInbox } from "./stripe-inbox.js";
+export { PostgresOrderCommands } from "./stripe-orders.js";

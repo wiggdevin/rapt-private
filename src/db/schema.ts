@@ -5,3 +5,4 @@ export * from "./schema/inventory.js";
 export * from "./schema/orders.js";
 export * from "./schema/payments.js";
 export * from "./schema/stripe-events.js";
+export * from "./schema/stripe-commands.js";

@@ -55,26 +55,23 @@ with a letter or a digit. Change both together.
 query and again after its reply, and if it throws, the connection counts as lost. Without the option the connection stays
 as `pg` made it, so in production it costs nothing.
 
-## Which cases of the kit run
+## Conformance
 
-`tests/db/stripe-inbox-conformance.test.ts` has three lists: the cases that need only the inbox, those that also need a paid
-order or a permanent restriction, and the open ones. For the second list a stand-in writes these rows. It exists only in the
-tests, checks nothing, and is not an adapter. The open cases wait for `OrderCommands`. A test compares the three lists with
-the kit, so no case can be left out unseen.
+`tests/db/stripe-inbox-conformance.test.ts` runs all 84 cases of the shared kit with `PostgresWebhookInbox`
+and [`PostgresOrderCommands`](payments.md#order-commands-and-checkout). Each worker connects as `rapt_app`.
+The fixtures set up orders, cancel them or start deletion, and move lease deadlines using a separate connection.
 
 ## The order of kept reports
 
-A refund or dispute command that comes before its payment is kept until the payment is there. Then the kept ones are applied
-in the order in which they were stored. Of two with the same time and status but different amounts, the first one counts.
-
-The inbox row is not the place to keep them. It does not say whether its command was applied, commands also run without a
-row, and rows will be removed one day. They need a table of their own, by event id and with a sequence of its own. That
-sequence is the order meant here, as in `memory.ts`. `id` of the inbox is the order in which the events were stored, also
-within one second. The two differ when an earlier event had to be tried again and its command was kept later.
+`kept_stripe_commands` stores each accounting command accepted before its payment, keyed by event id.
+`mark_paid` replays them in ascending order of that table's identity column `id`. When a report ties on
+time and status, its first accepted amount wins. Inbox order can differ if an earlier delivery needed a retry.
+Commands can also run without an inbox row. Their [locks and reviews](payments.md#two-connections-at-once)
+are independent of the inbox lease.
 
 ## No audit rows
 
-The other tables that a payment touches leave audit rows. This one does not. It says itself where an event is, how often it was
+The inbox and command records have no separate audit rows. The inbox records where an event is, how often it was
 tried and what came of it, and each event would add several rows. What takes a card off still leaves its trace, through
 the restrictions.
 
