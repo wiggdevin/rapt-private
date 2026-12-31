@@ -14,6 +14,9 @@ CREATE TABLE "print_inventory" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "print_inventory_sku_edition_key" UNIQUE("sku","edition_id"),
+	CONSTRAINT "print_inventory_sku_check" CHECK (("sku" is null or "sku" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
+	CONSTRAINT "print_inventory_edition_check" CHECK (("edition_id" is null or "edition_id" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
+	CONSTRAINT "print_inventory_times_check" CHECK (least(created_at, updated_at) >= '1970-01-01 00:00:00+00' and greatest(created_at, updated_at) < '10000-01-01 00:00:00+00'),
 	CONSTRAINT "print_inventory_vendor_check" CHECK ("vendor" in ('prodigi', 'truesense', 'cardly', 'local_la')),
 	CONSTRAINT "print_inventory_stock_mode_check" CHECK ("stock_mode" in ('pod_unlimited', 'physical_stock')),
 	CONSTRAINT "print_inventory_quantities_check" CHECK (reserved_qty >= 0 and on_hand_qty >= reserved_qty and reorder_threshold >= 0 and (stock_mode = 'physical_stock' or on_hand_qty = 0)),
@@ -32,7 +35,10 @@ CREATE TABLE "inventory_reservations" (
 	"settled_at" timestamp with time zone,
 	CONSTRAINT "inventory_reservations_status_check" CHECK ("status" in ('held', 'committed', 'released')),
 	CONSTRAINT "inventory_reservations_quantity_check" CHECK (quantity > 0),
-	CONSTRAINT "inventory_reservations_settled_check" CHECK ((status = 'held') = (settled_at is null))
+	CONSTRAINT "inventory_reservations_settled_check" CHECK ((status = 'held') = (settled_at is null)),
+	CONSTRAINT "inventory_reservations_id_check" CHECK (("id" is null or "id" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
+	CONSTRAINT "inventory_reservations_reference_check" CHECK (("reference" is null or "reference" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
+	CONSTRAINT "inventory_reservations_times_check" CHECK (least(expires_at, created_at, settled_at) >= '1970-01-01 00:00:00+00' and greatest(expires_at, created_at, settled_at) < '10000-01-01 00:00:00+00')
 );
 --> statement-breakpoint
 CREATE TABLE "inventory_movements" (
@@ -44,6 +50,7 @@ CREATE TABLE "inventory_movements" (
 	"reason_code" text,
 	"actor_id" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "inventory_movements_actor_check" CHECK (("actor_id" is null or "actor_id" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')),
 	CONSTRAINT "inventory_movements_kind_check" CHECK ("kind" in ('received', 'sold', 'damaged', 'adjustment', 'returned')),
 	CONSTRAINT "inventory_movements_delta_check" CHECK (delta <> 0 and (kind not in ('received', 'returned') or delta > 0) and (kind not in ('sold', 'damaged') or delta < 0)),
 	CONSTRAINT "inventory_movements_reason_check" CHECK (("reason_code" is null or "reason_code" ~ '^[A-Za-z0-9_.:-]{1,120}$'))
@@ -70,20 +77,19 @@ CREATE INDEX "inventory_movements_sku_idx" ON "inventory_movements" USING btree 
 -- Inventory: quantities change only through movements and reservations ------------------------
 -- rapt_app has no UPDATE on the two quantity columns (see the grants below). The two apply
 -- functions run as their owner instead, and nobody else may attach them to a table of their own.
--- They name the schema of everything that is ours.
 create function rapt_inventory_quantity_guard() returns trigger
-language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+language plpgsql set search_path = pg_catalog, pg_temp as $$
 begin
   if tg_op = 'INSERT' then
     if new.on_hand_qty <> 0 or new.reserved_qty <> 0 then
-      perform rapt_refuse('print_inventory_quantities_derived', 'a new SKU starts at 0; insert a received movement');
+      perform public.rapt_refuse('print_inventory_quantities_derived', 'a new SKU starts at 0; insert a received movement');
     end if;
     return new;
   end if;
   -- Depth 1 is a direct UPDATE; the movement and reservation triggers run it at depth 2 or more.
   if (new.on_hand_qty, new.reserved_qty) is distinct from (old.on_hand_qty, old.reserved_qty)
      and pg_trigger_depth() < 2 then
-    perform rapt_refuse('print_inventory_quantities_derived',
+    perform public.rapt_refuse('print_inventory_quantities_derived',
       'change stock through inventory_movements or inventory_reservations');
   end if;
   return new;
@@ -91,6 +97,24 @@ end $$;
 --> statement-breakpoint
 create trigger print_inventory_quantity_guard before insert or update on print_inventory
   for each row execute function rapt_inventory_quantity_guard();
+--> statement-breakpoint
+-- The ledger and the holds are dated by the database, whatever the caller says.
+create function rapt_inventory_stamp() returns trigger
+language plpgsql set search_path = pg_catalog, pg_temp as $$
+begin
+  if tg_op = 'INSERT' then
+    new.created_at := clock_timestamp();
+  elsif old.status = 'held' and new.status <> 'held' then
+    new.settled_at := clock_timestamp();
+  end if;
+  return new;
+end $$;
+--> statement-breakpoint
+create trigger inventory_movements_stamp before insert on inventory_movements
+  for each row execute function rapt_inventory_stamp();
+--> statement-breakpoint
+create trigger inventory_reservations_stamp before insert or update on inventory_reservations
+  for each row execute function rapt_inventory_stamp();
 --> statement-breakpoint
 create function rapt_apply_inventory_movement() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
@@ -122,12 +146,11 @@ begin
     end if;
     return null;
   end if;
-  if (new.id, new.sku, new.reference, new.quantity)
-     is distinct from (old.id, old.sku, old.reference, old.quantity) then
+  if (new.id, new.sku, new.reference, new.quantity, new.created_at)
+     is distinct from (old.id, old.sku, old.reference, old.quantity, old.created_at) then
     perform public.rapt_refuse('inventory_reservations_frozen', 'release a reservation and make a new one');
   end if;
-  if old.status <> 'held' and (new.settled_at, new.expires_at, new.created_at)
-     is distinct from (old.settled_at, old.expires_at, old.created_at) then
+  if old.status <> 'held' and (new.settled_at, new.expires_at) is distinct from (old.settled_at, old.expires_at) then
     perform public.rapt_refuse('inventory_reservations_final', format('a %s reservation is final', old.status));
   end if;
   if new.status = old.status then
@@ -148,6 +171,27 @@ select rapt_close('function rapt_apply_inventory_reservation()');
 --> statement-breakpoint
 create trigger inventory_reservations_apply after insert or update on inventory_reservations
   for each row execute function rapt_apply_inventory_reservation();
+--> statement-breakpoint
+-- Quantities leave their trace in the ledger and the holds. What the application writes to a SKU itself
+-- leaves one here: the values after the write, or the last ones of a SKU that is removed.
+create function rapt_inventory_audit() returns trigger
+language plpgsql set search_path = pg_catalog, pg_temp as $$
+declare
+  s public.print_inventory := case when tg_op = 'DELETE' then old else new end;
+begin
+  if tg_op = 'UPDATE' and (new.sku, new.edition_id, new.vendor, new.stock_mode, new.retail_price_cents, new.currency, new.active)
+     is not distinct from (old.sku, old.edition_id, old.vendor, old.stock_mode, old.retail_price_cents, old.currency, old.active) then
+    return null;
+  end if;
+  insert into public.audit_log (actor_id, actor_kind, action, outcome, target_type, target_id, details)
+    values ('database', 'system', case tg_op when 'INSERT' then 'inventory.add_sku' when 'UPDATE' then 'inventory.change_sku' else 'inventory.remove_sku' end,
+      'allowed', 'sku', s.sku, jsonb_build_object('edition_id', s.edition_id, 'vendor', s.vendor, 'kind', s.stock_mode,
+        'status', case when s.active then 'active' else 'inactive' end, 'amount_cents', s.retail_price_cents, 'currency', s.currency));
+  return null;
+end $$;
+--> statement-breakpoint
+create trigger print_inventory_audit after insert or update or delete on print_inventory
+  for each row execute function rapt_inventory_audit();
 --> statement-breakpoint
 select rapt_own_table('public.inventory_movements', 'append_only');
 --> statement-breakpoint

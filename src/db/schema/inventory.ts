@@ -1,10 +1,11 @@
 import { sql } from "drizzle-orm";
 import { boolean, check, index, integer, pgTable, text, unique, uniqueIndex } from "drizzle-orm/pg-core";
-import { createdAtColumn, oneOf, reasonCode, tstz, updatedAtColumn } from "./columns.js";
+import { createdAtColumn, oneOf, opaqueId, reasonCode, tstz, updatedAtColumn, usableTimes } from "./columns.js";
 
 /**
  * One row per sellable SKU. `on_hand_qty` and `reserved_qty` are maintained by triggers from
  * `inventory_movements` and `inventory_reservations`; a direct UPDATE of either is refused.
+ * A trigger writes an audit row when a SKU is added, changed or removed.
  */
 export const printInventory = pgTable(
   "print_inventory",
@@ -29,6 +30,9 @@ export const printInventory = pgTable(
     index("print_inventory_reorder_idx")
       .on(t.sku)
       .where(sql`stock_mode = 'physical_stock' and active and on_hand_qty - reserved_qty <= reorder_threshold`),
+    check("print_inventory_sku_check", opaqueId("sku")),
+    check("print_inventory_edition_check", opaqueId("edition_id")),
+    check("print_inventory_times_check", usableTimes("created_at", "updated_at")),
     check("print_inventory_vendor_check", oneOf("vendor", ["prodigi", "truesense", "cardly", "local_la"])),
     check("print_inventory_stock_mode_check", oneOf("stock_mode", ["pod_unlimited", "physical_stock"])),
     check(
@@ -40,7 +44,7 @@ export const printInventory = pgTable(
   ],
 );
 
-/** A hold on physical stock: held, then either committed (stock leaves) or released. */
+/** A hold on physical stock: held, then either committed (stock leaves) or released. A trigger sets `created_at` and `settled_at`. */
 export const inventoryReservations = pgTable(
   "inventory_reservations",
   {
@@ -63,10 +67,13 @@ export const inventoryReservations = pgTable(
     check("inventory_reservations_status_check", oneOf("status", ["held", "committed", "released"])),
     check("inventory_reservations_quantity_check", sql`quantity > 0`),
     check("inventory_reservations_settled_check", sql`(status = 'held') = (settled_at is null)`),
+    check("inventory_reservations_id_check", opaqueId("id")),
+    check("inventory_reservations_reference_check", opaqueId("reference")),
+    check("inventory_reservations_times_check", usableTimes("expires_at", "created_at", "settled_at")),
   ],
 );
 
-/** Append-only stock ledger. Inserting a row changes `on_hand_qty` in the same transaction. */
+/** Append-only stock ledger. Inserting a row changes `on_hand_qty` in the same transaction. A trigger sets `created_at`. */
 export const inventoryMovements = pgTable(
   "inventory_movements",
   {
@@ -85,6 +92,7 @@ export const inventoryMovements = pgTable(
   (t) => [
     uniqueIndex("inventory_movements_idempotency_idx").on(t.idempotencyKey),
     index("inventory_movements_sku_idx").on(t.sku, t.createdAt),
+    check("inventory_movements_actor_check", opaqueId("actor_id")),
     check("inventory_movements_kind_check", oneOf("kind", ["received", "sold", "damaged", "adjustment", "returned"])),
     check(
       "inventory_movements_delta_check",
