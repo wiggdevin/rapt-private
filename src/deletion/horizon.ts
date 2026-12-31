@@ -69,6 +69,21 @@ export function deadlineAfter(startMs: number, durationMs: number): number {
 }
 
 /**
+ * From when on nothing that this grant allowed can still write, for a deletion that started at `startedAtMs`: the last
+ * moment an upload may start, plus that grant's own limits for the job, the upload, the clocks and the transaction.
+ */
+export function grantSettledAtMs(
+  startedAtMs: number,
+  grant: { expiresAtMs: number; limits: DeletionHorizonLimits },
+): number {
+  const limits = readLimits(grant.limits);
+  const lifeMs = limits.maxTokenLifeSeconds * 1000;
+  // The expiry is the later one only if the store's clock went back after the grant.
+  const lastUploadStartMs = Math.max(deadlineAfter(startedAtMs, lifeMs), grant.expiresAtMs);
+  return deadlineAfter(lastUploadStartMs, sumMs(limits) - lifeMs);
+}
+
+/**
  * The only place that reads limits. It reads each one once and by name, so a getter or an inherited value counts, and
  * what was checked is what is used.
  */

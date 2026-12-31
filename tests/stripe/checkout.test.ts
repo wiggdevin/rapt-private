@@ -503,4 +503,25 @@ describe("the request to Stripe", () => {
     }
     expect(() => parseCheckoutSessionResponse(null)).toThrow(CheckoutError);
   });
+
+  it("refuses an address that would only work after a repair, and stores nothing", async () => {
+    const reply = {
+      id: "cs_test_1",
+      url: "https://checkout.example/test",
+      amount_total: TOTAL.amountMinor,
+      currency: "usd",
+      expires_at: START_SECONDS + CHECKOUT_WINDOW_SECONDS,
+      livemode: false,
+    };
+    const start = async (url: string) => {
+      const { orders, clock } = setup();
+      const stripe = { createCheckoutSession: async () => parseCheckoutSessionResponse({ ...reply, url }) };
+      const code = await codeOf(new CheckoutService({ config: CONFIG, orders, stripe, clock }).start(ORDER_ID));
+      return [code, (await orders.getCheckoutOrder(ORDER_ID))?.checkout?.session?.url ?? null];
+    };
+    expect(await start(reply.url)).toEqual(["ok", reply.url]);
+    for (const url of ["ht\ttps://checkout.example/test", " https://checkout.example/test", "\nhttps://checkout.example/test", "https://"]) {
+      expect(await start(url), JSON.stringify(url)).toEqual(["session_mismatch", null]);
+    }
+  });
 });
