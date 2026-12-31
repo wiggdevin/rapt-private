@@ -8,4 +8,5 @@ export * from "./memory.js";
 export * from "./ports.js";
 export * from "./processor.js";
 export * from "./restrictions.js";
+export * from "./sweep.js";
 export * from "./webhooks.js";
