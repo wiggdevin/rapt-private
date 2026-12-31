@@ -58,6 +58,9 @@ interface Row {
   lease: { token: string; expiresAtMs: number } | null;
 }
 
+/** The caller may change its object later. The queue must not change with it. */
+const copyMail = (mail: QueuedMail): QueuedMail => ({ ...mail, tags: mail.tags.map((tag) => ({ ...tag })) });
+
 /** For tests and local runs. It forgets everything on restart, so it cannot prevent duplicates in production. */
 export class InMemoryMailOutbox implements MailOutboxPort {
   private readonly rows = new Map<string, Row>();
@@ -69,7 +72,7 @@ export class InMemoryMailOutbox implements MailOutboxPort {
     this.rows.set(mail.idempotencyKey, {
       digest,
       enqueuedAtMs: nowMs,
-      mail,
+      mail: copyMail(mail),
       outcome: { state: "pending", code: null, retryAtMs: nowMs, uncertainSinceMs: null },
       attempts: 0,
       lease: null,
@@ -86,7 +89,7 @@ export class InMemoryMailOutbox implements MailOutboxPort {
     row.lease = { token: randomUUID(), expiresAtMs: nowMs + leaseMs };
     row.attempts += 1;
     return {
-      mail: row.mail,
+      mail: copyMail(row.mail),
       leaseToken: row.lease.token,
       attempt: row.attempts,
       enqueuedAtMs: row.enqueuedAtMs,

@@ -6,7 +6,7 @@ import { ResendMailer, type MailerOptions } from "../../src/mailer/mailer.js";
 import { InMemoryMailOutbox, type MailOutboxPort } from "../../src/mailer/outbox.js";
 import { DEFAULT_SENDS_PER_SECOND, InProcessMailRateLimiter } from "../../src/mailer/rate-limit.js";
 import { InMemoryMailSuppression, type MailSuppressionPort } from "../../src/mailer/suppression.js";
-import type { MailMessage } from "../../src/mailer/types.js";
+import { mailDigest, validateMail, type MailMessage } from "../../src/mailer/types.js";
 import { InMemoryMailWebhookStore, ResendWebhookHandler } from "../../src/mailer/webhook.js";
 
 const T0 = Date.UTC(2027, 0, 10, 12, 0, 0);
@@ -152,6 +152,48 @@ describe("Resend mailer", () => {
     const down = setup([error(503, "service_unavailable", { "retry-after": "5" })]);
     await down.mailer.send(message);
     expect(down.waits).toEqual([6000]);
+  });
+
+  it.each([
+    ["with leading zeros", "00000005", 5_000],
+    ["of eight digits", "10000000", 24 * 3_600_000],
+    ["just above a day", "86401", 24 * 3_600_000],
+    ["too long for a number", "9".repeat(400), 24 * 3_600_000],
+    ["that is a date in a month", new Date(T0 + 30 * 24 * 3_600_000).toUTCString(), 24 * 3_600_000],
+  ])("reads a Retry-After %s, and believes a day at most", async (_, value, waitMs) => {
+    const t = setup([error(429, "rate_limit_exceeded", { "retry-after": value })]);
+    const result = await t.mailer.send(message);
+    if (waitMs === 5_000) {
+      expect(result).toMatchObject({ status: "sent" });
+      expect(t.waits).toEqual([6_000]);
+    } else {
+      expect(result).toEqual({ status: "deferred", code: "rate_limit_exceeded", retryAtMs: T0 + waitMs + 60_000 });
+      expect(t.requests).toHaveLength(1);
+    }
+  });
+
+  it("gives up on a request after ten seconds, and does not know if it arrived", async () => {
+    // The real timer cannot be faked, so the test ends the time limit itself.
+    const limit = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+    try {
+      let given: AbortSignal | null | undefined;
+      const hanging = ((_: string, init: RequestInit) => {
+        given = init.signal;
+        return new Promise((_, reject) => given?.addEventListener("abort", () => reject(given?.reason)));
+      }) as unknown as typeof fetch;
+      const t = setup([], { fetch: hanging });
+      const sending = t.mailer.send(message);
+      await idle();
+      expect(given).toBe(limit.signal);
+      expect(timeout.mock.calls).toEqual([[10_000]]);
+      limit.abort();
+      expect(await sending).toMatchObject({ status: "deferred", code: "network_error" });
+      t.clock.ms = T0 + 23 * 3_600_000 + 1;
+      expect(await t.mailer.dispatchDue()).toEqual([{ status: "failed", code: "outcome_unknown" }]);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 
   it("is bounded: four tries, then the outbox delivers it later", async () => {
@@ -608,6 +650,53 @@ describe("Resend mailer", () => {
       expect(await busy.mailer.send(message)).toEqual({ status: "in_progress" });
     });
 
+    describe.each(["send", "dispatchDue"] as const)("counts from before the claim was asked for, in %s", (call) => {
+      /** Worker A, whose claim is stored at once but answered only after `meanwhile`. */
+      async function slowClaim(meanwhile: (t: ReturnType<typeof setup>) => Promise<void>) {
+        const outbox = new InMemoryMailOutbox();
+        const t = setup([], { outbox });
+        let held = false;
+        const slow = new Proxy(outbox, {
+          get(target, name) {
+            const method = (target as any)[name].bind(target);
+            if (name !== "claim" && name !== "claimNext") return method;
+            return async (...args: unknown[]) => {
+              const claim = await method(...args);
+              if (!held) {
+                held = true;
+                await meanwhile(t);
+              }
+              return claim;
+            };
+          },
+        }) as MailOutboxPort;
+        const a = setup([], { outbox: slow, now: () => t.clock.ms });
+        const mail = validateMail(message);
+        if (call === "dispatchDue") await outbox.enqueue(mail, mailDigest(mail), T0);
+        const result = call === "send" ? await a.mailer.send(message) : (await a.mailer.dispatchDue(1))[0];
+        return { result, a, b: t, outbox };
+      }
+
+      it("another worker took over and sent, and the provider has forgotten the key: one email", async () => {
+        const { result, a, b } = await slowClaim(async (t) => {
+          t.clock.ms = T0 + 120_000;
+          expect((await t.mailer.dispatchDue()).map((r) => r.status)).toEqual(["sent"]);
+          t.clock.ms = T0 + 25 * 3_600_000;
+        });
+        expect(result).toMatchObject({ status: "already_sent" });
+        expect([a.requests.length, b.requests.length]).toEqual([0, 1]);
+      });
+
+      it("nobody took over: no request 100 seconds later, and the next run sends it", async () => {
+        const { result, a, b, outbox } = await slowClaim(async (t) => void (t.clock.ms = T0 + 100_001));
+        expect(result).toMatchObject({ status: "deferred", code: "lease_running_out" });
+        expect(a.requests).toHaveLength(0);
+        expect(await outbox.state(message.idempotencyKey, b.clock.ms)).toMatchObject({ state: "pending", leased: false });
+        b.clock.ms = (result as { retryAtMs: number }).retryAtMs;
+        expect((await b.mailer.dispatchDue()).map((r) => r.status)).toEqual(["sent"]);
+      });
+    });
+
     it("lasts for the slowest delivery", async () => {
       const t = setup(Array.from({ length: 4 }, () => ({ status: 500 })));
       const others: unknown[] = [];
@@ -648,7 +737,7 @@ describe("Resend mailer", () => {
       async (step) => {
         for (const when of ["before", "after"]) {
           const outbox = new InMemoryMailOutbox();
-          let armed = step !== "claimNext";
+          let armed = true;
           const crashing = new Proxy(outbox, {
             get(target, name) {
               const method = (target as any)[name].bind(target);
@@ -661,10 +750,13 @@ describe("Resend mailer", () => {
             },
           }) as MailOutboxPort;
           const t = setup([], { outbox: crashing });
-          await t.mailer.send(message).catch(() => {});
           if (step === "claimNext") {
-            armed = true;
-            await t.mailer.dispatchDue().catch(() => {});
+            const mail = validateMail(message);
+            await outbox.enqueue(mail, mailDigest(mail), T0);
+            await expect(t.mailer.dispatchDue()).rejects.toThrow("the process died");
+            expect(t.requests).toHaveLength(0);
+          } else {
+            await expect(t.mailer.send(message)).rejects.toThrow("the process died");
           }
           // The caller retries its own event, and the job runs once the dead worker's lease is over.
           await t.mailer.send(message);
@@ -677,6 +769,34 @@ describe("Resend mailer", () => {
         }
       },
     );
+  });
+
+  it("the in-memory queue keeps its own copy of a mail, and gives out copies", async () => {
+    const outbox = new InMemoryMailOutbox();
+    const mail = { ...validateMail(message), tags: [{ name: "order", value: "ord-1" }] };
+    const change = (m: typeof mail) => ((m.to = "other@example.com"), (m.tags[0]!.value = "changed"), m.tags.push({ name: "x", value: "y" }));
+    const original = structuredClone(mail);
+    await outbox.enqueue(mail, "digest", T0);
+    change(mail);
+    const first = await outbox.claim(mail.idempotencyKey, T0, 1000);
+    expect(first!.mail).toEqual(original);
+    change(first!.mail as typeof mail);
+    expect((await outbox.claimNext(T0 + 1000, 1000))!.mail).toEqual(original);
+  });
+
+  it.each([
+    ["throws", () => { throw new Error("disk full"); }],
+    ["returns a promise that is rejected", () => Promise.reject(new Error("disk full"))],
+  ])("a logger that %s changes no result and leaves no row leased", async (_, log) => {
+    const sent = setup([], { log });
+    expect(await sent.mailer.send(message)).toMatchObject({ status: "sent" });
+    const retried = setup([{ status: 503 }], { log });
+    expect(await retried.mailer.send(message)).toMatchObject({ status: "sent" });
+    expect(retried.requests).toHaveLength(2);
+    const deferred = setup([{ status: 503 }, "network"], { log });
+    expect(await deferred.mailer.send(message)).toMatchObject({ status: "deferred", code: "network_error" });
+    expect(await deferred.outbox.state(message.idempotencyKey, T0)).toMatchObject({ state: "pending", leased: false });
+    await idle(); // An unhandled rejection would show up here and fail the run.
   });
 
   it("delivers a whole queue in one run, up to the limit", async () => {
@@ -741,6 +861,30 @@ describe("Resend mailer", () => {
       expect(await never.mailer.send(message)).toMatchObject({ status: "deferred", code: "rate_limited" });
       expect(never.waits).toEqual([3_000, 3_000]);
       expect(over.requests.length + never.requests.length).toBe(0);
+    });
+
+    describe("the 8 seconds end by the timer, whatever the clock and the sleep do", () => {
+      afterEach(() => void vi.useRealTimers());
+
+      it.each([
+        ["the clock goes back during the wait", { back: 10_000, sleep: undefined }],
+        ["the sleep never ends", { back: 0, sleep: () => new Promise<void>(() => {}) }],
+      ])("%s", async (_, { back, sleep }) => {
+        vi.useFakeTimers({ now: T0 });
+        let offset = 0;
+        const t = setup([], { now: () => Date.now() - offset, sleep });
+        await t.mailer.send({ ...message, idempotencyKey: "takes-the-slot" });
+        let result: unknown;
+        void t.mailer.send(message).then((r) => (result = r));
+        await vi.advanceTimersByTimeAsync(100);
+        offset = back;
+        await vi.advanceTimersByTimeAsync(7_899);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toMatchObject({ status: "deferred", code: "rate_limited" });
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(t.requests).toHaveLength(1);
+      });
     });
 
     it("sends nothing when the limiter fails or gives no usable answer", async () => {

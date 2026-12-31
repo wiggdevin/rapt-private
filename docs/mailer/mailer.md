@@ -37,7 +37,8 @@ Codes of `deferred` that are ours, not Resend's. In all of them, nothing was sen
 
 An earlier try of the same mail can still be uncertain. The outbox remembers that.
 
-`send` throws only for a malformed message (`MailInvalidError`) or when the outbox itself fails.
+`send` throws only for a malformed message (`MailInvalidError`) or when the outbox itself fails. A logger that
+throws, or whose promise is rejected, is ignored: it changes no result.
 
 ## Rules and the cases they answer
 
@@ -45,23 +46,31 @@ An earlier try of the same mail can still be uncertain. The outbox remembers tha
 |---|---|
 | The same event is handled twice | One outbox row for each idempotency key, and Resend's `Idempotency-Key` as a second guard |
 | One key, two different emails | `failed: idempotency_key_reused`. Nothing is sent. Only a `suppressed` email with no uncertain attempt can be replaced |
-| Resend is slow, limited or down | 429 and 5xx: up to 4 tries, waiting at least `Retry-After` plus jitter. Then the outbox |
+| Resend is slow, limited or down | 429 and 5xx: up to 4 tries, waiting at least `Retry-After` plus jitter. Then the outbox. A `Retry-After` of more than 24 h counts as 24 h |
 | We send too fast | 2 requests a second for each `ResendMailer`. Resend allows [10 for the whole team](https://resend.com/docs/api-reference/rate-limit), across all API keys. With several mailers in one process, give them one `InProcessMailRateLimiter`. With more than four processes, give each a smaller share, such as `new InProcessMailRateLimiter(0.5)`. The slot is taken in the step in which the request starts, so requests start one slot apart however slow the list is |
 | No slot is free | The mailer gives the address back, waits, and then reads the suppression list **again**. The list, the lock and all waits for a slot have 8 s together. Then the mail goes to the outbox |
 | No reply, so we do not know if it was sent | Not repeated at once. The outbox repeats it with the same key |
-| Resend forgets a key [after 24 h](https://resend.com/docs/dashboard/emails/idempotency-keys) | An uncertain send is not repeated after 23 h: `failed: outcome_unknown` |
+| Resend forgets a key [after 24 h](https://resend.com/docs/dashboard/emails/idempotency-keys) | An uncertain send is not repeated after 23 h: `failed: outcome_unknown`. See "When the limits are checked" |
 | Quota used up | `deferred` without tries in between |
 | Any other error | See "Error classes" |
 | Endless retries | Waits grow from about 1 minute to 6 hours. After 7 days: `failed: expired_in_outbox`. So after a long outage is fixed, mail can take up to 6 hours to leave |
 | A worker dies while sending | Its lease ends after 2 minutes and another takes over with the same key |
+| The outbox answers a claim so late that the lease is over | The lease counts from the moment before the claim was asked for. No request starts, and the result of the worker that took over counts |
 | A worker loses its lease while sending | It reports what the new owner stored, never its own `sent`. The log says `lease_lost` |
 | Address bounced or complained | Checked before **every attempt**, after every backoff. If the list cannot be read, the mail waits |
 | A complaint arrives in the moment between that check and the request | It cannot be stored in between. The address is locked from the check until the request has started, and the webhook store takes the same lock. So the complaint is stored first and stops the email, or it is stored after the request began. The one exception is under "What the lock cannot promise" |
-| Many emails wait for the same address when a complaint arrives | None of them holds the address while it waits, so the complaint is stored at once and stops them all |
+| Many emails wait when a complaint about their address arrives | An email that waits for a **slot** has given the address back, so the complaint is stored without waiting for it and stops it. Emails that already queue for the **lock** go first, one after the other. Each of them starts its request if a slot is free, or gives the address back |
+| `fromName`, the sender or `replyTo` is changed between a timeout and its repeat | The repeat has the same key and another body. If Resend has the first email, it answers 409 and the result is `failed: invalid_idempotent_request`. Nothing is sent twice. If the first one never arrived, the repeat goes out with the new settings |
 | It is suppressed while an earlier attempt is still uncertain | Resend may hold the first email under this key and would answer 409 to another. So the key stays taken: `failed: idempotency_key_reused`. Send to the corrected address with a new key, such as `card_shipped/<shipment>/2` |
 | Someone spoofs the sender | The sender comes only from configuration. `from` and `replyTo` on a message are ignored |
 | Header injection, several recipients | One plain address. No control characters in the subject |
 | Personal data in logs | A log event has no field for it: template, short key hash, status, code. Resend's error text can quote the address, so it is dropped |
+
+## When the limits are checked
+
+The 23 hours and the 7 days are checked once for each claim, against the moment before the claim was asked for. They are
+**not** checked again before each try of that claim. No request starts more than 100 s after that moment, so an uncertain
+send can be repeated until 23 h and 100 s after the claim that left it uncertain. Resend keeps the key for 24 h.
 
 ## Error classes
 

@@ -18,6 +18,8 @@ const MAX_HTTP_TRIES = 4;
 const HTTP_TIMEOUT_MS = 10_000;
 /** A longer Retry-After goes to the outbox instead of holding the caller. */
 const MAX_IN_PROCESS_WAIT_MS = 8_000;
+/** The outbox believes no Retry-After beyond this. */
+const MAX_RETRY_AFTER_MS = 24 * 3_600_000;
 /** One limit for everything before a request: the locked address, the read of the list and the wait for a slot. */
 const MAX_ADMISSION_MS = 8_000;
 /** Longer than 4 timeouts, 3 waits and 4 admissions, which is 96 s. A slow outbox can still use it up. */
@@ -109,8 +111,9 @@ export class ResendMailer {
     if (stored === "conflict") {
       return this.report(mail.template, key, { status: "failed", code: "idempotency_key_reused" });
     }
-    const claim = await outbox.claim(key, this.now(), LEASE_MS);
-    if (claim) return this.deliver(claim);
+    const askedMs = this.now();
+    const claim = await outbox.claim(key, askedMs, LEASE_MS);
+    if (claim) return this.deliver(claim, askedMs);
     return this.report(mail.template, key, await this.existing(key));
   }
 
@@ -118,9 +121,10 @@ export class ResendMailer {
   async dispatchDue(limit = 50): Promise<MailResult[]> {
     const results: MailResult[] = [];
     while (results.length < limit) {
-      const claim = await this.#options.outbox.claimNext(this.now(), LEASE_MS);
+      const askedMs = this.now();
+      const claim = await this.#options.outbox.claimNext(askedMs, LEASE_MS);
       if (!claim) break;
-      results.push(await this.deliver(claim));
+      results.push(await this.deliver(claim, askedMs));
     }
     return results;
   }
@@ -135,9 +139,12 @@ export class ResendMailer {
     return { status: "deferred", code: state.code ?? "queued", retryAtMs: state.retryAtMs };
   }
 
-  private async deliver(claim: MailClaim): Promise<MailResult> {
+  /**
+   * `startedMs` is the time BEFORE the claim was asked for, because the lease runs from there. The answer can come so
+   * late that another worker has sent the email and the provider has forgotten the key. Then no request may start.
+   */
+  private async deliver(claim: MailClaim, startedMs: number): Promise<MailResult> {
     const { mail } = claim;
-    const startedMs = this.now();
     if (claim.uncertainSinceMs !== null && startedMs - claim.uncertainSinceMs > UNCERTAIN_LIMIT_MS) {
       return this.settle(claim, { state: "failed", code: "outcome_unknown" });
     }
@@ -175,14 +182,14 @@ export class ResendMailer {
   private async begin(mail: QueuedMail, startedMs: number): Promise<Begun> {
     const untilMs = this.now() + MAX_ADMISSION_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    // The clock below cannot end a read that never answers.
+    // The clock cannot end a read or a sleep that never answers, and it can go back.
     const timeUp = new Promise<"time_up">((resolve) => (timer = setTimeout(resolve, MAX_ADMISSION_MS, "time_up")));
     try {
       for (;;) {
         const begun = await this.tryToBegin(mail, startedMs, untilMs, timeUp);
         if (typeof begun !== "number") return begun;
         if (this.now() + begun > untilMs) return "rate_limited";
-        await this.sleep(begun);
+        if ((await Promise.race([this.sleep(begun), timeUp])) === "time_up") return "rate_limited";
       }
     } finally {
       clearTimeout(timer);
@@ -307,6 +314,7 @@ export class ResendMailer {
     return result;
   }
 
+  /** The email is what counts: a logger that throws, or whose promise is rejected, is ignored. */
   private log(
     template: string,
     key: string,
@@ -314,14 +322,15 @@ export class ResendMailer {
     code: string | undefined,
     httpStatus: number | undefined,
   ): void {
-    this.#options.log?.({
+    const event: MailLogEvent = {
       event: "mail",
       template,
       key: createHash("sha256").update(key).digest("hex").slice(0, 12),
       status,
       ...(code === undefined ? {} : { code }),
       ...(httpStatus === undefined ? {} : { httpStatus }),
-    });
+    };
+    (async () => this.#options.log?.(event))().catch(() => {});
   }
 
   private now(): number {
@@ -384,6 +393,7 @@ function classifyResendResponse(
 
 function parseRetryAfter(value: string | null, nowMs: number): number | null {
   if (!value) return null;
-  const ms = /^\d{1,7}$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - nowMs;
-  return Number.isFinite(ms) ? Math.min(Math.max(ms, 0), 24 * 3_600_000) : null;
+  const ms = /^\d+$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - nowMs;
+  // Very many digits give Infinity, which the cap covers too.
+  return Number.isNaN(ms) ? null : Math.min(Math.max(ms, 0), MAX_RETRY_AFTER_MS);
 }
