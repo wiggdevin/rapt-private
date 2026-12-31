@@ -218,7 +218,7 @@ export class QaGateService {
         ? await this.persist(key, (options) => this.deps.exceptions.findByDecision(decision.decisionId, options))
         : null;
     if (!(await this.orderIsCurrent(key))) return "order_not_current"; // read last, so it is the freshest
-    if (!this.approvedByThisSetup(decision)) return "needs_reevaluation";
+    if (!this.approvedByThisSetup(decision) || !this.measuredAtThisReference(decision)) return "needs_reevaluation";
     return qaAssetDisposition(decision, exception, this.policy);
   }
 
@@ -262,6 +262,7 @@ export class QaGateService {
       isConsistentQaDecision(decision) &&
       qaDecisionKey(decision) === qaDecisionKey(input) &&
       this.approvedByThisSetup(decision) &&
+      this.measuredAtThisReference(decision) &&
       (decision.outcome !== "auto_approve" || unmetQaApprovalConditions(decision, this.policy).length === 0);
     if (!trusted) return { outcome: "needs_reevaluation", reasonCodes: decision.reasonCodes, decision, replayed };
     if (decision.outcome === "exception") await this.persist(input, (options) => this.deps.exceptions.enqueue(decision, options));
@@ -283,6 +284,15 @@ export class QaGateService {
         decision.visionAdapterVersion === vision?.adapterVersion &&
         (decision.qrVerifierId === null || decision.qrVerifierId === qr?.verifier.verifierId))
     );
+  }
+
+  /**
+   * The blur score of a photo means something only next to the size it was scaled to. So no result that
+   * was measured at another size is used again, whatever it was and whoever approved it. A composite is
+   * scaled to its own print size instead. The row may not have been validated yet.
+   */
+  private measuredAtThisReference({ assetKind, measurements }: QaDecisionRecord): boolean {
+    return assetKind === "print_composite" || measurements?.blurReferenceLongSidePx === this.config.blurReferenceLongSidePx;
   }
 
   /** Reserves memory for the largest allowed file before the first byte is read, then gives back what is not needed. */
@@ -325,6 +335,7 @@ export class QaGateService {
               vendorVerified: area.vendorVerified,
             }
           : null,
+      blurReferenceLongSidePx: composite ? null : this.config.blurReferenceLongSidePx,
       pixels: null,
       regions: null,
       vision: noVision("skipped"),

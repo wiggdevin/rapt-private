@@ -182,6 +182,8 @@ export const QaMeasurementsSchema = z
       })
       .strict()
       .nullable(),
+    /** The size a customer photo was scaled down to before the blur check. Null for a composite. */
+    blurReferenceLongSidePx: count.positive().nullable(),
     pixels: QaPixelMeasurementsSchema.nullable(),
     regions: QaRegionMeasurementsSchema.nullable(),
     vision: QaVisionMeasurementsSchema,
@@ -203,7 +205,7 @@ export function qaMeasurementProblems(value: unknown): string[] {
 
 /** The second half of {@link qaMeasurementProblems}, for values that already went through the schema. */
 export function qaMeasurementContradictions(measurements: QaMeasurements): string[] {
-  const { assetKind, file, print, pixels, regions, vision, picturesPerson, expectedFaces, qr } = measurements;
+  const { assetKind, file, print, blurReferenceLongSidePx, pixels, regions, vision, picturesPerson, expectedFaces, qr } = measurements;
   const composite = assetKind === "print_composite";
   const problems: string[] = [];
   const expect = (ok: boolean, field: string): void => {
@@ -211,6 +213,7 @@ export function qaMeasurementContradictions(measurements: QaMeasurements): strin
   };
 
   expect((print !== null) === composite, "print");
+  expect((blurReferenceLongSidePx === null) === composite, "blurReferenceLongSidePx");
   expect((qr !== null) === composite, "qr");
   expect(composite || picturesPerson, "picturesPerson");
   expect(!picturesPerson || (expectedFaces !== null && expectedFaces.min >= 1), "expectedFaces");

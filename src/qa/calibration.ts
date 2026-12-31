@@ -77,8 +77,8 @@ function measuredAsConfigured({ print, qr }: QaMeasurements, { products }: QaCon
 /**
  * Checks every record and returns private copies, so nothing the caller does afterwards can change a
  * record that already passed. Throws on the first one that is invalid, that contradicts itself, or
- * that was measured on a product face this configuration does not have or has set up differently:
- * its result would say nothing about this configuration.
+ * that was measured on a product face this configuration does not have or has set up differently, or
+ * at another blur reference: its result would say nothing about this configuration.
  */
 function checkedCopies(records: readonly QaCalibrationRecord[], config: QaConfig): QaCalibrationRecord[] {
   return records.map((record) => {
@@ -89,6 +89,10 @@ function checkedCopies(records: readonly QaCalibrationRecord[], config: QaConfig
     const problems = qaMeasurementContradictions(parsed.data.measurements);
     if (problems.length > 0) throw new Error(`calibration record contradicts itself: ${problems.join(", ")}`);
     if (!measuredAsConfigured(parsed.data.measurements, config)) throw new Error("calibration record was measured under another product configuration");
+    const { assetKind, blurReferenceLongSidePx } = parsed.data.measurements;
+    if (assetKind === "customer_image" && blurReferenceLongSidePx !== config.blurReferenceLongSidePx) {
+      throw new Error("calibration record was measured at another blur reference");
+    }
     return parsed.data;
   });
 }
@@ -99,7 +103,7 @@ export function evaluateQaCalibration(records: readonly QaCalibrationRecord[], r
   return tally(checkedCopies(records, config), config);
 }
 
-/** `records` must come from {@link checkedCopies}, with the same products as `config`. */
+/** `records` must come from {@link checkedCopies}, with the same products and blur reference as `config`. */
 function tally(records: readonly QaCalibrationRecord[], config: QaConfig): QaCalibrationReport {
   let bad = 0;
   let autoApproved = 0;

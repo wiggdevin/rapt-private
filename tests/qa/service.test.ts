@@ -943,6 +943,80 @@ describe("privacy", () => {
   });
 });
 
+describe("what a result was measured against", () => {
+  it("stores every setting of the print area under its own name", async () => {
+    const front: QaPrintArea = {
+      trimWidthIn: 7, trimHeightIn: 5, bleedIn: 0.125, safeInsetIn: 0.25, requiredDpi: 40, rejectBelowDpi: 20, qrCodes: 1, minQrModuleIn: 0.02, vendorVerified: true,
+    };
+    const { service } = setup(good, { config: { ...SMALL, products: { [SKU]: { front } } } });
+    const { measurements } = (await service.evaluate(composite(good))).decision;
+    const { qrCodes, ...settings } = front;
+    expect(measurements.print).toEqual({ sku: SKU, printArea: "front", ...settings });
+    expect(measurements.qr!.requiredCount).toBe(qrCodes);
+    expect(measurements.blurReferenceLongSidePx).toBeNull();
+  });
+
+  const at = (blurReferenceLongSidePx: number): QaConfig => ({ ...SMALL, blurReferenceLongSidePx });
+  const photoOf = (image: QaRaster) => {
+    const bytes = toPng(image);
+    const { orderId, orderGeneration, assetSha256, assetKind } = photo(bytes);
+    return { bytes, input: photo(bytes), key: { orderId, orderGeneration, assetSha256, assetKind } };
+  };
+  const sharp = photoOf(mosaic(400, 300));
+  const blank = photoOf(flat(400, 300, [255, 255, 255]));
+
+  it.each([
+    ["approved by the gate", sharp, {}, false, "auto_approve", "printable"],
+    ["approved by a person", sharp, { vision: null }, true, "exception", "printable"],
+    ["waiting for a person", sharp, { vision: null }, false, "exception", "awaiting_review"],
+    ["rejected", blank, {}, false, "reject", "blocked"],
+  ] as const)("does not reuse a photo at another blur reference: %s", async (_name, { bytes, input, key }, over, approve, outcome, disposition) => {
+    const { service, deps, exceptions } = setup(bytes, { config: at(1200), ...over });
+    const { decision } = await service.evaluate(input);
+    expect(decision).toMatchObject({ outcome, measurements: { blurReferenceLongSidePx: 1200 } });
+    if (approve) {
+      const [row] = await exceptions.list();
+      await exceptions.claim(row!.exceptionId, "rev-1");
+      await exceptions.resolve(row!.exceptionId, "rev-1", "approve");
+    }
+    for (const [reference, counts] of [[1200, true], [1600, false], [1199, false]] as const) {
+      const later = new QaGateService({ ...deps, config: at(reference), approvalPolicy: testPolicy(at(1200), at(reference)) });
+      expect(await later.disposition(key), `${reference}`).toBe(counts ? disposition : "needs_reevaluation");
+      expect(await later.evaluate(input), `${reference}`).toMatchObject({ outcome: counts ? outcome : "needs_reevaluation", replayed: true, decision });
+    }
+  });
+
+  it("does not touch a composite, which is measured at its own print size", async () => {
+    const { service, deps, exceptions } = setup(good, { vision: null });
+    const input = composite(good);
+    await service.evaluate(input);
+    const [row] = await exceptions.list();
+    await exceptions.claim(row!.exceptionId, "rev-1");
+    await exceptions.resolve(row!.exceptionId, "rev-1", "approve");
+    const later = new QaGateService({ ...deps, config: at(1200) });
+    expect(await later.disposition({ orderId: "ord-1", orderGeneration: 1, assetSha256: input.assetSha256, assetKind: "print_composite" })).toBe("printable");
+  });
+
+  it("asks for a new evaluation when a stored photo has no measurements", async () => {
+    const { service, decisions } = setup(sharp.bytes);
+    const { decision } = await service.evaluate(sharp.input);
+    vi.spyOn(decisions, "find").mockResolvedValue({ ...decision, measurements: null } as never);
+    expect(await service.disposition(sharp.key)).toBe("needs_reevaluation");
+    expect((await service.evaluate(sharp.input)).outcome).toBe("needs_reevaluation");
+  });
+
+  it("does not count a photo at another blur reference in calibration", async () => {
+    const { decision } = await setup(sharp.bytes, { config: at(1200) }).service.evaluate(sharp.input);
+    const record: QaCalibrationRecord = { source: "synthetic", label: "good", measurements: decision.measurements };
+    expect(evaluateQaCalibration([record], at(1200))).toMatchObject({ records: 1, autoApproved: 1 });
+    expect(sweepEachQaThreshold([record], at(1200), "customer_image").length).toBeGreaterThan(50);
+    const refused = "calibration record was measured at another blur reference";
+    expect(() => evaluateQaCalibration([record], at(1600))).toThrow(refused);
+    expect(() => sweepQaThresholds([record], at(1600), "customer_image", { minLaplacianVariance: [10, 40] })).toThrow(refused);
+    expect(() => sweepEachQaThreshold([record], at(1600), "customer_image")).toThrow(refused);
+  });
+});
+
 describe("a stored composite as a calibration record", () => {
   const REFUSED = "calibration record was measured under another product configuration";
   /** Two products with the same settings, so only the name tells whose measurements a record holds. */

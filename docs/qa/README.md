@@ -70,7 +70,7 @@ const mayPrint =
 | `printable` | Approved by the gate under today's policy, or by a person |
 | `awaiting_review` | In the exception queue |
 | `needs_reupload`, `blocked` | A person or the gate said no |
-| `needs_reevaluation` | An approval the policy no longer covers, a decision for another asset kind, or stored rows that are incomplete or contradict each other |
+| `needs_reevaluation` | An approval the policy no longer covers, a photo measured at another blur reference, a decision for another asset kind, or stored rows that are incomplete or contradict each other |
 | `not_evaluated` | No decision for this key |
 | `order_not_current` | The order is unknown, deleting, deleted or at another generation |
 
@@ -112,6 +112,8 @@ list) throws `idempotency_conflict`, so a photo's approval can never pass for a 
 
 A new configuration does not re-judge old decisions, but an old approval counts only while the gate still
 runs the setup that made it and the evidence covers it. After that both `evaluate()` and `disposition()` answer `needs_reevaluation`.
+A changed `blurReferenceLongSidePx` goes further: no stored photo result counts any more, not even a rejection
+or an approval by a person. So review and print the photos that are waiting before you change it.
 **Alert on that answer: it is not in the exception queue.** The way out is to render the file again: other
 bytes have another SHA-256 and are judged from scratch, and the old row stays as history. A customer photo
 cannot be rendered again, so it needs a new upload. The same bytes cannot be judged twice in one order. Do
@@ -144,6 +146,43 @@ These are `QaDecisionRecord`, `QaExceptionRecord` and `QaReviewEvent`. The rules
 - Every call the service makes gets an `AbortSignal` and a limit of 10 seconds. Cancel the statement
   when the signal aborts.
 - The SHA-256 of a customer photo is tied to a person: delete all three kinds of row with the order.
+
+### Migration note for the database-backed stores
+
+`measurements` says what an asset was measured against. A store must keep these fields exactly as the gate
+wrote them, and the slice that adds the store must compare them with the current configuration:
+
+| Field in `measurements` | Set for | Compare with |
+|---|---|---|
+| `print.sku`, `print.printArea` | composite | The entry of that name in `products`. It must still exist |
+| `print.trimWidthIn`, `print.trimHeightIn`, `print.bleedIn`, `print.safeInsetIn`, `print.minQrModuleIn` | composite | The setting of the same name in that entry |
+| `print.requiredDpi`, `print.rejectBelowDpi` | composite | The same |
+| `qr.requiredCount` | composite | `qrCodes` in that entry |
+| `blurReferenceLongSidePx` | photo | The setting of the same name in the configuration |
+
+`print.vendorVerified` must be kept too, because the approval policy reads it. It changes no measurement.
+All of these are in the `measurements` jsonb. If you copy a size into a column of its own, use `numeric` or
+`double precision`: `real` rounds 0.013, and the comparison is exact.
+
+What the gate itself does today when a stored value differs from the current product template:
+
+| Stored row | `disposition()` | `evaluate()` again |
+|---|---|---|
+| Automatic approval | `needs_reevaluation` | `needs_reevaluation` |
+| Exception that a person approved | **`printable`** | `exception`, as stored |
+| Exception that waits for a person | `awaiting_review` | `exception`, as stored |
+| Rejection | `blocked` | `reject`, as stored |
+| Any of these, SKU or print area gone | the same as above | throws `unknown_print_area` |
+
+The first row works because `config_version` holds a hash of the whole configuration. The gate does not
+compare the template fields one by one. **So a composite that a person approved stays printable after its
+template changed.** Until that comparison exists, render such composites again when you change a template.
+Calibration does compare them, and refuses the record.
+
+A row in an older shape, without one of these fields, does not validate and answers `needs_reevaluation`.
+Never fill a missing field from today's configuration: that would claim a measurement nobody made. Make
+calibration records again by running the original files through the gate. For an order, the same bytes cannot
+be judged twice, so see [Idempotency](#idempotency) for the way out.
 
 ## Before automatic approval may be turned on
 
@@ -420,6 +459,7 @@ The command stops at a record that contradicts itself, and at a composite whose 
 are missing from the configuration or have any other setting there now. A 300 dpi record is refused once
 its product asks for 600 dpi, even if another product still asks for 300. `vendorVerified` may differ,
 because it changes no measurement. The thresholds may differ too, which is what a sweep needs.
+A photo record holds `measurements.blurReferenceLongSidePx` instead, and is refused once that setting differs.
 Evidence is stricter: every record must
 name exactly the configuration being qualified. So after choosing the thresholds, run the gate again on the
 held-out files with the final configuration and use those records. After changing
