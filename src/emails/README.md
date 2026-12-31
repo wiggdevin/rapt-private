@@ -83,6 +83,14 @@ These checks refuse when in doubt, so they can block an email that carried no
 card. If a tracking link is refused for naming the store, send the carrier's plain
 tracking link instead.
 
+## Recipient addresses
+
+`toResendRequest` takes a recipient only in the form checkout saves, by the rule
+in `docs/stripe/recipient-addresses.md`: ASCII, lower case, no spaces. It trims
+and converts nothing. `isRecipientAddress` is that rule, exported for any other
+code that has to agree. The sender and reply addresses are configuration and
+keep their own check.
+
 ## Known limits
 
 - Bare domain names other than the store's (`example.com`) are accepted in
