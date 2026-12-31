@@ -115,6 +115,23 @@ const RULES: readonly StoreCheck[] = [
     },
   },
   {
+    name: "no upload grant is given once the deletion has started, nor after it, and the earlier ones stay as they are",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create, (o) => o.grant(), (o) => o.grant()]);
+      const grants = await other.grants();
+      expect(grants).toHaveLength(2);
+      const [start, ...rest] = WHOLE_DELETION;
+      for (const [state, steps] of [["DELETING", [start!]], ["DELETED", rest]] as const) {
+        for (const step of steps) await step(order);
+        expect(await other.order()).toMatchObject({ deletionState: state });
+        const before = await order.look();
+        expect(await order.grant()).toEqual(refused(`order_state_${state}`));
+        expect(await other.grants()).toEqual(grants);
+        expect(await order.look()).toEqual(before);
+      }
+    },
+  },
+  {
     name: "the horizon waits for every grant under its own limits, however old it is and whatever the clock did",
     async run(fixture) {
       const { order } = await preparedOrder(fixture, [create]);
