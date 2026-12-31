@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "zod/v3";
 import { singleLine } from "./escape.js";
 import { renderLayoutHtml, renderLayoutText } from "./layout.js";
 import { isScanLink } from "./scan-link.js";

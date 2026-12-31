@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "zod/v3";
 import { safeHttpsUrl } from "./escape.js";
 import { canonicalize, isScanLink } from "./scan-link.js";
 
@@ -18,19 +18,24 @@ const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{White_Space}\p{Cc}\p{Cf}\
 const text = (max: number) =>
   z
     .string()
-    .trim()
-    .min(1)
-    .max(max)
-    .refine((value) => !isScanLink(value), { message: SCAN_LINK_MESSAGE })
+    // Checked before trimming, which would silently remove a leading or trailing one.
     .refine((value) => !CONTROL_CHARACTERS.test(value), { message: "must be a single line without control characters" })
-    .refine((value) => !BIDI_CONTROLS.test(value), { message: "must not contain bidirectional controls" })
-    .refine((value) => value.replace(INVISIBLE, "") !== "", { message: "must contain visible characters" })
-    .refine(
-      (value) => {
-        const canonical = canonicalize(value) ?? "";
-        return !canonical.includes("://") && !canonical.includes("www.");
-      },
-      { message: "must not contain a web address" },
+    .pipe(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(max)
+        .refine((value) => !isScanLink(value), { message: SCAN_LINK_MESSAGE })
+        .refine((value) => !BIDI_CONTROLS.test(value), { message: "must not contain bidirectional controls" })
+        .refine((value) => value.replace(INVISIBLE, "") !== "", { message: "must contain visible characters" })
+        .refine(
+          (value) => {
+            const canonical = canonicalize(value) ?? "";
+            return !canonical.includes("://") && !canonical.includes("www.");
+          },
+          { message: "must not contain a web address" },
+        ),
     );
 
 /** Hosts that count as "ours" for links back to the site. */

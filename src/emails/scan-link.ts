@@ -48,7 +48,7 @@ export function canonicalize(value: string): string | null {
  * optional trailing dot and port, followed by a path. The path is captured in a
  * lookahead so a second link nested inside the first is still examined.
  */
-const STORE_HOST_AND_PATH = /(?<![a-z0-9-])raptcards\.com\.*(?::\d*)?(?=[/\\]([^\s"'<>]*))/g;
+const STORE_HOST_AND_PATH = /(?<![\p{L}\p{M}\p{N}-])raptcards\.com\.*(?::\d*)?(?=[/\\]([^\s"'<>]*))/gu;
 
 /** First path segment once empty and dot segments are resolved. */
 function firstSegment(path: string): string {
@@ -69,8 +69,11 @@ export function isScanLink(value: string): boolean {
   const canonical = canonicalize(value);
   if (canonical === null) return true;
   for (const match of canonical.matchAll(STORE_HOST_AND_PATH)) {
-    const segment = firstSegment(match[1] ?? "");
-    if (segment === "c" || segment === "e") return true;
+    const captured = match[1] ?? "";
+    // The pathname alone first: dot segments in a query or fragment must not
+    // remove it. Then the whole capture, for a path split by an encoded delimiter.
+    const pathname = captured.split(/[?#]/, 1)[0] ?? "";
+    if ([pathname, captured].map(firstSegment).some((segment) => segment === "c" || segment === "e")) return true;
   }
   return false;
 }

@@ -1446,3 +1446,48 @@ describe("HTML and text say the same things", () => {
     expect(email.html).toContain(">-$5.00</td>");
   });
 });
+
+describe("fifth review regressions", () => {
+  const order = (orderUrl: string) => () =>
+    renderEmail({ template: "order_confirmation", data: { ...orderConfirmationFixture, orderUrl } });
+
+  it.each(["?next=/../../help", "#/../../help"])("reads the card path before %s", (suffix) => {
+    const link = `https://raptcards.com/c/TESTCODE${suffix}`;
+    expect(isScanLink(link)).toBe(true);
+    validationError(order(link));
+    validationError(() =>
+      renderEmail({ template: "card_shipped", data: { ...cardShippedFixture, trackingUrl: link } }),
+    );
+  });
+
+  it.each(["caf\u00e9raptcards.com", "cafe\u0301raptcards.com", "\u00fcraptcards.com"])(
+    "treats %s as a different hostname",
+    (host) => {
+      expect(isScanLink(`https://${host}/c/TESTCODE`)).toBe(false);
+      expect(() =>
+        renderEmail({
+          template: "card_shipped",
+          data: { ...cardShippedFixture, trackingUrl: `https://${host}/c/TESTCODE` },
+        }),
+      ).not.toThrow();
+    },
+  );
+
+  it.each(["Sam\n", "\rSam", "Sam\r\n", "\tSam", "Sam\u2028", "Sam\u2029"])(
+    "refuses the leading or trailing control in %j",
+    (senderName) => {
+      validationError(() =>
+        renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, senderName } }),
+      );
+    },
+  );
+
+  it("still trims ordinary spaces", () => {
+    const email = renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, senderName: "  Sam  " } });
+    expect(email.subject).toBe("Sam sent you a Rapt Cards card");
+  });
+
+  it("refuses a scan path in a URL fragment", () => {
+    validationError(order("https://raptcards.com/orders/ord_test_1001#/c/TESTCODE"));
+  });
+});
