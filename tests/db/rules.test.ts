@@ -34,6 +34,7 @@ const rights: Record<string, string> = {
   inventory_reservations: "INSERT,SELECT,UPDATE",
   kept_stripe_commands: "DELETE,INSERT,SELECT",
   media_promotions: "INSERT,SELECT", // and UPDATE of the release
+  mode_b_jobs: "INSERT,SELECT", // and UPDATE of processing and lease fields
   order_checkouts: "INSERT,SELECT", // and filling in either half of a checkout once
   order_fences: "INSERT,SELECT", // and UPDATE of everything but the id
   order_items: "DELETE,INSERT,SELECT", // and UPDATE of the quantity, the price and whether it is personalized
@@ -48,8 +49,10 @@ const rights: Record<string, string> = {
   publication_approvals: "INSERT,SELECT", // and UPDATE of decision fields
   refund_totals: "INSERT,SELECT",
   refunds: "INSERT,SELECT", // and UPDATE of what a later report can change
+  registered_media_copies: "INSERT,SELECT", // and UPDATE of deleted_at once
   reinstatements: "INSERT,SELECT",
   staging_grants: "INSERT,SELECT",
+  staging_upload_grants: "INSERT,SELECT",
   stripe_commands: "INSERT,SELECT",
   stripe_events: "INSERT,SELECT", // and UPDATE of where it is in the work
 };
@@ -171,11 +174,13 @@ describeWithDatabase("shared rules", (t) => {
     await denied("select nextval('audit_log_id_seq')");
   });
 
-  it("a function that runs as the owner or guards the sign-in, inventory, order, payment, Stripe, card or print tables uses nothing that somebody else put into the public schema", async () => {
-    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders|payments|print|stripe|approver|card|consume|edition|publication|reinstatement|restricted|restriction)_') and pronamespace = 'public'::regnamespace order by 1");
+  it("a function that runs as the owner or guards the sign-in, inventory, order, payment, Stripe, card, print or media tables uses nothing that somebody else put into the public schema", async () => {
+    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders|payments|media|print|stripe|approver|card|consume|edition|publication|reinstatement|restricted|restriction)_') and pronamespace = 'public'::regnamespace order by 1");
     const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_approver_is_current",
       "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit",
-      "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_edition_pointer_guard", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp", "rapt_orders_audit", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_may_play_or_print", "rapt_orders_need_active", "rapt_orders_recipient_guard", "rapt_outdate_sweeps",
+      "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_edition_pointer_guard", "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp",
+      "rapt_media_check", "rapt_media_copy_guard", "rapt_media_eligibility", "rapt_media_job_guard",
+      "rapt_orders_audit", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_may_play_or_print", "rapt_orders_need_active", "rapt_orders_recipient_guard", "rapt_outdate_sweeps",
       "rapt_payments_audit", "rapt_payments_created", "rapt_payments_guard", "rapt_payments_handover", "rapt_payments_lock", "rapt_payments_order_paid", "rapt_payments_pay_order", "rapt_payments_report",
       "rapt_print_check_claim", "rapt_print_commit_claim", "rapt_print_job_items_guard", "rapt_print_jobs_guard", "rapt_print_lock_order", "rapt_print_mark_restriction",
       "rapt_publication_approval_guard", "rapt_reinstatement_guard", "rapt_restricted_again", "rapt_restriction_guard", "rapt_stripe_checkout_guard", "rapt_stripe_events_guard", "rapt_stripe_events_restricted"];

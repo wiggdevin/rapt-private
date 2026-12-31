@@ -102,6 +102,7 @@ export const orderItems = pgTable(
     updatedAt: updatedAtColumn(),
   },
   (t) => [
+    unique("order_items_id_order_key").on(t.id, t.orderId),
     unique("order_items_id_order_edition_key").on(t.id, t.orderId, t.editionId),
     uniqueIndex("order_items_line_idx").on(t.orderId, t.lineNumber),
     index("order_items_sku_idx").on(t.sku, t.editionId),

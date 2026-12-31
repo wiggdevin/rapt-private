@@ -3,6 +3,7 @@ export * from "./schema/auth.js";
 export * from "./schema/cards.js";
 export * from "./schema/deletion.js";
 export * from "./schema/inventory.js";
+export * from "./schema/media.js";
 export * from "./schema/orders.js";
 export * from "./schema/payments.js";
 export * from "./schema/print.js";
