@@ -568,15 +568,10 @@ For code written against the first version of this module.
 | Result of a publish | Also `publicationMs`. New option `elapsedMs`, new constant `EDGE_PUBLICATION_BUDGET_MS`, new warning `publish_over_budget` |
 | `EdgeRefDeriver` | Also `deletedCopyMark`. All three helpers **throw** for a blank or malformed id. New: `isLedgerId` |
 
-**Media URLs** ([signed-urls.md](signed-urls.md))
+**Media links:** see [signed-urls.md](signed-urls.md). They are never in the manifest, which is public: the publisher drops
+an edition whose `bundle_url` has a query.
 
-| Before | Now |
-|---|---|
-| `MAX_UPLOAD_GRANT_SECONDS` | `UPLOAD_GRANT_MAX_SECONDS` |
-| `new MediaUrlMinter({ … })` | `deletion` is required: `{ fenceHorizonMs, limits, transactionDelaySeconds }` |
-| `createMediaUrlMinterFromEnv(env, orders, maxUploadBytes)` | A fourth argument, `deletion` |
-| Refusals of `mintUpload` | Also `deletion_horizon_too_short` |
-| Your own object store adapter | `ObjectInfoPort.head(key)` returns size, type, `etag` and last-modified time, or null |
+**Your own object store adapter:** `ObjectInfoPort.head(key)` returns size, type, `etag` and last-modified time, or null.
 
 ## Not tested against the real service
 

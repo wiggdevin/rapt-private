@@ -12,6 +12,7 @@ import {
   sanitizeQueryError,
 } from "./errors.js";
 import { AdmissionGate } from "./gate.js";
+import { watchQueries } from "./on-query.js";
 import * as schema from "./schema.js";
 
 /**
@@ -35,6 +36,8 @@ export interface PlaneCDatabaseOptions {
   lockTimeoutMs?: number;
   /** Receives safe facts about a connection that died while idle. */
   onIdleError?: (info: { sqlState: string | null }) => void;
+  /** Called before every query that goes to the server. A single statement on `db` is three: BEGIN, itself, COMMIT. */
+  onQuery?: () => void;
 }
 
 export interface TransactionOptions {
@@ -195,6 +198,7 @@ export class PlaneCDatabase {
     });
     // Without a listener, an idle connection dropped by the pooler would crash the process.
     this.pool.on("error", (error) => options.onIdleError?.({ sqlState: safeDbError(error).sqlState }));
+    this.pool.on("connect", (client) => watchQueries(client, options.onQuery));
     this.gate = new AdmissionGate(
       max,
       options.maxWaiting ?? DEFAULTS.maxWaiting,

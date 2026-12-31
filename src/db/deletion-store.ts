@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { assertTimestampMs, deadlineAfter, grantSettledAtMs, resolveHorizonLimits, type DeletionHorizonLimits } from "../deletion/horizon.js";
 import { assertReference, plainCopyId, plainCopyIds } from "../deletion/input.js";
 import { assertFencedOrderId, isFinalKeyOf } from "../deletion/keys.js";
@@ -26,7 +26,7 @@ import type {
 import { firstReceiptRevision, nextReceiptRevision } from "../deletion/receipts.js";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "./client.js";
-import { copyOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf, type FenceRow } from "./deletion-rows.js";
+import { checkFence, copyOf, deleteOrderOf, grantOf, incidentOf, orderOf, promotionOf, receiptOf, receiptRow, sweepOf, timeOf, type FenceRow } from "./deletion-rows.js";
 import {
   deleteOrders,
   deletionIncidents,
@@ -37,6 +37,7 @@ import {
   orderFences,
   stagingGrants,
 } from "./schema.js";
+import { HEX64 } from "./schema/columns.js";
 
 /**
  * Puts DELETE_ORDER into both durable logs of the ledger, and answers only when both have it. `headHash` is the hash of
@@ -122,7 +123,10 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       if (!isFinalKeyOf(finalKey, orderId)) throw new Error("The final key is not one of this order");
       const isThis = and(eq(mediaPromotions.orderId, orderId), eq(mediaPromotions.promotionId, promotionId));
       const [known] = await tx.select().from(mediaPromotions).where(isThis);
-      if (known) return known.releasedAt || known.finalKey !== finalKey ? { ok: false, reason: "id_already_used" } : { ok: true };
+      if (known) {
+        const isSame = promotionOf(known)?.finalKey === finalKey && !known.releasedAt;
+        return isSame ? { ok: true } : { ok: false, reason: "id_already_used" };
+      }
       const registeredAt = new Date(nowMs);
       await tx.insert(mediaPromotions).values({ orderId, promotionId, orderGeneration: generation, finalKey, registeredAt });
       return { ok: true };
@@ -165,7 +169,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       const [known] = await order.tx.select().from(externalCopies).where(eq(externalCopies.copyId, copyId));
       if (known) {
         // A confirmed copy is gone. Media that is sent again is another copy and needs its own id.
-        const isSame = known.orderId === orderId && known.kind === kind && !known.confirmedAt;
+        const isSame = !copyOf(known).confirmation && known.orderId === orderId && known.kind === kind;
         return isSame ? { ok: true } : { ok: false, reason: "id_already_used" };
       }
       const [added] = await insertCopies(order, orderId, [copy]);
@@ -235,29 +239,35 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       .orderBy(asc(externalCopies.registeredAt), asc(externalCopies.copyId));
     const [first] = rows;
     if (!first) throw new Error(`Unknown order ${orderId}`);
-    return { copies: rows.flatMap(({ copy }) => (copy ? copyOf(copy) : [])), closedAtMs: first.closedAt?.getTime() ?? null };
+    return { copies: rows.flatMap(({ copy }) => (copy ? copyOf(copy) : [])), closedAtMs: first.closedAt && timeOf(first.closedAt) };
   }
 
   async beginDeletion(request: { orderId: string; horizonMs: number }): Promise<FencedOrderRecord> {
     const { orderId, horizonMs } = request;
     return this.stepOnKnown(orderId, async ({ tx, fence, inFlight, nowMs }) => {
       if (fence.deletionState === "DELETED") return orderOf(fence, inFlight);
-      const startedAtMs = fence.deletionStartedAt?.getTime() ?? nowMs;
+      const isStart = fence.deletionState === "ACTIVE";
+      // The database dates the start with the moment of this write, and moves this horizon with it.
+      const started = isStart
+        ? await updateFence(tx, orderId, {
+            deletionState: "DELETING",
+            orderGeneration: fence.orderGeneration + 1,
+            deletionStartedAt: new Date(nowMs),
+            horizonExpiresAt: new Date(deadlineAfter(nowMs, horizonMs)),
+          })
+        : fence;
+      // So what the grants need is worked out from the start that was stored. The expiry of a grant does not move.
+      const [startedAtMs, storedMs] = [timeOf(started.deletionStartedAt!), timeOf(started.horizonExpiresAt!)];
       const horizonExpiresAtMs = (await readGrants(tx, orderId)).reduce(
         (latest, grant) => Math.max(latest, grantSettledAtMs(startedAtMs, grant)),
-        Math.max(fence.horizonExpiresAt?.getTime() ?? 0, deadlineAfter(startedAtMs, horizonMs)),
+        Math.max(storedMs, deadlineAfter(startedAtMs, horizonMs)),
       );
-      const isStart = fence.deletionState === "ACTIVE";
-      const changes = {
-        deletionState: "DELETING" as const,
-        orderGeneration: fence.orderGeneration + (isStart ? 1 : 0),
-        deletionStartedAt: new Date(startedAtMs),
-        horizonExpiresAt: new Date(horizonExpiresAtMs),
-      };
-      await updateFence(tx, orderId, changes);
-      const order = orderOf({ ...fence, ...changes }, inFlight);
-      if (isStart) {
-        const receipt = firstReceiptRevision(order, await readCopies(tx, orderId), startedAtMs);
+      const isLater = horizonExpiresAtMs > storedMs;
+      const written = isLater ? await updateFence(tx, orderId, { horizonExpiresAt: new Date(horizonExpiresAtMs) }) : started;
+      const order = orderOf(written, inFlight);
+      // A repeat also writes a first revision that is missing. Without one, no sweep could finish the deletion.
+      if (isStart || !(await readReceipt(tx, orderId))) {
+        const receipt = firstReceiptRevision(order, await readCopies(tx, orderId), order.deletionStartedAtMs!);
         await tx.insert(deletionReceiptRevisions).values(receiptRow(receipt));
       }
       return order;
@@ -270,13 +280,13 @@ export class PostgresDeletionStore implements DurableDeletionStore {
     // Before the ledger is asked: it would keep an entry that the column has no room for.
     if (!isPositive(orderGeneration) || orderGeneration > MAX_INTEGER) throw new Error("Invalid order generation");
     const { ledgerSeq, headHash } = await this.appendDeleteOrder(orderId, orderGeneration);
-    if (!isPositive(ledgerSeq) || typeof headHash !== "string" || !/^[0-9a-f]{64}$/.test(headHash)) {
+    if (!isPositive(ledgerSeq) || typeof headHash !== "string" || !HEX64.test(headHash)) {
       throw new Error("The ledger gave no usable answer for DELETE_ORDER");
     }
     await this.database.withTransaction(async (tx) => {
       const target = [deleteOrders.orderId, deleteOrders.orderGeneration];
       await tx.insert(deleteOrders).values({ orderId, orderGeneration, ledgerSeq, headHash, recordedAt: clock }).onConflictDoNothing({ target });
-      const [stored] = await tx.select().from(deleteOrders).where(isDeleteOrder(orderId, orderGeneration));
+      const stored = await readDeleteOrder(tx, orderId, orderGeneration);
       if (stored?.ledgerSeq !== ledgerSeq || stored.headHash !== headHash) {
         throw new Error(`The ledger names another DELETE_ORDER entry for order ${orderId} than before`);
       }
@@ -286,7 +296,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   async markDurableDeleteRecorded(orderId: string): Promise<void> {
     await this.stepOnKnown(orderId, async ({ tx, fence, nowMs }) => {
       if (fence.deletionState === "ACTIVE") throw new Error(`Order ${orderId} is not being deleted`);
-      const [stored] = await tx.select().from(deleteOrders).where(isDeleteOrder(orderId, fence.orderGeneration));
+      const stored = await readDeleteOrder(tx, orderId, fence.orderGeneration);
       if (!stored) throw new Error(`DELETE_ORDER for order ${orderId} is not in the durable log`);
       if (!fence.durableDeleteRecordedAt) await updateFence(tx, orderId, { durableDeleteRecordedAt: new Date(nowMs) });
     });
@@ -313,7 +323,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
   async recordSweep(request: { orderId: string; seq: number; leftovers: number }): Promise<SweepResultDecision> {
     const { orderId, seq, leftovers } = request;
     if (!Number.isSafeInteger(leftovers) || leftovers < 0) throw new Error("Invalid leftovers count");
-    if (!isPositive(seq)) throw new Error("Invalid sweep number");
+    if (!isPositive(seq) || seq > MAX_INTEGER) throw new Error("Invalid sweep number");
     return this.stepOnKnown(orderId, async (order) => {
       const { tx, fence, nowMs } = order;
       const isThis = and(eq(deletionSweeps.orderId, orderId), eq(deletionSweeps.seq, seq));
@@ -371,6 +381,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
     return this.database.withTransaction(async (tx) => {
       // On its own: a statement sees the other tables as they were before it waited for the lock.
       const [fence] = await tx.select().from(orderFences).where(eq(orderFences.orderId, orderId)).for("update");
+      if (fence) checkFence(fence);
       const [read] = await tx
         .select({ now: clock, inFlight: inFlightPromotions(orderId) })
         .from(sql`(select 1) as one`);
@@ -416,32 +427,40 @@ function cleanResultRefusal(
   receipt: DeletionReceiptRecord,
   copies: readonly ExternalCopyRecord[],
   nowMs: number,
-): SweepResultRefusal | null {
+): Exclude<SweepResultRefusal, "ticket_already_used"> | null {
   if (sweep.horizonExpiresAtMs !== fence.horizonExpiresAt?.getTime()) return "horizon_moved";
   // The clock went back since the sweep began, so it may have begun too early.
   if (sweep.kind === "second" && nowMs < sweep.horizonExpiresAtMs) return "horizon_not_passed";
   if (sweep.seq <= fence.outdatedUpToSeq) return "older_than_a_finding";
+  if (sweep.kind !== "second") return null;
   // The receipt would have to say that our storage was verified at a time that is not the real one. Not every
-  // confirmation has a revision, so their times count as well.
-  const statedMs = Math.max(Date.parse(receipt.issuedAt), ...copies.map(({ confirmation }) => confirmation?.recordedAtMs ?? 0));
-  if (sweep.kind === "second" && nowMs < statedMs) return "clock_behind_receipt";
-  return null;
+  // confirmation has a revision, so their times count as well. An order can have more copies than a call takes arguments.
+  const statedMs = copies.reduce(
+    (latest, { confirmation }) => Math.max(latest, confirmation?.recordedAtMs ?? 0),
+    Date.parse(receipt.issuedAt),
+  );
+  return nowMs < statedMs ? "clock_behind_receipt" : null;
 }
 
 /** Of the column type `integer`. */
 const MAX_INTEGER = 2 ** 31 - 1;
 const isPositive = (value: number) => Number.isSafeInteger(value) && value > 0;
-const isDeleteOrder = (orderId: string, orderGeneration: number) =>
-  and(eq(deleteOrders.orderId, orderId), eq(deleteOrders.orderGeneration, orderGeneration));
 
-async function updateFence(tx: PlaneCTransaction, orderId: string, changes: PgUpdateSetSource<typeof orderFences>): Promise<void> {
-  await tx.update(orderFences).set(changes).where(eq(orderFences.orderId, orderId));
+async function updateFence(tx: PlaneCTransaction, orderId: string, changes: PgUpdateSetSource<typeof orderFences>): Promise<FenceRow> {
+  const [row] = await tx.update(orderFences).set(changes).where(eq(orderFences.orderId, orderId)).returning();
+  return row!;
 }
 
 async function readOrder(db: PlaneCQueryable, orderId: string): Promise<FencedOrderRecord | null> {
   const fields = { fence: orderFences, inFlight: inFlightPromotions(orderId) };
   const [row] = await db.select(fields).from(orderFences).where(eq(orderFences.orderId, orderId));
   return row ? orderOf(row.fence, row.inFlight) : null;
+}
+
+async function readDeleteOrder(db: PlaneCQueryable, orderId: string, orderGeneration: number) {
+  const isThis = and(eq(deleteOrders.orderId, orderId), eq(deleteOrders.orderGeneration, orderGeneration));
+  const [row] = await db.select().from(deleteOrders).where(isThis);
+  return row ? deleteOrderOf(row) : null;
 }
 
 async function readGrants(db: PlaneCQueryable, orderId: string): Promise<StagingGrantRecord[]> {
@@ -475,11 +494,12 @@ async function insertCopies({ tx, nowMs }: Locked, orderId: string, copies: read
 /** Adds what is new and revises the receipt, or throws and thereby adds nothing. Returns every copy of the order. */
 async function declareCopies(order: LockedOrder, given: readonly ExternalCopyId[]): Promise<ExternalCopyRecord[]> {
   const { orderId } = order.fence;
-  const ids = given.map(({ copyId }) => copyId);
+  // All of them as one value: a statement takes 65,535.
+  const ids = sql.param(given.map(({ copyId }) => copyId));
   const rows = await order.tx
     .select()
     .from(externalCopies)
-    .where(or(eq(externalCopies.orderId, orderId), inArray(externalCopies.copyId, ids)));
+    .where(or(eq(externalCopies.orderId, orderId), sql`${externalCopies.copyId} = any(${ids}::text[])`));
   const known = new Map(rows.map((row) => [row.copyId, row]));
   const fresh = new Map<string, ExternalCopyId>();
   for (const copy of given) {

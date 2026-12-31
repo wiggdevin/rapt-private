@@ -10,6 +10,7 @@ import {
   InMemoryRestrictions,
   InMemoryWebhookInbox,
   ManualClock,
+  contradicts,
   refundFits,
   refundSupersedes,
   refundsExceed,
@@ -36,13 +37,14 @@ import { START } from "./support.js";
  * share. They run on the port itself, so whatever they change is there for every worker. Each does its
  * thing in one go, so a worker can only die just before or just after.
  */
-function stepped<T extends object>(port: T, broken: object, atStep: AtStep): T {
+function stepped<T extends object>(port: T, broken: object, atStep: AtStep, beforeCall: () => void): T {
   return new Proxy(port, {
     get(_, name) {
       const value: unknown = Reflect.get(name in broken ? broken : port, name);
       if (typeof value !== "function") return value;
       return async (...args: unknown[]) => {
         await atStep();
+        beforeCall();
         const result: unknown = await value.apply(port, args);
         await atStep();
         return result;
@@ -71,8 +73,8 @@ interface Insides {
       order: { total: Money };
       status: string;
       payment: PaymentRecord | null;
-      checkoutRequest: object | null;
-      checkoutSession: object | null;
+      checkoutRequest: CreateCheckoutSessionParams | null;
+      checkoutSession: Pick<StripeCheckoutSession, "id"> | null;
     }
   >;
   aside: AccountingCommand[];
@@ -129,16 +131,17 @@ const FULL: Money = { amountMinor: 1899, currency: "USD" };
 /** Replaces methods of the working ports. It runs once for every worker. */
 type Breakage = (parts: Parts, atStep: AtStep) => { inbox?: object; orders?: object };
 
-function inMemoryStore(breakage?: Breakage): () => Promise<StripeStore> {
+function inMemoryStore(breakage?: Breakage, callMs = 0): () => Promise<StripeStore> {
   return async () => {
     const parts = new Parts();
     const { clock, restrictions, inbox, orders } = parts;
     return {
       async worker(atStep = async () => undefined): Promise<StripePorts> {
+        const beforeCall = () => clock.advance(callMs);
         const broken = breakage?.(parts, atStep) ?? {};
         return {
-          inbox: stepped(inbox, broken.inbox ?? {}, atStep),
-          orders: stepped(orders, broken.orders ?? {}, atStep),
+          inbox: stepped(inbox, broken.inbox ?? {}, atStep, beforeCall),
+          orders: stepped(orders, broken.orders ?? {}, atStep, beforeCall),
         };
       },
       addOrder: async ({ orderId, total }) => {
@@ -234,6 +237,31 @@ const VARIANTS: [variant: string, Breakage][] = [
     ({ orders }) => ({
       orders: {
         apply: async (command: OrderCommand) => ({ ...(await orders.apply(command)), commandId: command.commandId }),
+        async saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          const answer = await orders.saveCheckoutRequest(request);
+          return { ...answer, request: { ...answer.request, savedAt: new Date(0) } };
+        },
+      },
+    }),
+  ],
+  [
+    "takes a second for every delivery, claim and command",
+    ({ inbox, orders, clock }) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          clock.advance(1_000);
+          return inbox.insertIfNew(event, pending);
+        },
+        async claim(request: Parameters<typeof inbox.claim>[0]) {
+          clock.advance(1_000);
+          return inbox.claim(request);
+        },
+      },
+      orders: {
+        async apply(command: OrderCommand) {
+          clock.advance(1_000);
+          return orders.apply(command);
+        },
       },
     }),
   ],
@@ -537,6 +565,15 @@ const VARIANTS: [variant: string, Breakage][] = [
     }),
   ],
   [
+    "looks for the saved session of the order before anything else",
+    (parts) =>
+      breaking(parts, ["mark_paid", "mark_payment_failed"], async (command) => {
+        const order = insidesOf(parts).orders.get(command.orderId);
+        const isLost = order?.status !== "closed" && order?.checkoutSession === null;
+        return isLost ? { outcome: "rejected", reason: "unknown_session" } : parts.orders.apply(command);
+      }),
+  ],
+  [
     "takes no payment for an order whose payment failed",
     (parts) =>
       breaking(parts, ["mark_paid"], async (command) =>
@@ -551,8 +588,112 @@ describe.each(VARIANTS)("an adapter that %s passes", (_, variant) => {
   it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(inMemoryStore(variant)), 30_000);
 });
 
+describe.each([5, 9])("an adapter taking %i seconds per port call", (seconds) => {
+  it.each(STRIPE_PORT_CONFORMANCE)("$name", ({ run }) => run(inMemoryStore(undefined, seconds * 1_000)), 30_000);
+});
+
+const CROSSED = "the books of two payments leave out";
+const ENDINGS = "a dispute that was won and a refund that failed";
+const LATEST = "the latest status of a refund counts";
+const CHECKOUT = "two checkouts of one order at the same moment";
+
 /** Plausible mistakes in an adapter, and the case that has to catch each one. */
 const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
+  ...(["mark_paid", "mark_payment_failed"] as const).flatMap((kind) =>
+    ([
+      ["session_bound_to_another_order", "owner", "status"],
+      ["session_bound_to_another_order", "target", "status"],
+      ["session_bound_to_another_order", "owner", "request"],
+      ["session_bound_to_another_order", "target", "request"],
+      ["order_bound_to_another_session", "target", "status"],
+    ] as const).map(([reason, who, field]): [string, string, Breakage] => [
+      `changes the ${who}'s ${field} after rejecting ${kind} with ${reason}`,
+      "a session cannot pay or fail an order",
+      (parts) => breaking(parts, [kind], async (command) => {
+        const result = await parts.orders.apply(command);
+        if (result.outcome === "rejected" && result.reason === reason) {
+          const states = insidesOf(parts).orders;
+          const state = who === "owner"
+            ? [...states.values()].find((order) => order.checkoutSession?.id === command.checkoutSessionId)
+            : states.get(command.orderId);
+          if (field === "status" && state?.status === "pending_payment") state.status = "payment_failed";
+          if (field === "request" && state?.checkoutRequest) state.checkoutRequest.expiresAt++;
+        }
+        return result;
+      }),
+    ]),
+  ),
+  ...(["mark_paid", "mark_payment_failed"] as const).map((kind): [string, string, Breakage] => [
+    `drops the saved request after refusing ${kind} for an unsaved session`,
+    "a session that was never saved",
+    (parts) => breaking(parts, [kind], async (command) => {
+      const result = await parts.orders.apply(command);
+      const state = insidesOf(parts).orders.get(command.orderId);
+      if (state && result.outcome === "rejected" && result.reason === "unknown_session") state.checkoutRequest = null;
+      return result;
+    }),
+  ]),
+  ...(["paid", "payment_failed", "closed"] as const).map((status): [string, string, Breakage] => [
+    `leaves an order payable when its status is ${status}`,
+    status === "closed" ? "an order that was canceled or is being deleted" : "a failed payment pays nothing",
+    ({ orders }) => ({
+      orders: {
+        async getCheckoutOrder(orderId: string) {
+          const order = await orders.getCheckoutOrder(orderId);
+          if (order && orders.orderStatus(orderId) === status) order.payable = true;
+          return order;
+        },
+      },
+    }),
+  ]),
+  ...(["request in reply", "stored request", "session in reply", "stored session"] as const).map((fault): [string, string, Breakage] => [
+    `loses only the ${fault} on a late checkout retry`,
+    CHECKOUT,
+    (parts) => ({
+      orders: {
+        async saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          const answer = await parts.orders.saveCheckoutRequest(request);
+          const state = insidesOf(parts).orders.get(request.orderId);
+          if (state && answer.session && request.cancelUrl !== answer.request.cancelUrl) {
+            if (fault === "request in reply") answer.request = request;
+            if (fault === "stored request") state.checkoutRequest = request;
+            if (fault === "session in reply") answer.session = null;
+            if (fault === "stored session") state.checkoutSession = null;
+          }
+          return answer;
+        },
+      },
+    }),
+  ]),
+  ...(["failed", "succeeded"] as const).map((status): [string, string, Breakage] => [
+    `keeps the pending refund time when its status changes to ${status}`,
+    LATEST,
+    (parts) => breaking(parts, ["record_refund"], async (command) => {
+      const refunds = insidesOf(parts).paymentOf(command)?.refunds;
+      const before = refunds?.[command.refundId];
+      const result = await parts.orders.apply(command);
+      const after = refunds?.[command.refundId];
+      if (before?.status === "pending" && after?.status === status) after.occurredAt = before.occurredAt;
+      return result;
+    }),
+  ]),
+  ...(["status", "note", "hold"] as const).map((field): [string, string, Breakage] => [
+    `loses the review ${field} when a finished event is delivered again`,
+    "a finished event is never handed out again",
+    (parts) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const result = await parts.inbox.insertIfNew(event, pending);
+          const row = parts.row(event.eventId);
+          if (result === "duplicate" && row.status === "needs_review") {
+            if (field === "status") row.status = "processed";
+            else row[field] = null;
+          }
+          return result;
+        },
+      },
+    }),
+  ]),
   [
     "stores the event first and its restriction in a second transaction",
     "a worker that dies while it stores leaves both",
@@ -2334,6 +2475,472 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
         return refundsExceed(Object.values(payment.refunds), payment.paid) ? result : { outcome: "duplicate" };
       }),
   ],
+  ...Object.entries<(row: InboxRow, now: number) => number>({
+    "moves an expired lease by one millisecond": ({ status, dueAtMs }, now) =>
+      status === "leased" && dueAtMs <= now ? dueAtMs + 1 : dueAtMs,
+    "moves an active lease by one millisecond": ({ status, dueAtMs }, now) =>
+      status === "leased" && dueAtMs > now ? dueAtMs + 1 : dueAtMs,
+    "caps a lease at three minutes": ({ status, dueAtMs }, now) =>
+      status === "leased" ? Math.min(dueAtMs, now + 180_000) : dueAtMs,
+    "caps a retry at fifteen minutes": ({ status, dueAtMs }, now) =>
+      status === "waiting" ? Math.min(dueAtMs, now + 900_000) : dueAtMs,
+    "resets the time of an unclaimed event": ({ attempt, dueAtMs }, now) => attempt === 0 ? now : dueAtMs,
+    "postpones a new standard event": ({ lane, attempt, dueAtMs }, now) =>
+      lane === "standard" && attempt === 0 ? now + 600_000 : dueAtMs,
+    "starts a delay again": ({ status, dueAtMs }, now) => (status === "waiting" ? now + 1_800_000 : dueAtMs),
+    "starts a lease again that has run out": ({ status, dueAtMs }, now) =>
+      status === "leased" && dueAtMs <= now ? now + 600_000 : dueAtMs,
+    "cuts a lease to half a minute, unless it is for a restriction,": ({ lane, status, dueAtMs }, now) =>
+      lane === "restricting" || status === "waiting" ? dueAtMs : Math.min(dueAtMs, now + 30_000),
+    "waits one lease at most": ({ dueAtMs }, now) => Math.min(dueAtMs, now + 600_000),
+  }).map(([mistake, dueAt]): [string, string, Breakage] => [
+    `${mistake} when an event is delivered again`,
+    "a repeated delivery does not move the time",
+    (parts) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const stored = await parts.inbox.insertIfNew(event, pending);
+          const row = parts.row(event.eventId);
+          if (stored === "duplicate") row.dueAtMs = dueAt(row, parts.clock.now().getTime());
+          return stored;
+        },
+      },
+    }),
+  ]),
+  [
+    "erases the owner's session when another order presents it",
+    "a session cannot pay or fail an order",
+    (parts) => breaking(parts, ["mark_paid", "mark_payment_failed"], async (command) => {
+      const result = await parts.orders.apply(command);
+      if (result.outcome === "rejected" && result.reason === "session_bound_to_another_order"
+        && parts.orders.orderStatus(command.orderId) === "pending_payment") {
+        for (const state of insidesOf(parts).orders.values()) {
+          if (state.checkoutSession?.id === command.checkoutSessionId) state.checkoutSession = null;
+        }
+        return { outcome: "rejected", reason: "unknown_session" };
+      }
+      return result;
+    }),
+  ],
+  [
+    "skips session ownership on a closed order with no session",
+    "a session cannot pay or fail an order",
+    (parts) => breaking(parts, ["mark_payment_failed"], (command) => {
+      const state = insidesOf(parts).orders.get(command.orderId);
+      return state?.status === "closed" && !state.checkoutSession
+        ? Promise.resolve({ outcome: "duplicate" })
+        : parts.orders.apply(command);
+    }),
+  ],
+  [
+    "remembers a refused crossed command as finished",
+    CROSSED,
+    (parts) => breaking(parts, BOOKED, async (command) => {
+      const result = await parts.orders.apply(command);
+      if (result.outcome === "rejected" && result.reason === "payment_reference_conflict") {
+        insidesOf(parts).finished.set(command.commandId, { command });
+      }
+      return result;
+    }),
+  ],
+  [
+    "changes the answer to an earlier payment after a refused crossed command",
+    CROSSED,
+    (parts) => {
+      let refused = false;
+      return breaking(parts, [...BOOKED, "mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        if (command.kind === "mark_paid" && refused && result.outcome === "duplicate") {
+          return { ...result, review: "payment_reference_conflict" };
+        }
+        refused = result.outcome === "rejected" && result.reason === "payment_reference_conflict";
+        return result;
+      });
+    },
+  ],
+  [
+    "rejects the next legitimate payment after refusing a crossed command",
+    CROSSED,
+    (parts) => {
+      let refused = false;
+      return breaking(parts, [...BOOKED, "mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        if (command.kind === "mark_paid" && refused && result.outcome === "applied") {
+          return { outcome: "rejected", reason: "payment_reference_conflict" };
+        }
+        refused = result.outcome === "rejected" && result.reason === "payment_reference_conflict";
+        return result;
+      });
+    },
+  ],
+  [
+    "misses a crossed command when the charge pays first",
+    CROSSED,
+    (parts) => breaking(parts, ["mark_paid"], async (command) => {
+      const state = insidesOf(parts);
+      const chargeFirst = state.aside.some((entry) => entry.chargeId === command.chargeId && contradicts(entry, command)
+        && !state.paymentOf({ paymentIntentId: entry.paymentIntentId, chargeId: null }));
+      const result = await parts.orders.apply(command);
+      return chargeFirst && result.outcome === "applied" ? { outcome: "applied" } : result;
+    }),
+  ],
+  ...(["record_refund_total", "record_refund"] as const).map((kind): [string, string, Breakage] => [
+    `accepts crossed references on a ${kind === "record_refund" ? "pending refund" : "charge total"}`,
+    CROSSED,
+    (parts) => breaking(parts, [kind], async (command) => {
+      const result = await parts.orders.apply(command);
+      if (command.kind === "record_refund" && command.status !== "pending") return result;
+      return result.outcome === "rejected" && result.reason === "payment_reference_conflict" ? { outcome: "applied" } : result;
+    }),
+  ]),
+  [
+    "allows playback while the pending dispute update is the only hold",
+    ENDINGS,
+    ({ orders, restrictions, inbox }) => ({
+      orders: {
+        async mayPlayOrPrint(id: string) {
+          const payment = orders.payment(id);
+          const pending = payment && restrictions.holdsOn(payment, "pending");
+          const update = inbox.all().some(({ event }) => event.type === "charge.dispute.updated" &&
+            restrictions.hasPending(event.eventId));
+          if (update && payment && pending?.includes("dispute") && !restrictions.holdsOn(payment, "permanent").length) return true;
+          return orders.mayPlayOrPrint(id);
+        },
+      },
+    }),
+  ],
+  [
+    "marks a pending dispute update as an inquiry",
+    ENDINGS,
+    ({ inbox }) => ({
+      inbox: {
+        insertIfNew: (event: InboxEvent, pending: Restriction | null) =>
+          inbox.insertIfNew(event, pending && event.type === "charge.dispute.updated" ? { ...pending, hold: "inquiry" } : pending),
+      },
+    }),
+  ],
+  [
+    "waits for processing to restrict a dispute update",
+    ENDINGS,
+    ({ inbox, restrictions }) => ({
+      inbox: {
+        insertIfNew: (event: InboxEvent, pending: Restriction | null) =>
+          inbox.insertIfNew(event, event.type === "charge.dispute.updated" ? null : pending),
+        async ensurePending(id: string, delivered: Restriction | null) {
+          if (inbox.get(id)?.event.type === "charge.dispute.updated") return restrictions.dropPending(id);
+          return inbox.ensurePending(id, delivered);
+        },
+      },
+    }),
+  ],
+  [
+    "ignores dispute updates unless won",
+    ENDINGS,
+    ({ inbox }) => ({
+      inbox: {
+        insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const skip = event.handled && event.type === "charge.dispute.updated" &&
+            event.facts.kind === "dispute" && event.facts.status !== "won";
+          return inbox.insertIfNew(skip ? { ...event, handled: false } : event, pending);
+        },
+      },
+    }),
+  ],
+  ...(["review status", "hold", "review reason"] as const).map((fault): [string, string, Breakage] => [
+    `records a dispute update with the wrong ${fault}`,
+    ENDINGS,
+    (parts) => ({
+      inbox: {
+        async complete(claim: ClaimedEvent, outcome: Parameters<typeof parts.inbox.complete>[1]) {
+          const done = await parts.inbox.complete(claim, outcome);
+          const { eventId, type } = claim.event;
+          if (done && type === "charge.dispute.updated") {
+            const row = parts.row(eventId);
+            if (fault === "review status") row.status = "processed";
+            if (fault === "review reason") row.note = "inquiry_opened";
+            if (fault === "hold") {
+              const permanent = heldBy(parts, eventId).permanent;
+              if (permanent) permanent.hold = "inquiry";
+            }
+          }
+          return done;
+        },
+      },
+    }),
+  ]),
+  [
+    "ignores cancellation tied with a pending refund",
+    LATEST,
+    (parts) => breaking(parts, ["record_refund"], async (command) => {
+      const before = insidesOf(parts).paymentOf(command)?.refunds[command.refundId];
+      if (before?.status === "pending" && before.occurredAt === command.occurredAt && command.status === "canceled") {
+        return { outcome: "duplicate" };
+      }
+      return parts.orders.apply(command);
+    }),
+  ],
+  [
+    "orders refund reports by rank alone",
+    LATEST,
+    (parts) => breaking(parts, ["record_refund"], (command) => parts.orders.apply({ ...command, occurredAt: 0 })),
+  ],
+  [
+    "reports excess refunds on a tied status change",
+    LATEST,
+    (parts) => breaking(parts, ["record_refund"], async (command) => {
+      const before = insidesOf(parts).paymentOf(command)?.refunds[command.refundId];
+      const result = await parts.orders.apply(command);
+      return before?.occurredAt === command.occurredAt && before.status !== command.status && result.outcome !== "rejected"
+        ? { ...result, review: "refunds_exceed_payment" } : result;
+    }),
+  ],
+  [
+    "mutates the submitted success URL before saving it",
+    CHECKOUT,
+    ({ orders }) => ({
+      orders: {
+        saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          request.successUrl = request.cancelUrl;
+          return orders.saveCheckoutRequest(request);
+        },
+      },
+    }),
+  ],
+  [
+    "forces every checkout line to quantity one",
+    CHECKOUT,
+    ({ orders }) => ({
+      orders: {
+        saveCheckoutRequest: (request: CreateCheckoutSessionParams) =>
+          orders.saveCheckoutRequest({ ...request, lines: request.lines.map((line) => ({ ...line, quantity: 1 })) }),
+      },
+    }),
+  ],
+  [
+    "updates the cancellation URL when line items match",
+    CHECKOUT,
+    (parts) => ({
+      orders: {
+        saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          const kept = insidesOf(parts).orders.get(request.orderId)?.checkoutRequest;
+          if (kept && JSON.stringify(kept.lines) === JSON.stringify(request.lines)) kept.cancelUrl = request.cancelUrl;
+          return parts.orders.saveCheckoutRequest(request);
+        },
+      },
+    }),
+  ],
+  [
+    "overwrites the checkout request only after a session exists",
+    CHECKOUT,
+    (parts) => ({
+      orders: {
+        saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          const state = insidesOf(parts).orders.get(request.orderId);
+          if (state?.checkoutSession) state.checkoutRequest = request;
+          return parts.orders.saveCheckoutRequest(request);
+        },
+      },
+    }),
+  ],
+  [
+    "changes the saved request when saving the checkout session",
+    CHECKOUT,
+    (parts) => ({
+      orders: {
+        async saveCheckoutSession(id: string, page: StripeCheckoutSession) {
+          const saved = await parts.orders.saveCheckoutSession(id, page);
+          const request = insidesOf(parts).orders.get(id)?.checkoutRequest;
+          if (saved && request) request.expiresAt++;
+          return saved;
+        },
+      },
+    }),
+  ],
+  ...(["record_refund", "record_refund_total"] as const).map((kind): [string, string, Breakage] => [
+    `adds a false review to a repeat of ${kind} after a charge total`,
+    "the total of a charge does not count on top",
+    (parts) => breaking(parts, [kind], async (command) => {
+      const result = await parts.orders.apply(command);
+      return result.outcome === "duplicate" && insidesOf(parts).paymentOf(command)?.refundedTotal
+        ? { ...result, review: "refunds_exceed_payment" } : result;
+    }),
+  ]),
+  ...["the total of a charge does not count on top", "every order of delivery ends the same"].map(
+    (caseName): [string, string, Breakage] => [
+      `adds a false review to a repeated payment after a charge total in “${caseName}”`,
+      caseName,
+      (parts) => breaking(parts, ["mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        return result.outcome === "duplicate" && insidesOf(parts).paymentOf(command)?.refundedTotal
+          ? { ...result, review: "refunds_exceed_payment" } : result;
+      }),
+    ],
+  ),
+  [
+    "stores news about a dispute as an event that nobody handles",
+    "a dispute that was won and a refund that failed",
+    ({ inbox }) => ({
+      inbox: {
+        insertIfNew: (event: InboxEvent, pending: Restriction | null) =>
+          inbox.insertIfNew(event.type === "charge.dispute.updated" ? { ...event, handled: false } : event, pending),
+      },
+    }),
+  ],
+  [
+    "takes any session for an order that has not sent a request",
+    "a session that was never saved",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const state = insidesOf(parts).orders.get(command.orderId);
+        if (state && !state.checkoutRequest) state.checkoutSession ??= { id: command.checkoutSessionId };
+        return parts.orders.apply(command);
+      }),
+  ],
+  [
+    "fails an order on the word of a session that nobody saved",
+    "a session that was never saved",
+    (parts) =>
+      breaking(parts, ["mark_payment_failed"], async (command) => {
+        const result = await parts.orders.apply(command);
+        return result.outcome === "rejected" && result.reason === "unknown_session" ? { outcome: "applied" } : result;
+      }),
+  ],
+  ...(["mark_paid", "mark_payment_failed"] as const).map((kind): [string, string, Breakage] => [
+    `changes the order despite unknown_session on ${kind}`,
+    "a session that was never saved",
+    (parts) => breaking(parts, [kind], async (command) => {
+      const result = await parts.orders.apply(command);
+      const state = insidesOf(parts).orders.get(command.orderId);
+      if (state && result.outcome === "rejected" && result.reason === "unknown_session") {
+        state.status = kind === "mark_paid" ? "paid" : "payment_failed";
+      }
+      return result;
+    }),
+  ]),
+  ...Object.entries<(id: string) => object>({
+    "ties the order to it": (id) => ({ checkoutSession: { id } }),
+    "closes the order": () => ({ status: "closed" }),
+  }).map(
+    ([effect, change]): [string, string, Breakage] => [
+      `turns away a session that nobody saved, and ${effect}`,
+      "a session that was never saved",
+      (parts) =>
+        breaking(parts, ["mark_payment_failed"], async (command) => {
+          const result = await parts.orders.apply(command);
+          const isUnknown = result.outcome === "rejected" && result.reason === "unknown_session";
+          if (isUnknown) Object.assign(insidesOf(parts).orders.get(command.orderId) ?? {}, change(command.checkoutSessionId));
+          return result;
+        }),
+    ],
+  ),
+  [
+    "sends every buyer who cancels to one address of its own",
+    "two checkouts of one order at the same moment",
+    ({ orders }) => ({
+      orders: {
+        saveCheckoutRequest: (request: CreateCheckoutSessionParams) =>
+          orders.saveCheckoutRequest({ ...request, cancelUrl: "https://raptcards.com/" }),
+      },
+    }),
+  ],
+  [
+    "keeps the address of the first checkout request and the rest of the last",
+    "two checkouts of one order at the same moment",
+    (parts) => ({
+      orders: {
+        async saveCheckoutRequest(request: CreateCheckoutSessionParams) {
+          const first = await parts.orders.saveCheckoutRequest(request);
+          const state = insidesOf(parts).orders.get(request.orderId);
+          if (state) state.checkoutRequest = { ...request, cancelUrl: first.request.cancelUrl };
+          return first;
+        },
+      },
+    }),
+  ],
+  ...["requires_action", "pending", "canceled", "failed"].map((status): [string, string, Breakage] => [
+    `goes by the last report if two are from the same second and one of them says ${status}`,
+    "the latest status of a refund counts",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const refunds = insidesOf(parts).paymentOf(command)?.refunds;
+        const known = refunds?.[command.refundId];
+        const isTie = known?.occurredAt === command.occurredAt && [known.status, command.status].includes(status);
+        if (refunds && isTie) delete refunds[command.refundId];
+        return parts.orders.apply(command);
+      }),
+  ]),
+  ...(
+    [
+      ["on a partial charge snapshot alone", false, ["record_refund_total"]],
+      ["on payment after a partial snapshot", false, ["mark_paid"]],
+      ["until all is paid back", false, ["mark_paid", "record_refund", "record_refund_total"]],
+      ["once all is paid back", true, ["record_refund", "record_refund_total"]],
+      ["once all is paid back, but only when it books the payment", true, ["mark_paid"]],
+    ] as const
+  ).map(([when, isWhole, kinds]): [string, string, Breakage] => [
+    `adds the total of a charge to its refunds ${when}`,
+    "the total of a charge does not count on top",
+    (parts) =>
+      breaking(parts, kinds, async (command) => {
+        const result = await parts.orders.apply(command);
+        const payment = insidesOf(parts).paymentOf(command);
+        if (result.outcome !== "applied" || !payment?.refundedTotal || payment.fullyRefunded !== isWhole) return result;
+        const all = [...Object.values(payment.refunds), { status: "succeeded", amount: payment.refundedTotal }];
+        return refundsExceed(all, payment.paid) ? { outcome: "applied", review: "refunds_exceed_payment" } : result;
+      }),
+  ]),
+  ...[1, 2].map((count): [string, string, Breakage] => [
+    `books what names two payments with one of them if it knows ${count}`,
+    "the books of two payments leave out",
+    (parts) =>
+      breaking(parts, BOOKED, (command) => {
+        const { paymentIntentId, chargeId } = command;
+        const known = [{ paymentIntentId, chargeId: null }, { paymentIntentId: null, chargeId }].filter((id) => insidesOf(parts).paymentOf(id));
+        return parts.orders.apply({ ...command, ...(known.length === count && known[0]) });
+      }),
+  ]),
+  [
+    "compares both ids of a refund, and only one of a dispute",
+    "the books of two payments leave out",
+    (parts) => breaking(parts, ["record_dispute"], (command) => parts.orders.apply({ ...command, chargeId: null })),
+  ],
+  [
+    "leaves the good early refunds aside if one of them names two payments",
+    "the books of two payments leave out",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const insides = insidesOf(parts);
+        const named = insides.aside.filter((entry) => samePayment(entry, command));
+        const good = named.filter((entry) => !contradicts(entry, command));
+        if (good.length === named.length) return parts.orders.apply(command);
+        insides.aside = insides.aside.filter((entry) => !good.includes(entry));
+        const result = await parts.orders.apply(command);
+        insides.aside = [...insides.aside, ...good];
+        return result;
+      }),
+  ],
+  ...["applied", "duplicate"].map((outcome): [string, string, Breakage] => [
+    `does not say that a refund names two payments if the payment is ${outcome}`,
+    "the books of two payments leave out",
+    (parts) =>
+      breaking(parts, ["mark_paid"], async (command) => {
+        const result = await parts.orders.apply(command);
+        const isSaid = "review" in result && result.review === "payment_reference_conflict";
+        return isSaid && result.outcome === outcome ? { outcome } : result;
+      }),
+  ]),
+  ...[true, false].map((isSaid): [string, string, Breakage] => [
+    isSaid ? "turns away a refund that names two payments, and books it" : "drops a refund that names two payments and tells nobody",
+    "the books of two payments leave out",
+    (parts) =>
+      breaking(parts, ["record_refund"], async (command) => {
+        const result = await parts.orders.apply(command);
+        if (result.outcome !== "rejected" || result.reason !== "payment_reference_conflict") return result;
+        const payment = insidesOf(parts).paymentOf(command);
+        if (isSaid && payment) payment.refunds[command.refundId] = command;
+        return isSaid ? result : { outcome: "applied" };
+      }),
+  ]),
   [
     "acknowledges an event it could not store",
     "nothing is lost and nothing happens twice, whichever single statement fails",

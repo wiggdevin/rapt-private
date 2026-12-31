@@ -2,7 +2,9 @@ import { sql } from "drizzle-orm";
 import { bigint, boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
 import { DEFAULT_DELETION_HORIZON_LIMITS, type DeletionHorizonLimits } from "../../deletion/horizon.js";
 import { EXTERNAL_COPY_KINDS, type ExternalCopyStatus, type OrderDeletionState, type SweepResultRefusal } from "../../deletion/ports.js";
-import { hex64, oneOf, pathSafeId, reasonCode, tstzMs } from "./columns.js";
+import { hex64, oneOf, pathSafeId, reasonCode, tstzMs, usableTimes } from "./columns.js";
+
+const STATES = ["ACTIVE", "DELETING", "DELETED"] as const satisfies OrderDeletionState[];
 
 /**
  * Where an order stands in its deletion. One row per order, and the row every step locks first. Only
@@ -12,7 +14,7 @@ export const orderFences = pgTable(
   "order_fences",
   {
     orderId: text("order_id").primaryKey(),
-    deletionState: text("deletion_state").$type<OrderDeletionState>().notNull().default("ACTIVE"),
+    deletionState: text("deletion_state", { enum: STATES }).notNull().default("ACTIVE"),
     orderGeneration: integer("order_generation").notNull().default(1),
     deletionStartedAt: tstzMs("deletion_started_at"),
     horizonExpiresAt: tstzMs("horizon_expires_at"),
@@ -25,10 +27,15 @@ export const orderFences = pgTable(
      * the results and the incidents set it, and the application may not.
      */
     outdatedUpToSeq: integer("outdated_up_to_seq").notNull().default(0),
+    /**
+     * The transaction that made the order DELETED: its number and its start, as `rapt_this_transaction()` gives them. It
+     * may not record a finding too. Set by the database, which also is the only one to compare it.
+     */
+    deletedInTransaction: text("deleted_in_transaction"),
   },
   () => [
     check("order_fences_id_check", pathSafeId("order_id")),
-    check("order_fences_state_check", oneOf("deletion_state", ["ACTIVE", "DELETING", "DELETED"])),
+    check("order_fences_state_check", oneOf("deletion_state", STATES)),
     check(
       "order_fences_started_check",
       sql`(deletion_state = 'ACTIVE') = (deletion_started_at is null) and (deletion_state = 'ACTIVE') = (horizon_expires_at is null)`,
@@ -37,8 +44,9 @@ export const orderFences = pgTable(
     check("order_fences_horizon_check", sql`horizon_expires_at >= deletion_started_at`),
     check(
       "order_fences_progress_check",
-      sql`deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0)`,
+      sql`deletion_state <> 'ACTIVE' or (durable_delete_recorded_at is null and first_sweep_done_at is null and outdated_up_to_seq = 0 and deleted_in_transaction is null)`,
     ),
+    check("order_fences_times_check", usableTimes("deletion_started_at", "horizon_expires_at", "external_copies_closed_at", "durable_delete_recorded_at", "first_sweep_done_at")),
   ],
 );
 
@@ -52,6 +60,9 @@ const LIMIT_NAMES = Object.keys(DEFAULT_DELETION_HORIZON_LIMITS);
 const MAY_BE_ZERO = ["maxJobRuntimeSeconds", "clockSkewSeconds"];
 const limitNames = `array[${LIMIT_NAMES.map((name) => `'${name}'`).join(", ")}]`;
 
+/** What this table takes. It is a number of its own, so that a stored grant stays readable if src/deletion/horizon.ts changes. */
+export const MAX_STORED_LIMITS_SUM_SECONDS = 31_536_000;
+
 /**
  * Exactly the five limits, each in whole seconds. A grant is never changed, and the deletion has to add up every one,
  * so one that `grantSettledAtMs` cannot read would block the deletion for good. The sum is one year at most: a deletion
@@ -63,7 +74,7 @@ const limitsAreWellFormed = [
 ].join(" and ");
 const sumOfLimits = LIMIT_NAMES.map((name) => `(limits ->> '${name}')::integer`).join(" + ");
 // `case` settles the order: only limits that are whole numbers are added.
-const limitsAreUsable = sql.raw(`case when ${limitsAreWellFormed} then ${sumOfLimits} <= 31536000 else false end`);
+const limitsAreUsable = sql.raw(`case when ${limitsAreWellFormed} then ${sumOfLimits} <= ${MAX_STORED_LIMITS_SUM_SECONDS} else false end`);
 
 /** Every upload link that was allowed, with the limits it was given under. A deletion waits for all of them. */
 export const stagingGrants = pgTable(
@@ -106,6 +117,7 @@ export const mediaPromotions = pgTable(
       "media_promotions_key_check",
       sql`starts_with(final_key, 'orders/' || order_id || '/') and substr(final_key, length('orders/' || order_id || '/') + 1) ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'`,
     ),
+    check("media_promotions_times_check", usableTimes("registered_at", "released_at")),
   ],
 );
 
@@ -128,11 +140,14 @@ export const externalCopies = pgTable(
     check("external_copies_confirmed_check", sql`num_nonnulls(confirmed_at, confirmed_by, evidence_ref) in (0, 3)`),
     check("external_copies_confirmed_by_check", reasonCode("confirmed_by")),
     check("external_copies_evidence_check", reasonCode("evidence_ref")),
+    check("external_copies_times_check", usableTimes("registered_at", "confirmed_at")),
   ],
 );
 
-const copyStatus = (name: string) => text(name).$type<ExternalCopyStatus>().notNull();
-const COPY_STATUSES = ["not_applicable", "outstanding", "confirmed"];
+const COPY_STATUSES = ["not_applicable", "outstanding", "confirmed"] as const satisfies ExternalCopyStatus[];
+/** What the email schema accepts. Every revision has the id of the first one, so a bad one could not be corrected. */
+export const RECEIPT_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const copyStatus = (name: string) => text(name, { enum: COPY_STATUSES }).notNull();
 
 /** Append-only. The highest revision is the current receipt. */
 export const deletionReceiptRevisions = pgTable(
@@ -155,8 +170,7 @@ export const deletionReceiptRevisions = pgTable(
   },
   (t) => [
     primaryKey({ columns: [t.orderId, t.revision] }),
-    // What the email schema accepts. Every revision has the id of the first one, so a bad one could not be corrected.
-    check("deletion_receipt_revisions_receipt_id_check", sql`"receipt_id" ~ '^[A-Za-z0-9_.:-]{1,128}$'`),
+    check("deletion_receipt_revisions_receipt_id_check", sql.raw(`"receipt_id" ~ '${RECEIPT_ID.source}'`)),
     check("deletion_receipt_revisions_status_check", oneOf("status", ["PROVISIONAL", "FINAL"])),
     ...EXTERNAL_COPY_KINDS.map((kind) => check(`deletion_receipt_revisions_${kind}_check`, oneOf(kind, COPY_STATUSES))),
     check(
@@ -164,10 +178,12 @@ export const deletionReceiptRevisions = pgTable(
       sql`(status = 'FINAL') = (finalized_at is not null) and (status <> 'FINAL' or (horizon_satisfied and internal_prefix_empty_verified_at is not null and 'outstanding' not in (ai_vendor, downloaded_print_composite, print_vendor)))`,
     ),
     check("deletion_receipt_revisions_finalized_check", sql`finalized_at >= issued_at`),
+    check("deletion_receipt_revisions_verified_check", sql`internal_prefix_empty_verified_at is null or horizon_satisfied`),
     check(
       "deletion_receipt_revisions_correction_check",
       sql`num_nonnulls(corrects_revision, correction_opened_at) in (0, 2) and corrects_revision < revision`,
     ),
+    check("deletion_receipt_revisions_times_check", usableTimes("internal_prefix_empty_verified_at", "issued_at", "finalized_at", "correction_opened_at")),
   ],
 );
 
@@ -191,10 +207,11 @@ export const deleteOrders = pgTable(
     check("delete_orders_id_check", pathSafeId("order_id")),
     check("delete_orders_numbers_check", sql`order_generation > 0 and ledger_seq > 0`),
     check("delete_orders_hash_check", hex64("head_hash")),
+    check("delete_orders_times_check", usableTimes("recorded_at")),
   ],
 );
 
-const RESULT_REFUSALS: SweepResultRefusal[] = ["horizon_moved", "horizon_not_passed", "older_than_a_finding", "clock_behind_receipt"];
+const RESULT_REFUSALS = ["horizon_moved", "horizon_not_passed", "older_than_a_finding", "clock_behind_receipt"] as const satisfies SweepResultRefusal[];
 
 /** One row per ticket. Without a result the sweep is still running, or its process died. */
 export const deletionSweeps = pgTable(
@@ -207,13 +224,16 @@ export const deletionSweeps = pgTable(
     beganAt: tstzMs("began_at").notNull(),
     recordedAt: tstzMs("recorded_at"),
     leftovers: bigint("leftovers", { mode: "number" }),
-    refusal: text("refusal").$type<SweepResultRefusal>(),
+    refusal: text("refusal", { enum: RESULT_REFUSALS }),
+    /** Written by the database with the result: how many external copies of the order were confirmed by then. */
+    confirmedCopies: integer("confirmed_copies"),
   },
   (t) => [
     primaryKey({ columns: [t.orderId, t.seq] }),
     check("deletion_sweeps_kind_check", oneOf("kind", ["first", "second"])),
-    check("deletion_sweeps_result_check", sql`num_nonnulls(recorded_at, leftovers) in (0, 2) and leftovers >= 0`),
+    check("deletion_sweeps_result_check", sql`num_nonnulls(recorded_at, leftovers, confirmed_copies) in (0, 3) and leftovers >= 0`),
     check("deletion_sweeps_refusal_check", sql`refusal is null or (leftovers is not distinct from 0 and ${oneOf("refusal", RESULT_REFUSALS)})`),
+    check("deletion_sweeps_times_check", usableTimes("horizon_expires_at", "began_at", "recorded_at")),
   ],
 );
 
@@ -235,6 +255,10 @@ export const deletionIncidents = pgTable(
       columns: [t.orderId, t.contradictsRevision],
       foreignColumns: [deletionReceiptRevisions.orderId, deletionReceiptRevisions.revision],
     }),
-    check("deletion_incidents_finding_check", sql`leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0)`),
+    check(
+      "deletion_incidents_finding_check",
+      sql`leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0) and array_position(external_copy_ids, null) is null and array_position(external_copy_ids, '') is null`,
+    ),
+    check("deletion_incidents_times_check", usableTimes("detected_at")),
   ],
 );

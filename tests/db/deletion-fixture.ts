@@ -12,6 +12,8 @@ type Connection = pg.PoolClient & { processID: number; connection: { stream: { d
 
 /** Counts the pause points of one call and does something at one of them: before each statement, and after what commits. */
 export class PausePoints {
+  /** How often the store has looked for something: every statement, and every call to the ledger if there is one. */
+  lookups = 0;
   private passed = 0;
   private at = 0;
   private action: ((connection?: Connection) => Promise<void> | void) | undefined;
@@ -39,6 +41,7 @@ export class PausePoints {
       const send = client.query.bind(client) as Statement;
       let isInTransaction = false;
       const watched: Statement = async (...args) => {
+        this.lookups++;
         await this.pause(connection);
         const result = await send(...args);
         const text = typeof args[0] === "string" ? args[0] : "";
@@ -59,6 +62,7 @@ export class TestLedger {
 
   append(points?: PausePoints): AppendDeleteOrder {
     return async (orderId, generation) => {
+      if (points) points.lookups++;
       const entry = `${orderId}/${generation}`;
       const [first] = this.logs;
       const seq = first!.get(entry)?.seq ?? first!.size + 1;
@@ -80,6 +84,16 @@ export interface Harness {
   close(): Promise<void>;
 }
 
+/** Replaces the clock of the database with one that only the test moves. Returns how to set it. */
+export async function replaceClock(t: TestDatabase): Promise<(now: Date | string) => Promise<void>> {
+  await t.sql.query("create table if not exists test_clock (now timestamptz not null)");
+  await t.sql.query("grant select on test_clock to rapt_app");
+  await t.sql.query("insert into test_clock select now() where not exists (select from test_clock)");
+  await t.sql.query(`create or replace function rapt_deletion_clock() returns timestamptz language sql volatile
+    set search_path = pg_catalog, public, pg_temp as 'select now from test_clock'`);
+  return async (now) => void (await t.sql.query("update test_clock set now = $1", [now]));
+}
+
 /** Two connections as the application role, and a clock that only the test moves. */
 export async function openHarness(
   t: TestDatabase,
@@ -87,15 +101,11 @@ export async function openHarness(
 ): Promise<Harness> {
   // The kit provokes deadlocks. Postgres normally waits a second before it looks for one.
   await t.sql.query(`alter database ${t.name} set deadlock_timeout = '20ms'`);
-  await t.sql.query("create table if not exists test_clock (now timestamptz not null)");
-  await t.sql.query("grant select on test_clock to rapt_app");
-  await t.sql.query("insert into test_clock select now() where not exists (select from test_clock)");
-  await t.sql.query(`create or replace function rapt_deletion_clock() returns timestamptz language sql volatile
-    set search_path = pg_catalog, public, pg_temp as 'select now from test_clock'`);
+  const moveClock = await replaceClock(t);
   let nowMs = 0;
   const setClock = async (ms: number) => {
     nowMs = ms;
-    await t.sql.query("update test_clock set now = $1", [new Date(ms)]);
+    await moveClock(new Date(ms));
   };
 
   const connect = () => new PlaneCDatabase({ ...t.connection(), options: "-c role=rapt_app" }, { max: 1 });
@@ -148,6 +158,7 @@ export async function openHarness(
           points.disarm();
           return isCut;
         },
+        lookups: () => points.lookups,
         deleteOrderLogs: async (orderId) => ledger.generationsOf(orderId),
       };
     },

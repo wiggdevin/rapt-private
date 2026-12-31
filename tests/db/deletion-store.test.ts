@@ -31,9 +31,11 @@ describeWithDatabase("the kit on two connections, given a store that commits aft
   beforeAll(async () => {
     harness = await openHarness(t, (database, append) => new PostgresDeletionStore(committingEachStatement(database), append));
     // Otherwise the guards in the database would refuse some of what the kit has to find.
-    for (const table of ["order_fences", "staging_grants", "media_promotions", "external_copies", "deletion_receipt_revisions", "deletion_sweeps"]) {
+    for (const table of ["order_fences", "staging_grants", "media_promotions", "external_copies", "deletion_receipt_revisions", "deletion_sweeps", "deletion_incidents"]) {
       await t.sql.query(`alter table ${table} disable trigger user`);
     }
+    // This one writes a column that every result needs.
+    await t.sql.query("alter table deletion_sweeps enable trigger deletion_sweeps_result");
   });
   afterAll(() => harness?.close());
 
