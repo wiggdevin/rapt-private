@@ -40,16 +40,26 @@ export async function runMigrations(
   client.on("notice", (notice) => {
     if (notice.severity === "WARNING" || notice.code?.startsWith("01")) warnings.push(`warning: ${notice.message}`);
   });
+  const logWarnings = () => {
+    for (const line of warnings.splice(0)) options.log?.(line);
+  };
   await client.connect();
   const applied: string[] = [];
   try {
     for (;;) {
       const tag = await applyNext(client, migrations, timeouts);
-      for (const line of warnings.splice(0)) options.log?.(line);
+      logWarnings();
       if (tag === null) return { applied, alreadyApplied: migrations.length - applied.length };
       applied.push(tag);
       options.log?.(`applied ${tag}`);
     }
+  } catch (error) {
+    try {
+      logWarnings();
+    } catch {
+      // The failure itself matters more.
+    }
+    throw error;
   } finally {
     await client.end().catch(() => {});
   }

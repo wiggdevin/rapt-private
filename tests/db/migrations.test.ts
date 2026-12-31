@@ -10,6 +10,7 @@ import {
   findDestructiveStatement,
   loadMigrations,
   MIGRATIONS_DIR,
+  MigrationError,
   refuseTransactionControl,
   type MigrationFile,
 } from "../../src/db/migrations.js";
@@ -249,6 +250,24 @@ describeWithDatabase(
       } finally {
         await t.sql.query(`alter database ${t.name} reset standard_conforming_strings; drop table if exists slash; delete from rapt_migrations.applied where tag like '%_extra'`);
       }
+    });
+
+    it("logs what came before a failure, and knows a warning by its code", async () => {
+      await runMigrations(t.connection());
+      const lines: string[] = [];
+      const sql = "do $$ begin raise warning 'first'; raise notice 'second' using errcode = '01000'; raise notice 'quiet'; end $$; select 1 / 0";
+      const run = runMigrations(t.connection(), { migrations: [...files, extra(files.length, sql)], log: (line) => lines.push(line) });
+      await expect(run).rejects.toThrow(MigrationError);
+      expect(lines).toEqual(["warning: first", "warning: second"]);
+    });
+
+    it("reports the failed migration even when its log fails too", async () => {
+      await runMigrations(t.connection());
+      const sql = "do $$ begin raise warning 'first'; end $$; select 1 / 0";
+      const log = () => {
+        throw new Error("log failed");
+      };
+      await expect(runMigrations(t.connection(), { migrations: [...files, extra(files.length, sql)], log })).rejects.toThrow(MigrationError);
     });
 
     it("rejects when its log fails on a warning", async () => {
