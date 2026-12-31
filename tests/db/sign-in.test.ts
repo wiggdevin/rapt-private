@@ -356,15 +356,16 @@ describeWithDatabase("sign-in tables", (t) => {
     const { credentialId } = await seedPasskey(t.sql, person);
     const second = await seedInvite(t.sql, person, { created_by: owner });
     await spendInvite(t.sql, second, credentialId);
-    const mark = () => t.database.db.update(schema.authEnrollmentInvites).set({ enrolledAt: new Date() }).where(eq(schema.authEnrollmentInvites.id, second));
-    await expectRefused(mark(), "auth_enrollment_invites_enrolled_idx");
-    await q("begin");
-    await q("set local session_replication_role = replica");
-    await q("update auth_enrollment_invites set expires_at = clock_timestamp() where id = $1", [second]);
-    await q("commit");
-    await expectRefused(mark(), "auth_enrollment_invites_enrolled_passkey");
-    await q("delete from auth_enrollment_invites where user_id = $1 and id <> $2", [person, second]);
-    await expectRefused(mark(), "auth_enrollment_invites_enrolled_passkey");
+    const invites = schema.authEnrollmentInvites;
+    await expectRefused(t.database.db.update(invites).set({ enrolledAt: new Date() }).where(eq(invites.id, second)), "auth_enrollment_invites_enrolled_idx");
+    await undone(async () => {
+      // Without the used invite, and expired after the start of this transaction.
+      await q("delete from auth_enrollment_invites where user_id = $1 and id <> $2", [person, second]);
+      await q("set local session_replication_role = replica");
+      await q("update auth_enrollment_invites set expires_at = clock_timestamp() where id = $1", [second]);
+      await q("set local session_replication_role = origin");
+      await refuse("auth_enrollment_invites_enrolled_passkey", "update auth_enrollment_invites set enrolled_at = clock_timestamp() where id = $1", [second]);
+    });
     expect((await inviteOf(second)).enrolled_at).toBeNull();
   });
 

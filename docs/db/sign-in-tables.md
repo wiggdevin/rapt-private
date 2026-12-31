@@ -16,7 +16,7 @@ It can be **cancelled** (`cancelled_at`) until it is used. Cancelled and used ar
 | Sets `created_at` of an invite from its own clock | No invite lasts longer than 24 hours |
 | Refuses a passkey without an invite for that person, spent on that credential, not cancelled, used or expired | A session or a second registration cannot add a passkey |
 | Marks the invite used and writes the audit row `auth.enroll_passkey`, with the invite id | The three are stored together or not at all |
-| Refuses `enrolled_at` while the passkey is missing, after the invite expired, and on a second invite for the same person and credential | One passkey uses one invite. A credential that was removed cannot be enrolled again while its used invite is kept |
+| Refuses `enrolled_at` while the passkey is missing, after the invite expired, and on a second invite for the same person and credential | A passkey uses one invite. A credential that was removed cannot be enrolled again while its used invite is kept |
 | Takes an invite that nobody issued (`created_by` empty) only from a role with the rights of the table's owner | The first owner and a recovery are the operator's work; the application cannot start either |
 | Refuses such an invite while the person has a passkey | Recovery has to remove the lost passkeys first |
 | Refuses any other invite unless its creator is an enabled owner with a passkey | The application cannot name just anybody, such as the invited person |
