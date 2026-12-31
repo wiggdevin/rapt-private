@@ -165,10 +165,10 @@ function planRecord(
     case "dispute": {
       const { status } = facts;
       if (status === null) return "unreadable_details";
-      const closed = event.type === "charge.dispute.closed";
-      // A dispute can be lost the moment it is opened, but not won.
       const inOurFavour = DISPUTE_CLOSED_IN_OUR_FAVOUR.has(status);
-      if (closed ? !DISPUTE_CLOSED.has(status) : inOurFavour) return "unexpected_event_state";
+      // A dispute can be lost the moment it is opened, but not won. An update can come at any time.
+      if (event.type === "charge.dispute.created" && inOurFavour) return "unexpected_event_state";
+      if (event.type === "charge.dispute.closed" && !DISPUTE_CLOSED.has(status)) return "unexpected_event_state";
       const kind = "record_dispute";
       const settle: AccountingCommand = { ...baseFor(event, kind), kind, ...payment, ...facts.details, status };
       if (inOurFavour) return { settle, review: "dispute_closed_in_our_favour" };

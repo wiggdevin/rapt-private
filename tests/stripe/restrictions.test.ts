@@ -87,6 +87,8 @@ describe("a card is off from the moment the refund is acknowledged", () => {
     ["charge.refunded", charge()],
     ["charge.dispute.created", dispute()],
     ["charge.dispute.created", dispute({ status: "warning_needs_response" })],
+    ["charge.dispute.updated", dispute({ status: "under_review" })],
+    ["charge.dispute.updated", dispute({ status: "warning_under_review" })],
     ["charge.dispute.closed", dispute({ status: "won" })],
   ])("before anything has processed a %s", async (type, object) => {
     const h = harness();
@@ -204,6 +206,7 @@ describe("a card is off from the moment the refund is acknowledged", () => {
     ["charge.refunded", charge(), "refund"],
     ["charge.dispute.created", dispute({ status: "warning_needs_response" }), "inquiry"],
     ["charge.dispute.created", dispute(), "dispute"],
+    ["charge.dispute.updated", dispute({ status: "warning_under_review" }), "inquiry"],
     ["charge.dispute.closed", dispute({ status: "won" }), "dispute"],
   ] as const;
 

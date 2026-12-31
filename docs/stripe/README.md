@@ -66,13 +66,15 @@ says `inquiry` until the next event for it arrives.
 | `refund.created`, `refund.updated` | `withdraw_playback`, `record_refund` | Review if failed or canceled |
 | `refund.failed` | `withdraw_playback`, `record_refund` | Review |
 | `charge.dispute.created` | `withdraw_playback`, `record_dispute` | Review if it is an inquiry |
+| `charge.dispute.updated` | `withdraw_playback`, `record_dispute` | Review if it is an inquiry, or ended in our favour |
 | `charge.dispute.closed` | `withdraw_playback`, `record_dispute` | Review if it ended in our favour |
 | Anything else | None. Stored as ignored | |
 
 - **Every refund and dispute event withdraws,** whatever its status. So a closed dispute turns the card
   off even if the event that opened it never came. A webhook never restores playback. A person does
   that through the approval path. A later refund or dispute event for the same payment withdraws it
-  again.
+  again. New evidence counts: Stripe sends `charge.dispute.updated` for it. So send all evidence before
+  you turn a disputed card back on.
 - **By payment intent and by charge.** Stripe may leave the payment intent out of a refund or dispute.
   Then the charge alone turns the card off. Checkout events do not name the charge, so the processor
   asks Stripe for it before it marks an order paid. If Stripe does not answer, the payment waits.
@@ -296,7 +298,7 @@ in a test database, delete them.
 
 | Changed | What to do |
 |---|---|
-| `refund.created` is handled, so `HANDLED_EVENT_TYPES` has nine types | Subscribe the endpoint to it |
+| `refund.created` and `charge.dispute.updated` are handled, so `HANDLED_EVENT_TYPES` has ten types | Subscribe the endpoint to both |
 | `apiVersion` is `pinned`, `other` or `missing` (`ApiVersionIndicator`) instead of the version text | Make it a short column |
 | `StripeFacts` of `charge.refunded`: `refundedTotal` and `fullyRefunded` moved into `details`, which also has `charged`, what the charge was for. `details` is null if any of them could not be read. `chargeId` can be null | Read all three from `details`. Check `details` and `chargeId` for null first |
 | `StripeFacts` of a refund: `refundId`, `amount` and `status` moved into `details`, which is null if any of them could not be read. `status` can be null too. `chargeId` is new and can be null | Read all three from `details`. Check `details`, `details.status` and `chargeId` for null first |
