@@ -446,6 +446,7 @@ const { verdict, card } = await checkCard({
    - **Right before every play, the first one too**, call `replayCard(card, { identity, keys: PINNED_KEYS, rollback })`
      with the **same** store. A verdict is only true at the moment it is given, and a slow download can take longer than
      the manifest lives. It makes no request, except the live check for personalised media.
+     It does not check the signature again, so pass on the `card` that `checkCard` returned, unchanged.
    - If it answers `unavailable`, because the card is 60 s old, has expired, or a newer head was seen, call `checkCard`
      again. If that is `active` with the same `bundle_sha256`, play at once.
 5. Never cache a verdict yourself. If you cache a head, name it by generation, ledger sequence and `card.digest`, never by

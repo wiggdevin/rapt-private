@@ -285,14 +285,16 @@ export async function verifyEdgeShard(
   maxBytes = MAX_SHARD_BYTES,
 ): Promise<Result<EdgeShard>> {
   if (bytes.length > maxBytes) return fail("malformed");
+  // The caller can change its buffer during the wait. Not `slice()`: some byte types share memory with it.
+  const own = new Uint8Array(bytes);
   let digest: string;
   try {
-    digest = await sha256Hex(bytes);
+    digest = await sha256Hex(own);
   } catch {
     return fail("crypto_unavailable");
   }
   if (digest !== expectedSha256) return fail("shard_mismatch");
-  const shard = parseJson(bytes);
+  const shard = parseJson(own);
   if (!isObject(shard)) return fail("malformed");
   if (shard["v"] !== 2) return fail("unsupported_version");
   return isShard(shard) ? { ok: true, value: shard } : fail("malformed");
@@ -356,7 +358,8 @@ export interface CheckCardResult {
  */
 export async function checkCard(options: CheckCardOptions): Promise<CheckCardResult> {
   try {
-    const result = (await checkOnce(options)) ?? (await checkOnce(options));
+    const own = ownOptions(options);
+    const result = (await checkOnce(own)) ?? (await checkOnce(own));
     return result ?? { verdict: unavailable("rolled_back") };
   } catch (error) {
     return { verdict: unavailable(error === STORAGE_FAILED ? "storage" : "malformed") };
@@ -365,17 +368,27 @@ export async function checkCard(options: CheckCardOptions): Promise<CheckCardRes
 
 /**
  * Decides again from a card that `checkCard` returned, without a GET. It answers `unavailable` once the card is 60 s old,
- * has expired, or a newer head was seen on this device; then call `checkCard`. Never throws.
+ * has expired, or a newer head was seen on this device; then call `checkCard`. Never throws. The signature is not checked
+ * again, so pass the card on as it came.
  */
 export async function replayCard(card: VerifiedEdgeCard, options: ReplayCardOptions): Promise<EdgeVerdict> {
   try {
-    return (await decide(card, options)) ?? unavailable("rolled_back");
+    return (await decide(card, ownOptions(options))) ?? unavailable("rolled_back");
   } catch (error) {
     return unavailable(error === STORAGE_FAILED ? "storage" : "malformed");
   }
 }
 
+/** A player may reuse one options object for its next scan while this one is still waiting. */
+const ownOptions = <T extends ReplayCardOptions>(options: T): T => ({
+  ...options,
+  identity: options.identity && { ...options.identity },
+});
+
 const unavailable = (reason: EdgeUnavailableReason): EdgeVerdict => ({ status: "unavailable", reason });
+
+/** With a copy: whatever the caller does to it, the card still replays what was signed. */
+const active = (edition: EdgeEdition): EdgeVerdict => ({ status: "active", edition: { ...edition } });
 
 /** When a response arrived. The three are read in one step, so that a clock change cannot come between them. */
 interface Arrival {
@@ -498,12 +511,12 @@ function decideFromManifest(
   // This file is copied into plain JavaScript, so nothing below trusts the types. Each `active` names its case.
   switch (identity?.kind) {
     case "public_preview":
-      return edition.generic_public ? { status: "active", edition } : unavailable("identity_required");
+      return edition.generic_public ? active(edition) : unavailable("identity_required");
     case "physical_copy": {
       const ref = refStatus(shard, editionId, identity.copyRef);
       if (ref === "withdrawn") return { status: "withdrawn", scope: "copy" };
       if (ref !== "clear") return unavailable(ref);
-      return edition.generic_public ? { status: "active", edition } : unavailable("identity_required");
+      return edition.generic_public ? active(edition) : unavailable("identity_required");
     }
     case "personalized":
       return { status: "ask", entitlement: identity.entitlement };
@@ -532,7 +545,7 @@ function decideEntitlement(card: VerifiedEdgeCard, answer: EdgeEntitlement | nul
   const problem = refs.find((r) => r !== "clear" && r !== "withdrawn");
   if (problem === "identity_required" || problem === "identity_outdated") return unavailable(problem);
   const edition = has(shard.editions, editionId) ? shard.editions[editionId] : undefined;
-  return edition ? { status: "active", edition } : unavailable("unknown_edition");
+  return edition ? active(edition) : unavailable("unknown_edition");
 }
 
 function refStatus(
@@ -763,8 +776,9 @@ const sameSeen = (a: EdgeSeenHead | undefined, b: EdgeSeenHead): boolean =>
   a.ledgerEpoch === b.ledgerEpoch &&
   a.ledgerSeq === b.ledgerSeq;
 
-/** The marks in a stored value. Damaged ones are left out. */
-const seenHeads = (value: unknown): EdgeSeenHead[] => (Array.isArray(value) ? value.filter(isSeenHead) : []);
+/** Copies of the marks in a stored value. Damaged ones are left out. */
+const seenHeads = (value: unknown): EdgeSeenHead[] =>
+  Array.isArray(value) ? value.filter(isSeenHead).map((mark) => ({ ...mark })) : [];
 
 async function loadStored(store: EdgeRollbackStore): Promise<EdgeSeenHead[]> {
   try {
@@ -797,7 +811,8 @@ function saveSeen(store: EdgeRollbackStore, seen: EdgeSeenHead): Promise<void> {
     const marks = mergeSeen(stored, remember(store, stored));
     if (marks.length === stored.length && marks.every((mark, i) => sameSeen(stored[i], mark))) return;
     try {
-      await store.save(marks);
+      // Copies, so that a store that changes what it holds does not change what this page knows.
+      await store.save(seenHeads(marks));
     } catch {
       throw STORAGE_FAILED;
     }

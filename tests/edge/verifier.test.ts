@@ -822,4 +822,88 @@ describe("edge verifier", () => {
     expect(await open(shard)).toMatchObject({ ok: true });
     expect(await open({ ...shard, [member]: value })).toEqual({ ok: false, reason: "malformed" });
   });
+
+  describe("works on its own copies, whatever the caller does to its objects", () => {
+    it.each([
+      ["Buffer", (text: string) => Buffer.from(text)],
+      ["Uint8Array", (text: string) => new TextEncoder().encode(text)],
+    ])("a shard in a %s that changes during the check", async (_, encode) => {
+      const text = (ids: string[]) =>
+        JSON.stringify({
+          v: 2,
+          editions: {},
+          withdrawn_editions: ids,
+          unavailable_editions: [],
+          withdrawn_refs: {},
+        });
+      const bytes = encode(text(["alpha"]));
+      const checking = verifyEdgeShard(bytes, createHash("sha256").update(bytes).digest("hex"));
+      bytes.set(encode(text(["other"])));
+      expect(await checking).toMatchObject({ ok: true, value: { withdrawn_editions: ["alpha"] } });
+    });
+
+    it("a head that changes during the check", async () => {
+      const w = await world();
+      const bytes = Buffer.from(w.r2.objects.get(HEAD_PATH)!.body);
+      const checking = openEdgeHead(bytes, w.keys);
+      bytes.fill(0);
+      expect(await checking).toMatchObject({ ok: true, value: { head: { generation: 1 } } });
+    });
+
+    it.each([
+      ["alpha", PREVIEW],
+      ["alpha", copy("copy-1")],
+      ["gift", personalized()],
+    ])("the edition in a verdict: %s, %o", async (editionId, identity) => {
+      const w = await world();
+      const { verdict, card } = await checkCard({ ...w.options, editionId, identity });
+      if (verdict.status !== "active") throw new Error(verdict.status);
+      const signed = { ...verdict.edition };
+      verdict.edition.bundle_url = "https://other.example.com/";
+      expect(await w.replay(card, { identity })).toEqual({ status: "active", edition: signed });
+    });
+
+    it("options that are reused for the next scan", async () => {
+      const w = await world();
+      w.ledger.current = snapshot({ seq: 11, withdrawnCopies: [{ copyId: "copy-1", editionId: "alpha" }] });
+      await w.publisher().publish();
+      const identity = { ...copy("copy-1") } as Extract<EdgeIdentity, { kind: "physical_copy" }>;
+      const options = { ...w.options, identity };
+      const next = () => {
+        identity.copyRef = refs.copyRef("copy-2");
+        options.editionId = "beta";
+      };
+      const scan = checkCard(options);
+      next();
+      const { verdict, card } = await scan;
+      expect(verdict).toEqual({ status: "withdrawn", scope: "copy" });
+      expect(card?.editionId).toBe("alpha");
+
+      identity.copyRef = refs.copyRef("copy-1");
+      const replay = replayCard(card!, options);
+      next();
+      expect(await replay).toEqual({ status: "withdrawn", scope: "copy" });
+    });
+
+    // Both scans stop early. A complete one joins the marks again, and that alone makes new objects.
+    it.each([
+      ["saved", 1],
+      ["loaded", 0],
+    ])("marks that the store lowers after it %s them", async (_, heads) => {
+      const w = await beforeAndAfter();
+      let held: readonly EdgeSeenHead[] = [];
+      const store = () => ({ load: () => held, save: (marks: readonly EdgeSeenHead[]) => void (held = marks) });
+      let rollback = store();
+      if (heads === 0) {
+        expect((await checkCard({ ...w.options, rollback })).verdict.status).toBe("withdrawn");
+        rollback = store();
+      }
+      let left = heads;
+      const failing = (async (url: string, init: RequestInit) =>
+        left-- > 0 ? w.options.fetch!(url, init) : new Response("", { status: 503 })) as typeof fetch;
+      expect((await checkCard({ ...w.options, rollback, fetch: failing })).verdict).toEqual(no("network"));
+      Object.assign(held[0]!, { generation: 0, ledgerSeq: 0 });
+      expect((await checkCard({ ...w.options, rollback, fetch: w.stale() })).verdict).toEqual(no("rolled_back"));
+    });
+  });
 });
