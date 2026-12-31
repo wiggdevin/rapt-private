@@ -310,7 +310,8 @@ Reinstating the edition does not lift it, also not when the row is gone. To turn
 | `ledger_behind_commit` | `publishNow` read a ledger without that commit | Read from the primary, then try again |
 | `restriction_unreadable` | See above | Repair the row at once |
 | `published_shard_unreadable` | A shard that must change is gone or damaged, so nobody knows what was restricted in it | See below |
-| `ref_key_unknown` | The published refs were made with a key we do not have | Pass the old key in `previousRefs` |
+| `ref_key_unknown` | There is no ref key at all, or the published refs were made with one we do not have | Set the key. Pass the old one in `previousRefs` |
+| `shard_too_large` | One edition needs a shard above 4 MiB, which players refuse. It stops **every** publication, also of withdrawals elsewhere | At once: see "One manifest or shards" |
 | `pointer_missing` | No head object | First launch or lost object: `bootstrap({ generation })` |
 | `pointer_exists` | `bootstrap` was called although a head exists | Call `publish()` |
 | `pointer_untrusted` | The head's signature does not verify | Something else wrote it. Investigate before deleting it |
@@ -337,7 +338,7 @@ without ids. It must reach a person. The same warnings are in the result.
 | `published_shard_restored` | A shard was gone or altered and is right again. Find out why |
 | `published_shard_unverified` | Shards could not be read back |
 | `shard_over_target` | A shard is above 24 KB: slower, still correct |
-| `shard_refused_by_players` | A shard is above 4 MB, or malformed. Its cards are "temporarily unavailable" |
+| `shard_refused_by_players` | A shard does not pass the player's own check. Its cards are "temporarily unavailable". Size is not a cause: that is the refusal `shard_too_large` |
 
 ### Changing the ref key
 
@@ -389,9 +390,15 @@ A single file for the second row would be over 1.5 MB on every scan. Shards spli
 never merge back, so the layout cannot flap.
 
 One edition cannot be split. A withdrawn copy adds 19 bytes, and a deleted order 19 plus 38 for each copy. So 2,500
-withdrawn copies of one edition make a shard of 48 KB: `shard_over_target`, slower, still correct. There is a hard cap at
-4 MB, about 220,000 withdrawn copies. Above it, players refuse the shard, its cards are "temporarily unavailable" and
-`shard_refused_by_players` alerts. Change the format long before that, at about 20,000 in one edition.
+withdrawn copies of one edition make a shard of 48 KB: `shard_over_target`, slower, still correct. Change the format
+at about 20,000 withdrawn copies in one edition.
+
+The hard limit is 4 MiB (`EDGE_MAX_SHARD_BYTES`, the same constant in builder and player), about 220,000 withdrawn
+copies of one edition, or half of that while `previousRefs` holds one old key. A larger shard is not built: the
+publication is refused with `shard_too_large` and the old head stays until it expires. Then **every** card is
+"temporarily unavailable", so act within 10 minutes. Withdrawing the edition does not help on its own, because its copies
+are still listed. Withdraw the edition **and** leave the copies that are not public yet out of the ledger's answer. The
+edition's withdrawal covers them. Do not reinstate it before the format has changed and those copies are listed again.
 
 A heartbeat is one PUT, one GET of the head and one GET of every shard. A publication also reads each shard that changes
 and writes its successor.
@@ -532,7 +539,7 @@ For code written against the first version of this module.
 | `storageRollbackStore(localStorage)` | `indexedDbRollbackStore(() => indexedDB, () => localStorage)`. New: `memoryRollbackStore()` |
 | Marks in `localStorage`, under `rapt.edge.seen.v2` | Taken over when they are higher, one mark or a list, on every load. That key is never written again, so older builds go on with it and cannot change the new marks. A mark without a ledger position belongs to an Ed25519 key and is ignored |
 | `EdgeRollbackStore`: `load()` returns one mark, `save(seen)` | `load()` returns a list, `save(marks)` never lowers or drops one. New: `mergeSeen` |
-| `verifyEdgeShard(bytes, sha256)` | A third, optional argument: the byte limit |
+| `verifyEdgeShard(bytes, sha256)` | A third, optional argument: the byte limit. The default is `EDGE_MAX_SHARD_BYTES` |
 | Head with extra envelope members | `malformed` |
 | A head could live for 900 s | 600 s, `EDGE_MAX_LIFETIME_S`. A verified card is reused for at most 60 s, `EDGE_MAX_REUSE_S` |
 

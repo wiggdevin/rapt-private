@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { planEvent, REVIEW_REASONS, type OrderCommand, type ReviewReason } from "./commands.js";
 import { isConsistent, StripeFactsSchema, StripeIdSchema, type HandledEvent, type InboxLane } from "./events.js";
-import { acrossPort, failureCodeOf, PortError, type FailureCode } from "./failures.js";
+import { callPort, failureCodeOf, PortError, type FailureCode } from "./failures.js";
 import type {
   ClaimedEvent,
   CommandResult,
@@ -67,18 +67,6 @@ const LONGEST_RETRY_MS: Record<InboxLane, number> = {
   accounting: 30 * 60_000,
   standard: 30 * 60_000,
 };
-
-async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new PortError("call_timeout")), timeoutMs);
-  });
-  try {
-    return await Promise.race([work, timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 function retryDelayMs(lane: InboxLane, attempt: number): number {
   return Math.min(FIRST_RETRY_MS * 2 ** Math.min(attempt - 1, 20), LONGEST_RETRY_MS[lane]);
@@ -239,6 +227,6 @@ export class StripeInboxProcessor {
   }
 
   private call<T>(work: () => Promise<T>): Promise<T> {
-    return acrossPort(() => withTimeout(work(), this.options.callTimeoutMs));
+    return callPort(work, this.options.callTimeoutMs);
   }
 }
