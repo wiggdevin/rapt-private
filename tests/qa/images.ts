@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
+import encodeQR from "qr";
 import type { QaRaster } from "../../src/qa/decode.js";
+import type { QaBox } from "../../src/qa/types.js";
 
 /** Test images are built from numbers at run time. No photos, no drawings, nothing on disk. */
 export type Rgb = [number, number, number];
@@ -64,6 +66,27 @@ export function blur(image: QaRaster, radius: number): QaRaster {
     }
   }
   return { ...image, rgba: Uint8Array.from(source, (v) => Math.round(v)) };
+}
+
+/** Prints a real QR code on white and returns the box a compositor would declare for it. */
+export function withQr(
+  image: QaRaster,
+  text: string,
+  { x, y, module, quiet = 4, dark = [0, 0, 0], light = [255, 255, 255] }: { x: number; y: number; module: number; quiet?: number; dark?: Rgb; light?: Rgb },
+): { image: QaRaster; box: QaBox } {
+  const grid = encodeQR(text, "raw", { ecc: "medium", border: 1 }).slice(1, -1).map((row) => row.slice(1, -1));
+  const size = grid.length * module;
+  const rgba = image.rgba.slice();
+  for (let py = y - quiet * module; py < y + size + quiet * module; py++) {
+    for (let px = x - quiet * module; px < x + size + quiet * module; px++) {
+      const color = grid[Math.floor((py - y) / module)]?.[Math.floor((px - x) / module)] ? dark : light;
+      rgba.set([...color, 255], (py * image.widthPx + px) * 4);
+    }
+  }
+  return {
+    image: { ...image, rgba },
+    box: { x: x / image.widthPx, y: y / image.heightPx, width: size / image.widthPx, height: size / image.heightPx },
+  };
 }
 
 /** Replaces the pixels where `where` is true. */

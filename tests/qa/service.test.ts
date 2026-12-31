@@ -1,27 +1,38 @@
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { QaAdmission } from "../../src/qa/admission.js";
 import { QA_DEFAULT_CONFIG, QaConfigSchema, qaConfigVersion, type QaConfig } from "../../src/qa/config.js";
 import { InMemoryExceptionQueue, InMemoryQaDecisionStore } from "../../src/qa/memory.js";
-import type { MediaReadPort, QaLogEvent, QaMediaSource, VisionModelPort } from "../../src/qa/ports.js";
+import type { MediaReadPort, QaLogEvent, QaMediaSource, QrVerifier, VisionModelPort } from "../../src/qa/ports.js";
+import { PixelQrVerifier } from "../../src/qa/qr.js";
 import { QaGateError, QaGateService, fetchQaSignedUrl, type QaGateServiceDeps } from "../../src/qa/service.js";
 import { FakeVisionModel, goodVisionResult } from "../../src/qa/testing.js";
 import type { QaEvaluateInput } from "../../src/qa/types.js";
-import { flat, mosaic, sha256, toJpeg, toPng, withExifOrientation } from "./images.js";
+import type { QaRaster } from "../../src/qa/decode.js";
+import { flat, mosaic, overlay, sha256, toJpeg, toPng, withExifOrientation, withQr } from "./images.js";
+import { testPolicy } from "./records.js";
 
 const SKU = "GLOBAL-GRE-MOH-7X5-BLA";
 /** Same rules at 40 dpi, so most tests decode a 290 x 210 image instead of a 2175 x 1575 one. */
 const SMALL: QaConfig = QaConfigSchema.parse({
   ...QA_DEFAULT_CONFIG,
   label: "test-small",
-  products: { [SKU]: { front: { ...QA_DEFAULT_CONFIG.products[SKU]!.front, requiredDpi: 40 } } },
+  products: { [SKU]: { front: { ...QA_DEFAULT_CONFIG.products[SKU]!.front, requiredDpi: 40, rejectBelowDpi: 20, vendorVerified: true } } },
   thresholds: {
-    print_composite: { ...QA_DEFAULT_CONFIG.thresholds.print_composite, minDpi: 40, rejectBelowDpi: 20 },
+    print_composite: QA_DEFAULT_CONFIG.thresholds.print_composite,
     customer_image: { ...QA_DEFAULT_CONFIG.thresholds.customer_image, minShortSidePx: 200, rejectBelowShortSidePx: 100 },
   },
 });
 /** Only for tests that hang on purpose, so a slow machine cannot time out the others. */
-const IMPATIENT: QaConfig = { ...SMALL, visionTimeoutMs: 40, mediaReadTimeoutMs: 40 };
-const good = toPng(mosaic(290, 210));
+const IMPATIENT: QaConfig = { ...SMALL, visionTimeoutMs: 40, mediaReadTimeoutMs: 40, qrTimeoutMs: 40, persistenceTimeoutMs: 40 };
+/** Made up. A payload is a key to a card, so the privacy tests look for it everywhere. */
+const CARD_KEY = "TEST-CARD-KEY-0001";
+const QR_AT = { x: 200, y: 120, module: 3 };
+const withCode = withQr(mosaic(290, 210), CARD_KEY, QR_AT);
+const good = toPng(withCode.image);
+const QR_REGION = { kind: "qr" as const, box: withCode.box };
+const TEXT_REGION = { kind: "text" as const, box: { x: 0.1, y: 0.7, width: 0.4, height: 0.15 } };
 const FACE = { x: 0.35, y: 0.3, width: 0.25, height: 0.35 };
 
 type Composite = Extract<QaEvaluateInput, { assetKind: "print_composite" }>;
@@ -36,7 +47,7 @@ const composite = (bytes: Uint8Array, over: Partial<Composite> = {}): Composite 
   orientation: "landscape",
   personalized: true,
   expectedFaces: { min: 1, max: 1 },
-  criticalRegions: [{ kind: "text", box: { x: 0.2, y: 0.7, width: 0.5, height: 0.15 } }],
+  criticalRegions: [TEXT_REGION, QR_REGION],
   ...over,
 });
 const photo = (bytes: Uint8Array, over: Partial<Photo> = {}): Photo => ({
@@ -60,13 +71,26 @@ class FakeMedia implements MediaReadPort {
   }
 }
 
+const qrWith = (...payloads: string[]) => ({ payloads: { expectedPayloads: async () => payloads }, verifier: new PixelQrVerifier() });
+
 function setup(bytes: Uint8Array, over: Partial<QaGateServiceDeps> = {}) {
   const logs: QaLogEvent[] = [];
   const media = new FakeMedia(() => ({ kind: "stream", stream: chunks(bytes) }));
   const vision = new FakeVisionModel();
   const decisions = new InMemoryQaDecisionStore();
   const exceptions = new InMemoryExceptionQueue();
-  const deps = { media, vision, decisions, exceptions, config: SMALL, logger: (e: QaLogEvent) => void logs.push(e), ...over };
+  const deps: QaGateServiceDeps = {
+    media,
+    mediaOrigins: ["https://media.invalid"],
+    vision,
+    qr: qrWith(CARD_KEY),
+    decisions,
+    exceptions,
+    config: SMALL,
+    approvalPolicy: testPolicy(over.config ?? SMALL),
+    logger: (e) => void logs.push(e),
+    ...over,
+  };
   return { service: new QaGateService(deps), media, vision, decisions, exceptions, logs, deps };
 }
 const gateError = (code: string) => expect.objectContaining({ name: "QaGateError", code });
@@ -80,24 +104,31 @@ afterEach(() => {
 describe("evaluate", () => {
   it("auto-approves a clean composite with measured values, thresholds and config version", async () => {
     const { service, exceptions, vision } = setup(good);
-    const decision = await service.evaluate(composite(good));
+    const { decision, ...evaluation } = await service.evaluate(composite(good));
+    expect(evaluation).toEqual({ outcome: "auto_approve", reasonCodes: [], replayed: false });
     expect(decision).toMatchObject({
       outcome: "auto_approve",
       reasonCodes: [],
       thresholds: SMALL.thresholds.print_composite,
       configVersion: qaConfigVersion(SMALL),
+      decisionVersion: 1,
+      visionAdapterId: "fake-adapter",
+      visionAdapterVersion: "test-1",
       visionModelId: "fake-vision",
-      measurements: { file: { format: "png", widthPx: 290, heightPx: 210 }, pixels: { effectiveDpi: 40 }, regions: { count: 2 } },
+      qrVerifierId: "qr-0.7.2-pixel-v1",
+      measurements: { file: { format: "png", widthPx: 290, heightPx: 210 }, pixels: { effectiveDpi: 40 }, regions: { declaredCount: 2, faceCount: 1 }, qr: { requiredCount: 1, declaredCount: 1, suppliedCount: 1, outcomes: ["verified"] } },
     });
     expect(await exceptions.list()).toEqual([]);
     expect(vision.requests[0]!.checks).toEqual(["safety", "faces", "text_legibility", "trackability"]);
   });
 
   it("works at real print size with the shipped config, for PNG and JPEG", async () => {
-    const image = mosaic(2175, 1575);
+    const { image, box } = withQr(mosaic(2175, 1575), CARD_KEY, { x: 1500, y: 900, module: 12 });
+    const config = structuredClone(QA_DEFAULT_CONFIG);
+    config.products[SKU]!.front!.vendorVerified = true;
     for (const bytes of [toPng(image), toJpeg(image)]) {
-      const { service } = setup(bytes, { config: QA_DEFAULT_CONFIG });
-      expect(await service.evaluate(composite(bytes))).toMatchObject({ outcome: "auto_approve", reasonCodes: [] });
+      const { service } = setup(bytes, { config });
+      expect(await service.evaluate(composite(bytes, { criticalRegions: [TEXT_REGION, { kind: "qr", box }] }))).toMatchObject({ outcome: "auto_approve", reasonCodes: [] });
     }
   });
 
@@ -118,7 +149,7 @@ describe("evaluate", () => {
     const bytes = withExifOrientation(toJpeg(image), 6);
     const at = async (x: number, y: number) => {
       const faces = { confidence: 0.99, boxes: [{ box: { x, y, width: 0.3, height: 0.3 }, confidence: 0.99 }] };
-      const decision = await setup(bytes, { vision: new FakeVisionModel(goodVisionResult({ faces })) }).service.evaluate(photo(bytes));
+      const { decision } = await setup(bytes, { vision: new FakeVisionModel(goodVisionResult({ faces })) }).service.evaluate(photo(bytes));
       return decision.measurements.regions!.minLaplacianVariance!;
     };
     expect(await at(0.65, 0.65)).toBeGreaterThan(100);
@@ -129,7 +160,7 @@ describe("evaluate", () => {
   it("rejects blank art without sending it to the model", async () => {
     const blank = toPng(flat(290, 210, [255, 255, 255]));
     const { service, vision, exceptions } = setup(blank);
-    expect(await service.evaluate(composite(blank))).toMatchObject({ outcome: "reject", measurements: { vision: { status: "skipped" } } });
+    expect(await service.evaluate(composite(blank))).toMatchObject({ outcome: "reject", decision: { measurements: { vision: { status: "skipped" }, qr: { outcomes: [] } } } });
     expect(vision.requests).toEqual([]);
     expect(await exceptions.list()).toEqual([]);
   });
@@ -170,12 +201,6 @@ describe("evaluate", () => {
     expect((await setup(good, { config }).service.evaluate(composite(good))).reasonCodes).toEqual(["file_too_large"]);
   });
 
-  it("needs a scan result when the composite has a QR", async () => {
-    const criticalRegions = [{ kind: "qr" as const, box: { x: 0.7, y: 0.6, width: 0.15, height: 0.2 } }];
-    expect((await setup(good).service.evaluate(composite(good, { criticalRegions }))).reasonCodes).toEqual(["qr_unverified"]);
-    expect((await setup(good).service.evaluate(composite(good, { criticalRegions, qrReadabilityScore: 0.99 }))).outcome).toBe("auto_approve");
-  });
-
   it("refuses bad input by field name, without repeating the value", async () => {
     const { service, media } = setup(good);
     const error = await service.evaluate(composite(good, { orderId: "jane@example.com" })).catch((e: unknown) => e);
@@ -183,6 +208,12 @@ describe("evaluate", () => {
     expect(String(error)).toContain("orderId");
     expect(String(error)).not.toContain("jane");
     await expect(service.evaluate(composite(good, { expectedFaces: undefined }))).rejects.toEqual(gateError("invalid_input"));
+    for (const min of [0, undefined]) {
+      const expectedFaces = min === undefined ? undefined : { min, max: 2 };
+      await expect(service.evaluate(composite(good, { expectedFaces }))).rejects.toEqual(gateError("invalid_input"));
+      await expect(service.evaluate({ ...photo(good), expectedFaces } as QaEvaluateInput)).rejects.toEqual(gateError("invalid_input"));
+    }
+    await expect(service.evaluate({ ...composite(good), qrReadabilityScore: 1 } as QaEvaluateInput)).rejects.toEqual(gateError("invalid_input"));
     await expect(service.evaluate(composite(good, { sku: "constructor" }))).rejects.toEqual(gateError("unknown_print_area"));
     expect(media.reads).toBe(0);
   });
@@ -190,25 +221,26 @@ describe("evaluate", () => {
 
 describe("vision model failures always reach a human", () => {
   const low = (over: Parameters<typeof goodVisionResult>[0]) => goodVisionResult(over);
-  const faces = (confidence: number) => ({ confidence, boxes: [{ box: FACE, confidence }] });
+  const faces = (list: number, face: number) => ({ confidence: list, boxes: [{ box: FACE, confidence: face }] });
   const cases: [string, VisionModelPort | null, string][] = [
     ["no model configured", null, "model_unavailable"],
     ["hangs and ignores the abort signal", new FakeVisionModel(never), "model_timeout"],
     ["rejects", new FakeVisionModel(async () => Promise.reject(new Error("boom"))), "model_error"],
-    ["throws synchronously", { analyze: () => { throw new Error("boom"); } }, "model_error"],
+    ["throws synchronously", { adapterId: "fake-adapter", adapterVersion: "test-1", analyze: () => { throw new Error("boom"); } }, "model_error"],
     ["returns nothing", new FakeVisionModel(() => undefined), "model_invalid_response"],
     ["returns NaN", new FakeVisionModel(low({ trackability: { score: Number.NaN, confidence: 1 } })), "model_invalid_response"],
     ["adds free text", new FakeVisionModel({ ...goodVisionResult(), caption: "a person" }), "model_invalid_response"],
     ["leaves out a requested check", new FakeVisionModel(low({ faces: undefined })), "model_invalid_response"],
     ["is unsure about safety", new FakeVisionModel(low({ safety: { verdict: "safe", confidence: 0.5 } })), "model_low_confidence"],
-    ["is unsure about a face", new FakeVisionModel(low({ faces: faces(0.5) })), "model_low_confidence"],
+    ["is unsure whether it found every face", new FakeVisionModel(low({ faces: faces(0.5, 0.99) })), "model_low_confidence"],
+    ["is unsure about one face", new FakeVisionModel(low({ faces: faces(0.99, 0.5) })), "model_low_confidence"],
     ["is unsure about text", new FakeVisionModel(low({ textLegibility: { score: 1, confidence: 0.2 } })), "model_low_confidence"],
     ["is unsure about tracking", new FakeVisionModel(low({ trackability: { score: 1, confidence: 0.2 } })), "model_low_confidence"],
   ];
   it.each(cases)("%s", async (_name, vision, code) => {
     const config = code === "model_timeout" ? IMPATIENT : SMALL;
     const { service, exceptions } = setup(good, { vision, config });
-    const decision = await service.evaluate(composite(good));
+    const { decision } = await service.evaluate(composite(good));
     expect(decision).toMatchObject({ outcome: "exception", reasonCodes: [code] });
     const [row] = await exceptions.list();
     expect(row).toMatchObject({ decisionId: decision.decisionId, status: "open", decision: { reasonCodes: [code] } });
@@ -225,18 +257,336 @@ describe("vision model failures always reach a human", () => {
   });
 });
 
+describe("a model that answers after its deadline", () => {
+  it("cannot approve, even when it blocked the event loop so the timer never fired", async () => {
+    const vision = new FakeVisionModel(() => {
+      const end = performance.now() + 50;
+      while (performance.now() < end); // synchronous work, as the port forbids
+      return goodVisionResult();
+    });
+    const { service } = setup(good, { vision, config: { ...SMALL, visionTimeoutMs: 10 } });
+    expect(await service.evaluate(composite(good))).toMatchObject({ outcome: "exception", reasonCodes: ["model_timeout"], decision: { visionModelId: null } });
+  });
+});
+
+describe("QR codes", () => {
+  const run = async (over: Partial<QaGateServiceDeps>, input: Partial<Composite> = {}, bytes = good) => {
+    const context = setup(bytes, over);
+    const evaluation = await context.service.evaluate(composite(bytes, input));
+    return { ...context, evaluation, qr: evaluation.decision.measurements.qr! };
+  };
+  const answering = (verify: () => unknown): QaGateServiceDeps["qr"] => ({
+    ...qrWith(CARD_KEY),
+    verifier: { verifierId: "qr-0.7.2-pixel-v1", verify: async () => verify() } as unknown as QrVerifier,
+  });
+
+  it("a card without a working code never passes, whatever the caller declares", async () => {
+    const plain = toPng(mosaic(290, 210));
+    const absent = await run({}, {}, plain);
+    expect(absent.evaluation).toMatchObject({ outcome: "exception", reasonCodes: ["qr_unreadable"] });
+    for (const criticalRegions of [[], [TEXT_REGION]]) {
+      const undeclared = await run({}, { criticalRegions }, plain);
+      expect(undeclared.evaluation).toMatchObject({ outcome: "exception", reasonCodes: ["qr_count_mismatch"] });
+      expect((await run({}, { criticalRegions })).evaluation.reasonCodes).toEqual(["qr_count_mismatch"]);
+    }
+  });
+
+  it("a code for another card is rejected before the model sees the image", async () => {
+    const wrong = toPng(withQr(mosaic(290, 210), "TEST-CARD-KEY-0002", QR_AT).image);
+    const { evaluation, vision, exceptions } = await run({}, {}, wrong);
+    expect(evaluation).toMatchObject({ outcome: "reject", reasonCodes: ["qr_mismatch"] });
+    expect(vision.requests).toEqual([]);
+    expect(await exceptions.list()).toEqual([]);
+  });
+
+  it.each([
+    ["no verifier configured", null, "qr_unverified", []],
+    ["the verifier throws", answering(() => { throw new Error(CARD_KEY); }), "qr_verifier_error", ["error"]],
+    ["the verifier hangs", answering(never), "qr_verifier_error", ["error"]],
+    ["the verifier returns something else", answering(() => true), "qr_verifier_error", ["error"]],
+    ["the order has no payload", qrWith(), "qr_count_mismatch", []],
+    ["the order has a payload too many", qrWith(CARD_KEY, CARD_KEY), "qr_count_mismatch", []],
+    ["the payload is empty", qrWith(""), "qr_verifier_error", ["error"]],
+    ["the payload lookup fails", { ...qrWith(), payloads: { expectedPayloads: () => Promise.reject(new Error("down")) } }, "qr_verifier_error", ["error"]],
+    ["the payload lookup hangs", { ...qrWith(), payloads: { expectedPayloads: never } }, "qr_verifier_error", ["error"]],
+  ] as const)("escalates when %s", async (_name, qr, code, outcomes) => {
+    const result = await run({ qr, config: { ...SMALL, qrTimeoutMs: 100 } });
+    expect(result.evaluation).toMatchObject({ outcome: "exception", reasonCodes: [code] });
+    expect(result.qr.outcomes).toEqual(outcomes);
+  });
+
+  it("checks every code of a product that carries several, each against its own payload", async () => {
+    const config = structuredClone(SMALL);
+    config.products[SKU]!.front!.qrCodes = 2;
+    const second = withQr(withCode.image, "TEST-CARD-KEY-0002", { x: 30, y: 30, module: 3 });
+    const bytes = toPng(second.image);
+    const criticalRegions = [QR_REGION, { kind: "qr" as const, box: second.box }];
+    const outcome = async (qr: QaGateServiceDeps["qr"], regions = criticalRegions) => {
+      const { evaluation, qr: result } = await run({ config, qr }, { criticalRegions: regions }, bytes);
+      return [evaluation.outcome, evaluation.reasonCodes, result.outcomes];
+    };
+    expect(await outcome(qrWith(CARD_KEY, "TEST-CARD-KEY-0002"))).toEqual(["auto_approve", [], ["verified", "verified"]]);
+    expect(await outcome(qrWith(CARD_KEY, "TEST-CARD-KEY-0003"))).toEqual(["reject", ["qr_mismatch"], ["verified", "mismatch"]]);
+    expect(await outcome(qrWith("TEST-CARD-KEY-0002", CARD_KEY))).toEqual(["reject", ["qr_mismatch"], ["mismatch", "mismatch"]]);
+    expect(await outcome(qrWith(CARD_KEY), [QR_REGION])).toEqual(["exception", ["qr_count_mismatch"], []]);
+  });
+
+  it("asks for the payloads of exactly this order and print area, and skips products without a code", async () => {
+    const asked: unknown[] = [];
+    const qr = { ...qrWith(), payloads: { expectedPayloads: async (ref: unknown) => (asked.push(ref), [CARD_KEY]) } };
+    await run({ qr });
+    expect(asked).toEqual([{ orderId: "ord-1", orderGeneration: 1, assetSha256: sha256(good), sku: SKU, printArea: "front" }]);
+    const config = structuredClone(SMALL);
+    config.products[SKU]!.front!.qrCodes = 0;
+    expect((await run({ qr, config }, { criticalRegions: [TEXT_REGION] })).evaluation.outcome).toBe("auto_approve");
+    expect(asked).toHaveLength(1);
+  });
+
+  it("stores and logs the result only, never the payload or a hash of it", async () => {
+    const wrong = toPng(withQr(mosaic(290, 210), "TEST-CARD-KEY-0002", QR_AT).image);
+    for (const [bytes, qr] of [[good, qrWith(CARD_KEY)], [wrong, qrWith(CARD_KEY)], [good, answering(() => { throw new Error(CARD_KEY); })]] as const) {
+      const { evaluation, logs, exceptions } = await run({ qr }, {}, bytes);
+      const everything = JSON.stringify([evaluation, logs, await exceptions.list()]);
+      for (const key of [CARD_KEY, "TEST-CARD-KEY-0002"]) {
+        expect(everything).not.toContain(key);
+        for (const algorithm of ["sha256", "sha1", "md5"]) expect(everything).not.toContain(createHash(algorithm).update(key).digest("hex").slice(0, 12));
+      }
+    }
+  });
+});
+
+describe("a blank critical region", () => {
+  it.each(["face", "text", "qr", "logo"] as const)("is noticed for a %s box, with and without blank surroundings", async (kind) => {
+    const box = { x: 100 / 290, y: 40 / 210, width: 40 / 290, height: 40 / 210 };
+    for (const padding of [0, 2]) {
+      const inside = (x: number, y: number) => x >= 100 - padding && x < 140 + padding && y >= 40 - padding && y < 80 + padding;
+      const image: QaRaster = overlay(withCode.image, inside, [255, 255, 255, 255]);
+      const bytes = toPng(image);
+      const criticalRegions = kind === "qr" ? [{ kind, box }] : [{ kind, box }, QR_REGION];
+      const { outcome, reasonCodes, decision } = await setup(bytes).service.evaluate(composite(bytes, { criticalRegions }));
+      expect(outcome).toBe("exception");
+      expect(reasonCodes).toEqual(kind === "qr" ? ["qr_unreadable", "region_blurry"] : ["region_blurry"]);
+      expect(decision.measurements.regions!.minLaplacianVariance).toBe(0);
+    }
+  });
+
+  it("escalates a region that is too small to judge", async () => {
+    const tiny = { kind: "logo" as const, box: { x: 0.3, y: 0.3, width: 0.03, height: 0.03 } };
+    expect((await setup(good).service.evaluate(composite(good, { criticalRegions: [tiny, QR_REGION] }))).reasonCodes).toEqual(["measurement_missing"]);
+  });
+});
+
+describe("memory admission", () => {
+  /** One of these images reserves 69 MB before it is read, 65 MB while it decodes and 49 MB after. */
+  const tight = structuredClone(SMALL);
+  tight.limits.print_composite = { maxBytes: 200_000, maxPixels: 100_000 };
+  tight.limits.customer_image = { maxBytes: 200_000, maxPixels: 100_000 };
+
+  function tracked(admission: QaAdmission, config: QaConfig, open: () => Promise<void> = async () => {}) {
+    const seen = { active: 0, peak: 0, opened: 0 };
+    const media = new FakeMedia(async () => {
+      seen.opened++;
+      seen.active++;
+      seen.peak = Math.max(seen.peak, seen.active);
+      expect(admission.reservedMb).toBeLessThanOrEqual(admission.budgetMb);
+      await open();
+      return { kind: "stream", stream: chunks(good) };
+    });
+    const vision = new FakeVisionModel(() => {
+      seen.active--;
+      return goodVisionResult();
+    });
+    const service = () => setup(good, { admission, config, media, vision, approvalPolicy: testPolicy(config) }).service;
+    return { seen, service };
+  }
+
+  it("bounds several services in one process together, before any image is opened", async () => {
+    const admission = new QaAdmission({ budgetMb: 140, maxQueued: 32 });
+    const { seen, service } = tracked(admission, tight, () => new Promise((resolve) => setTimeout(resolve, 5)));
+    const services = [service(), service(), service()];
+    const orders = Array.from({ length: 9 }, (_, i) => services[i % 3]!.evaluate(composite(good, { orderId: `ord-${i}` })));
+    expect((await Promise.all(orders)).map((e) => e.outcome)).toEqual(Array(9).fill("auto_approve"));
+    expect(seen).toMatchObject({ peak: 2, opened: 9 });
+    expect(admission.reservedMb).toBe(0);
+  });
+
+  it("answers busy, without reading or storing anything, when the queue is full or the wait is too long", async () => {
+    let finish = () => {};
+    const gate = new Promise<void>((resolve) => (finish = resolve));
+    const admission = new QaAdmission({ budgetMb: 70, maxQueued: 1 });
+    const { seen, service } = tracked(admission, { ...tight, admissionWaitMs: 50 }, () => gate);
+    const one = service();
+    const first = one.evaluate(composite(good, { orderId: "ord-1" }));
+    const waiting = one.evaluate(composite(good, { orderId: "ord-2" }));
+    const busy = expect.objectContaining({ code: "busy", retryable: true });
+    await vi.waitFor(() => expect(seen.opened).toBe(1));
+    await expect(service().evaluate(composite(good, { orderId: "ord-3" }))).rejects.toEqual(busy);
+    await expect(waiting).rejects.toEqual(busy);
+    expect(seen.opened).toBe(1);
+    finish();
+    expect((await first).outcome).toBe("auto_approve");
+    expect((await one.evaluate(composite(good, { orderId: "ord-2" }))).outcome).toBe("auto_approve");
+  });
+
+  it("gives the memory back after every kind of failure", async () => {
+    const admission = new QaAdmission({ budgetMb: 140, maxQueued: 0 });
+    const broken = good.slice(0, 500);
+    for (const [bytes, over] of [
+      [good, { media: new FakeMedia(() => { throw new Error("down"); }) }],
+      [broken, {}],
+      [good, { vision: new FakeVisionModel(() => { throw new Error("boom"); }) }],
+    ] as const) {
+      await setup(bytes, { admission, config: tight, ...over }).service.evaluate(composite(bytes)).catch(() => {});
+      expect(admission.reservedMb).toBe(0);
+    }
+  });
+
+  it("replays need no memory, and a budget too small for one image fails at start-up", async () => {
+    const admission = new QaAdmission({ budgetMb: 70, maxQueued: 0 });
+    const { service } = setup(good, { admission, config: tight });
+    await service.evaluate(composite(good));
+    const hold = await admission.acquire(70, 1);
+    expect((await service.evaluate(composite(good))).replayed).toBe(true);
+    hold.release();
+    expect(() => setup(good, { admission: new QaAdmission({ budgetMb: 68, maxQueued: 0 }), config: tight })).toThrow(RangeError);
+  });
+});
+
+describe("stores that hang", () => {
+  const hung = async (over: Partial<QaGateServiceDeps>) => {
+    const { service } = setup(good, { config: IMPATIENT, ...over });
+    const both = await Promise.allSettled([service.evaluate(composite(good)), service.evaluate(composite(good))]);
+    for (const result of both) expect(result).toMatchObject({ status: "rejected", reason: { code: "persistence_failed", retryable: true } });
+    return service;
+  };
+
+  it.each(["find", "insertIfAbsent", "enqueue"] as const)("%s: every caller gets an error in time and the call is aborted", async (method) => {
+    const decisions = new InMemoryQaDecisionStore();
+    const exceptions = new InMemoryExceptionQueue();
+    let aborted = false;
+    const hang = (_: unknown, options?: { signal?: AbortSignal }) => {
+      options!.signal!.addEventListener("abort", () => (aborted = true));
+      return never();
+    };
+    const target = method === "enqueue" ? exceptions : decisions;
+    const spy = vi.spyOn(target, method as never).mockImplementation(hang as never);
+    // An exception, so that all three calls are made. No limit here is tight except the stores'.
+    const service = await hung({ decisions, exceptions, vision: null, config: { ...SMALL, persistenceTimeoutMs: 40 } });
+    expect(aborted).toBe(true);
+    spy.mockRestore();
+    const retry = await service.evaluate(composite(good));
+    expect(retry).toMatchObject({ outcome: "exception", reasonCodes: ["model_unavailable"], replayed: method === "enqueue" });
+    expect(await exceptions.list()).toHaveLength(1);
+  });
+
+  it("a write that lands after its timeout is found by the retry and not repeated", async () => {
+    const decisions = new InMemoryQaDecisionStore();
+    const insert = decisions.insertIfAbsent.bind(decisions);
+    vi.spyOn(decisions, "insertIfAbsent").mockImplementationOnce(async (record) => {
+      await insert(record);
+      return never();
+    });
+    const service = await hung({ decisions, config: { ...SMALL, persistenceTimeoutMs: 40 } });
+    expect(await service.evaluate(composite(good))).toMatchObject({ outcome: "auto_approve", replayed: true });
+  });
+
+  it("disposition() is bounded as well", async () => {
+    const { service, decisions } = setup(good, { config: IMPATIENT });
+    vi.spyOn(decisions, "find").mockImplementation(never);
+    await expect(service.disposition({ orderId: "ord-1", orderGeneration: 1, assetSha256: sha256(good) })).rejects.toEqual(gateError("persistence_failed"));
+  });
+});
+
+describe("approval policy", () => {
+  const KEY = { orderId: "ord-1", orderGeneration: 1, assetSha256: sha256(good) };
+  const approvedBy = async (service: QaGateService, exceptions: InMemoryExceptionQueue) => {
+    const [row] = await exceptions.list();
+    await exceptions.claim(row!.exceptionId, "rev-1");
+    await exceptions.resolve(row!.exceptionId, "rev-1", "approve");
+    return service.disposition(KEY);
+  };
+
+  it("is off by default: a perfect card goes to a person, who can release it", async () => {
+    const { service, exceptions, logs } = setup(good, { approvalPolicy: undefined });
+    expect(await service.disposition(KEY)).toBe("not_evaluated");
+    expect(await service.evaluate(composite(good))).toMatchObject({ outcome: "exception", reasonCodes: ["approval_not_qualified"] });
+    expect(logs.at(-1)).toMatchObject({ outcome: "exception", reasonCodes: ["approval_not_qualified"] });
+    expect(await service.disposition(KEY)).toBe("awaiting_review");
+    expect(await approvedBy(service, exceptions)).toBe("printable");
+  });
+
+  it("still rejects what is unusable", async () => {
+    const blank = toPng(flat(290, 210, [255, 255, 255]));
+    expect((await setup(blank, { approvalPolicy: undefined }).service.evaluate(composite(blank))).outcome).toBe("reject");
+  });
+
+  it("blocks a provisional print template", async () => {
+    const config = structuredClone(SMALL);
+    config.products[SKU]!.front!.vendorVerified = false;
+    const { decision } = await setup(good, { config }).service.evaluate(composite(good));
+    expect(decision).toMatchObject({ outcome: "exception", reasonCodes: ["approval_not_qualified"], findings: [{ field: "approval.printTemplate" }] });
+  });
+
+  it("does not print, or report as approved, an approval that the policy no longer covers", async () => {
+    const { service, deps, decisions, logs } = setup(good);
+    const first = await service.evaluate(composite(good));
+    expect(first.outcome).toBe("auto_approve");
+    expect(await service.disposition(KEY)).toBe("printable");
+
+    const stricter = structuredClone(SMALL);
+    stricter.thresholds.print_composite.minLaplacianVariance = 1e6;
+    for (const over of [{ approvalPolicy: undefined }, { config: stricter, approvalPolicy: testPolicy(stricter), vision: null }]) {
+      const later = new QaGateService({ ...deps, ...over });
+      expect(await later.disposition(KEY)).toBe("needs_reevaluation");
+      expect(await later.evaluate(composite(good))).toMatchObject({ outcome: "needs_reevaluation", replayed: true, decision: first.decision });
+      expect(logs.at(-1)).toMatchObject({ event: "qa_decision_replayed", outcome: "needs_reevaluation" });
+    }
+    expect(await decisions.find(KEY)).toEqual(first.decision); // history is kept as it was
+
+    // The way out: a new order generation is judged from scratch.
+    const later = new QaGateService({ ...deps, config: stricter, approvalPolicy: testPolicy(stricter) });
+    expect(await later.evaluate(composite(good, { orderGeneration: 2 }))).toMatchObject({ outcome: "exception", replayed: false });
+  });
+
+  it("does not trust a stored approval that contradicts itself", async () => {
+    const { service, decisions } = setup(good);
+    await service.evaluate(composite(good));
+    const row = (await decisions.find(KEY))!;
+    for (const damage of [
+      (r: typeof row) => (r.measurements.pixels = null),
+      (r: typeof row) => (r.measurements.pixels!.effectiveDpi = 10),
+      (r: typeof row) => (r.measurements.qr!.outcomes = ["unreadable"]),
+      (r: typeof row) => (r.decisionVersion = 99),
+      (r: typeof row) => (r.configVersion = "unknown"),
+      (r: typeof row) => (r.assetSha256 = "b".repeat(64)),
+    ]) {
+      const damaged = structuredClone(row);
+      damage(damaged);
+      vi.spyOn(decisions, "find").mockResolvedValue(damaged);
+      expect(await service.disposition(KEY)).toBe("needs_reevaluation");
+      expect((await service.evaluate(composite(good))).outcome).toBe("needs_reevaluation");
+    }
+  });
+
+  it("refuses bad keys, and adapters without a usable name", async () => {
+    await expect(setup(good).service.disposition({ ...KEY, orderId: "jane@example.com" })).rejects.toEqual(gateError("invalid_input"));
+    const nameless = Object.assign(new FakeVisionModel(), { adapterId: "" });
+    expect(() => setup(good, { vision: nameless })).toThrow();
+  });
+});
+
 describe("idempotency", () => {
   it("decides once per order, generation and SHA-256", async () => {
     const { service, media, vision, deps } = setup(good);
     const first = await service.evaluate(composite(good));
-    expect(await service.evaluate(composite(good))).toEqual(first);
+    expect(await service.evaluate(composite(good))).toEqual({ ...first, replayed: true });
     expect([media.reads, vision.requests.length]).toEqual([1, 1]);
 
     // A later deploy with other thresholds still returns the decision that was made, as it was made.
     const stricter = structuredClone(SMALL);
     stricter.thresholds.print_composite.minLaplacianVariance = 1e9;
-    const later = new QaGateService({ ...deps, config: stricter });
-    expect(await later.evaluate(composite(good))).toEqual(first);
+    const later = new QaGateService({ ...deps, config: stricter, approvalPolicy: testPolicy(SMALL, stricter) });
+    expect(await later.evaluate(composite(good))).toEqual({ ...first, replayed: true });
     expect((await later.evaluate(composite(good, { orderGeneration: 2 }))).reasonCodes).toEqual(["image_blurry"]);
   });
 
@@ -254,7 +604,7 @@ describe("idempotency", () => {
     const other = new QaGateService({ ...one.deps, vision: null });
     const [a, b] = await Promise.all([one.service.evaluate(composite(good)), other.evaluate(composite(good))]);
     expect(b).toEqual(a);
-    expect(await one.exceptions.list()).toHaveLength(a.outcome === "exception" ? 1 : 0);
+    expect(await one.exceptions.list()).toHaveLength(a!.outcome === "exception" ? 1 : 0);
   });
 
   it("will not reuse a customer-photo decision to approve the same bytes as a composite", async () => {
@@ -303,9 +653,28 @@ describe("media reads", () => {
     expect((await via("https://media.invalid/a?sig=x")).outcome).toBe("auto_approve");
     expect(calls[0]![1]).toMatchObject({ redirect: "error" });
     await expect(via("https://media.invalid/missing?sig=x")).rejects.toEqual(gateError("media_unavailable"));
-    await expect(via("http://media.invalid/a?sig=x")).rejects.toEqual(gateError("media_unavailable"));
-    await expect(via("file:///etc/hosts")).rejects.toEqual(gateError("media_unavailable"));
     expect(calls).toHaveLength(2);
+  });
+
+  it("follows a signed URL only to the configured storage origins, whichever fetcher is used", async () => {
+    const fetched: string[] = [];
+    const fetchSignedUrl = async (url: string) => (fetched.push(url), chunks(good));
+    const run = (url: string, mediaOrigins = ["https://media.invalid"]) => {
+      const context = setup(good, { fetchSignedUrl, mediaOrigins, media: new FakeMedia(() => ({ kind: "signed_url", url })) });
+      return context.service.evaluate(composite(good)).then((e) => e.outcome, (e: unknown) => e);
+    };
+    for (const url of [
+      "https://elsewhere.invalid/a", "https://media.invalid.elsewhere.invalid/a", "https://sub.media.invalid/a", "https://media.invalid:8443/a",
+      "http://media.invalid/a", "https://user@media.invalid/a", "https://user:pass@media.invalid/a", "https://media.invalid@elsewhere.invalid/a", "file:///etc/hosts", "nonsense",
+    ]) {
+      expect(await run(url), url).toEqual(expect.objectContaining({ code: "media_origin_refused", retryable: false }));
+    }
+    expect(await run("https://media.invalid/a", [])).toEqual(gateError("media_origin_refused"));
+    expect(fetched).toEqual([]);
+    expect(await run("https://MEDIA.invalid:443/a?sig=x")).toBe("auto_approve");
+    for (const origin of ["http://media.invalid", "https://media.invalid/", "https://media.invalid/path", "media.invalid", "*"]) {
+      expect(() => setup(good, { mediaOrigins: [origin] }), origin).toThrow(TypeError);
+    }
   });
 });
 

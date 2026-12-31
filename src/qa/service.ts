@@ -1,4 +1,15 @@
 import { createHash } from "node:crypto";
+import { QaBusyError, qaImageMemoryMb, sharedQaAdmission, type QaAdmission } from "./admission.js";
+import {
+  QA_DEFAULT_APPROVAL_POLICY,
+  QaApprovalPolicySchema,
+  applyQaApprovalPolicy,
+  isConsistentQaDecision,
+  qaAssetDisposition,
+  unmetQaApprovalConditions,
+  type QaApprovalPolicy,
+  type QaAssetDisposition,
+} from "./approval.js";
 import {
   QA_DEFAULT_CONFIG,
   QaConfigSchema,
@@ -6,43 +17,66 @@ import {
   qaContentHash,
   qaPrintGeometry,
   type QaConfig,
+  type QaPrintArea,
   type QaPrintGeometry,
 } from "./config.js";
-import { decodeQaImage, inspectQaImage, type QaImageHeader } from "./decode.js";
-import { measureQaPixels, measureQaRegions, type QaLumaPlane } from "./measure.js";
+import { QaDeadlineError, withQaDeadline } from "./deadline.js";
+import { decodeQaImage, inspectQaImage, type QaImageHeader, type QaRaster } from "./decode.js";
+import { measureQaPixels, measureQaRegions } from "./measure.js";
 import {
   VisionModelResultSchema,
   type ExceptionQueuePort,
   type MediaReadPort,
   type QaDecisionStorePort,
-  type QaExceptionRecord,
   type QaLogEvent,
   type QaLogger,
   type QaSignedUrlFetcher,
+  type QaStoreOptions,
   type QaVisionCheck,
+  type QrPayloadPort,
+  type QrVerifier,
   type VisionModelPort,
   type VisionModelResult,
 } from "./ports.js";
+import { cropQrRegion } from "./qr.js";
 import type { QaReasonCode } from "./reasons.js";
-import { decideQa, qaRejectedBeforeVision } from "./rules.js";
+import { decideQa, qaRejectedByPixels } from "./rules.js";
 import {
+  QA_DECISION_VERSION,
+  QaAssetKeySchema,
+  QaComponentNameSchema,
   QaEvaluateInputSchema,
+  qaDecisionId,
   qaDecisionKey,
+  type QaAssetKey,
+  type QaBox,
   type QaDecisionRecord,
   type QaEvaluateInput,
   type QaMeasurements,
+  type QaOutcome,
+  type QaQrMeasurements,
+  type QaQrOutcome,
   type QaVisionMeasurements,
 } from "./types.js";
 
 export type QaGateErrorCode =
   | "invalid_input"
   | "unknown_print_area"
+  /** No memory for another image in time. Nothing was read, decided or stored: retry later. */
+  | "busy"
   /** Storage could not be read. Nothing was decided or stored: retry the job. */
   | "media_unavailable"
+  /** The media adapter returned a URL outside `mediaOrigins`. Nothing was fetched. */
+  | "media_origin_refused"
   /** This order, generation and SHA-256 were already evaluated with different inputs. */
   | "idempotency_conflict"
-  /** The decision or its exception row could not be written. Retry the job. */
+  /**
+   * The decision or its exception row could not be written or read in time. The decision may already
+   * be stored without its queue row: retry the job, which repairs that.
+   */
   | "persistence_failed";
+
+const RETRYABLE: readonly QaGateErrorCode[] = ["busy", "media_unavailable", "persistence_failed"];
 
 /** Carries a code and, for bad input, field names. Never the cause, whose text may hold a signed URL. */
 export class QaGateError extends Error {
@@ -50,33 +84,77 @@ export class QaGateError extends Error {
   constructor(readonly code: QaGateErrorCode, detail = "") {
     super(`QA gate: ${code}${detail && ` (${detail})`}`);
     this.name = "QaGateError";
-    this.retryable = code === "media_unavailable" || code === "persistence_failed";
+    this.retryable = RETRYABLE.includes(code);
   }
 }
 
 export interface QaGateServiceDeps {
   media: MediaReadPort;
+  /** Origins a signed URL may point at, such as "https://media.example.com". [] when media streams. */
+  mediaOrigins: readonly string[];
   /** null until a vendor is approved. Every asset then goes to a human. */
   vision: VisionModelPort | null;
+  /** null sends every card that carries a QR code to a human. The shipped verifier is `PixelQrVerifier`. */
+  qr: { payloads: QrPayloadPort; verifier: QrVerifier } | null;
   decisions: QaDecisionStorePort;
   exceptions: ExceptionQueuePort;
   config?: QaConfig;
+  /** Default: off, so nothing is approved without a person. */
+  approvalPolicy?: QaApprovalPolicy;
+  /** Default: the one admission control that all services in this process share. */
+  admission?: QaAdmission;
   fetchSignedUrl?: QaSignedUrlFetcher;
   logger?: QaLogger;
   now?: () => Date;
 }
 
+export interface QaEvaluation {
+  /** "needs_reevaluation": a stored approval that the policy no longer allows, or a damaged row. */
+  outcome: QaOutcome | "needs_reevaluation";
+  reasonCodes: QaReasonCode[];
+  /** The stored row, unchanged. Its own `outcome` is history; act on the one above. */
+  decision: QaDecisionRecord;
+  /** True when the row was already there. */
+  replayed: boolean;
+}
+
+type Provenance = Pick<QaDecisionRecord, "visionAdapterId" | "visionAdapterVersion" | "visionModelId" | "visionModelVersion" | "qrVerifierId">;
+type Measured = { measurements: QaMeasurements; provenance: Provenance };
+
+const RASTER_FREE_MB = 48; // the small luma plane and the QR crops
+
 export class QaGateService {
   private readonly config: QaConfig;
   private readonly configVersion: string;
+  private readonly policy: QaApprovalPolicy;
+  private readonly admission: QaAdmission;
+  private readonly mediaOrigins: ReadonlySet<string>;
   private readonly fetchSignedUrl: QaSignedUrlFetcher;
   private readonly now: () => Date;
   private readonly decodeSlots: Semaphore;
-  private readonly inFlight = new Map<string, { fingerprint: string; result: Promise<QaDecisionRecord> }>();
+  private readonly inFlight = new Map<string, { fingerprint: string; result: Promise<QaEvaluation> }>();
 
+  /** Throws on a configuration that cannot work, so a mistake stops the deploy instead of an order. */
   constructor(private readonly deps: QaGateServiceDeps) {
     this.config = QaConfigSchema.parse(deps.config ?? QA_DEFAULT_CONFIG);
     this.configVersion = qaConfigVersion(this.config);
+    this.policy = QaApprovalPolicySchema.parse(deps.approvalPolicy ?? QA_DEFAULT_APPROVAL_POLICY);
+    this.mediaOrigins = new Set(deps.mediaOrigins);
+    for (const origin of this.mediaOrigins) {
+      if (!URL.canParse(origin) || new URL(origin).protocol !== "https:" || new URL(origin).origin !== origin) {
+        throw new TypeError("QA gate: mediaOrigins must be exact https origins without a path");
+      }
+    }
+    if (deps.vision) {
+      QaComponentNameSchema.parse(deps.vision.adapterId);
+      QaComponentNameSchema.parse(deps.vision.adapterVersion);
+    }
+    if (deps.qr) QaComponentNameSchema.parse(deps.qr.verifier.verifierId);
+    this.admission = deps.admission ?? sharedQaAdmission();
+    const largest = Math.max(...Object.values(this.config.limits).map(reservationMb));
+    if (largest > this.admission.budgetMb) {
+      throw new RangeError(`QA gate: one image may need ${largest} MB but the memory budget is ${this.admission.budgetMb} MB`);
+    }
     this.fetchSignedUrl = deps.fetchSignedUrl ?? fetchQaSignedUrl;
     this.now = deps.now ?? (() => new Date());
     this.decodeSlots = new Semaphore(this.config.maxConcurrentDecodes);
@@ -84,15 +162,16 @@ export class QaGateService {
 
   /**
    * Idempotent per (orderId, orderGeneration, assetSha256): a replay returns the stored decision
-   * with its original config version, and makes sure an exception really is in the queue.
+   * with its original config version, and makes sure an exception really is in the queue. An approval
+   * is checked against today's policy every time.
    */
-  async evaluate(rawInput: QaEvaluateInput): Promise<QaDecisionRecord> {
+  async evaluate(rawInput: QaEvaluateInput): Promise<QaEvaluation> {
     const parsed = QaEvaluateInputSchema.safeParse(rawInput);
     if (!parsed.success) {
       throw new QaGateError("invalid_input", parsed.error.issues.map((i) => i.path.join(".") || "input").join(", "));
     }
     const input = parsed.data;
-    const geometry = this.geometryFor(input);
+    const area = this.printAreaFor(input);
     const fingerprint = qaContentHash(input);
     const key = qaDecisionKey(input);
 
@@ -101,7 +180,7 @@ export class QaGateService {
       if (running.fingerprint !== fingerprint) throw this.fail(input, "idempotency_conflict");
       return structuredClone(await running.result);
     }
-    const result = this.evaluateOnce(input, geometry, fingerprint);
+    const result = this.evaluateOnce(input, area, fingerprint);
     this.inFlight.set(key, { fingerprint, result });
     try {
       return await result;
@@ -110,63 +189,111 @@ export class QaGateService {
     }
   }
 
-  private async evaluateOnce(input: QaEvaluateInput, geometry: QaPrintGeometry | null, fingerprint: string): Promise<QaDecisionRecord> {
+  /**
+   * The one question fulfilment asks, right before printing. Reads both rows from the stores and
+   * applies today's policy. Only "printable" may go to print, only for these exact bytes, and only
+   * while the order is still ACTIVE at that generation.
+   */
+  async disposition(rawKey: QaAssetKey): Promise<QaAssetDisposition | "not_evaluated"> {
+    const parsed = QaAssetKeySchema.safeParse(rawKey);
+    if (!parsed.success) throw new QaGateError("invalid_input", parsed.error.issues.map((i) => i.path.join(".") || "input").join(", "));
+    const key = parsed.data;
+    const decision = await this.persist(key, (options) => this.deps.decisions.find(key, options));
+    if (!decision) return "not_evaluated";
+    if (qaDecisionKey(decision) !== qaDecisionKey(key)) return "needs_reevaluation";
+    const exception =
+      decision.outcome === "exception"
+        ? await this.persist(key, (options) => this.deps.exceptions.findByDecision(decision.decisionId, options))
+        : null;
+    return qaAssetDisposition(decision, exception, this.policy);
+  }
+
+  private async evaluateOnce(input: QaEvaluateInput, area: QaPrintArea | null, fingerprint: string): Promise<QaEvaluation> {
     const startedAt = performance.now();
-    const stored = await this.persist(input, () => this.deps.decisions.find(input));
+    const stored = await this.persist(input, (options) => this.deps.decisions.find(input, options));
     if (stored) {
-      const decision = await this.publish(input, stored, fingerprint);
-      this.log(input, { event: "qa_decision_replayed", ...summary(decision) });
-      return decision;
+      const evaluation = await this.publish(input, stored, fingerprint, true);
+      this.log(input, { event: "qa_decision_replayed", ...summary(evaluation) });
+      return evaluation;
     }
 
-    const { measurements, model } = await this.measure(input, geometry);
-    const ruling = decideQa(measurements, this.config);
+    const { measurements, provenance } = await this.measure(input, area);
+    const context = { measurements, ...provenance, configVersion: this.configVersion, decisionVersion: QA_DECISION_VERSION };
+    const thresholds = this.config.thresholds[input.assetKind];
     const record: QaDecisionRecord = {
-      decisionId: `qad_${createHash("sha256").update(qaDecisionKey(input)).digest("hex").slice(0, 32)}`,
+      decisionId: qaDecisionId(input),
       orderId: input.orderId,
       orderGeneration: input.orderGeneration,
       assetSha256: input.assetSha256,
       assetKind: input.assetKind,
       inputFingerprint: fingerprint,
-      ...ruling,
-      measurements,
-      thresholds: this.config.thresholds[input.assetKind],
-      configVersion: this.configVersion,
-      visionModelId: model?.modelId ?? null,
-      visionModelVersion: model?.modelVersion ?? null,
+      ...applyQaApprovalPolicy(decideQa(measurements, thresholds), context, this.policy),
+      ...context,
+      thresholds,
       decidedAt: this.now().toISOString(),
     };
-    const winner = await this.persist(input, () => this.deps.decisions.insertIfAbsent(record));
-    const decision = await this.publish(input, winner, fingerprint);
-    this.log(input, { event: "qa_decision", ...summary(decision), durationMs: Math.round(performance.now() - startedAt) });
-    return decision;
+    const winner = await this.persist(input, (options) => this.deps.decisions.insertIfAbsent(record, options));
+    const evaluation = await this.publish(input, winner, fingerprint, false);
+    this.log(input, { event: "qa_decision", ...summary(evaluation), durationMs: Math.round(performance.now() - startedAt) });
+    return evaluation;
   }
 
   /** The decision is stored first and queued second, so a crash in between heals on the next replay. */
-  private async publish(input: QaEvaluateInput, decision: QaDecisionRecord, fingerprint: string): Promise<QaDecisionRecord> {
+  private async publish(input: QaEvaluateInput, decision: QaDecisionRecord, fingerprint: string, replayed: boolean): Promise<QaEvaluation> {
     if (decision.inputFingerprint !== fingerprint) throw this.fail(input, "idempotency_conflict");
-    if (decision.outcome === "exception") await this.persist(input, () => this.deps.exceptions.enqueue(decision));
-    return decision;
+    const trusted =
+      isConsistentQaDecision(decision) &&
+      qaDecisionKey(decision) === qaDecisionKey(input) &&
+      (decision.outcome !== "auto_approve" || unmetQaApprovalConditions(decision, this.policy).length === 0);
+    if (!trusted) return { outcome: "needs_reevaluation", reasonCodes: decision.reasonCodes, decision, replayed };
+    if (decision.outcome === "exception") await this.persist(input, (options) => this.deps.exceptions.enqueue(decision, options));
+    return { outcome: decision.outcome, reasonCodes: decision.reasonCodes, decision, replayed };
   }
 
-  private async measure(
-    input: QaEvaluateInput,
-    geometry: QaPrintGeometry | null,
-  ): Promise<{ measurements: QaMeasurements; model: VisionModelResult | null }> {
+  /** Reserves memory for the largest allowed file before the first byte is read, then gives back what is not needed. */
+  private async measure(input: QaEvaluateInput, area: QaPrintArea | null): Promise<Measured> {
+    const limits = this.config.limits[input.assetKind];
+    let lease;
+    try {
+      lease = await this.admission.acquire(reservationMb(limits), this.config.admissionWaitMs);
+    } catch (error) {
+      if (error instanceof QaBusyError) throw this.fail(input, "busy");
+      throw error;
+    }
+    try {
+      return await this.measureAdmitted(input, area, (mb) => lease.shrinkTo(mb));
+    } finally {
+      lease.release();
+    }
+  }
+
+  private async measureAdmitted(input: QaEvaluateInput, area: QaPrintArea | null, needsOnly: (mb: number) => void): Promise<Measured> {
     const composite = input.assetKind === "print_composite" ? input : null;
+    const geometry = composite && area ? qaPrintGeometry(area, composite.orientation) : null;
+    const declared = composite?.criticalRegions.map((r) => r.box) ?? [];
+    const qrBoxes = composite?.criticalRegions.filter((r) => r.kind === "qr").map((r) => r.box) ?? [];
     const measurements: QaMeasurements = {
       assetKind: input.assetKind,
       file: { format: null, byteLength: 0, widthPx: null, heightPx: null, exifOrientation: null, fault: null },
+      print: area ? { requiredDpi: area.requiredDpi, rejectBelowDpi: area.rejectBelowDpi, vendorVerified: area.vendorVerified } : null,
       pixels: null,
       regions: null,
       vision: noVision("skipped"),
+      picturesPerson: composite ? composite.personalized : true,
       expectedFaces: input.expectedFaces ?? null,
-      qrDeclared: composite?.criticalRegions.some((r) => r.kind === "qr") ?? false,
-      qrReadabilityScore: composite?.qrReadabilityScore ?? null,
+      qr: area ? { requiredCount: area.qrCodes, declaredCount: qrBoxes.length, suppliedCount: null, outcomes: [] } : null,
     };
-    const stop = (fault: QaReasonCode): { measurements: QaMeasurements; model: null } => {
+    const provenance: Provenance = {
+      visionAdapterId: null,
+      visionAdapterVersion: null,
+      visionModelId: null,
+      visionModelVersion: null,
+      qrVerifierId: null,
+    };
+    const measured = { measurements, provenance };
+    const stop = (fault: QaReasonCode): Measured => {
       measurements.file.fault = fault;
-      return { measurements, model: null };
+      return measured;
     };
 
     const limits = this.config.limits[input.assetKind];
@@ -179,35 +306,96 @@ export class QaGateService {
     if (inspected.header) Object.assign(measurements.file, inspected.header);
     if (!inspected.ok) return stop(inspected.fault);
     const header = inspected.header;
+    needsOnly(qaImageMemoryMb({ byteLength, pixels: header.widthPx * header.heightPx }));
 
-    // The full raster lives only inside this slot; the model call below holds just the small plane.
-    const measured = await this.decodeSlots.run(async () => {
-      const decoded = await decodeQaImage(bytes, header, {
+    // The full raster lives only inside this slot. What follows holds the small plane and the QR crops.
+    const decoded = await this.decodeSlots.run(async () => {
+      const result = await decodeQaImage(bytes, header, {
         maxPixels: limits.maxPixels,
         maxDecodeMemoryMb: this.config.maxDecodeMemoryMb,
         decodeTimeoutMs: this.config.decodeTimeoutMs,
       });
-      if (!decoded.ok) return decoded;
+      if (!result.ok) return result;
+      // Cropped first: measuring flattens the raster onto white in place.
+      const qrCrops = area && qrBoxes.length === area.qrCodes ? qrBoxes.map((box) => cropQrRegion(result.raster, box)) : [];
       return {
         ok: true as const,
-        ...measureQaPixels(decoded.raster, { geometry, blurReferenceLongSidePx: this.config.blurReferenceLongSidePx }),
+        qrCrops,
+        ...measureQaPixels(result.raster, { geometry, blurReferenceLongSidePx: this.config.blurReferenceLongSidePx }),
       };
     });
-    if (!measured.ok) return stop(measured.fault);
-    measurements.pixels = measured.pixels;
+    needsOnly(Math.ceil((2 * byteLength) / 1e6) + RASTER_FREE_MB);
+    if (!decoded.ok) return stop(decoded.fault);
+    measurements.pixels = decoded.pixels;
+    measurements.regions = measureQaRegions(decoded.blurPlane, { declared, faces: [] }, geometry);
 
-    const declared = composite?.criticalRegions.map((r) => r.box) ?? [];
-    measurements.regions = measureQaRegions(measured.blurPlane, declared, geometry);
-    // A photo that is rejected anyway is not worth a model call, nor a customer's face leaving us.
-    if (qaRejectedBeforeVision(measurements, this.config)) return { measurements, model: null };
+    // A file that is rejected anyway is not worth a model call, nor a customer's face leaving us.
+    const thresholds = this.config.thresholds[input.assetKind];
+    if (qaRejectedByPixels(measurements, thresholds)) return measured;
+    if (composite && area && geometry && measurements.qr) {
+      const pixelsPerInch = Math.min(header.widthPx / geometry.fullWidthIn, header.heightPx / geometry.fullHeightIn);
+      if (await this.checkQr(composite, area, measurements.qr, decoded.qrCrops, pixelsPerInch)) {
+        provenance.qrVerifierId = this.deps.qr!.verifier.verifierId;
+      }
+      if (measurements.qr.outcomes.includes("mismatch")) return measured;
+    }
 
     const { vision, model } = await this.askModel(input, header, bytes);
     measurements.vision = vision;
-    if (model?.faces && input.expectedFaces) {
-      const faces = model.faces.boxes.map((f) => f.box);
-      measurements.regions = measureQaRegions(measured.blurPlane, [...declared, ...faces.map((f) => unrotate(f, header))], geometry);
+    if (!model) return measured;
+    provenance.visionAdapterId = this.deps.vision!.adapterId;
+    provenance.visionAdapterVersion = this.deps.vision!.adapterVersion;
+    provenance.visionModelId = model.modelId;
+    provenance.visionModelVersion = model.modelVersion;
+    if (model.faces && input.expectedFaces) {
+      const faces = model.faces.boxes.map((f) => unrotate(f.box, header));
+      measurements.regions = measureQaRegions(decoded.blurPlane, { declared, faces }, geometry);
     }
-    return { measurements, model };
+    return measured;
+  }
+
+  /** Fills in the QR results. Returns whether the verifier ran. No payload leaves this method. */
+  private async checkQr(
+    input: Extract<QaEvaluateInput, { assetKind: "print_composite" }>,
+    area: QaPrintArea,
+    result: QaQrMeasurements,
+    crops: readonly { image: QaRaster; scale: number }[],
+    pixelsPerInch: number,
+  ): Promise<boolean> {
+    const qr = this.deps.qr;
+    if (!qr || crops.length === 0) return false; // nothing to check, or already short of the required count
+    const { orderId, orderGeneration, assetSha256, sku, printArea } = input;
+    let payloads: readonly string[];
+    try {
+      payloads = await withQaDeadline(this.config.qrTimeoutMs, (signal) =>
+        qr.payloads.expectedPayloads({ orderId, orderGeneration, assetSha256, sku, printArea }, { signal }),
+      );
+      if (!Array.isArray(payloads) || !payloads.every((p) => typeof p === "string" && p.length > 0)) throw new Error("unusable payloads");
+    } catch {
+      result.outcomes = crops.map(() => "error");
+      return false;
+    }
+    result.suppliedCount = payloads.length;
+    if (payloads.length !== crops.length) return false;
+
+    const outcomes: QaQrOutcome[] = [];
+    for (const [i, { image, scale }] of crops.entries()) {
+      let outcome: QaQrOutcome = "error";
+      try {
+        const answer: unknown = await withQaDeadline(this.config.qrTimeoutMs, (signal) =>
+          qr.verifier.verify(
+            { image, pixelsPerInch: pixelsPerInch * scale, minModuleIn: area.minQrModuleIn, expectedPayload: payloads[i]! },
+            { signal },
+          ),
+        );
+        if (answer === "verified" || answer === "unreadable" || answer === "mismatch") outcome = answer;
+      } catch {
+        // The verifier's own error could quote the payload, so it is dropped.
+      }
+      outcomes.push(outcome);
+    }
+    result.outcomes = outcomes;
+    return true;
   }
 
   private async askModel(
@@ -223,7 +411,7 @@ export class QaGateService {
 
     let raw: unknown;
     try {
-      raw = await withDeadline(this.config.visionTimeoutMs, (signal) =>
+      raw = await withQaDeadline(this.config.visionTimeoutMs, (signal) =>
         model.analyze(
           {
             assetKind: input.assetKind,
@@ -237,7 +425,7 @@ export class QaGateService {
         ),
       );
     } catch (error) {
-      return { vision: noVision(error instanceof DeadlineError ? "timeout" : "error"), model: null };
+      return { vision: noVision(error instanceof QaDeadlineError ? "timeout" : "error"), model: null };
     }
     const parsed = VisionModelResultSchema.safeParse(raw);
     if (!parsed.success) return { vision: noVision("invalid_response"), model: null };
@@ -251,17 +439,19 @@ export class QaGateService {
     const shortSide = Math.min(header.widthPx, header.heightPx);
     const turned = (header.exifOrientation ?? 1) >= 5;
     const [uprightW, uprightH] = turned ? [header.heightPx, header.widthPx] : [header.widthPx, header.heightPx];
-    const boxes = result.faces?.boxes ?? [];
+    // Faces nobody asked for are not recorded: without an expectation there is nothing to judge.
+    const asked = checks.includes("faces");
+    const boxes = asked ? (result.faces?.boxes ?? []) : [];
     return {
       model: result,
       vision: {
         status: "ok",
         safetyVerdict: result.safety.verdict,
         safetyConfidence: result.safety.confidence,
-        faceCount: result.faces ? boxes.length : null,
-        faceConfidence: result.faces ? Math.min(result.faces.confidence, ...boxes.map((b) => b.confidence)) : null,
+        faceCount: asked ? boxes.length : null,
+        faceConfidence: asked && result.faces ? Math.min(result.faces.confidence, ...boxes.map((b) => b.confidence)) : null,
         minFaceShortSideFraction: boxes.length
-          ? Math.min(...boxes.map(({ box }) => Math.min(box.width * uprightW, box.height * uprightH))) / shortSide
+          ? Math.min(1, Math.min(...boxes.map(({ box }) => Math.min(box.width * uprightW, box.height * uprightH))) / shortSide)
           : null,
         textLegibility: result.textLegibility?.score ?? null,
         textLegibilityConfidence: result.textLegibility?.confidence ?? null,
@@ -275,8 +465,9 @@ export class QaGateService {
   private async readMedia(input: QaEvaluateInput, maxBytes: number): Promise<{ bytes: Uint8Array | null; byteLength: number }> {
     const { orderId, orderGeneration, assetKind, assetSha256 } = input;
     try {
-      return await withDeadline(this.config.mediaReadTimeoutMs, async (signal) => {
+      return await withQaDeadline(this.config.mediaReadTimeoutMs, async (signal) => {
         const source = await this.deps.media.open({ orderId, orderGeneration, assetKind, assetSha256 }, { signal });
+        if (source.kind === "signed_url" && !this.isAllowedUrl(source.url)) throw new MediaOriginError();
         const stream = source.kind === "stream" ? source.stream : await this.fetchSignedUrl(source.url, { signal });
         const chunks: Uint8Array[] = [];
         let byteLength = 0;
@@ -294,59 +485,57 @@ export class QaGateService {
         }
         return { bytes, byteLength };
       });
-    } catch {
-      throw this.fail(input, "media_unavailable");
+    } catch (error) {
+      throw this.fail(input, error instanceof MediaOriginError ? "media_origin_refused" : "media_unavailable");
     }
   }
 
-  private geometryFor(input: QaEvaluateInput): QaPrintGeometry | null {
+  private isAllowedUrl(text: string): boolean {
+    if (!URL.canParse(text)) return false;
+    const url = new URL(text);
+    return this.mediaOrigins.has(url.origin) && url.username === "" && url.password === "";
+  }
+
+  private printAreaFor(input: QaEvaluateInput): QaPrintArea | null {
     if (input.assetKind !== "print_composite") return null;
     const product = Object.hasOwn(this.config.products, input.sku) ? this.config.products[input.sku] : undefined;
     const area = product && Object.hasOwn(product, input.printArea) ? product[input.printArea] : undefined;
     if (!area) throw new QaGateError("unknown_print_area");
-    return qaPrintGeometry(area, input.orientation);
+    return area;
   }
 
-  private async persist<T>(input: QaEvaluateInput, write: () => Promise<T>): Promise<T> {
+  private async persist<T>(ref: QaLogRef, call: (options: QaStoreOptions) => Promise<T>): Promise<T> {
     try {
-      return await write();
+      return await withQaDeadline(this.config.persistenceTimeoutMs, (signal) => call({ signal }));
     } catch {
-      throw this.fail(input, "persistence_failed");
+      throw this.fail(ref, "persistence_failed");
     }
   }
 
-  private fail(input: QaEvaluateInput, failure: NonNullable<QaLogEvent["failure"]>): QaGateError {
-    this.log(input, { event: "qa_failure", failure });
+  private fail(ref: QaLogRef, failure: NonNullable<QaLogEvent["failure"]>): QaGateError {
+    this.log(ref, { event: "qa_failure", failure });
     return new QaGateError(failure);
   }
 
-  private log(input: QaEvaluateInput, event: Omit<QaLogEvent, "orderId" | "orderGeneration" | "assetKind" | "assetSha256">): void {
+  private log(ref: QaLogRef, event: Omit<QaLogEvent, keyof QaLogRef>): void {
     try {
-      const { orderId, orderGeneration, assetKind, assetSha256 } = input;
-      this.deps.logger?.({ ...event, orderId, orderGeneration, assetKind, assetSha256 });
+      const { orderId, orderGeneration, assetKind, assetSha256 } = ref;
+      this.deps.logger?.({ ...event, orderId, orderGeneration, ...(assetKind && { assetKind }), assetSha256 });
     } catch {
       // A broken log sink must not change or lose a decision.
     }
   }
 }
 
-export type QaAssetDisposition = "printable" | "awaiting_review" | "needs_reupload" | "blocked";
+type QaLogRef = Pick<QaLogEvent, "orderId" | "orderGeneration" | "assetKind" | "assetSha256">;
 
-/**
- * The one question fulfilment asks. Only "printable" may go to print, only for the exact SHA-256 on
- * the decision, and only while the order is still ACTIVE at that generation. A human approval stays
- * visible as an exception row and never rewrites the gate's own outcome.
- */
-export function qaAssetDisposition(decision: QaDecisionRecord, exception: QaExceptionRecord | null): QaAssetDisposition {
-  if (decision.outcome === "auto_approve") return "printable";
-  if (decision.outcome === "reject") return "blocked";
-  if (!exception || exception.decisionId !== decision.decisionId || exception.status !== "resolved") return "awaiting_review";
-  if (exception.resolution === "approve") return "printable";
-  return exception.resolution === "request_reupload" ? "needs_reupload" : "blocked";
-}
+class MediaOriginError extends Error {}
 
-function summary(decision: QaDecisionRecord): Pick<QaLogEvent, "outcome" | "reasonCodes" | "configVersion"> {
-  return { outcome: decision.outcome, reasonCodes: decision.reasonCodes, configVersion: decision.configVersion };
+const reservationMb = (limits: { maxBytes: number; maxPixels: number }): number =>
+  qaImageMemoryMb({ byteLength: limits.maxBytes, pixels: limits.maxPixels });
+
+function summary({ outcome, reasonCodes, decision }: QaEvaluation): Pick<QaLogEvent, "outcome" | "reasonCodes" | "configVersion"> {
+  return { outcome, reasonCodes, configVersion: decision.configVersion };
 }
 
 function noVision(status: Exclude<QaVisionMeasurements["status"], "ok">): QaVisionMeasurements {
@@ -364,10 +553,8 @@ function noVision(status: Exclude<QaVisionMeasurements["status"], "ok">): QaVisi
   };
 }
 
-type Box = { x: number; y: number; width: number; height: number };
-
 /** The model sees the photo upright, while our pixels are as stored: map a face box back to them. */
-function unrotate({ x, y, width, height }: Box, header: QaImageHeader): Box {
+function unrotate({ x, y, width, height }: QaBox, header: QaImageHeader): QaBox {
   const right = 1 - x - width;
   const below = 1 - y - height;
   switch (header.exifOrientation) {
@@ -405,25 +592,6 @@ export const fetchQaSignedUrl: QaSignedUrlFetcher = async (url, { signal }) => {
   }
   return response.body;
 };
-
-class DeadlineError extends Error {}
-
-/** Rejects at the deadline even if the work ignores the abort signal. */
-async function withDeadline<T>(ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const controller = new AbortController();
-  let timer: NodeJS.Timeout | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new DeadlineError());
-      controller.abort();
-    }, ms);
-  });
-  try {
-    return await Promise.race([(async () => work(controller.signal))(), deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 class Semaphore {
   private readonly waiting: (() => void)[] = [];

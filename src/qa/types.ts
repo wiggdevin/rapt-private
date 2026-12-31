@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { QaThresholds } from "./config.js";
-import { QA_REASON_CODES, type QaReasonCode } from "./reasons.js";
+import { QaThresholdsSchema } from "./config.js";
+import { QA_REASON_CODES } from "./reasons.js";
 
 /** Opaque ids only. The pattern keeps emails, names with spaces and URLs out of records and logs. */
 export const QaOpaqueIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
@@ -43,42 +44,49 @@ export const QaEvaluateInputSchema = z
         sku: z.string().min(1).max(80),
         printArea: z.string().min(1).max(40),
         orientation: z.enum(["landscape", "portrait"]),
+        /** True when the card promises a picture of a person. */
         personalized: z.boolean(),
-        /** Required when personalized. */
+        /** Required when personalized, and then at least one. */
         expectedFaces: FaceCountSchema.optional(),
-        /** Every face, text, QR and logo box the compositor placed. Pass [] only if there are none. */
+        /**
+         * Every face, text, QR and logo box the compositor placed. The qr boxes must be in the order in
+         * which QrPayloadPort returns the payloads. Never put a payload in this input.
+         */
         criticalRegions: z.array(QaCriticalRegionSchema).max(100),
-        /** Result of scanning the QR back from the finished composite. Required if a qr region is declared. */
-        qrReadabilityScore: z.number().min(0).max(1).optional(),
       })
       .strict(),
     z.object({ ...key, assetKind: z.literal("customer_image"), expectedFaces: FaceCountSchema }).strict(),
   ])
   .superRefine((input, ctx) => {
-    if (input.assetKind === "print_composite" && input.personalized && !input.expectedFaces) {
-      ctx.addIssue({ code: "custom", path: ["expectedFaces"], message: "required for a personalized composite" });
+    const picturesPerson = input.assetKind === "customer_image" || input.personalized;
+    if (picturesPerson && !(input.expectedFaces && input.expectedFaces.min >= 1)) {
+      ctx.addIssue({ code: "custom", path: ["expectedFaces"], message: "at least one face when a person is pictured" });
     }
   });
 export type QaEvaluateInput = z.infer<typeof QaEvaluateInputSchema>;
 export type QaAssetKind = QaEvaluateInput["assetKind"];
 export const QA_ASSET_KINDS = ["print_composite", "customer_image"] as const;
 
-const measured = z.number().finite().nullable();
+/** Null means "not measured", which the rules never read as good. */
+const measured = <T extends z.ZodNumber>(domain: T): z.ZodNullable<T> => domain.nullable();
+const fraction = z.number().min(0).max(1);
+const nonNegative = z.number().finite().min(0);
+const count = z.number().int().min(0);
 
 export const QaVisionMeasurementsSchema = z
   .object({
     /** "skipped" means the pixels were already rejected, so nothing was sent to the model. */
     status: z.enum(["ok", "skipped", "unavailable", "timeout", "error", "invalid_response"]),
     safetyVerdict: z.enum(["safe", "unsafe", "uncertain"]).nullable(),
-    safetyConfidence: measured,
-    faceCount: measured,
-    faceConfidence: measured,
+    safetyConfidence: measured(fraction),
+    faceCount: measured(count),
+    faceConfidence: measured(fraction),
     /** Smallest face: its shorter side over the image's shorter side. Null when there are no faces. */
-    minFaceShortSideFraction: measured,
-    textLegibility: measured,
-    textLegibilityConfidence: measured,
-    trackability: measured,
-    trackabilityConfidence: measured,
+    minFaceShortSideFraction: measured(fraction),
+    textLegibility: measured(fraction),
+    textLegibilityConfidence: measured(fraction),
+    trackability: measured(fraction),
+    trackabilityConfidence: measured(fraction),
   })
   .strict();
 export type QaVisionMeasurements = z.infer<typeof QaVisionMeasurementsSchema>;
@@ -86,32 +94,52 @@ export type QaVisionMeasurements = z.infer<typeof QaVisionMeasurementsSchema>;
 export const QaPixelMeasurementsSchema = z
   .object({
     /** print_composite only; null for a customer image. */
-    effectiveDpi: measured,
-    aspectDeviation: measured,
-    flatBandIn: measured,
-    safeZoneContentFraction: measured,
-    shortSidePx: measured,
-    transparentFraction: measured,
-    laplacianVariance: measured,
-    meanLuma: measured,
-    lumaStdDev: measured,
-    shadowClipFraction: measured,
-    highlightClipFraction: measured,
-    dominantColorFraction: measured,
+    effectiveDpi: measured(nonNegative),
+    aspectDeviation: measured(nonNegative),
+    flatBandIn: measured(nonNegative),
+    safeZoneContentFraction: measured(fraction),
+    shortSidePx: measured(count),
+    transparentFraction: measured(fraction),
+    laplacianVariance: measured(nonNegative),
+    meanLuma: measured(nonNegative.max(255)),
+    lumaStdDev: measured(nonNegative.max(127.5)),
+    shadowClipFraction: measured(fraction),
+    highlightClipFraction: measured(fraction),
+    dominantColorFraction: measured(fraction),
   })
   .strict();
 export type QaPixelMeasurements = z.infer<typeof QaPixelMeasurementsSchema>;
 
 export const QaRegionMeasurementsSchema = z
   .object({
-    /** Declared regions plus the faces the model found. */
-    count: z.number().int().min(0),
+    /** Boxes the compositor declared, and faces the model found. */
+    declaredCount: count,
+    faceCount: count,
     /** Smallest distance to the safe line in inches; negative is outside. Null for a customer image. */
-    minSafeMarginIn: measured,
-    minLaplacianVariance: measured,
+    minSafeMarginIn: measured(z.number().finite()),
+    /** Null when there are no regions, or when one is too small to judge. */
+    minLaplacianVariance: measured(nonNegative),
   })
   .strict();
 export type QaRegionMeasurements = z.infer<typeof QaRegionMeasurementsSchema>;
+
+export const QA_QR_OUTCOMES = ["verified", "unreadable", "mismatch", "error"] as const;
+export type QaQrOutcome = (typeof QA_QR_OUTCOMES)[number];
+
+/** Results only. The payload is a key to the card: neither it nor any hash of it may appear here. */
+export const QaQrMeasurementsSchema = z
+  .object({
+    /** From the product configuration. */
+    requiredCount: count,
+    /** qr boxes in the evaluate input. */
+    declaredCount: count,
+    /** Expected payloads the order supplied; null when they were not looked up or the lookup failed. */
+    suppliedCount: measured(count),
+    /** One per declared code, in order; empty when the codes could not be checked. */
+    outcomes: z.array(z.enum(QA_QR_OUTCOMES)).max(100),
+  })
+  .strict();
+export type QaQrMeasurements = z.infer<typeof QaQrMeasurementsSchema>;
 
 /**
  * Everything the rules look at, and nothing that identifies a person: numbers and enums only.
@@ -123,7 +151,7 @@ export const QaMeasurementsSchema = z
     file: z
       .object({
         format: z.enum(["png", "jpeg"]).nullable(),
-        byteLength: z.number().int().min(0),
+        byteLength: count,
         widthPx: z.number().int().positive().nullable(),
         heightPx: z.number().int().positive().nullable(),
         exifOrientation: z.number().int().min(1).max(8).nullable(),
@@ -131,47 +159,122 @@ export const QaMeasurementsSchema = z
         fault: z.enum(QA_REASON_CODES).nullable(),
       })
       .strict(),
+    /** The product's own print limits at the time. Null for a customer image. */
+    print: z
+      .object({ requiredDpi: z.number().finite().positive(), rejectBelowDpi: z.number().finite().positive(), vendorVerified: z.boolean() })
+      .strict()
+      .nullable(),
     pixels: QaPixelMeasurementsSchema.nullable(),
     regions: QaRegionMeasurementsSchema.nullable(),
     vision: QaVisionMeasurementsSchema,
+    /** True when the asset has to show a person: every customer image and every personalized composite. */
+    picturesPerson: z.boolean(),
     expectedFaces: FaceCountSchema.nullable(),
-    qrDeclared: z.boolean(),
-    qrReadabilityScore: measured,
+    /** Null for a customer image. */
+    qr: QaQrMeasurementsSchema.nullable(),
   })
   .strict();
 export type QaMeasurements = z.infer<typeof QaMeasurementsSchema>;
 
-export type QaOutcome = "auto_approve" | "exception" | "reject";
+/** Fields that are impossible, or that contradict another field. Empty means the record can be ruled on. */
+export function qaMeasurementProblems(value: unknown): string[] {
+  const parsed = QaMeasurementsSchema.safeParse(value);
+  if (!parsed.success) return [...new Set(parsed.error.issues.map((i) => i.path.join(".") || "measurements"))];
+  const { assetKind, file, print, pixels, regions, vision, picturesPerson, expectedFaces, qr } = parsed.data;
+  const composite = assetKind === "print_composite";
+  const problems: string[] = [];
+  const expect = (ok: boolean, field: string): void => {
+    if (!ok) problems.push(field);
+  };
 
-export interface QaFinding {
-  code: QaReasonCode;
-  /** The measured field the finding is about. */
-  field: string;
-  measured: number | string | null;
-  threshold: number | string | null;
+  expect((print !== null) === composite, "print");
+  expect((qr !== null) === composite, "qr");
+  expect(composite || picturesPerson, "picturesPerson");
+  expect(!picturesPerson || (expectedFaces !== null && expectedFaces.min >= 1), "expectedFaces");
+  expect(file.fault === null || (pixels === null && regions === null), "file.fault");
+  if (pixels) {
+    expect(file.widthPx === null || file.heightPx === null || pixels.shortSidePx === null || pixels.shortSidePx === Math.min(file.widthPx, file.heightPx), "pixels.shortSidePx");
+    if (!composite) {
+      for (const field of ["effectiveDpi", "aspectDeviation", "flatBandIn", "safeZoneContentFraction"] as const) expect(pixels[field] === null, `pixels.${field}`);
+    }
+  }
+
+  const { status, ...answers } = vision;
+  expect(status === "ok" || Object.values(answers).every((v) => v === null), "vision");
+  expect(expectedFaces !== null || vision.faceCount === null, "vision.faceCount");
+  expect(vision.faceCount !== 0 || vision.minFaceShortSideFraction === null, "vision.minFaceShortSideFraction");
+  if (regions) {
+    expect(regions.faceCount === (vision.faceCount ?? 0), "regions.faceCount");
+    expect(regions.declaredCount >= (qr?.declaredCount ?? 0) && (composite || regions.declaredCount === 0), "regions.declaredCount");
+    const none = regions.declaredCount + regions.faceCount === 0;
+    expect(!none || (regions.minSafeMarginIn === null && regions.minLaplacianVariance === null), "regions");
+    expect(composite || regions.minSafeMarginIn === null, "regions.minSafeMarginIn");
+  }
+  expect(!qr || qr.outcomes.length === 0 || qr.outcomes.length === qr.declaredCount, "qr.outcomes");
+  return problems;
 }
 
+export const QA_OUTCOMES = ["auto_approve", "exception", "reject"] as const;
+export type QaOutcome = (typeof QA_OUTCOMES)[number];
+
+const FindingSchema = z
+  .object({
+    code: z.enum(QA_REASON_CODES),
+    /** The measured field the finding is about. */
+    field: z.string(),
+    measured: z.union([z.number(), z.string()]).nullable(),
+    threshold: z.union([z.number(), z.string()]).nullable(),
+  })
+  .strict();
+export type QaFinding = z.infer<typeof FindingSchema>;
+
+/**
+ * Version of the rules in rules.ts and measure.ts. Raise it whenever the same file and configuration
+ * could get another answer. Approvals name the versions they accept, so old ones do not carry over.
+ */
+export const QA_DECISION_VERSION = 1;
+
+/** Name or version of an adapter or model, never free text. */
+export const QaComponentNameSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,80}$/);
+
 /** One row of `qa_decisions`. Unique on (orderId, orderGeneration, assetSha256). */
-export interface QaDecisionRecord {
-  decisionId: string;
+export const QaDecisionRecordSchema = z
+  .object({
+    decisionId: z.string(),
+    ...key,
+    assetKind: z.enum(QA_ASSET_KINDS),
+    /** Hash of the full evaluate input, so one key can never answer for a different question. */
+    inputFingerprint: z.string(),
+    outcome: z.enum(QA_OUTCOMES),
+    reasonCodes: z.array(z.enum(QA_REASON_CODES)),
+    findings: z.array(FindingSchema),
+    measurements: QaMeasurementsSchema,
+    thresholds: QaThresholdsSchema,
+    configVersion: z.string(),
+    decisionVersion: z.number().int().positive(),
+    visionAdapterId: QaComponentNameSchema.nullable(),
+    visionAdapterVersion: QaComponentNameSchema.nullable(),
+    visionModelId: QaComponentNameSchema.nullable(),
+    visionModelVersion: QaComponentNameSchema.nullable(),
+    /** Set when the QR codes were checked. */
+    qrVerifierId: QaComponentNameSchema.nullable(),
+    /** ISO 8601 UTC. */
+    decidedAt: z.string(),
+  })
+  .strict();
+export type QaDecisionRecord = z.infer<typeof QaDecisionRecordSchema>;
+
+export interface QaAssetKey {
   orderId: string;
   orderGeneration: number;
   assetSha256: string;
-  assetKind: QaAssetKind;
-  /** Hash of the full evaluate input, so one key can never answer for a different question. */
-  inputFingerprint: string;
-  outcome: QaOutcome;
-  reasonCodes: QaReasonCode[];
-  findings: QaFinding[];
-  measurements: QaMeasurements;
-  thresholds: QaThresholds;
-  configVersion: string;
-  visionModelId: string | null;
-  visionModelVersion: string | null;
-  /** ISO 8601 UTC. */
-  decidedAt: string;
+}
+export const QaAssetKeySchema = z.object(key);
+
+export function qaDecisionKey(k: QaAssetKey): string {
+  return `${k.orderId}:${k.orderGeneration}:${k.assetSha256}`;
 }
 
-export function qaDecisionKey(k: { orderId: string; orderGeneration: number; assetSha256: string }): string {
-  return `${k.orderId}:${k.orderGeneration}:${k.assetSha256}`;
+export function qaDecisionId(k: QaAssetKey): string {
+  return `qad_${createHash("sha256").update(qaDecisionKey(k)).digest("hex").slice(0, 32)}`;
 }

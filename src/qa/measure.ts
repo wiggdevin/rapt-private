@@ -4,6 +4,7 @@ import type { QaBox, QaPixelMeasurements, QaRegionMeasurements } from "./types.j
 
 /** Values are rounded once here, so a stored record always reproduces its own decision. */
 const round = (value: number): number => Math.round(value * 1e6) / 1e6;
+const roundOrNull = (value: number | null): number | null => (value === null ? null : round(value));
 
 export interface QaLumaPlane {
   width: number;
@@ -17,6 +18,8 @@ const SAME_COLOR = 12;
 const DIFFERENT_COLOR = 24;
 const SAFE_ZONE_TILES = 16;
 const TILE_DETAIL_STDDEV = 3;
+/** Fewer Laplacian samples than this say nothing about sharpness. */
+const MIN_BLUR_SAMPLES = 64;
 
 /**
  * One pass over the pixels, composited on white the way ink meets paper. Returns the numbers plus a
@@ -57,10 +60,12 @@ export function measureQaPixels(
   const mean = sum / total;
   const geometry = context.geometry;
   const plane: QaLumaPlane = { width, height, data: luma };
-  const factor = geometry
-    ? Math.min(width / geometry.requiredWidthPx, height / geometry.requiredHeightPx)
-    : Math.max(width, height) / context.blurReferenceLongSidePx;
-  const blurPlane = shrink(plane, Math.max(1, Math.floor(factor)));
+  const photoScale = Math.min(1, context.blurReferenceLongSidePx / Math.max(width, height));
+  const blurPlane = resample(
+    plane,
+    Math.min(width, geometry ? geometry.requiredWidthPx : Math.max(1, Math.round(width * photoScale))),
+    Math.min(height, geometry ? geometry.requiredHeightPx : Math.max(1, Math.round(height * photoScale))),
+  );
 
   return {
     blurPlane,
@@ -78,7 +83,7 @@ export function measureQaPixels(
       safeZoneContentFraction: geometry ? round(safeZoneContent(plane, geometry)) : null,
       shortSidePx: Math.min(width, height),
       transparentFraction: transparent / total, // unrounded: the limit is zero, so one pixel must count
-      laplacianVariance: round(laplacianVariance(blurPlane, 0, 0, blurPlane.width, blurPlane.height)),
+      laplacianVariance: roundOrNull(laplacianVariance(blurPlane, 1, 1, blurPlane.width - 2, blurPlane.height - 2)),
       meanLuma: round(mean),
       lumaStdDev: round(Math.sqrt(Math.max(0, sumSquares / total - mean * mean))),
       shadowClipFraction: round(shadows / total),
@@ -88,18 +93,22 @@ export function measureQaPixels(
   };
 }
 
-/** Sharpness and distance to the safe line for each declared region and each face the model found. */
-export function measureQaRegions(plane: QaLumaPlane, boxes: readonly QaBox[], geometry: QaPrintGeometry | null): QaRegionMeasurements {
-  if (boxes.length === 0) return { count: 0, minSafeMarginIn: null, minLaplacianVariance: null };
-  let minVariance = Infinity;
-  let minMargin = Infinity;
-  for (const box of boxes) {
-    const x0 = Math.floor(box.x * plane.width);
-    const y0 = Math.floor(box.y * plane.height);
-    const x1 = Math.min(plane.width, Math.ceil((box.x + box.width) * plane.width));
-    const y1 = Math.min(plane.height, Math.ceil((box.y + box.height) * plane.height));
-    minVariance = Math.min(minVariance, laplacianVariance(plane, x0, y0, x1, y1));
-    if (geometry) {
+/**
+ * Sharpness and distance to the safe line for each declared region and each face the model found.
+ * One region that is too small to judge makes the whole sharpness value null, never "fine".
+ */
+export function measureQaRegions(
+  plane: QaLumaPlane,
+  boxes: { declared: readonly QaBox[]; faces: readonly QaBox[] },
+  geometry: QaPrintGeometry | null,
+): QaRegionMeasurements {
+  const all = [...boxes.declared, ...boxes.faces];
+  let minVariance: number | null = all.length > 0 ? Infinity : null;
+  let minMargin: number | null = all.length > 0 && geometry ? Infinity : null;
+  for (const box of all) {
+    const variance = interiorVariance(plane, box);
+    minVariance = variance === null || minVariance === null ? null : Math.min(minVariance, variance);
+    if (geometry && minMargin !== null) {
       const inset = geometry.bleedIn + geometry.safeInsetIn;
       minMargin = Math.min(
         minMargin,
@@ -111,45 +120,93 @@ export function measureQaRegions(plane: QaLumaPlane, boxes: readonly QaBox[], ge
     }
   }
   return {
-    count: boxes.length,
-    minSafeMarginIn: geometry ? round(minMargin) : null,
-    minLaplacianVariance: round(minVariance),
+    declaredCount: boxes.declared.length,
+    faceCount: boxes.faces.length,
+    minSafeMarginIn: roundOrNull(minMargin),
+    minLaplacianVariance: roundOrNull(minVariance),
   };
 }
 
-/** Variance of the 4-neighbour Laplacian over [x0,x1) x [y0,y1). An area too small to judge gives 0. */
-function laplacianVariance(plane: QaLumaPlane, x0: number, y0: number, x1: number, y1: number): number {
-  const { width, height, data } = plane;
-  let n = 0;
+/**
+ * Only samples that depend on nothing outside the box: a Laplacian reaches one pixel to each side,
+ * and each of those pixels was resampled from two more. Otherwise sharp surroundings would lend
+ * their detail to an empty box.
+ */
+function interiorVariance(plane: QaLumaPlane, box: QaBox): number | null {
+  const first = (start: number): number => Math.max(1, Math.ceil(start + 2.5));
+  const last = (end: number, size: number): number => Math.min(size - 2, Math.floor(end - 3.5));
+  return laplacianVariance(
+    plane,
+    first(box.x * plane.width),
+    first(box.y * plane.height),
+    last((box.x + box.width) * plane.width, plane.width),
+    last((box.y + box.height) * plane.height, plane.height),
+  );
+}
+
+/** Variance of the 4-neighbour Laplacian centred on [x0,x1] x [y0,y1]. Null if there is too little to judge. */
+function laplacianVariance(plane: QaLumaPlane, x0: number, y0: number, x1: number, y1: number): number | null {
+  const { width, data } = plane;
+  const n = Math.max(0, x1 - x0 + 1) * Math.max(0, y1 - y0 + 1);
+  if (n < MIN_BLUR_SAMPLES) return null;
   let sum = 0;
   let sumSquares = 0;
-  for (let y = Math.max(1, y0); y < Math.min(height - 1, y1); y++) {
-    for (let x = Math.max(1, x0); x < Math.min(width - 1, x1); x++) {
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
       const i = y * width + x;
       const value = data[i - 1]! + data[i + 1]! + data[i - width]! + data[i + width]! - 4 * data[i]!;
-      n++;
       sum += value;
       sumSquares += value * value;
     }
   }
-  return n < 64 ? 0 : sumSquares / n - (sum / n) ** 2;
+  return Math.max(0, sumSquares / n - (sum / n) ** 2);
 }
 
-/** Box average by a whole factor, so the blur threshold means the same at 300 and 600 dpi. */
-function shrink(plane: QaLumaPlane, factor: number): QaLumaPlane {
-  if (factor === 1) return plane;
-  const width = Math.floor(plane.width / factor);
-  const height = Math.floor(plane.height / factor);
-  const data = new Uint8Array(width * height);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      let sum = 0;
-      for (let dy = 0; dy < factor; dy++) {
-        const row = (y * factor + dy) * plane.width + x * factor;
-        for (let dx = 0; dx < factor; dx++) sum += plane.data[row + dx]!;
-      }
-      data[y * width + x] = Math.round(sum / (factor * factor));
+/** Per output pixel: the first input pixel it reads and the cubic B-spline weights from there on. */
+function splineTaps(from: number, to: number): { start: number; weights: Float64Array }[] {
+  const scale = from / to;
+  return Array.from({ length: to }, (_, i) => {
+    const center = (i + 0.5) * scale - 0.5;
+    const start = Math.floor(center - 2 * scale) + 1;
+    const weights = new Float64Array(Math.ceil(center + 2 * scale) - start);
+    let total = 0;
+    for (let k = 0; k < weights.length; k++) {
+      const d = Math.abs(start + k - center) / scale;
+      weights[k] = d < 1 ? (4 - 6 * d * d + 3 * d ** 3) / 6 : Math.max(0, 2 - d) ** 3 / 6;
+      total += weights[k]!;
     }
+    return { start, weights: weights.map((w) => w / total) };
+  });
+}
+
+/**
+ * Scales down to the reference size, so the blur threshold means the same at 300 and 600 dpi. The
+ * spline also runs at 1:1: that costs some contrast everywhere, but a filter that leaves 1:1 alone
+ * makes the score jump as soon as a file is one pixel larger than the reference.
+ */
+function resample(plane: QaLumaPlane, width: number, height: number): QaLumaPlane {
+  const columns = splineTaps(plane.width, width);
+  const rows = splineTaps(plane.height, height);
+  const narrow = new Float32Array(width * plane.height);
+  for (let y = 0; y < plane.height; y++) {
+    const row = y * plane.width;
+    for (let x = 0; x < width; x++) {
+      const { start, weights } = columns[x]!;
+      let sum = 0;
+      for (let k = 0; k < weights.length; k++) sum += weights[k]! * plane.data[row + Math.min(plane.width - 1, Math.max(0, start + k))]!;
+      narrow[y * width + x] = sum;
+    }
+  }
+  const data = new Uint8Array(width * height);
+  const line = new Float64Array(width);
+  for (let y = 0; y < height; y++) {
+    const { start, weights } = rows[y]!;
+    line.fill(0);
+    for (let k = 0; k < weights.length; k++) {
+      const row = Math.min(plane.height - 1, Math.max(0, start + k)) * width;
+      for (let x = 0; x < width; x++) line[x]! += weights[k]! * narrow[row + x]!;
+    }
+    for (let x = 0; x < width; x++) data[y * width + x] = Math.round(line[x]!);
   }
   return { width, height, data };
 }

@@ -6,14 +6,15 @@ import {
   type QaExceptionFilter,
   type QaExceptionRecord,
   type QaResolution,
+  type QaReviewEvent,
 } from "./ports.js";
-import { QaOpaqueIdSchema, qaDecisionKey, type QaDecisionRecord } from "./types.js";
+import { QaOpaqueIdSchema, qaDecisionKey, type QaAssetKey, type QaDecisionRecord } from "./types.js";
 
 /** In-memory decision store for tests and local runs. Rows are copied in and out like a database. */
 export class InMemoryQaDecisionStore implements QaDecisionStorePort {
   private readonly rows = new Map<string, QaDecisionRecord>();
 
-  async find(key: { orderId: string; orderGeneration: number; assetSha256: string }): Promise<QaDecisionRecord | null> {
+  async find(key: QaAssetKey): Promise<QaDecisionRecord | null> {
     const row = this.rows.get(qaDecisionKey(key));
     return row ? structuredClone(row) : null;
   }
@@ -28,6 +29,7 @@ export class InMemoryQaDecisionStore implements QaDecisionStorePort {
 /** In-memory exception queue. Each method is one synchronous step, matching one SQL statement or transaction. */
 export class InMemoryExceptionQueue implements ExceptionQueuePort {
   private readonly rows = new Map<string, QaExceptionRecord>();
+  private readonly events = new Map<string, QaReviewEvent[]>();
   private readonly now: () => Date;
   private readonly claimLeaseMs: number;
 
@@ -55,6 +57,7 @@ export class InMemoryExceptionQueue implements ExceptionQueuePort {
       createdAt: this.now().toISOString(),
     };
     this.rows.set(exceptionId, row);
+    this.record(exceptionId, { kind: "queued" });
     return structuredClone(row);
   }
 
@@ -63,6 +66,11 @@ export class InMemoryExceptionQueue implements ExceptionQueuePort {
     if (row.status === "resolved") throw new QaQueueError("already_resolved");
     if (row.claimedBy !== reviewerId && this.claimIsLive(row)) throw new QaQueueError("already_claimed");
     const now = this.now();
+    if (row.claimedBy !== null && row.claimedBy !== reviewerId) {
+      this.record(exceptionId, { kind: "claim_taken_over", reviewerId, previousReviewerId: row.claimedBy });
+    } else {
+      this.record(exceptionId, { kind: this.claimIsLive(row) ? "claim_extended" : "claimed", reviewerId });
+    }
     row.status = "claimed";
     row.claimedBy = reviewerId;
     row.claimedAt = now.toISOString();
@@ -84,6 +92,7 @@ export class InMemoryExceptionQueue implements ExceptionQueuePort {
     row.resolution = resolution;
     row.resolvedBy = reviewerId;
     row.resolvedAt = this.now().toISOString();
+    this.record(exceptionId, { kind: "resolved", reviewerId, resolution });
     return structuredClone(row);
   }
 
@@ -106,6 +115,16 @@ export class InMemoryExceptionQueue implements ExceptionQueuePort {
   async findByDecision(decisionId: string): Promise<QaExceptionRecord | null> {
     const row = this.rows.get(`qax_${decisionId}`);
     return row ? structuredClone(row) : null;
+  }
+
+  async history(exceptionId: string): Promise<QaReviewEvent[]> {
+    return structuredClone(this.events.get(exceptionId) ?? []);
+  }
+
+  private record(exceptionId: string, event: Pick<QaReviewEvent, "kind"> & Partial<QaReviewEvent>): void {
+    const events = this.events.get(exceptionId) ?? [];
+    events.push({ exceptionId, sequence: events.length + 1, reviewerId: null, previousReviewerId: null, resolution: null, at: this.now().toISOString(), ...event });
+    this.events.set(exceptionId, events);
   }
 
   private row(exceptionId: string, reviewerId: string): QaExceptionRecord {

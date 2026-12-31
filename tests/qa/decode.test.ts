@@ -1,7 +1,9 @@
 import { crc32, deflateSync } from "node:zlib";
+import jpegJs from "jpeg-js";
+import { PNG } from "pngjs";
 import { describe, expect, it } from "vitest";
 import { QA_DEFAULT_CONFIG } from "../../src/qa/config.js";
-import { decodeQaImage, inspectQaImage, type QaImageHeader } from "../../src/qa/decode.js";
+import { QA_DECODER_OPTIONS, decodeQaImage, inspectQaImage, type QaImageHeader } from "../../src/qa/decode.js";
 import { gradient, mosaic, sofOffset, toJpeg, toPng, withExifOrientation } from "./images.js";
 
 const limits = { maxPixels: 16_000_000, maxJpegScans: 32 };
@@ -125,6 +127,39 @@ describe("decoding", () => {
     // A cut-off JPEG with an end marker glued on gets past the header walk but not the decoder.
     const cut = Uint8Array.from([...jpg.subarray(0, Math.floor(jpg.length * 0.7)), 0xff, 0xd9]);
     expect(await decode(cut)).toBe("decode_failed");
+  });
+
+  it("runs both decoders in their strict mode", async () => {
+    expect(QA_DECODER_OPTIONS.jpeg.tolerantDecoding).toBe(false);
+    expect(QA_DECODER_OPTIONS.png.checkCRC).toBe(true);
+
+    // Only the stored checksum of the pixel data is wrong, so nothing but the CRC check can notice.
+    const badCrc = png.slice();
+    badCrc[badCrc.length - 12 - 1]! ^= 0xff; // the 12 bytes after it are the IEND chunk
+    expect(PNG.sync.read(Buffer.from(badCrc), { checkCRC: false }).width).toBe(96);
+    expect(await decode(badCrc)).toBe("decode_failed");
+
+    // An 8x8 grey JPEG whose restart interval claims one block more than the image has.
+    const segment = (marker: number, ...data: number[]) => [0xff, marker, (data.length + 2) >> 8, (data.length + 2) & 255, ...data];
+    const oneCode = [1, ...Array<number>(15).fill(0), 0];
+    const damaged = Uint8Array.from([
+      0xff, 0xd8,
+      ...segment(0xdb, 0, ...Array<number>(64).fill(1)),
+      ...segment(0xc0, 8, 0, 8, 0, 8, 1, 1, 0x11, 0),
+      ...segment(0xc4, 0x00, ...oneCode),
+      ...segment(0xc4, 0x10, ...oneCode),
+      ...segment(0xdd, 0, 2),
+      ...segment(0xda, 1, 1, 0, 0, 63, 0),
+      0x0f, 0xff, 0xd9,
+    ]);
+    expect(jpegJs.decode(damaged, { tolerantDecoding: true }).width).toBe(8);
+    expect(await decode(damaged)).toBe("decode_failed");
+  });
+
+  it("refuses pixels whose size is not what the header said", async () => {
+    for (const size of [{ widthPx: 64, heightPx: 96 }, { widthPx: 96, heightPx: 63 }, { widthPx: 95, heightPx: 64 }]) {
+      expect(await decodeQaImage(png, { format: "png", exifOrientation: null, ...size }, decodeLimits)).toEqual({ ok: false, fault: "decode_failed" });
+    }
   });
 
   it("does not inflate more than the header allows", async () => {

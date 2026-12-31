@@ -46,6 +46,10 @@ export const QA_REASONS = {
   decode_timeout: exception("Decoding took too long", "The gate could not measure this image. Check it by eye."),
   decode_resource_limit: exception("Decoding needed too much memory", "The gate could not measure this image. Check it by eye."),
   measurement_missing: exception("A check could not be measured", "At least one required check has no value. Check it by eye."),
+  measurement_invalid: exception(
+    "Measured values contradict each other",
+    "A value is impossible or two values disagree. Check it by eye and report it: this is a bug.",
+  ),
 
   // Print geometry
   dpi_far_below_minimum: reject("Resolution far too low", "Will print visibly pixelated."),
@@ -69,7 +73,10 @@ export const QA_REASONS = {
   shadows_clipped: exception("Shadows are solid black", "Check for lost detail in dark areas."),
   highlights_clipped: exception("Highlights are blown out", "Check for lost detail in light areas."),
   qr_unverified: exception("QR code was not scanned", "Scan the QR on the proof before approving."),
-  qr_low_readability: exception("QR code may not scan", "Scan the QR on the proof before approving."),
+  qr_count_mismatch: exception("Wrong number of QR codes", "Compare the QR codes on the card with what this product should carry."),
+  qr_unreadable: exception("QR code cannot be read", "Scan the QR on the proof with a phone. Approve only if it opens the right card."),
+  qr_verifier_error: exception("QR check failed", "Scan the QR on the proof before approving."),
+  qr_mismatch: reject("QR code belongs to something else", "The code opens the wrong card. Never print it; render again."),
 
   // Vision model
   model_unavailable: exception("No vision model result", "Do the full visual check: safety, faces, text and AR target."),
@@ -83,6 +90,12 @@ export const QA_REASONS = {
   face_too_small: exception("A face is too small", "Judge whether the person is recognisable at card size."),
   text_illegible: exception("Text may be unreadable", "Read every line on the card."),
   ar_trackability_low: exception("AR may not lock on", "Test the proof with the AR player."),
+
+  // Approval policy
+  approval_not_qualified: exception(
+    "Automatic approval is not switched on",
+    "Every check passed, but the gate is not yet qualified to approve this alone. Do the full visual check.",
+  ),
 } as const satisfies Record<string, QaReasonDefinition>;
 
 export type QaReasonCode = keyof typeof QA_REASONS;

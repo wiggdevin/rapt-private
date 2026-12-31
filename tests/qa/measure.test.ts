@@ -3,7 +3,7 @@ import { QA_DEFAULT_CONFIG, qaPrintGeometry } from "../../src/qa/config.js";
 import type { QaRaster } from "../../src/qa/decode.js";
 import { measureQaPixels, measureQaRegions } from "../../src/qa/measure.js";
 import { decideQa } from "../../src/qa/rules.js";
-import type { QaMeasurements } from "../../src/qa/types.js";
+import type { QaBox, QaMeasurements } from "../../src/qa/types.js";
 import { blur, flat, gradient, mosaic, overlay, paint } from "./images.js";
 import { goodMeasurements } from "./records.js";
 
@@ -16,9 +16,14 @@ const pixels = (image: QaRaster, g: typeof geometry | null = geometry) =>
 
 /** Measures an image and rules on it with the shipped thresholds, everything else being fine. */
 function codes(image: QaRaster, assetKind: QaMeasurements["assetKind"] = "print_composite"): string[] {
-  const base = goodMeasurements(assetKind);
-  return decideQa({ ...base, pixels: pixels(image, assetKind === "print_composite" ? geometry : null) }, QA_DEFAULT_CONFIG).reasonCodes;
+  return rule(image, pixels(image, assetKind === "print_composite" ? geometry : null), assetKind).reasonCodes;
 }
+function rule(image: QaRaster, measured: QaMeasurements["pixels"], assetKind: QaMeasurements["assetKind"] = "print_composite") {
+  const base = goodMeasurements(assetKind);
+  const file = { ...base.file, widthPx: image.widthPx, heightPx: image.heightPx };
+  return decideQa({ ...base, file, pixels: measured }, QA_DEFAULT_CONFIG.thresholds[assetKind]);
+}
+const declared = (...boxes: QaBox[]) => ({ declared: boxes, faces: [] });
 
 const good = mosaic(W, H);
 
@@ -79,11 +84,11 @@ describe("bleed and safe zone", () => {
 
   it("measures how far critical boxes are inside the safe line", () => {
     const { blurPlane } = measureQaPixels(mosaic(W, H), { geometry, blurReferenceLongSidePx: 1600 });
-    const box = (x: number) => [{ x, y: 0.4, width: 0.2, height: 0.2 }];
+    const box = (x: number) => declared({ x, y: 0.4, width: 0.2, height: 0.2 });
     expect(measureQaRegions(blurPlane, box(0.25 / 7.25), geometry).minSafeMarginIn).toBeCloseTo(0, 6);
     expect(measureQaRegions(blurPlane, box(0), geometry).minSafeMarginIn).toBe(-0.25);
     expect(measureQaRegions(blurPlane, box(0.8), geometry).minSafeMarginIn).toBe(-0.25);
-    expect(measureQaRegions(blurPlane, [], geometry)).toEqual({ count: 0, minSafeMarginIn: null, minLaplacianVariance: null });
+    expect(measureQaRegions(blurPlane, declared(), geometry)).toEqual({ declaredCount: 0, faceCount: 0, minSafeMarginIn: null, minLaplacianVariance: null });
   });
 });
 
@@ -97,16 +102,16 @@ describe("blur, exposure and blank output", () => {
     const soft = blur(sharp, 4);
     const ruling = (image: QaRaster) => {
       const measured = { ...measureQaPixels(image, context).pixels, effectiveDpi: 300 };
-      return decideQa({ ...goodMeasurements(), pixels: measured }, QA_DEFAULT_CONFIG).reasonCodes;
+      return rule(image, measured).reasonCodes;
     };
     expect(ruling(sharp)).toEqual([]);
     expect(ruling(soft)).toEqual(["image_blurry"]);
 
     const halfSoft = { ...sharp, rgba: sharp.rgba.map((v, i) => ((i >> 2) % w < w / 2 ? soft.rgba[i]! : v)) };
     const { blurPlane } = measureQaPixels(halfSoft, context);
-    const at = (x: number) => measureQaRegions(blurPlane, [{ x, y: 0.4, width: 0.2, height: 0.2 }], small).minLaplacianVariance!;
+    const at = (x: number) => measureQaRegions(blurPlane, declared({ x, y: 0.4, width: 0.2, height: 0.2 }), small).minLaplacianVariance!;
     expect(at(0.1)).toBeLessThan(25);
-    expect(at(0.7)).toBeGreaterThan(100);
+    expect(at(0.7)).toBeGreaterThan(75);
   });
 
   it("judges blur at print size, so 600 dpi is not called blurry", () => {
@@ -134,7 +139,8 @@ describe("blur, exposure and blank output", () => {
 
   it("rejects blank output and escalates nearly blank output", () => {
     for (const color of [[255, 255, 255], [0, 0, 0], [180, 40, 60]] as const) {
-      expect(decideQa({ ...goodMeasurements(), pixels: pixels(flat(W, H, [...color])) }, QA_DEFAULT_CONFIG).outcome).toBe("reject");
+      const blank = flat(W, H, [...color]);
+      expect(rule(blank, pixels(blank)).outcome).toBe("reject");
     }
     const smallArt = overlay(good, (x, y) => Math.abs(x - W / 2) > W * 0.17 || Math.abs(y - H / 2) > H * 0.17, [200, 200, 200, 255]);
     expect(codes(smallArt)).toContain("nearly_single_color");
@@ -145,6 +151,102 @@ describe("blur, exposure and blank output", () => {
     expect(codes(mosaic(1600, 1200), "customer_image")).toEqual([]);
     expect(codes(mosaic(1200, 900), "customer_image")).toEqual(["image_low_resolution"]);
     expect(codes(mosaic(500, 400), "customer_image")).toEqual(["image_too_small"]);
+  });
+});
+
+describe("sharpness of a region", () => {
+  const context = { geometry, blurReferenceLongSidePx: 1600 };
+  const box: QaBox = { x: 1280 / W, y: 800 / H, width: 150 / W, height: 150 / H };
+
+  it("looks only inside the box: a blank box in sharp surroundings has no detail", () => {
+    for (const padding of [0, 2]) {
+      const inside = (x: number, y: number) => x >= 1280 - padding && x < 1430 + padding && y >= 800 - padding && y < 950 + padding;
+      const { blurPlane } = measureQaPixels(overlay(good, inside, [255, 255, 255, 255]), context);
+      expect(measureQaRegions(blurPlane, declared(box), geometry).minLaplacianVariance).toBe(0);
+      expect(measureQaRegions(blurPlane, { declared: [], faces: [box] }, geometry).minLaplacianVariance).toBe(0);
+    }
+  });
+
+  it("holds after scaling down and for boxes that do not end on a pixel", () => {
+    const small = qaPrintGeometry({ ...area, requiredDpi: 40 }, "landscape"); // 290 x 210
+    for (const [w, h] of [[290, 210], [391, 283], [580, 420], [1013, 734]] as const) {
+      const blank: QaBox = { x: 0.3003, y: 0.4007, width: 0.1511, height: 0.2203 };
+      const inside = (x: number, y: number) =>
+        x + 0.5 >= blank.x * w && x + 0.5 <= (blank.x + blank.width) * w && y + 0.5 >= blank.y * h && y + 0.5 <= (blank.y + blank.height) * h;
+      const { blurPlane } = measureQaPixels(overlay(mosaic(w, h), inside, [255, 255, 255, 255]), { ...context, geometry: small });
+      expect(measureQaRegions(blurPlane, declared(blank), small).minLaplacianVariance, `${w}x${h}`).toBe(0);
+    }
+  });
+
+  it("does not judge a box with too few pixels, and one such box is enough to leave the result open", () => {
+    const { blurPlane } = measureQaPixels(good, context);
+    const sized = (px: number): QaBox => ({ x: 600 / W, y: 600 / H, width: px / W, height: px / H });
+    expect(measureQaRegions(blurPlane, declared(sized(13)), geometry).minLaplacianVariance).toBeNull(); // 7 x 7 samples
+    expect(measureQaRegions(blurPlane, declared(sized(14)), geometry).minLaplacianVariance).not.toBeNull(); // 8 x 8 = 64
+    expect(measureQaRegions(blurPlane, declared(box, sized(5)), geometry).minLaplacianVariance).toBeNull();
+    expect(measureQaRegions(blurPlane, declared(sized(5), box), geometry)).toMatchObject({ declaredCount: 2, minLaplacianVariance: null });
+  });
+});
+
+describe("blur score across sizes", () => {
+  const small = qaPrintGeometry({ ...area, requiredDpi: 40 }, "landscape"); // reference 290 x 210
+  /** The same picture cut to size, as in the review: only a column or two of content differs. */
+  const crop = (image: QaRaster, w: number, h: number) => paint(w, h, (x, y) => {
+    const o = (y * image.widthPx + x) * 4;
+    return [image.rgba[o]!, image.rgba[o + 1]!, image.rgba[o + 2]!];
+  });
+  /** Largest ratio between neighbours. It was 9 for the review's picture; at exactly 1:1 about 1.16 remains. */
+  const steps = (values: number[]) => values.slice(1).map((v, i) => Math.max(v, values[i]!) / Math.min(v, values[i]!));
+
+  it.each([
+    ["1x", 290, 210, 0],
+    ["2x, blurred", 580, 420, 3],
+    ["3x", 870, 630, 0],
+  ])("print composite: no jump around %s", (_name, w, h, radius) => {
+    const full = mosaic(w + 3, h + 3, 12);
+    const picture = radius ? blur(full, radius) : full;
+    const score = (dw: number, dh: number) =>
+      measureQaPixels(crop(picture, w + dw, h + dh), { geometry: small, blurReferenceLongSidePx: 1600 }).pixels.laplacianVariance!;
+    for (const values of [[-3, -2, -1, 0, 1, 2, 3].map((d) => score(d, 0)), [-3, -2, -1, 0, 1, 2, 3].map((d) => score(d, d))]) {
+      expect(Math.max(...steps(values)), values.join(" ")).toBeLessThan(1.2);
+    }
+  });
+
+  it("customer photo: no jump around the reference size and its double", () => {
+    for (const size of [240, 480]) {
+      const picture = mosaic(size + 3, 180, 10);
+      const values = [-3, -2, -1, 0, 1, 2, 3].map((d) =>
+        measureQaPixels(crop(picture, size + d, 180), { geometry: null, blurReferenceLongSidePx: 240 }).pixels.laplacianVariance!);
+      expect(Math.max(...steps(values)), values.join(" ")).toBeLessThan(1.2);
+    }
+  });
+});
+
+describe("exact pixel limits", () => {
+  const grey = (v: number): [number, number, number] => [v, v, v];
+  /** Every other column has the first value. */
+  const stripes = (a: number, b: number) => pixels(paint(100, 80, (x) => grey(x % 2 ? b : a)), null);
+
+  it("clips at 3 and 252", () => {
+    expect([stripes(3, 128).shadowClipFraction, stripes(4, 128).shadowClipFraction]).toEqual([0.5, 0]);
+    expect([stripes(252, 128).highlightClipFraction, stripes(251, 128).highlightClipFraction]).toEqual([0.5, 0]);
+  });
+
+  it("counts a colour as the same up to a distance of 12", () => {
+    // Columns: two thirds 100, one third 100 + d. The most common colour is exactly 100.
+    const share = (d: number) => pixels(paint(99, 80, (x) => grey(x % 3 ? 100 : 100 + d)), null).dominantColorFraction;
+    expect([share(12), share(13)]).toEqual([1, 0.666667]);
+  });
+
+  it("ends a flat band only where the content differs by more than 24", () => {
+    const band = (d: number) => pixels(paint(W / 5, H / 5, (x, y) => grey(y < 30 ? 100 : 100 + d + (x % 2) * 30))).flatBandIn;
+    expect([band(24), band(25)]).toEqual([0, 0.5]);
+  });
+
+  it("calls a tile empty below a spread of 3", () => {
+    const share = (spread: number) => pixels(paint(W / 5, H / 5, (x) => grey(x % 2 ? 100 + 2 * spread : 100))).safeZoneContentFraction;
+    // Tiles are 25 pixels wide, so stripes 6 apart spread 2.998 and stripes 7 apart 3.497.
+    expect([share(3), share(3.5)]).toEqual([0, 1]);
   });
 });
 

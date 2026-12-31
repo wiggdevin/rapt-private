@@ -5,6 +5,8 @@ import type { VisionModelPort, VisionModelRequest, VisionModelResult } from "./p
  * through every image it is asked about.
  */
 export class FakeVisionModel implements VisionModelPort {
+  readonly adapterId = "fake-adapter";
+  readonly adapterVersion = "test-1";
   readonly requests: VisionModelRequest[] = [];
 
   /** Pass a result, or a function to fail, hang or return nonsense. Default: a clean one-face pass. */

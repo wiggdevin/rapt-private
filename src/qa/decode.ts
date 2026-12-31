@@ -136,6 +136,12 @@ function readTiffOrientation(view: DataView, start: number, length: number): num
   return null;
 }
 
+/** Strict on purpose: a damaged file must be refused, not filled in with grey and judged. */
+export const QA_DECODER_OPTIONS = {
+  jpeg: { useTArray: true, formatAsRGBA: true, tolerantDecoding: false },
+  png: { checkCRC: true },
+} as const;
+
 /**
  * Runs in a worker thread with an empty environment. Both decoders are synchronous, so a thread we
  * can terminate is the only real time limit. It is a source string because the worker has to start
@@ -148,10 +154,9 @@ try {
   const lib = require(w.libPath);
   const out = w.format === "jpeg"
     ? lib.decode(w.bytes, {
-        useTArray: true, formatAsRGBA: true, tolerantDecoding: false,
-        maxResolutionInMP: w.maxPixels / 1e6, maxMemoryUsageInMB: w.maxMemoryMb,
+        ...w.options, maxResolutionInMP: w.maxPixels / 1e6, maxMemoryUsageInMB: w.maxMemoryMb,
       })
-    : lib.PNG.sync.read(Buffer.from(w.bytes.buffer, w.bytes.byteOffset, w.bytes.byteLength), { checkCRC: true });
+    : lib.PNG.sync.read(Buffer.from(w.bytes.buffer, w.bytes.byteOffset, w.bytes.byteLength), w.options);
   let data = out.data;
   if (data.byteLength !== data.buffer.byteLength) data = new Uint8Array(data);
   const rgba = new Uint8Array(data.buffer);
@@ -188,6 +193,7 @@ export async function decodeQaImage(
         workerData: {
           bytes,
           format: header.format,
+          options: QA_DECODER_OPTIONS[header.format],
           libPath: require.resolve(header.format === "jpeg" ? "jpeg-js" : "pngjs"),
           maxPixels: limits.maxPixels,
           maxMemoryMb: limits.maxDecodeMemoryMb,

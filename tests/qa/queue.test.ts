@@ -1,31 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { QA_DEFAULT_CONFIG, qaConfigVersion } from "../../src/qa/config.js";
 import { InMemoryExceptionQueue } from "../../src/qa/memory.js";
 import type { QaReasonCode } from "../../src/qa/reasons.js";
-import { qaAssetDisposition } from "../../src/qa/service.js";
 import type { QaDecisionRecord } from "../../src/qa/types.js";
-import { goodMeasurements } from "./records.js";
+import { decisionFor } from "./records.js";
 
-function decision(n: number, over: Partial<QaDecisionRecord> = {}): QaDecisionRecord {
-  return {
-    decisionId: `qad_${n}`,
-    orderId: `ord-${n}`,
-    orderGeneration: 1,
-    assetSha256: "a".repeat(64),
-    assetKind: "print_composite",
-    inputFingerprint: "f",
-    outcome: "exception",
-    reasonCodes: ["image_blurry"],
-    findings: [],
-    measurements: goodMeasurements(),
-    thresholds: QA_DEFAULT_CONFIG.thresholds.print_composite,
-    configVersion: qaConfigVersion(QA_DEFAULT_CONFIG),
-    visionModelId: null,
-    visionModelVersion: null,
-    decidedAt: "2027-01-10T12:00:00.000Z",
-    ...over,
-  };
-}
+/** The queue does not look at measurements, so these rows only need a reason. */
+const decision = (n: number, over: Partial<QaDecisionRecord> = {}): QaDecisionRecord => ({
+  ...decisionFor(n),
+  decisionId: `qad_${n}`,
+  outcome: "exception",
+  reasonCodes: ["image_blurry"],
+  ...over,
+});
 
 function setup() {
   let nowMs = Date.UTC(2027, 0, 10, 12);
@@ -69,6 +55,33 @@ describe("InMemoryExceptionQueue", () => {
     await expect(queue.claim(exceptionId, "rev-2")).rejects.toEqual(code("already_resolved"));
   });
 
+  it("keeps every reviewer in an append-only history", async () => {
+    const { queue, advance } = setup();
+    const { exceptionId } = await queue.enqueue(decision(1));
+    await queue.enqueue(decision(1));
+    await queue.claim(exceptionId, "rev-1");
+    advance(30_000);
+    await queue.claim(exceptionId, "rev-1");
+    await expect(queue.claim(exceptionId, "rev-2")).rejects.toEqual(code("already_claimed"));
+    advance(60_000);
+    await queue.claim(exceptionId, "rev-2");
+    await queue.resolve(exceptionId, "rev-2", "approve");
+    await queue.resolve(exceptionId, "rev-2", "approve");
+
+    const history = await queue.history(exceptionId);
+    expect(history.map((e) => [e.sequence, e.kind, e.reviewerId, e.previousReviewerId, e.resolution])).toEqual([
+      [1, "queued", null, null, null],
+      [2, "claimed", "rev-1", null, null],
+      [3, "claim_extended", "rev-1", null, null],
+      [4, "claim_taken_over", "rev-2", "rev-1", null],
+      [5, "resolved", "rev-2", null, "approve"],
+    ]);
+    expect(history[3]!.at).toBe("2027-01-10T12:01:30.000Z");
+    history.length = 0;
+    expect(await queue.history(exceptionId)).toHaveLength(5);
+    expect(await queue.history("qax_nope")).toEqual([]);
+  });
+
   it("will not approve bytes that are not the expected asset", async () => {
     const { queue } = setup();
     const { exceptionId } = await queue.enqueue(decision(1, { reasonCodes: ["asset_hash_mismatch"] }));
@@ -102,23 +115,5 @@ describe("InMemoryExceptionQueue", () => {
     await queue.resolve("qax_qad_1", "rev-1", "reject");
     expect(orders(await queue.list())).toEqual(["ord-2", "ord-3"]);
     expect(orders(await queue.list({ statuses: ["resolved"] }))).toEqual(["ord-1"]);
-  });
-});
-
-describe("qaAssetDisposition", () => {
-  it("is printable only after an automatic or a human approval of this very decision", async () => {
-    expect(qaAssetDisposition(decision(1, { outcome: "auto_approve", reasonCodes: [] }), null)).toBe("printable");
-    expect(qaAssetDisposition(decision(1, { outcome: "reject", reasonCodes: ["image_blank"] }), null)).toBe("blocked");
-    expect(qaAssetDisposition(decision(1), null)).toBe("awaiting_review");
-
-    const expected = { approve: "printable", reject: "blocked", request_reupload: "needs_reupload" } as const;
-    for (const [resolution, disposition] of Object.entries(expected)) {
-      const { queue } = setup();
-      const { exceptionId } = await queue.enqueue(decision(1));
-      expect(qaAssetDisposition(decision(1), await queue.claim(exceptionId, "rev-1"))).toBe("awaiting_review");
-      const row = await queue.resolve(exceptionId, "rev-1", resolution as keyof typeof expected);
-      expect(qaAssetDisposition(decision(1), row)).toBe(disposition);
-      expect(qaAssetDisposition(decision(2), row)).toBe("awaiting_review");
-    }
   });
 });

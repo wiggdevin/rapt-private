@@ -1,11 +1,13 @@
 import { z } from "zod";
-import { QaConfigSchema, qaConfigVersion, type QaConfig, type QaThresholds } from "./config.js";
-import { decideQa } from "./rules.js";
-import { QaMeasurementsSchema, type QaAssetKind } from "./types.js";
+import { QaConfigSchema, qaConfigVersion, qaContentHash, type QaConfig, type QaThresholds } from "./config.js";
+import { ruleOnValidQa } from "./rules.js";
+import { QaMeasurementsSchema, qaMeasurementProblems, type QaAssetKind, type QaMeasurements } from "./types.js";
 
 /** One labelled example. "bad" means a person would not have mailed this card. */
 export const QaCalibrationRecordSchema = z
   .object({
+    /** "physical_proof": a printed card that a person judged by hand. Only those count for a release. */
+    source: z.enum(["synthetic", "physical_proof"]),
     label: z.enum(["good", "bad"]),
     /** Short slug naming the defect, for the report. Never a name or free text. */
     defect: z.string().regex(/^[a-z0-9_]{1,60}$/).optional(),
@@ -33,12 +35,23 @@ export interface QaCalibrationReport {
   falseApprovedDefects: string[];
 }
 
+/** Records are often shared between sweeps, so each one is checked for contradictions only once. */
+const checked = new WeakSet<QaMeasurements>();
+function requireValid(measurements: QaMeasurements): void {
+  if (checked.has(measurements)) return;
+  const problems = qaMeasurementProblems(measurements);
+  if (problems.length > 0) throw new Error(`calibration record contradicts itself: ${problems.join(", ")}`);
+  checked.add(measurements);
+}
+
+/** Judges the checks alone. The approval policy is a separate switch and plays no part here. */
 export function evaluateQaCalibration(records: readonly QaCalibrationRecord[], config: QaConfig): QaCalibrationReport {
   let bad = 0;
   let autoApproved = 0;
   const missed: string[] = [];
   for (const record of records) {
-    const approved = decideQa(record.measurements, config).outcome === "auto_approve";
+    requireValid(record.measurements);
+    const approved = ruleOnValidQa(record.measurements, config.thresholds[record.measurements.assetKind]).outcome === "auto_approve";
     if (approved) autoApproved++;
     if (record.label === "bad") {
       bad++;
@@ -81,16 +94,39 @@ function upperBound95(misses: number, n: number): number {
   return high;
 }
 
+/** The upper bound on the false-approve rate that a release has to show, per asset kind. */
+export const QA_RELEASE_MAX_FALSE_APPROVE = 0.01;
+
+export interface QaReleaseEvidence {
+  assetKind: QaAssetKind;
+  /** Physical proofs only, and each distinct set of measurements once. */
+  report: QaCalibrationReport;
+  /** Synthetic and repeated records that were left out. */
+  ignored: number;
+  /**
+   * True when the bound is under the limit, which takes about 300 bad proofs without a miss. It is
+   * necessary, not sufficient: see "Release qualification" in docs/qa/README.md.
+   */
+  meetsBound: boolean;
+}
+
+export function qaReleaseEvidence(records: readonly QaCalibrationRecord[], config: QaConfig, assetKind: QaAssetKind): QaReleaseEvidence {
+  const ofKind = records.filter((r) => r.measurements.assetKind === assetKind);
+  const distinct = new Map(ofKind.filter((r) => r.source === "physical_proof").map((r) => [`${r.label} ${qaContentHash(r.measurements)}`, r]));
+  const report = evaluateQaCalibration([...distinct.values()], config);
+  return { assetKind, report, ignored: ofKind.length - distinct.size, meetsBound: report.falseApproveUpperBound95 < QA_RELEASE_MAX_FALSE_APPROVE };
+}
+
 export type QaThresholdName = keyof QaThresholds;
 
-/** Thresholds that decide between approve and exception, with one step in the looser direction. */
+/**
+ * Thresholds that decide between approve and exception, with one step in the looser direction.
+ * minSafeMarginIn is not here: at 0 it is already as loose as the configuration allows.
+ */
 export const QA_LOOSER_STEP: Partial<Record<QaThresholdName, number>> = {
-  minDpi: -10,
   maxAspectDeviation: 0.002,
   maxFlatBandIn: 0.01,
   minSafeZoneContentFraction: -0.01,
-  minSafeMarginIn: -0.02,
-  minQrReadability: -0.02,
   minTextLegibility: -0.02,
   minTrackability: -0.02,
   minShortSidePx: -40,
@@ -107,8 +143,7 @@ export const QA_LOOSER_STEP: Partial<Record<QaThresholdName, number>> = {
 };
 
 const COMPOSITE_ONLY: readonly QaThresholdName[] = [
-  "minDpi", "maxAspectDeviation", "maxFlatBandIn", "minSafeZoneContentFraction", "minSafeMarginIn",
-  "minQrReadability", "minTextLegibility", "minTrackability",
+  "maxAspectDeviation", "maxFlatBandIn", "minSafeZoneContentFraction", "minTextLegibility", "minTrackability",
 ];
 
 export function qaSweepableThresholds(assetKind: QaAssetKind): QaThresholdName[] {

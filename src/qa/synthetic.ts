@@ -1,9 +1,10 @@
 import type { QaCalibrationRecord } from "./calibration.js";
-import type { QaMeasurements, QaPixelMeasurements, QaRegionMeasurements, QaVisionMeasurements } from "./types.js";
+import type { QaMeasurements, QaPixelMeasurements, QaQrMeasurements, QaRegionMeasurements, QaVisionMeasurements } from "./types.js";
 
 /**
- * The bundled labelled set: invented measured values, no images and no people. It proves that the
- * rules and default thresholds are wired correctly. It says nothing about real proof prints.
+ * The bundled regression set: invented measured values, no images and no people. It proves that the
+ * rules and default thresholds are wired correctly. It says nothing about real proof prints, and its
+ * records are marked "synthetic" so they can never count towards a release.
  *
  * The numbers below are written out on purpose instead of being derived from QA_DEFAULT_CONFIG, so
  * loosening a default makes a "just past the line" bad record pass and fails the calibration test.
@@ -13,7 +14,7 @@ type Change = {
   pixels?: Partial<QaPixelMeasurements>;
   regions?: Partial<QaRegionMeasurements>;
   vision?: Partial<QaVisionMeasurements>;
-  qrReadabilityScore?: number;
+  qr?: Partial<QaQrMeasurements>;
 };
 
 const COMPOSITE_DEFECTS: Record<string, Change> = {
@@ -28,8 +29,12 @@ const COMPOSITE_DEFECTS: Record<string, Change> = {
   safe_zone_empty: { pixels: { safeZoneContentFraction: 0 } },
   region_just_past_safe_line: { regions: { minSafeMarginIn: -0.01 } },
   region_in_bleed: { regions: { minSafeMarginIn: -0.2 } },
-  qr_just_unreadable: { qrReadabilityScore: 0.94 },
-  qr_unreadable: { qrReadabilityScore: 0.3 },
+  qr_unreadable: { qr: { outcomes: ["unreadable"] } },
+  qr_wrong_card: { qr: { outcomes: ["mismatch"] } },
+  qr_check_failed: { qr: { outcomes: ["error"] } },
+  qr_not_checked: { qr: { suppliedCount: null, outcomes: [] } },
+  qr_missing: { qr: { declaredCount: 0, suppliedCount: null, outcomes: [] } },
+  qr_one_too_many: { qr: { declaredCount: 2, suppliedCount: null, outcomes: [] } },
   text_just_illegible: { vision: { textLegibility: 0.89 } },
   text_illegible: { vision: { textLegibility: 0.4 } },
   tracking_just_weak: { vision: { trackability: 0.69 } },
@@ -100,7 +105,8 @@ function goodRecord(random: () => number, assetKind: QaMeasurements["assetKind"]
       highlightClipFraction: between(0, 0.3),
       dominantColorFraction: between(0.05, 0.6),
     },
-    regions: { count: faces, minSafeMarginIn: composite ? between(0.02, 1) : null, minLaplacianVariance: between(45, 700) },
+    print: composite ? { requiredDpi: 300, rejectBelowDpi: 150, vendorVerified: true } : null,
+    regions: { declaredCount: composite ? 3 : 0, faceCount: faces, minSafeMarginIn: composite ? between(0.02, 1) : null, minLaplacianVariance: between(45, 700) },
     vision: {
       status: "ok",
       safetyVerdict: "safe",
@@ -113,20 +119,25 @@ function goodRecord(random: () => number, assetKind: QaMeasurements["assetKind"]
       trackability: composite ? between(0.78, 1) : null,
       trackabilityConfidence: composite ? between(0.93, 1) : null,
     },
+    picturesPerson: true,
     expectedFaces: { min: faces, max: faces },
-    qrDeclared: composite,
-    qrReadabilityScore: composite ? between(0.97, 1) : null,
+    qr: composite ? { requiredCount: 1, declaredCount: 1, suppliedCount: 1, outcomes: ["verified"] } : null,
   };
 }
 
+/** Keeps the counts and sizes that describe the same thing equal, or the rules would call the record invalid. */
 function apply(record: QaMeasurements, change: Change): QaMeasurements {
+  const vision = { ...record.vision, ...change.vision };
+  const regions = { ...record.regions!, ...change.regions, faceCount: vision.faceCount ?? 0 };
+  const noRegions = regions.declaredCount + regions.faceCount === 0;
+  const shortSidePx = change.pixels?.shortSidePx;
   return {
     ...record,
-    file: { ...record.file, ...change.file },
+    file: { ...record.file, ...(shortSidePx && { widthPx: shortSidePx * 2, heightPx: shortSidePx }), ...change.file },
     pixels: { ...record.pixels!, ...change.pixels },
-    regions: { ...record.regions!, ...change.regions },
-    vision: { ...record.vision, ...change.vision },
-    qrReadabilityScore: change.qrReadabilityScore ?? record.qrReadabilityScore,
+    regions: noRegions ? { ...regions, minSafeMarginIn: null, minLaplacianVariance: null } : regions,
+    vision,
+    qr: record.qr && { ...record.qr, ...change.qr },
   };
 }
 
@@ -143,16 +154,16 @@ export function syntheticQaCalibrationSet(): QaCalibrationRecord[] {
   const records: QaCalibrationRecord[] = [];
   const addBad = (assetKind: QaMeasurements["assetKind"], defects: Record<string, Change>): void => {
     for (const [defect, change] of Object.entries(defects)) {
-      records.push({ label: "bad", defect, measurements: apply(goodRecord(random, assetKind), change) });
+      records.push({ source: "synthetic", label: "bad", defect, measurements: apply(goodRecord(random, assetKind), change) });
     }
   };
   addBad("print_composite", { ...COMPOSITE_DEFECTS, ...SHARED_DEFECTS, ...COMPOSITE_COLOR });
   addBad("customer_image", { ...CUSTOMER_DEFECTS, ...SHARED_DEFECTS, ...CUSTOMER_COLOR });
   for (let i = 0; i < 40; i++) {
-    records.push({ label: "good", measurements: apply(goodRecord(random, "print_composite"), BORDERLINE_GOOD[i % BORDERLINE_GOOD.length]!) });
+    records.push({ source: "synthetic", label: "good", measurements: apply(goodRecord(random, "print_composite"), BORDERLINE_GOOD[i % BORDERLINE_GOOD.length]!) });
   }
   while (records.length < 4000) {
-    records.push({ label: "good", measurements: goodRecord(random, records.length % 3 === 0 ? "customer_image" : "print_composite") });
+    records.push({ source: "synthetic", label: "good", measurements: goodRecord(random, records.length % 3 === 0 ? "customer_image" : "print_composite") });
   }
   return records;
 }

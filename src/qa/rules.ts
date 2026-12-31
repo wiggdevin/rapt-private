@@ -1,6 +1,6 @@
-import type { QaConfig } from "./config.js";
+import type { QaThresholds } from "./config.js";
 import { QA_REASONS, type QaReasonCode } from "./reasons.js";
-import type { QaFinding, QaMeasurements, QaOutcome } from "./types.js";
+import { qaMeasurementProblems, type QaFinding, type QaMeasurements, type QaOutcome, type QaQrOutcome } from "./types.js";
 
 export interface QaRuling {
   outcome: QaOutcome;
@@ -51,8 +51,7 @@ class Findings {
   }
 }
 
-function checkFileAndPixels(m: QaMeasurements, config: QaConfig, out: Findings): void {
-  const t = config.thresholds[m.assetKind];
+function checkFileAndPixels(m: QaMeasurements, t: QaThresholds, out: Findings): void {
   const p = m.pixels;
   if (!p || !m.file.format) {
     out.add("measurement_missing", "pixels", null);
@@ -67,16 +66,13 @@ function checkFileAndPixels(m: QaMeasurements, config: QaConfig, out: Findings):
   out.atLeast("image_blank", "lumaStdDev", p.lumaStdDev, t.rejectBelowLumaStdDev);
 
   if (m.assetKind === "print_composite") {
-    out.atLeastBanded("dpi_below_minimum", "dpi_far_below_minimum", "effectiveDpi", p.effectiveDpi, t.minDpi, t.rejectBelowDpi);
+    if (m.print) out.atLeastBanded("dpi_below_minimum", "dpi_far_below_minimum", "effectiveDpi", p.effectiveDpi, m.print.requiredDpi, m.print.rejectBelowDpi);
+    else out.add("measurement_missing", "print", null);
     out.atMost("aspect_ratio_mismatch", "aspectDeviation", p.aspectDeviation, t.maxAspectDeviation);
     out.atMost("flat_band_at_edge", "flatBandIn", p.flatBandIn, t.maxFlatBandIn);
     out.atLeast("safe_zone_empty", "safeZoneContentFraction", p.safeZoneContentFraction, t.minSafeZoneContentFraction);
     if (m.file.exifOrientation !== null && m.file.exifOrientation !== 1) {
       out.add("exif_orientation_ambiguous", "exifOrientation", m.file.exifOrientation, 1);
-    }
-    if (m.qrDeclared) {
-      if (m.qrReadabilityScore === null) out.add("qr_unverified", "qrReadabilityScore", null, t.minQrReadability);
-      else out.atLeast("qr_low_readability", "qrReadabilityScore", m.qrReadabilityScore, t.minQrReadability);
     }
   } else {
     out.atLeastBanded("image_low_resolution", "image_too_small", "shortSidePx", p.shortSidePx, t.minShortSidePx, t.rejectBelowShortSidePx);
@@ -90,13 +86,40 @@ function checkFileAndPixels(m: QaMeasurements, config: QaConfig, out: Findings):
   out.atMost("highlights_clipped", "highlightClipFraction", p.highlightClipFraction, t.maxHighlightClipFraction);
 }
 
-function checkRegions(m: QaMeasurements, config: QaConfig, out: Findings): void {
-  const t = config.thresholds[m.assetKind];
+const QR_PROBLEMS = {
+  unreadable: "qr_unreadable",
+  mismatch: "qr_mismatch",
+  error: "qr_verifier_error",
+} as const satisfies Record<Exclude<QaQrOutcome, "verified">, QaReasonCode>;
+
+/** Passes only when required, declared, supplied and verified all are the same number. */
+function checkQr(m: QaMeasurements, out: Findings): void {
+  if (m.assetKind !== "print_composite") return;
+  const qr = m.qr;
+  if (!qr) {
+    out.add("measurement_missing", "qr", null);
+    return;
+  }
+  const { requiredCount, declaredCount, suppliedCount, outcomes } = qr;
+  if (requiredCount === 0 && declaredCount === 0) return;
+  const before = out.list.length;
+  if (declaredCount !== requiredCount) out.add("qr_count_mismatch", "qr.declaredCount", declaredCount, requiredCount);
+  if (suppliedCount !== null && suppliedCount !== requiredCount) out.add("qr_count_mismatch", "qr.suppliedCount", suppliedCount, requiredCount);
+  outcomes.forEach((outcome, i) => {
+    if (outcome !== "verified") out.add(QR_PROBLEMS[outcome], `qr.outcomes.${i}`, outcome, "verified");
+  });
+  const verified = outcomes.filter((o) => o === "verified").length;
+  if (out.list.length === before && !(verified === requiredCount && suppliedCount === requiredCount)) {
+    out.add("qr_unverified", "qr.outcomes", verified, requiredCount);
+  }
+}
+
+function checkRegions(m: QaMeasurements, t: QaThresholds, out: Findings): void {
   if (!m.regions) {
     out.add("measurement_missing", "regions", null);
     return;
   }
-  if (m.regions.count === 0) return;
+  if (m.regions.declaredCount + m.regions.faceCount === 0) return; // agrees with the other counts, or we would not be here
   out.atLeast("region_blurry", "regions.minLaplacianVariance", m.regions.minLaplacianVariance, t.minRegionLaplacianVariance);
   if (m.assetKind === "print_composite") {
     out.atLeast("critical_content_outside_safe_zone", "regions.minSafeMarginIn", m.regions.minSafeMarginIn, t.minSafeMarginIn);
@@ -111,8 +134,7 @@ const VISION_FAILURES = {
   invalid_response: "model_invalid_response",
 } as const;
 
-function checkVision(m: QaMeasurements, config: QaConfig, out: Findings): void {
-  const t = config.thresholds[m.assetKind];
+function checkVision(m: QaMeasurements, t: QaThresholds, out: Findings): void {
   const v = m.vision;
   if (v.status !== "ok") {
     out.add(VISION_FAILURES[v.status], "vision.status", v.status, "ok");
@@ -134,8 +156,6 @@ function checkVision(m: QaMeasurements, config: QaConfig, out: Findings): void {
     if (v.faceCount !== 0) {
       out.atLeast("face_too_small", "vision.minFaceShortSideFraction", v.minFaceShortSideFraction, t.minFaceShortSideFraction);
     }
-  } else if (m.assetKind === "customer_image") {
-    out.add("measurement_missing", "expectedFaces", null);
   }
 
   if (m.assetKind === "print_composite") {
@@ -146,24 +166,39 @@ function checkVision(m: QaMeasurements, config: QaConfig, out: Findings): void {
   }
 }
 
-/** True when the pixels alone already reject, so the image need not be sent to a model at all. */
-export function qaRejectedBeforeVision(m: QaMeasurements, config: QaConfig): boolean {
+/** True when the pixels alone already reject, so neither the QR payloads nor a model is needed. */
+export function qaRejectedByPixels(m: QaMeasurements, thresholds: QaThresholds): boolean {
   const out = new Findings();
-  if (m.file.fault) return true;
-  checkFileAndPixels(m, config, out);
+  checkFileAndPixels(m, thresholds, out);
   return out.rejected;
 }
 
-/** Pure: the same measurements and config always give the same ruling. Calibration uses this too. */
-export function decideQa(m: QaMeasurements, config: QaConfig): QaRuling {
+/**
+ * Pure: the same measurements and thresholds always give the same ruling. Calibration, the service
+ * and the check of a stored row all use this, so none of them can skip the consistency check.
+ */
+export function decideQa(m: QaMeasurements, thresholds: QaThresholds): QaRuling {
+  const out = new Findings();
+  const problems = qaMeasurementProblems(m);
+  if (problems.length > 0) {
+    for (const field of problems) out.add("measurement_invalid", field, null);
+    return out.ruling();
+  }
+  return ruleOnValidQa(m, thresholds);
+}
+
+/** For sweeps that rule on the same records many times. The records must have been validated once. */
+export function ruleOnValidQa(m: QaMeasurements, thresholds: QaThresholds): QaRuling {
   const out = new Findings();
   if (m.file.fault) {
     out.add(m.file.fault, "file", null);
     return out.ruling();
   }
-  checkFileAndPixels(m, config, out);
+  checkFileAndPixels(m, thresholds, out);
   if (out.rejected) return out.ruling();
-  checkRegions(m, config, out);
-  checkVision(m, config, out);
+  checkQr(m, out);
+  if (out.rejected) return out.ruling();
+  checkRegions(m, thresholds, out);
+  checkVision(m, thresholds, out);
   return out.ruling();
 }

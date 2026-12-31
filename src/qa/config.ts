@@ -4,6 +4,7 @@ import { z } from "zod";
 const positive = z.number().finite().positive();
 const nonNegative = z.number().finite().min(0);
 const fraction = z.number().finite().min(0).max(1);
+const luma = z.number().finite().min(0).max(255);
 
 /** One printable face of a product. Sizes are for landscape; the evaluate input says which way up. */
 export const QaPrintAreaSchema = z
@@ -14,24 +15,28 @@ export const QaPrintAreaSchema = z
     bleedIn: nonNegative,
     /** Distance inside the cut line that critical content must keep. */
     safeInsetIn: nonNegative,
+    /** The minimum for this product. Below it goes to a person, below `rejectBelowDpi` is refused. */
     requiredDpi: positive,
+    rejectBelowDpi: positive,
+    /** Exactly how many QR codes this face carries. The caller cannot talk the gate out of checking them. */
+    qrCodes: z.number().int().min(0).max(8),
+    /** Smallest printed size of one QR module (one little square) that a phone should have to read. */
+    minQrModuleIn: positive,
     /** False until the numbers are confirmed against the printer's own template. */
     vendorVerified: z.boolean(),
   })
   .strict()
-  .refine((a) => 2 * a.safeInsetIn < Math.min(a.trimWidthIn, a.trimHeightIn), "safe inset leaves no safe zone");
+  .refine((a) => 2 * a.safeInsetIn < Math.min(a.trimWidthIn, a.trimHeightIn), "safe inset leaves no safe zone")
+  .refine((a) => a.rejectBelowDpi <= a.requiredDpi, "rejectBelowDpi must not exceed requiredDpi");
 export type QaPrintArea = z.infer<typeof QaPrintAreaSchema>;
 
 export const QaThresholdsSchema = z
   .object({
-    /** print_composite only: the print dimensions below. */
-    minDpi: positive,
-    rejectBelowDpi: positive,
+    /** print_composite only. The minimum DPI is not here: each product sets its own. */
     maxAspectDeviation: nonNegative,
     maxFlatBandIn: nonNegative,
     minSafeZoneContentFraction: fraction,
-    minSafeMarginIn: z.number().finite(),
-    minQrReadability: fraction,
+    minSafeMarginIn: nonNegative,
     minTextLegibility: fraction,
     minTrackability: fraction,
     /** customer_image only. */
@@ -41,8 +46,8 @@ export const QaThresholdsSchema = z
     maxTransparentFraction: fraction,
     minLaplacianVariance: nonNegative,
     minRegionLaplacianVariance: nonNegative,
-    minMeanLuma: nonNegative,
-    maxMeanLuma: nonNegative,
+    minMeanLuma: luma,
+    maxMeanLuma: luma,
     maxShadowClipFraction: fraction,
     maxHighlightClipFraction: fraction,
     maxDominantColorFraction: fraction,
@@ -52,7 +57,7 @@ export const QaThresholdsSchema = z
     minModelConfidence: fraction,
   })
   .strict()
-  .refine((t) => t.rejectBelowDpi <= t.minDpi, "rejectBelowDpi must not exceed minDpi")
+  .refine((t) => t.minMeanLuma < t.maxMeanLuma, "minMeanLuma must be below maxMeanLuma")
   .refine((t) => t.rejectBelowShortSidePx <= t.minShortSidePx, "rejectBelowShortSidePx must not exceed minShortSidePx")
   .refine(
     (t) => t.rejectAboveDominantColorFraction >= t.maxDominantColorFraction,
@@ -72,7 +77,7 @@ export const QaConfigSchema = z
     products: z.record(z.record(QaPrintAreaSchema)),
     limits: z.object({ print_composite: QaLimitsSchema, customer_image: QaLimitsSchema }).strict(),
     thresholds: z.object({ print_composite: QaThresholdsSchema, customer_image: QaThresholdsSchema }).strict(),
-    /** Customer photos are scaled to about this long side before the blur check. */
+    /** Customer photos are scaled down to this long side before the blur check. */
     blurReferenceLongSidePx: positive.int(),
     maxDecodeMemoryMb: positive.int(),
     maxJpegScans: positive.int(),
@@ -80,18 +85,21 @@ export const QaConfigSchema = z
     mediaReadTimeoutMs: positive.int(),
     decodeTimeoutMs: positive.int(),
     visionTimeoutMs: positive.int(),
+    /** Per QR code, and once for looking up the expected payloads. */
+    qrTimeoutMs: positive.int(),
+    /** Per call to the decision store or the exception queue. */
+    persistenceTimeoutMs: positive.int(),
+    /** How long an order may wait for memory before the call fails as "busy". */
+    admissionWaitMs: positive.int(),
   })
   .strict();
 export type QaConfig = z.infer<typeof QaConfigSchema>;
 
 const SHARED_THRESHOLDS = {
-  minDpi: 300,
-  rejectBelowDpi: 150,
   maxAspectDeviation: 0.005,
   maxFlatBandIn: 0.02,
   minSafeZoneContentFraction: 0.05,
   minSafeMarginIn: 0,
-  minQrReadability: 0.95,
   minTextLegibility: 0.9,
   minTrackability: 0.7,
   minShortSidePx: 1000,
@@ -123,6 +131,9 @@ export const QA_DEFAULT_CONFIG: QaConfig = QaConfigSchema.parse({
         bleedIn: 0.125,
         safeInsetIn: 0.125,
         requiredDpi: 300,
+        rejectBelowDpi: 150,
+        qrCodes: 1,
+        minQrModuleIn: 0.013, // about a third of a millimetre, a common lower limit in print
         vendorVerified: false,
       },
     },
@@ -142,6 +153,9 @@ export const QA_DEFAULT_CONFIG: QaConfig = QaConfigSchema.parse({
   mediaReadTimeoutMs: 20_000,
   decodeTimeoutMs: 15_000,
   visionTimeoutMs: 20_000,
+  qrTimeoutMs: 5_000,
+  persistenceTimeoutMs: 10_000,
+  admissionWaitMs: 60_000,
 });
 
 function canonicalJson(value: unknown): string {
