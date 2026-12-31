@@ -86,6 +86,7 @@ export type StagingGrantDecision =
  *   `ticket_already_used`.
  * - An error that leaves open whether the write was committed, such as a lost connection, means UNKNOWN. Repeat the call
  *   with the same input, or read the state. Each method says what a repeat does.
+ * - An order id that is not a string in the allowed form throws, in every method and before the lookup.
  * - An unknown order gives `null` from `getOrder`, an empty list of grants or promotions, and the refusal
  *   `order_not_found` from the three calls that need an ACTIVE order. Releasing a promotion does nothing and reserves
  *   nothing. The rest throw.
@@ -98,6 +99,7 @@ export interface DeletionAuthorizationStore {
   /**
    * ACTIVE only. The link lives `limits.maxTokenLifeSeconds`, and the store keeps its expiry and its limits. A repeat
    * adds another record, also in the same millisecond. One too many is harmless: the deletion waits for all of them.
+   * Throws if the limits add up to more than `MAX_DELETION_LIMITS_SUM_SECONDS`.
    */
   authorizeStagingGrant(request: {
     orderId: string;

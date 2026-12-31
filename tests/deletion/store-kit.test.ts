@@ -33,7 +33,7 @@ type OpenStore = (now: () => Date, points: PausePoints) => InMemoryDeletionStore
 /**
  * One process has no second connection, so both are the same store. The first point is before the store gets the call,
  * the last one after its write and before the answer. Between them are the points where the store reads the clock, and
- * where a faulty store waits between two steps.
+ * where a faulty store waits between two steps. The call waits at all of them but the clock, which answers at once.
  */
 function inMemory(
   open: OpenStore = (now) => new InMemoryDeletionStore(now),
@@ -50,9 +50,15 @@ function inMemory(
       get(_, property) {
         const method = Reflect.get(inner, property) as (...args: unknown[]) => Promise<unknown>;
         return async (...args: unknown[]) => {
-          void points.pause();
+          const held = points.pause();
+          if (held) {
+            // The caller may change its request while the call waits here. At every other point the store has to cope.
+            const own = structuredClone(args);
+            await held;
+            args = own;
+          }
           const answer = await method.apply(inner, args);
-          void points.pause();
+          await points.pause();
           return answer;
         };
       },
@@ -94,9 +100,13 @@ const CHECKS = [...ORDER_CHECKS, ...COPY_CHECKS, ...SWEEP_CHECKS];
 describeDeletionStore("The in-memory store", inMemory(), CHECKS);
 describeDeletionStore("The in-memory store in 1971", inMemory(undefined, "1971-01-20T16:00:00.000Z"), CHECKS);
 
-/** Correct, but not like the in-memory store where `ports.ts` leaves a choice. The kit may not ask for more. */
+/**
+ * Correct, but not like the in-memory store where `ports.ts` leaves a choice: rows come in any order, and a call with an
+ * old generation for an order that is not ACTIVE gets one refusal or the other, in turn. The kit may not ask for more.
+ */
 class OtherCorrectStore extends InMemoryDeletionStore {
   private reads = 0;
+  private refusals = 0;
 
   override listStagingGrants = async (orderId: string) => this.inAnyOrder(await super.listStagingGrants(orderId));
   override listPromotions = async (orderId: string) => this.inAnyOrder(await super.listPromotions(orderId));
@@ -107,10 +117,10 @@ class OtherCorrectStore extends InMemoryDeletionStore {
     return { copies: this.inAnyOrder(copies), closedAtMs };
   }
   override registerPromotion(request: Parameters<DurableDeletionStore["registerPromotion"]>[0]) {
-    return this.generationFirst(request, super.registerPromotion(request));
+    return this.eitherRefusal(request, super.registerPromotion(request));
   }
   override authorizeExternalCopy(request: Parameters<DurableDeletionStore["authorizeExternalCopy"]>[0]) {
-    return this.generationFirst(request, super.authorizeExternalCopy(request));
+    return this.eitherRefusal(request, super.authorizeExternalCopy(request));
   }
 
   /** Not even the same order for two reads. */
@@ -118,14 +128,15 @@ class OtherCorrectStore extends InMemoryDeletionStore {
     return ++this.reads % 2 === 0 ? rows : rows.reverse();
   }
 
-  private async generationFirst(
+  private async eitherRefusal(
     { orderId, generation }: { orderId: string; generation: number },
     pending: Promise<FenceDecision>,
   ): Promise<FenceDecision> {
     const row = this["rows"].get(orderId);
     const isStale = row !== undefined && row.order.orderGeneration !== generation;
     const decision = await pending;
-    return isStale && !decision.ok ? { ok: false, reason: "stale_generation" } : decision;
+    if (decision.ok || !isStale || ++this.refusals % 2 === 0) return decision;
+    return { ok: false, reason: "stale_generation" };
   }
 }
 
@@ -167,6 +178,8 @@ class FaultyStore extends InMemoryDeletionStore {
   }
 }
 
+const TERMINAL_GRANTS =
+  "no upload grant is given once the deletion has started, nor after it, and the earlier ones stay as they are";
 const FAULTY_STORES: Record<string, { store: typeof FaultyStore; failed: string }> = {
   "gives an upload grant after the deletion started": {
     store: class extends FaultyStore {
@@ -185,6 +198,39 @@ const FAULTY_STORES: Record<string, { store: typeof FaultyStore; failed: string 
       }
     },
     failed: "registerPromotion during a whole deletion: ends as if one call had come after the other",
+  },
+  "gives an upload grant for a deleted order": {
+    store: class extends FaultyStore {
+      override authorizeStagingGrant(request: Parameters<DurableDeletionStore["authorizeStagingGrant"]>[0]) {
+        const row = this["rows"].get(request.orderId);
+        if (row?.order.deletionState !== "DELETED") return super.authorizeStagingGrant(request);
+        const { order } = row;
+        row.order = { ...order, deletionState: "ACTIVE" };
+        const pending = super.authorizeStagingGrant(request);
+        row.order = order;
+        return pending;
+      }
+    },
+    failed: TERMINAL_GRANTS,
+  },
+  "keeps a grant that it refused": {
+    store: class extends FaultyStore {
+      override authorizeStagingGrant(request: Parameters<DurableDeletionStore["authorizeStagingGrant"]>[0]) {
+        const row = this["rows"].get(request.orderId);
+        if (row && row.order.deletionState !== "ACTIVE") row.grants.push(structuredClone(row.grants[0]!));
+        return super.authorizeStagingGrant(request);
+      }
+    },
+    failed: TERMINAL_GRANTS,
+  },
+  "refuses a late grant with a reason that cannot be true": {
+    store: class extends FaultyStore {
+      override async authorizeStagingGrant(request: Parameters<DurableDeletionStore["authorizeStagingGrant"]>[0]) {
+        const decision = await super.authorizeStagingGrant(request);
+        return decision.ok ? decision : { ok: false as const, reason: "stale_generation" as const };
+      }
+    },
+    failed: TERMINAL_GRANTS,
   },
   "leaves a print that it allowed out of the first receipt": {
     store: class extends FaultyStore {
@@ -226,16 +272,18 @@ describe("the kit finds a store that", () => {
   });
 });
 
+const SEEN_AS_A_WHOLE = ": is seen by another connection as a whole or not at all";
 const OVERLAPS = [
   ": ends as if one call had come after the other",
-  ": is seen by another connection as a whole or not at all",
+  SEEN_AS_A_WHOLE,
   ": one gets both, the other none",
 ];
 const CUTS = [": is all or nothing when the connection is lost, and can be repeated"];
 type Harness = Pick<DeletionStoreFixture, "overlap" | "cut">;
+const NOT_INSIDE = /^Harness: at pause point 1 the second call did not start from inside the first one/;
 interface UselessHarness {
   replace(real: Harness): Partial<Harness>;
-  checks: string[];
+  checks: readonly string[];
   /** A case whose call is refused. It writes nothing, so a cut after its commit cannot be told from one before. */
   except?: string;
   says: RegExp;
@@ -254,7 +302,51 @@ const USELESS_HARNESSES: Record<string, UselessHarness> = {
   "starts the second call after the first one": {
     replace: () => ({ overlap: (call, meanwhile, point) => call().then(meanwhile).then(() => point === 1) }),
     checks: OVERLAPS,
-    says: /^Harness: at pause point 1 the two calls did not overlap/,
+    says: NOT_INSIDE,
+  },
+  "starts the second call beside the first one, without a signal from the store": {
+    replace: () => ({
+      overlap: async (call, meanwhile, point) => {
+        const first = call();
+        if (point === 1) await meanwhile();
+        await first;
+        return point === 1;
+      },
+    }),
+    checks: OVERLAPS,
+    says: NOT_INSIDE,
+  },
+  "gets the signal, and starts the second call when the first one is over": {
+    replace: (real) => ({
+      overlap: async (call, meanwhile, point) => {
+        let started: Promise<void> | undefined;
+        const signal = async () => void (started = new Promise(setImmediate).then(meanwhile));
+        const reached = await real.overlap(call, signal, point);
+        await started;
+        return reached;
+      },
+    }),
+    checks: OVERLAPS,
+    says: NOT_INSIDE,
+  },
+  "gets the signal, and lets the first call go on at once": {
+    replace: (real) => ({
+      overlap: async (call, meanwhile, point) => {
+        let started: Promise<void> | undefined;
+        const reached = await real.overlap(call, async () => void (started = meanwhile()), point);
+        await started;
+        return reached;
+      },
+    }),
+    checks: [SEEN_AS_A_WHOLE],
+    says: /^Harness: the call never waited at a pause point/,
+  },
+  "does not wait for the second call": {
+    replace: (real) => ({
+      overlap: (call, meanwhile, point) => real.overlap(call, async () => void meanwhile(), point),
+    }),
+    checks: [SEEN_AS_A_WHOLE],
+    says: /^Harness: at pause point 1 a call was still running/,
   },
   "reports a cut and still gives the answer": {
     replace: () => ({ cut: (call, point) => call().then(() => point === 1) }),

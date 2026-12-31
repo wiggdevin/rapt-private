@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { resolveHorizonLimits } from "../../src/deletion/horizon.js";
+import { MAX_DELETION_LIMITS_SUM_SECONDS, resolveHorizonLimits } from "../../src/deletion/horizon.js";
 import {
   checksOf,
   HORIZON_MS,
@@ -112,6 +112,35 @@ const RULES: readonly StoreCheck[] = [
       expect(await other.grants()).toEqual(Array(2).fill({ generation: 1, expiresAtMs, limits: LIMITS }));
       await expect(order.grant({ ...LIMITS, maxTokenLifeSeconds: 0 })).rejects.toThrow();
       expect(await other.grants()).toHaveLength(2);
+    },
+  },
+  {
+    name: "a grant whose limits add up to more than one year is not given, so it cannot block the deletion",
+    async run(fixture) {
+      const { order } = await preparedOrder(fixture, [create]);
+      const longest = MAX_DELETION_LIMITS_SUM_SECONDS - (HORIZON_MS / 1000 - LIMITS.maxJobRuntimeSeconds);
+      await expect(order.grant({ ...LIMITS, maxJobRuntimeSeconds: longest + 1 })).rejects.toThrow();
+      expect(await order.grants()).toEqual([]);
+      expect(await order.grant({ ...LIMITS, maxJobRuntimeSeconds: longest })).toMatchObject({ ok: true });
+      const horizonExpiresAtMs = fixture.clock.nowMs() + 31_536_000_000;
+      expect(await order.begin()).toMatchObject({ deletionState: "DELETING", horizonExpiresAtMs });
+    },
+  },
+  {
+    name: "no upload grant is given once the deletion has started, nor after it, and the earlier ones stay as they are",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create, (o) => o.grant(), (o) => o.grant()]);
+      const grants = await other.grants();
+      expect(grants).toHaveLength(2);
+      const [start, ...rest] = WHOLE_DELETION;
+      for (const [state, steps] of [["DELETING", [start!]], ["DELETED", rest]] as const) {
+        for (const step of steps) await step(order);
+        expect(await other.order()).toMatchObject({ deletionState: state });
+        const before = await order.look();
+        expect(await order.grant()).toEqual(refused(`order_state_${state}`));
+        expect(await other.grants()).toEqual(grants);
+        expect(await order.look()).toEqual(before);
+      }
     },
   },
   {

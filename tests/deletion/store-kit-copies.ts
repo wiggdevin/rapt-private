@@ -2,11 +2,10 @@ import { expect } from "vitest";
 import { finalPrefixFor } from "../../src/deletion/keys.js";
 import { EXTERNAL_COPY_KINDS } from "../../src/deletion/ports.js";
 import {
-  atEveryPoint,
   checksOf,
   HORIZON_MS,
   newOrder,
-  overlapped,
+  overlapAtEveryPoint,
   preparedOrder,
   type OrderCalls,
   type Step,
@@ -307,7 +306,7 @@ const RULES: readonly StoreCheck[] = [
   {
     name: "two orders declare the same two copy ids at the same time: one gets both, the other none",
     async run(fixture) {
-      await atEveryPoint(async (point) => {
+      await overlapAtEveryPoint(fixture, async (overlap) => {
         const { order: a } = await preparedOrder(fixture, [create]);
         const { order: b } = await preparedOrder(fixture, [create]);
         const ids = [a.id("x"), a.id("y")];
@@ -318,11 +317,9 @@ const RULES: readonly StoreCheck[] = [
             .catch(() => undefined);
         };
         // In opposite order, so that a store that locks the ids one by one can meet a deadlock.
-        const reached = await overlapped(
-          fixture,
+        const reached = await overlap(
           () => declare(a.orderId, ids),
           () => declare(b.orderId, [...ids].reverse()),
-          point,
         );
         if (!reached) return false;
         const counts = [(await a.copies()).copies.length, (await b.copies()).copies.length];
