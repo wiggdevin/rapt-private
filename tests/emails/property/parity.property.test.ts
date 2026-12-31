@@ -138,6 +138,21 @@ function expectFrame(
 
 const brandOf = (config: EmailSendConfig): string => collapsed(config.brandName ?? "Rapt Cards");
 
+const BRANDS: Record<string, string> = {
+  amex: "American Express",
+  cartes_bancaires: "Cartes Bancaires",
+  diners: "Diners Club",
+  discover: "Discover",
+  eftpos_au: "eftpos",
+  jcb: "JCB",
+  mastercard: "Mastercard",
+  unionpay: "UnionPay",
+  visa: "Visa",
+};
+
+const refundedTo = (destination: { brand: string; last4: string } | undefined): string =>
+  destination ? `your ${BRANDS[destination.brand]} card ending ${destination.last4}` : "your original payment method";
+
 describe("what both bodies show matches the input", SUITE, () => {
   const caseOf =
     <T>(data: (s: Source) => T) =>
@@ -321,7 +336,7 @@ describe("what both bodies show matches the input", SUITE, () => {
       const refund = paragraphs(read).filter((p) => p.startsWith("We refunded "));
       if (!data.refund) expect(refund).toEqual([]);
       else {
-        const to = data.refund.destination ? ` to ${data.refund.destination}.` : " to your original payment method.";
+        const to = ` to ${refundedTo(data.refund.destination)}.`;
         expect(refund).toHaveLength(1);
         expect(refund[0]).toContain(`We refunded ${money(data.refund.amountCents)}${to}`);
       }
@@ -347,7 +362,7 @@ describe("what both bodies show matches the input", SUITE, () => {
         ["Refund amount", amount],
       ]);
       expect(paragraphs(read)).toContain(greeting(data.customerName));
-      const to = data.refund.destination ? ` to ${data.refund.destination}.` : " to your original payment method.";
+      const to = ` to ${refundedTo(data.refund.destination)}.`;
       expect(paragraphs(read).join("\n")).toContain(`We issued a refund of ${amount}${to}`);
       expect(paragraphs(read).join("\n")).toContain("Playback for this order is now turned off");
       expect(read.hrefs).toEqual([]);
@@ -402,9 +417,9 @@ describe("what both bodies show matches the input", SUITE, () => {
       const rendered = render({ request: { template: "card_delivered", data }, config });
       const { read } = rendered;
       expectFrame(rendered, config, {
-        subject: `Your ${brandOf(config)} order ${data.orderId} was delivered`,
-        fallback: "Your card was delivered",
-        heading: "Your card was delivered",
+        subject: `The carrier reports delivery of your ${brandOf(config)} order ${data.orderId}`,
+        fallback: "The carrier reports delivery",
+        heading: "The carrier reports delivery",
         preheader: "How to scan the card and start the show.",
         reason: `You are receiving this email because order ${data.orderId} was reported delivered.`,
         kind: ORDER_KIND,

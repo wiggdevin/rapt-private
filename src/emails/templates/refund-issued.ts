@@ -1,6 +1,7 @@
 import { details, heading, paragraph } from "../blocks.js";
 import { formatMoney } from "../format.js";
 import type { RefundIssuedData } from "../schemas.js";
+import { refundTarget } from "./copy.js";
 import { ORDER_MESSAGE_KIND, greeting } from "./types.js";
 import type { TemplateContent, TemplateContext } from "./types.js";
 
@@ -10,7 +11,6 @@ import type { TemplateContent, TemplateContext } from "./types.js";
  */
 export function refundIssued(data: RefundIssuedData, _ctx: TemplateContext): TemplateContent {
   const amount = formatMoney(data.refund.amountCents, data.refund.currency);
-  const to = data.refund.destination ? ` to ${data.refund.destination}` : " to your original payment method";
 
   return {
     subject: `Your refund for order ${data.orderId} is on its way`,
@@ -19,7 +19,7 @@ export function refundIssued(data: RefundIssuedData, _ctx: TemplateContext): Tem
     blocks: [
       heading("Your refund is on its way"),
       paragraph(greeting(data.customerName)),
-      paragraph(`We issued a refund of ${amount}${to}. When it shows on your statement depends on your bank.`),
+      paragraph(`We issued a refund of ${amount} to ${refundTarget(data.refund.destination)}. When it shows on your statement depends on your bank.`),
       details([
         ["Order number", data.orderId],
         ["Refund amount", amount],

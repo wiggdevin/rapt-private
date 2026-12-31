@@ -182,7 +182,7 @@ describe("subject length", () => {
     ["Your refund is on its way", { template: "refund_issued", data: { ...refundIssuedFixture, orderId: longId } }],
     ["Your order is canceled", { template: "order_cancelled", data: { ...orderCancelledFixture, orderId: longId } }],
     ["Your order is delayed", { template: "print_delayed", data: { ...printDelayedFixture, orderId: longId } }],
-    ["Your card was delivered", { template: "card_delivered", data: { ...cardDeliveredFixture, orderId: longId } }],
+    ["The carrier reports delivery", { template: "card_delivered", data: { ...cardDeliveredFixture, orderId: longId } }],
     [
       "Deletion request received",
       { template: "deletion_request_received", data: { ...deletionRequestFixture, orderId: longId } },
@@ -526,9 +526,9 @@ describe("gift received", () => {
     expect(hrefs(email.html)).toEqual(["https://raptcards.com/help"]);
     const other = renderEmail(
       { template: "gift_received", data: giftReceivedFixture },
-      { ...TEST_CONFIG, helpUrl: "https://raptcards.com/support" },
+      { ...TEST_CONFIG, helpUrl: "https://www.raptcards.com/help/" },
     );
-    expect(hrefs(other.html)).toEqual(["https://raptcards.com/support"]);
+    expect(hrefs(other.html)).toEqual(["https://www.raptcards.com/help/"]);
     expect(email.html).not.toMatch(/<img/i);
   });
 
@@ -570,7 +570,7 @@ describe("refund and deletion receipt", () => {
     expect(provisional.text).toContain("Downloaded print file: No copy was held");
     expect(provisional.text).toContain("Deletion is not yet confirmed for: Print partner.");
     expect(provisional.text).toContain("We will send a final receipt");
-    expect(provisional.text).toContain("We refunded $31.14 to the card you paid with.");
+    expect(provisional.text).toContain("We refunded $31.14 to your Visa card ending 4242.");
     expect(provisional.text).not.toContain("Finalized");
     expect(provisional.text).not.toMatch(/files are deleted|This is your final receipt/i);
   });
@@ -875,6 +875,63 @@ describe("send config", () => {
     }
   });
 
+  it.each([
+    ["a line break", "A\r\nB"],
+    ["a trailing line break", "AB\n"],
+    ["a next-line control", "A\u0085B"],
+    ["a line separator", "A\u2028B"],
+    ["a tab", "A\tB"],
+    ["a right-to-left override", "A\u202eB"],
+    ["an isolate", "A\u2067B"],
+    ["only a zero-width space", "\u200b"],
+    ["only spaces", "   "],
+    ["only a blank Braille cell", "\u2800\u2800"],
+    ["half a surrogate pair", "A\ud800"],
+  ])("holds the brand name and footer line to the customer text rules: %s", (_name, value) => {
+    expect(validationError(() => renderEmail(request, { ...TEST_CONFIG, brandName: value })).issues.map((i) => i.path)).toContain("brandName");
+    expect(validationError(() => renderEmail(request, { ...TEST_CONFIG, footerLine: value })).issues.map((i) => i.path)).toContain("footerLine");
+  });
+
+  it("falls back to the default From name when punctuation was all that showed", () => {
+    const email = renderEmail(request, { ...TEST_CONFIG, brandName: ",\u200b;" });
+    expect(email.from).toBe(`Rapt Cards <orders@${SENDING_DOMAIN}>`);
+  });
+
+  it("still lets the operator put a web address of their own in the footer line", () => {
+    const email = renderEmail(request, { ...TEST_CONFIG, footerLine: "Legal: https://www.example.com/terms" });
+    expect(email.text).toContain("Legal: https://www.example.com/terms");
+  });
+
+  it.each([
+    "https://raptcards.com/help?code=TESTCODE",
+    "https://raptcards.com/help?ref=mail",
+    "https://raptcards.com/help?",
+    "https://raptcards.com/help#TESTCODE",
+    "https://raptcards.com/help#",
+    "https://raptcards.com/help/TESTCODE",
+    "https://raptcards.com/help;TESTCODE",
+    "https://raptcards.com/support",
+    "https://raptcards.com/TESTCODE",
+    "https://raptcards.com/",
+    "https://raptcards.com/HELP",
+    "https://raptcards.com/%68elp",
+  ])("takes only the help page as the help link: %s", (helpUrl) => {
+    const error = validationError(() => renderEmail(request, { ...TEST_CONFIG, helpUrl }));
+    expect(error.issues).toEqual([
+      { path: "helpUrl", code: "custom", message: "must be the help page, with no query or fragment" },
+    ]);
+    expect(error.message).not.toContain("TESTCODE");
+  });
+
+  it.each([
+    "https://raptcards.com/help",
+    "https://raptcards.com/help/",
+    "https://www.raptcards.com/help",
+    "HTTPS://RaptCards.com:443/help",
+  ])("accepts %s as the help link", (helpUrl) => {
+    expect(() => renderEmail(request, { ...TEST_CONFIG, helpUrl })).not.toThrow();
+  });
+
   it("keeps header-breaking characters out of the From display name", () => {
     const email = renderEmail(request, { ...TEST_CONFIG, brandName: 'Rapt "Cards" <x@example.com>' });
     expect(email.from).toBe(`Rapt Cards xexample.com <orders@${SENDING_DOMAIN}>`);
@@ -971,14 +1028,6 @@ describe("scan links typed into free text", () => {
       "receipt customerName",
       (v) => renderEmail({ template: "deletion_receipt", data: { ...provisionalReceiptFixture, customerName: v } }),
     ],
-    [
-      "refund destination",
-      (v) =>
-        renderEmail({
-          template: "deletion_receipt",
-          data: { ...provisionalReceiptFixture, refund: { amountCents: 100, paidCents: 100, currency: "USD", destination: v } },
-        }),
-    ],
     ...(
       [
         ["refund_issued", refundIssuedFixture],
@@ -992,14 +1041,6 @@ describe("scan links typed into free text", () => {
       `${template} customerName`,
       (v) => renderEmail({ template, data: { ...data, customerName: v } } as EmailRequest),
     ]),
-    [
-      "refund_issued destination",
-      (v) =>
-        renderEmail({
-          template: "refund_issued",
-          data: { ...refundIssuedFixture, refund: { ...refundIssuedFixture.refund, destination: v } },
-        }),
-    ],
     ["brandName", (v) => renderEmail({ template: "card_shipped", data: shipped }, { ...TEST_CONFIG, brandName: v })],
     ["footerLine", (v) => renderEmail({ template: "card_shipped", data: shipped }, { ...TEST_CONFIG, footerLine: v })],
   ];
@@ -1151,10 +1192,10 @@ describe("rules pinned one by one", () => {
     expect(MAX_SUBJECT_LENGTH).toBe(78);
   });
 
-  it("collapses the brand name and footer line onto one line", () => {
+  it("trims the brand name and footer line and collapses runs of spaces", () => {
     const email = renderEmail(
       { template: "card_shipped", data: cardShippedFixture },
-      { ...TEST_CONFIG, brandName: "Rapt\r\n  Cards", footerLine: "1 Example\nPlaza" },
+      { ...TEST_CONFIG, brandName: "  Rapt   Cards ", footerLine: " 1 Example   Plaza " },
     );
     expect(email.from).toBe(`Rapt Cards <orders@${SENDING_DOMAIN}>`);
     expect(email.text.startsWith("Rapt Cards\n")).toBe(true);
@@ -1187,7 +1228,8 @@ describe("one detector over every way a link can be written", () => {
   const help = (next: string) => () =>
     renderEmail(
       { template: "gift_received", data: giftReceivedFixture },
-      { ...TEST_CONFIG, helpUrl: `https://raptcards.com/help?next=${next}` },
+      // The site link, which may carry parameters. The help link takes none at all.
+      { ...TEST_CONFIG, siteUrl: `https://raptcards.com/help?next=${next}` },
     );
   const sender = (senderName: string) => () =>
     renderEmail({ template: "gift_received", data: { ...giftReceivedFixture, senderName } });

@@ -72,7 +72,7 @@ export const provisionalReceiptFixture: DeletionReceiptInput = {
     downloaded_print_composite: "not_applicable",
     print_vendor: "outstanding",
   },
-  refund: { amountCents: 3114, paidCents: 3114, currency: "USD", destination: "the card you paid with" },
+  refund: { amountCents: 3114, paidCents: 3114, currency: "USD", destination: { brand: "visa", last4: "4242" } },
 };
 
 export const finalReceiptFixture: DeletionReceiptInput = {

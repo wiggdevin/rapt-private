@@ -1,0 +1,85 @@
+import { z } from "zod";
+import type { Clock } from "./ports.js";
+
+export type StripeApiErrorKind =
+  /** The key was used before with different parameters. */
+  | "idempotency_mismatch"
+  /** Stripe read the request and refused it, so nothing was created. Sending it again will not help. */
+  | "rejected"
+  /** The outcome is not known: no answer, a rate limit, a 409, a refused key or a server error. Safe to repeat. */
+  | "unavailable";
+
+export class StripeApiError extends Error {
+  override readonly name = "StripeApiError";
+  constructor(readonly kind: StripeApiErrorKind) {
+    super(`Stripe request failed: ${kind}`);
+  }
+}
+
+/**
+ * Everything we ever say about a failure in a port. A database or HTTP error can quote the row or
+ * request it failed on, so its name, message and cause stay with the adapter, which may log them.
+ */
+export const FAILURE_CODES = [
+  /** Anything that is not one of the others. */
+  "port_failed",
+  "call_timeout",
+  "stripe_idempotency_mismatch",
+  "stripe_rejected",
+  "stripe_unavailable",
+  /** The stored facts do not match what this release expects, or the event type they are stored under. */
+  "stored_event_unreadable",
+  /** The commands port turned a withdrawal away, which it never may. */
+  "withdrawal_refused",
+] as const;
+export type FailureCode = (typeof FAILURE_CODES)[number];
+
+/** A port failed. Holds a code from the fixed list and nothing the adapter said. */
+export class PortError extends Error {
+  override readonly name = "PortError";
+  constructor(readonly code: FailureCode) {
+    super(`A port failed: ${code}`);
+  }
+}
+
+/** Looks at something an adapter threw. Looking can throw as well, and that says nothing we want to repeat. */
+export function inspect<T>(look: () => T, otherwise: T): T {
+  try {
+    return look();
+  } catch {
+    return otherwise;
+  }
+}
+
+/** Reads the kind through a fixed list, so an error that lies about its type still gives a known value. */
+export function stripeErrorKindOf(error: unknown): StripeApiErrorKind {
+  const kind = inspect(() => (error instanceof StripeApiError ? error.kind : null), null);
+  return kind === "idempotency_mismatch" || kind === "rejected" ? kind : "unavailable";
+}
+
+/** The fixed code for anything thrown. A code that is not on the list becomes `port_failed`. */
+export function failureCodeOf(error: unknown): FailureCode {
+  return inspect((): FailureCode => {
+    if (error instanceof PortError) return FAILURE_CODES.find((known) => known === error.code) ?? "port_failed";
+    if (error instanceof StripeApiError) return `stripe_${stripeErrorKindOf(error)}`;
+    return "port_failed";
+  }, "port_failed");
+}
+
+/**
+ * Every call to a port goes through here. Whatever the adapter throws, the caller gets a new
+ * `PortError`. That includes one of our own error classes: an adapter can build those too, and put
+ * anything in them. Read what the adapter returned in here as well, because reading it can throw.
+ */
+export async function acrossPort<T>(call: () => T | Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    throw new PortError(failureCodeOf(error));
+  }
+}
+
+/** The time in milliseconds. */
+export function readClock(clock: Clock): Promise<number> {
+  return acrossPort(() => z.number().parse(clock.now().getTime()));
+}

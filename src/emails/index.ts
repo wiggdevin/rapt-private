@@ -17,7 +17,9 @@ export type {
   ResendEmailPayload,
 } from "./render.js";
 export {
+  CARD_BRANDS,
   DEFAULT_TRACKING_HOSTS,
+  HELP_PATHS,
   RAPT_HOSTS,
   SUPPORTED_CURRENCIES,
   cardDeliveredSchema,
@@ -41,6 +43,7 @@ export type {
   OrderConfirmationInput,
   PlaybackTurnedOffInput,
   PrintDelayedInput,
+  RefundDestination,
   RefundIssuedInput,
 } from "./schemas.js";
 export { canonicalize, isScanLink, namesStoreHost, normalise } from "./scan-link.js";

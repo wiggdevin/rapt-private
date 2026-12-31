@@ -90,8 +90,16 @@ No email may carry a card link, because a card's code is its key.
 
 Free text never names the store's hostname, with or without a path. This covers
 customer names, item descriptions, address lines, carrier, tracking number, gift
-names, the refund destination, the receipt id, the brand name (also as it appears
-in the From name) and the footer line.
+names, the receipt id, the brand name (also as it appears in the From name) and
+the footer line.
+
+Customer text, the brand name and the footer line must each be one line with no
+control characters or direction overrides, and must show something. A From name
+that shows nothing once punctuation is removed is replaced by the default.
+
+A refund destination is not text. It is `{ brand, last4 }`, with `brand` from
+`CARD_BRANDS` and `last4` four digits. Leave it out for anything else: the email
+then says the original payment method.
 
 The value is read as it could be displayed: Unicode compatibility forms and case
 folded, invisible, format and control characters removed, and percent escapes and
@@ -113,7 +121,9 @@ end a link.
 
 Each link field has a list of hosts it may use:
 
-- the order, help and site links: `raptcards.com` or `www.raptcards.com`;
+- the order, help and site links: `raptcards.com` or `www.raptcards.com`. The
+  help link must also be `/help` or `/help/` with no query and no fragment, since
+  a parameter could carry a card code;
 - the tracking link: the send config's `trackingHosts`, matched exactly. The
   built-in list is `tools.usps.com`, `www.ups.com`, `www.fedex.com` and
   `www.dhl.com`. Giving `trackingHosts` replaces that list, so to add a carrier

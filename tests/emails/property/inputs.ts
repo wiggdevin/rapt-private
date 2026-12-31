@@ -1,4 +1,5 @@
 /** Generators for valid input to each template, with every optional field sometimes present. */
+import { CARD_BRANDS, HELP_PATHS } from "../../../src/emails/index.js";
 import type {
   CardDeliveredInput,
   CardShippedInput,
@@ -112,11 +113,20 @@ export const siteUrl = (s: Source): string =>
   `https://${s.pick(["raptcards.com", "www.raptcards.com"])}/${s.pick(["", "help", "orders/1", "support"])}` +
   s.pick(["", "?ref=mail", "?a=1&b=2", "#top", "?q=%22x%22"]);
 
+/** The help link: the help page on one of our hosts, and nothing after it. */
+export const helpUrl = (s: Source): string =>
+  `https://${s.pick(["raptcards.com", "www.raptcards.com"])}${s.pick(HELP_PATHS)}`;
+
+const destination = (s: Source) => ({
+  brand: s.pick(CARD_BRANDS),
+  last4: Array.from({ length: 4 }, () => s.int(9)).join(""),
+});
+
 export function config(s: Source): EmailSendConfig {
   return {
     fromAddress: `${s.pick(["orders", "hello", "no-reply"])}@send.raptcards.com`,
     replyTo: s.pick(["help@example.com", "a.b+c@example.org", "o'brien@example.net"]),
-    helpUrl: siteUrl(s),
+    helpUrl: helpUrl(s),
     trackingHosts: TRACKING_HOSTS,
     ...(s.bool() ? { brandName: text(s, 60) } : {}),
     ...(s.bool() ? { siteUrl: siteUrl(s) } : {}),
@@ -205,7 +215,7 @@ export function deletionReceipt(s: Source): DeletionReceiptInput {
       amountCents: s.pick([paidCents, 1, 1 + s.int(paidCents - 1)]),
       paidCents,
       currency: s.pick(["USD", "usd"]),
-      destination: s.optional(() => text(s, 80)),
+      destination: s.optional(() => destination(s)),
     })),
     revision: s.optional(() => 1 + s.int(1000)),
   };
@@ -230,7 +240,7 @@ export function refundIssued(s: Source): RefundIssuedInput {
       amountCents: s.pick([paidCents, 1, 1 + s.int(paidCents - 1)]),
       paidCents,
       currency: s.pick(["USD", "usd"]),
-      destination: s.optional(() => text(s, 80)),
+      destination: s.optional(() => destination(s)),
     },
   };
 }

@@ -170,9 +170,55 @@ describe("refund issued", () => {
     expect(second.text).toContain("Refund amount: $5.00");
   });
 
-  it("names the destination when the caller gives one", () => {
-    const email = refund({ refund: { ...refundIssuedFixture.refund, destination: "Visa ending 4242" } });
-    expect(email.text).toContain("We issued a refund of $12.00 to Visa ending 4242.");
+  it.each([
+    ["amex", "American Express"],
+    ["cartes_bancaires", "Cartes Bancaires"],
+    ["diners", "Diners Club"],
+    ["discover", "Discover"],
+    ["eftpos_au", "eftpos"],
+    ["jcb", "JCB"],
+    ["mastercard", "Mastercard"],
+    ["unionpay", "UnionPay"],
+    ["visa", "Visa"],
+  ])("names a %s card by its brand and last four digits", (brand, name) => {
+    const email = refund({ refund: { ...refundIssuedFixture.refund, destination: { brand, last4: "0042" } } });
+    expect(email.text).toContain(`We issued a refund of $12.00 to your ${name} card ending 0042.`);
+  });
+
+  it("says the original payment method when no card is given", () => {
+    const email = refund({ refund: { ...refundIssuedFixture.refund, destination: undefined } });
+    expect(email.text).toContain("We issued a refund of $12.00 to your original payment method.");
+  });
+
+  it.each([
+    "Visa ending 4242",
+    "Visa. Funds arrive in 2 days",
+    "raptcards.com/c/TESTCODE",
+    "d".repeat(81),
+  ])("takes no free text as a destination: %s", (destination) => {
+    expect(refusedPaths(() => refund({ refund: { ...refundIssuedFixture.refund, destination } }))).toEqual([
+      "refund.destination",
+    ]);
+  });
+
+  it.each([
+    ["an unlisted brand", { brand: "link", last4: "4242" }, "refund.destination.brand"],
+    ["a brand in words", { brand: "Visa. Funds arrive in 2 days", last4: "4242" }, "refund.destination.brand"],
+    ["no brand", { last4: "4242" }, "refund.destination.brand"],
+    ["three digits", { brand: "visa", last4: "424" }, "refund.destination.last4"],
+    ["five digits", { brand: "visa", last4: "42424" }, "refund.destination.last4"],
+    ["a letter", { brand: "visa", last4: "424a" }, "refund.destination.last4"],
+    ["digits from another script", { brand: "visa", last4: "\u0664242" }, "refund.destination.last4"],
+    ["a number", { brand: "visa", last4: 4242 }, "refund.destination.last4"],
+    ["no digits", { brand: "visa" }, "refund.destination.last4"],
+    ["an extra field", { brand: "visa", last4: "4242", note: "soon" }, "refund.destination"],
+  ])("refuses a destination with %s", (_name, destination, path) => {
+    expect(refusedPaths(() => refund({ refund: { ...refundIssuedFixture.refund, destination } }))).toEqual([path]);
+  });
+
+  it("accepts a refund id of 64 characters and refuses one of 65", () => {
+    expect(() => refund({ refundId: "r".repeat(64) })).not.toThrow();
+    expect(refusedPaths(() => refund({ refundId: "r".repeat(65) }))).toEqual(["refundId"]);
   });
 
   it("keys each refund of an order separately", () => {
@@ -241,7 +287,8 @@ describe("print delayed", () => {
   it("says what is happening, that there is nothing to do, and no date", () => {
     const email = delayed();
     expect(email.text).toContain("Your card needs to be printed again or checked by hand before it can ship.");
-    expect(email.text).toContain("You do not need to do anything. We will email you again when your card ships.");
+    expect(email.text).toContain("You do not need to do anything.");
+    expect(email.text).not.toMatch(/email you again|when your card ships|we will (?:email|let you know|write)/i);
     // The shipping email can go out without a tracking link, so none is promised.
     expect(email.text).not.toMatch(/tracking/i);
     expect(email.text).not.toMatch(MONTH);
@@ -275,8 +322,8 @@ describe("card delivered", () => {
 
   it("links only to the help page from the send config", () => {
     expect(hrefs(delivered().html)).toEqual(["https://raptcards.com/help"]);
-    expect(hrefs(delivered({}, { ...TEST_CONFIG, helpUrl: "https://raptcards.com/support" }).html)).toEqual([
-      "https://raptcards.com/support",
+    expect(hrefs(delivered({}, { ...TEST_CONFIG, helpUrl: "https://www.raptcards.com/help/" }).html)).toEqual([
+      "https://www.raptcards.com/help/",
     ]);
   });
 
@@ -296,6 +343,27 @@ describe("card delivered", () => {
     expect(email.text).toContain("Hi,");
     expect(email.text).not.toContain("Delivered on");
     expect(email.text).not.toMatch(MONTH);
+  });
+
+  it("is the dated message without its date line, in both parts, when no time is given", () => {
+    const dated = delivered();
+    const undated = delivered({ deliveredAt: undefined });
+    const line = "Delivered on: January 16, 2027\n";
+    expect(dated.text.split(line)).toHaveLength(2);
+    expect(undated.text).toBe(dated.text.replace(line, ""));
+    const row = /<tr>(?:(?!<tr>).)*?Delivered on.*?<\/tr>/s;
+    expect(dated.html).toMatch(row);
+    expect(undated.html.replace(/\s+/g, "")).toBe(dated.html.replace(row, "").replace(/\s+/g, ""));
+    expect(undated.subject).toBe(dated.subject);
+    expect(undated.idempotencyKey).toBe(dated.idempotencyKey);
+  });
+
+  it("says in the subject and the heading that this is the carrier's report", () => {
+    const email = delivered();
+    expect(email.subject).toBe("The carrier reports delivery of your Rapt Cards order ord_test_1001");
+    expect(email.html).toContain(">The carrier reports delivery</");
+    expect(`${email.subject}\n${email.html}\n${email.text}`).not.toMatch(/(?:card|order [\w-]+) (?:was|has been) delivered\./i);
+    expect(delivered({ orderId: "o".repeat(64) }).subject).toBe("The carrier reports delivery");
   });
 });
 

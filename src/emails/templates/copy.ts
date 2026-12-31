@@ -1,4 +1,4 @@
-import type { DeletionReceiptData } from "../schemas.js";
+import type { DeletionReceiptData, RefundDestination } from "../schemas.js";
 
 /** Wording that more than one template uses, so the emails cannot drift apart. */
 
@@ -24,6 +24,24 @@ export const COPY_LABELS: Record<ExternalCopyKey, string> = {
   downloaded_print_composite: "Downloaded print file",
   print_vendor: "Print partner",
 };
+
+const CARD_BRAND_NAMES: Record<RefundDestination["brand"], string> = {
+  amex: "American Express",
+  cartes_bancaires: "Cartes Bancaires",
+  diners: "Diners Club",
+  discover: "Discover",
+  eftpos_au: "eftpos",
+  jcb: "JCB",
+  mastercard: "Mastercard",
+  unionpay: "UnionPay",
+  visa: "Visa",
+};
+
+/** Where a refund goes, as it reads after "to". */
+export function refundTarget(destination: RefundDestination | undefined): string {
+  if (!destination) return "your original payment method";
+  return `your ${CARD_BRAND_NAMES[destination.brand]} card ending ${destination.last4}`;
+}
 
 export function listOf(labels: readonly string[]): string {
   if (labels.length <= 1) return labels[0] ?? "";

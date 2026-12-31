@@ -12,13 +12,15 @@ import {
   deletionReceiptSchema,
   deletionRequestReceivedSchema,
   giftReceivedSchema,
+  helpPageUrl,
+  operatorText,
   orderCancelledSchema,
   orderConfirmationSchema,
   playbackTurnedOffSchema,
   printDelayedSchema,
   raptSiteUrl,
   refundIssuedSchema,
-  refuseStoreAddress,
+  showsSomething,
 } from "./schemas.js";
 import type {
   CardDeliveredInput,
@@ -204,10 +206,10 @@ const configSchema = z
     replyTo: mailbox.refine((value) => !onSendingDomain(value), {
       message: `must not be on ${SENDING_DOMAIN}, which cannot receive mail`,
     }),
-    helpUrl: raptSiteUrl,
-    brandName: z.string().trim().min(1).max(60).pipe(z.string().superRefine(refuseStoreAddress)).default(DEFAULT_BRAND_NAME),
+    helpUrl: helpPageUrl,
+    brandName: operatorText(60).default(DEFAULT_BRAND_NAME),
     siteUrl: raptSiteUrl.default(DEFAULT_SITE_URL),
-    footerLine: z.string().trim().min(1).max(200).pipe(z.string().superRefine(refuseStoreAddress)).optional(),
+    footerLine: operatorText(200).optional(),
     trackingHosts: z
       .array(hostname)
       .min(1)
@@ -362,7 +364,9 @@ export function renderEmail(request: EmailRequest, sendConfig: EmailSendConfig):
     footerLines,
   };
 
-  const displayName = brandName.replace(/[<>"\\,;:@]/g, "").trim() || DEFAULT_BRAND_NAME;
+  const cleaned = brandName.replace(/[<>"\\,;:@]/g, "").trim();
+  // Removing punctuation can leave only characters that draw nothing.
+  const displayName = showsSomething(cleaned) ? cleaned : DEFAULT_BRAND_NAME;
   const text = renderLayoutText(layout);
   assertNoScanLink(
     {
