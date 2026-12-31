@@ -22,7 +22,7 @@ export interface FencedOrderRecord {
   deletionStartedAtMs?: number;
   /** The second sweep may not begin before this. It can move later, never earlier. */
   horizonExpiresAtMs?: number;
-  /** When the first sweep was recorded as clean. A second sweep can only begin after that. */
+  /** Set once, when a `first` sweep first reports a clean result. Only then may a second sweep begin. */
   firstSweepDoneAtMs?: number;
 }
 
@@ -167,6 +167,8 @@ export interface DeletionAuthorizationStore {
    * which is always PROVISIONAL: all or nothing. The horizon ends at the latest of `horizonMs` after the start and the
    * moment at which each grant ever given out has settled under its own limits.
    *
+   * On ACTIVE and DELETING orders, throws without changes unless `horizonMs` is a nonnegative whole number of
+   * milliseconds and the start plus that duration is within the calendar through year 9999 (see `deadlineAfter`).
    * On a DELETING order the generation and the start time stay, and only a later end of the horizon has an effect, so a
    * repeat changes nothing. On a DELETED order nothing has an effect.
    */

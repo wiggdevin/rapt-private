@@ -68,7 +68,9 @@ early, declare the copy again under a new id. After a FINAL receipt that opens a
    method what a repeat does. Never answer with a refusal when the commit is in doubt.
 6. **Readers see whole steps.** Nothing is visible before the commit. Whoever sees DELETING also finds revision 1.
 7. **History only grows.** Grants, receipt revisions and incidents are never changed or deleted. A confirmation and the
-   result of a sweep are written once. Released promotion ids and external copy ids stay used up.
+   result of a sweep are written once. Set `firstSweepDoneAtMs` only when a `first` sweep reports a clean result for
+   the first time. Later results keep that time (use `COALESCE` on Postgres). Released promotion ids and external copy
+   ids stay used up.
 
 ### Also required
 
@@ -79,8 +81,8 @@ The kit checks these too. `ports.ts` does not state them, or only by example:
 - The order id is checked before the first statement and before the logs are asked, and that it is a string is part of
   the check: a database would find the order `"12345"` for the number 12345.
 - `receiptId` and the times of a receipt are what the deletion email accepts, see `src/emails/schemas.ts`. Every receipt
-  has a `receiptId`. It has 1 to 128 letters, digits, `_`, `.`, `:` or `-`, and is not the address of a stored file. A
-  time is in ISO 8601 with `Z` or an offset such as `+00:00`, and has at most three decimals.
+  has a `receiptId`. It has 1 to 128 letters, digits, `_`, `.`, `:` or `-`, and must not name the store's web address
+  (`raptcards.com`). A time is in ISO 8601 with `Z` or an offset such as `+00:00`, and has at most three decimals.
 - `markDurableDeleteRecorded` never writes to a log. If an entry is missing, it throws, and the entry stays missing.
 - A generation that is not exactly the current number, such as `null` or the text `"1"`, is refused as
   `stale_generation`. Do not let the database convert it.
@@ -130,7 +132,8 @@ commit;
   succeeds only when both have the entry, and a repeat adds only what is missing. If the store reaches the logs through
   a function that answers only then, it can keep the answer. Hold no connection while that function runs.
   `markDurableDeleteRecorded` then needs the stored answer for the order's present generation, and does not ask the logs
-  again.
+  again. An unknown order can also have a `DELETE_ORDER` entry. A table that keeps these confirmations must therefore
+  allow an order id with no matching row in `order_fences`, so omit that foreign key.
 
 ## The conformance kit
 
@@ -159,11 +162,14 @@ one write and gives three checks:
 |---|---|
 | `store`, `other` | Two stores on the same database, each with its own connection |
 | `clock` | The store's clock, under control of the test. It stands still until `advance` moves it, also backwards. Put `clock_timestamp()` behind a function that the test can replace |
-| `overlap` | Runs `call` on the connection of `store` and holds it at its n-th pause point. Then it starts `meanwhile` from there, inside the store's own method, and lets `call` go on when `meanwhile` has ended or waits for a lock. `pg_blocking_pids` shows the wait |
-| `cut` | Ends the connection of `call` at its n-th pause point. The next call gets a new connection |
+| `overlap` | Runs `call` on the connection of `store` and holds it at its n-th pause point. Then it starts `meanwhile` from there, inside the store's own method, and lets `call` go on when `meanwhile` has ended or waits for a lock. Check `pg_blocking_pids` on a third connection. Wait for both calls to finish |
+| `cut` | Terminate the Postgres backend or close the socket at the n-th pause point so any uncommitted locks are released. Rejecting a promise alone leaves the session open. The next call gets a new connection |
 | `lookups` | How often `store` has looked for something. Count the statements in the wrapper with the pause points, and the calls to the logs |
-| `deleteOrderLogs` | Reads the entries of `DELETE_ORDER` from each of the two logs itself, not through the store. The logs may come in any order |
+| `deleteOrderLogs` | Returns `Promise<number[][]>` with the generations of this order's `DELETE_ORDER` entries read directly from each log. One array per log, in any order |
 | `dispose` | Closes the connections. The database need not be emptied: every check uses new order ids |
+
+Both `overlap` and `cut` take a point numbered from 1 and return `Promise<boolean>`. They resolve to `true` if the
+call reached that point. If it had fewer points, let it finish normally, leave `meanwhile` unstarted and return `false`.
 
 **The pause points are what makes the kit prove something.** Wrap the function through which the store sends its
 statements. There is one point before each statement, BEGIN and COMMIT included, and one more when the last statement

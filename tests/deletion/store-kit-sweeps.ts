@@ -339,6 +339,135 @@ const RULES: readonly StoreCheck[] = [
     },
   },
   {
+    name: "a second sweep waits until the exact horizon, even after an extension",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, ready.slice(0, -1));
+      const start = fixture.clock.nowMs();
+      const tooSoon = async () => {
+        const before = await other.look();
+        expect(await order.ticket("second")).toEqual(refused("horizon_not_passed"));
+        expect(await other.look()).toEqual(before);
+      };
+      await order.advance(1);
+      await tooSoon();
+      await order.advance(HORIZON_MS - 2);
+      await tooSoon();
+      await order.advance(1);
+      expect(await order.ticket("second")).toMatchObject({
+        ok: true,
+        ticket: { kind: "second", horizonExpiresAtMs: start + HORIZON_MS },
+      });
+      const horizonExpiresAtMs = start + HORIZON_MS + 1;
+      expect(await order.begin(HORIZON_MS + 1)).toMatchObject({ horizonExpiresAtMs });
+      await tooSoon();
+      await order.advance(1);
+      expect(await order.ticket("second")).toMatchObject({ ok: true, ticket: { kind: "second", horizonExpiresAtMs } });
+    },
+  },
+  {
+    name: "releasing one promotion twice leaves the other in flight and blocks FINAL",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create]);
+      expect(await order.promote()).toEqual({ ok: true });
+      const first = await other.promotions();
+      expect(await order.promote("p2", "b.png")).toEqual({ ok: true });
+      for (const step of ready.slice(1)) await step(order);
+      expect(await other.order()).toMatchObject({ inFlightPromotions: 2 });
+      await order.release("p2");
+      await other.release("p2");
+      expect(await order.promotions()).toEqual(first);
+      expect(await order.order()).toMatchObject({ inFlightPromotions: 1 });
+      expect(await order.ticket("second")).toEqual(refused("promotions_in_flight"));
+      expect(await other.revisions()).toMatchObject([{ status: "PROVISIONAL" }]);
+      await order.release();
+      await accepted(order, sweep(order));
+      expect(await status(other)).toBe("FINAL");
+    },
+  },
+  {
+    name: "first sweep leftovers outdate open sweeps and reopen FINAL",
+    async run(fixture) {
+      for (const afterFinal of [false, true]) {
+        const { order, other } = await preparedOrder(fixture, started);
+        // Leave two first sweeps running when a third finishes clean.
+        for (let i = 0; i < 3; i++) expect(await order.ticket("first")).toMatchObject({ ok: true });
+        await accepted(order, order.record(1));
+        await order.close();
+        await order.advance(HORIZON_MS);
+        if (afterFinal) await accepted(order, sweep(order));
+        expect(await status(other)).toBe(afterFinal ? "FINAL" : "PROVISIONAL");
+        const revision = (await other.receipt())!.revision;
+        const open = await newTicket(order);
+        await order.advance(1);
+        await accepted(order, order.record(2, 3));
+        expect(await other.receipt()).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
+        const incident = {
+          contradictsRevision: revision,
+          detectedAtMs: fixture.clock.nowMs(),
+          externalCopyIds: [],
+          leftovers: 3,
+        };
+        expect(await other.incidents()).toEqual(afterFinal ? [incident] : []);
+        expect(await order.record(open)).toEqual(refused("older_than_a_finding"));
+        expect(await order.record(3)).toEqual(refused("older_than_a_finding"));
+        expect(await status(other)).toBe("PROVISIONAL");
+        await accepted(order, sweep(order));
+        expect(await status(other)).toBe("FINAL");
+      }
+    },
+  },
+  {
+    name: "a clean second sweep waits for the clock to catch up to an ACTIVE confirmation",
+    async run(fixture) {
+      const { order, other } = await preparedOrder(fixture, [create, (o) => o.print()]);
+      await order.advance(HORIZON_MS + 1);
+      const confirmed = fixture.clock.nowMs();
+      expect(await order.confirm()).toMatchObject({ confirmation: { recordedAtMs: confirmed } });
+      await order.advance(-HORIZON_MS - 1);
+      for (const step of ready.slice(1)) await step(order);
+      await refusedAndRecorded(fixture, order, await newTicket(order), "clock_behind_receipt");
+      expect(await status(other)).toBe("PROVISIONAL");
+      await order.advance(1);
+      await accepted(order, sweep(order));
+      expect(await other.receipt()).toMatchObject({ status: "FINAL", finalizedAt: iso(confirmed) });
+    },
+  },
+  {
+    name: "a clean first sweep cannot survive a finding or a moved horizon",
+    async run(fixture) {
+      for (const reason of ["older_than_a_finding", "horizon_moved"]) {
+        const { order } = await preparedOrder(fixture, started);
+        await order.ticket("first");
+        if (reason === "horizon_moved") {
+          await order.begin(HORIZON_MS + 1);
+        } else {
+          await order.ticket("first");
+          await accepted(order, order.record(2, 1));
+        }
+        await refusedAndRecorded(fixture, order, 1, reason);
+        expect(await order.record(1)).toEqual(refused("ticket_already_used"));
+        expect(await order.order()).not.toHaveProperty("firstSweepDoneAtMs");
+        expect(await order.ticket("first")).toMatchObject({ ok: true });
+      }
+    },
+  },
+  {
+    name: "an incident names a new copy only once per batch after FINAL",
+    async run(fixture) {
+      for (const method of ["declare", "close"] as const) {
+        const { order, other } = await preparedOrder(fixture, final);
+        const contradictsRevision = (await other.receipt())!.revision;
+        await order[method](["late", "late"]);
+        const externalCopyIds = [order.id("late")];
+        expect(await other.incidents()).toEqual([
+          { contradictsRevision, detectedAtMs: fixture.clock.nowMs(), externalCopyIds, leftovers: 0 },
+        ]);
+        expect((await other.copies()).copies.map(({ copyId }) => copyId)).toEqual(externalCopyIds);
+        expect(await status(other)).toBe("PROVISIONAL");
+      }
+    },
+  },
+  {
     name: "a first sweep is repeated until it is clean, and proves nothing for the customer",
     async run(fixture) {
       const { order } = await preparedOrder(fixture, started);
