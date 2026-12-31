@@ -75,6 +75,9 @@ export function isConsistentQaDecision(value: unknown): value is QaDecisionRecor
   if (!parsed.success) return false;
   const d = parsed.data;
   if (d.decisionId !== qaDecisionId(d) || d.measurements.assetKind !== d.assetKind) return false;
+  // The size is null only for a file that was not read into pixels. Checked for every rules version.
+  const { file, pixels } = d.measurements;
+  if (pixels && (file.widthPx === null || file.heightPx === null || pixels.shortSidePx === null)) return false;
 
   const rejects = d.reasonCodes.some((code) => QA_REASONS[code].disposition === "reject");
   if (d.outcome !== (rejects ? "reject" : d.reasonCodes.length > 0 ? "exception" : "auto_approve")) return false;

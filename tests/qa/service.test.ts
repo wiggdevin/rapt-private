@@ -222,7 +222,7 @@ describe("evaluate", () => {
       await expect(service.evaluate({ ...photo(good), expectedFaces } as QaEvaluateInput)).rejects.toEqual(gateError("invalid_input"));
     }
     await expect(service.evaluate({ ...composite(good), qrReadabilityScore: 1 } as QaEvaluateInput)).rejects.toEqual(gateError("invalid_input"));
-    for (const unknown of [{ sku: "constructor" }, { sku: "TEST-OTHER" }, { printArea: "constructor" }, { printArea: "back" }]) {
+    for (const unknown of [{ sku: "constructor" }, { sku: "TEST-OTHER" }, { sku: "constructor", printArea: "name" }, { printArea: "constructor" }, { printArea: "back" }]) {
       await expect(service.evaluate(composite(good, unknown)), JSON.stringify(unknown)).rejects.toEqual(gateError("unknown_print_area"));
     }
     expect(media.reads).toBe(0);
@@ -1197,6 +1197,29 @@ describe("what a result was measured against", () => {
       vi.spyOn(decisions, "find").mockResolvedValue(decision);
       expect(await service.disposition(keyOf(composite(good))), JSON.stringify(value)).toBe("needs_reevaluation");
     }
+  });
+
+  const sizeFields = ["file.widthPx", "file.heightPx", "pixels.shortSidePx"] as const;
+  it.each([
+    ...sizeFields.map((field) => ["composite", field, good, composite(good)] as const),
+    ...sizeFields.map((field) => ["photo", field, sharp.bytes, sharp.input] as const),
+  ])("does not reuse a stored %s that has pixels but no %s", async (_kind, field, bytes, input) => {
+    const clear = (d: QaDecisionRecord): void => {
+      const [group, name] = field.split(".") as ["file" | "pixels", string];
+      expect(d.measurements[group]).toHaveProperty(name, expect.any(Number));
+      Object.assign(d.measurements[group]!, { [name]: null });
+    };
+    const { service, decisions } = setup(bytes);
+    const { decision } = await service.evaluate(input);
+    expect(decision.outcome).toBe("auto_approve");
+    expect(await service.disposition(keyOf(input))).toBe("printable");
+    clear(decision);
+    vi.spyOn(decisions, "find").mockResolvedValue(decision);
+    expect(await service.disposition(keyOf(input))).toBe("needs_reevaluation");
+    expect((await service.evaluate(input)).outcome).toBe("needs_reevaluation");
+
+    expect(await storedAndApproved(bytes, input, clear)).toMatchObject(withdrawn);
+    expect(await storedAndApproved(bytes, input, (d) => (clear(d), otherRules(d)))).toMatchObject(withdrawn);
   });
 
   it("sweeps under one reading of the configuration, also when it answers differently later", async () => {

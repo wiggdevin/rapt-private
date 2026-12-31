@@ -187,8 +187,9 @@ What the gate still does **not** detect:
 - **Another print area with the same settings** in a stored `print.sku` or `print.printArea`.
 - **Any other stored value that was changed so that the row still agrees with itself**, such as a measurement
   or a threshold (see the checklist below), `decided_at`, or the `config_version` or model name of an
-  exception or a rejection. The values in the first table are always compared. For an exception the copy of
-  the decision in its queue row must have been changed the same way, or the answer is `needs_reevaluation`.
+  exception or a rejection. The values in the first table are always compared. `disposition()` also compares an
+  exception with the copy of the decision in its queue row, and answers `needs_reevaluation` when they differ.
+  A replay by `evaluate()` does not: it returns `exception` and keeps the queue row as it is.
 - **A `decision_version` that was changed to another valid one** (a positive whole number) on an exception or
   a rejection. The gate cannot work out the ruling of another rules version again, so such a row may also
   hold measurements that contradict its result.
@@ -198,8 +199,12 @@ What the gate still does **not** detect:
   The gate does not compare it with the review events.
 - **Any other change of the configuration, the rules, the model or the QR verifier** after an exception or a
   rejection was stored. On purpose, these results still count. So an exception that waits while a threshold
-  changes can still be approved, without a new measurement. Automatic approvals do not survive this: they
-  need the same setup, and `config_version` holds a hash of the whole configuration.
+  changes can still be approved, without a new measurement. An automatic approval does not survive
+  another configuration (`config_version` holds a hash of all of it), rules version, model adapter or QR
+  verifier.
+- **Another model behind an unchanged adapter name and version**, for an automatic approval too. A replay does
+  not call the model. It compares the adapter, and asks whether the evidence still covers the stored model. So
+  give the adapter a new version when its model changes, or take the evidence for the old model out.
 - **Another expected QR payload** for the order. See [Idempotency](#idempotency).
 
 A row in an older shape, without one of these fields, does not validate and answers `needs_reevaluation`.
