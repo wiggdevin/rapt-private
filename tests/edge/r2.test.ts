@@ -224,6 +224,20 @@ describe("R2 object store", () => {
     expect(large.seen).toEqual({ chunks: 3, cancelled: true });
   });
 
+  it.each([Number.NaN, Infinity, -1, 1.5, 2 ** 53, "8"])("takes no object limit of %s", (limit) => {
+    const build = () => bucketWith({ maxObjectBytes: limit as number });
+    expect(build).toThrow("maxObjectBytes must be a whole number of bytes, zero or more");
+  });
+
+  it("takes a limit of zero, which only an empty object fits", async () => {
+    const get = (bytes: number) => {
+      const answer = new Response(new Uint8Array(bytes), { headers: { etag: '"e1"' } });
+      return bucketWith({ maxObjectBytes: 0 }, answer).store.get("k");
+    };
+    expect(await get(0)).toMatchObject({ etag: '"e1"' });
+    expect(await failure(get(1))).toMatchObject({ code: "BodyTooLarge" });
+  });
+
   it("does not read a long error reply to its end, and still says which status it was", async () => {
     const page = new Uint8Array(16 * 1024);
     const { body: sent, seen } = stream([page, new Uint8Array(1), page, page]);
