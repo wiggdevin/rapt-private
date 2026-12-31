@@ -150,7 +150,7 @@ describeWithDatabase("inventory", (t) => {
     }
   });
 
-  it("takes only ids that the audit log takes, and usable times", async () => {
+  it("takes only ids that the audit log takes, and usable times, and settles a hold once", async () => {
     const sku = await stocked(5);
     const hold = () => ({ id: uid("res"), sku, reference: uid("cart"), quantity: 1 });
     for (const id of ["a.b", "a@example.test", "", "_a", "x".repeat(129)]) {
@@ -169,6 +169,11 @@ describeWithDatabase("inventory", (t) => {
     await insert(t.sql, "inventory_reservations", longest);
     await q("update inventory_reservations set status = 'committed' where id = $1", [longest.id]);
     expect(await stock(sku)).toEqual({ on_hand: 4, reserved: 0 });
+    // Settling it the same way again changes nothing.
+    const settled = async () => (await q("select settled_at::text from inventory_reservations where id = $1", [longest.id])).rows;
+    const before = await settled();
+    await q("update inventory_reservations set status = 'committed' where id = $1", [longest.id]);
+    expect([await settled(), await stock(sku)]).toEqual([before, { on_hand: 4, reserved: 0 }]);
   });
 
   it("lets two carts take the same SKUs in another order when each locks them first", async () => {
