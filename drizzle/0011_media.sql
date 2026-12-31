@@ -306,7 +306,7 @@ begin
     end if;
   elsif old.deleted_at is not null or (to_jsonb(new) - 'deleted_at') <> (to_jsonb(old) - 'deleted_at') then
     perform public.rapt_refuse('registered_media_copies_frozen', 'only the first deletion can be recorded');
-  else
+  elsif new.deleted_at is not null then
     new.deleted_at := greatest(clock_timestamp(), old.registered_at);
   end if;
   -- The external identity and a non-null confirmation are permanent under 0001.

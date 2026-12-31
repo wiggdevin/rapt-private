@@ -335,6 +335,9 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
     await expectRefused(copy({ id: uid("media") }), "registered_media_copies_reference_idx");
     await expectRefused(q("update registered_media_copies set order_item_id = null where id = $1", [id]), "registered_media_copies_frozen");
     await asApp(async () => {
+      await q("update registered_media_copies set deleted_at = null where id = $1", [id]);
+      const { rows: [stillLive] } = await q("select deleted_at is null as live from registered_media_copies where id = $1", [id]);
+      expect(stillLive.live).toBe(true);
       const remove = () => q("update registered_media_copies set deleted_at = '1999-01-01T00:00:00Z' where id = $1", [id]);
       await remove();
       const { rows: [stamped] } = await q("select deleted_at >= registered_at as valid from registered_media_copies where id = $1", [id]);
@@ -487,20 +490,42 @@ describeWithDatabase("media grants, jobs and copies", (t) => {
         store.registerPromotion({ ...req, promotionId: "promo-2", finalKey: `orders/${s.order}/final-2.png` }),
         ineligible,
       );
+      // Store retries 40001 cleanly when a concurrent orders lock clears.
+      const s2 = await seed();
+      await twoConnections(t, async (_worker, writer) => {
+        await writer.query("select 1 from orders where id = $1 for no key update", [s2.order]);
+        const release = new Promise<void>((resolve) => setTimeout(resolve, 100)).then(() => writer.query("rollback"));
+        const res = await store.registerPromotion({
+          orderId: s2.order, generation: 1, promotionId: "promo-retry", finalKey: `orders/${s2.order}/retry.png`,
+        });
+        await release;
+        expect(res).toEqual({ ok: true });
+      });
     } finally {
       await harness.close();
     }
   });
 
-  it("freezes ai_vendor_job_id on a failed job through DELETED", async () => {
+  it("freezes ai_vendor_job_id on a failed job after hold and deletion", async () => {
+    const held = await seed();
+    const heldId = await held.queue(1);
+    await status(heldId, "failed");
+    await insert(t.sql, "payment_restrictions", { stripe_charge_id: held.charge, hold: "refund" });
+    await asApp(async () => {
+      await expectRefused(change(heldId, "ai_vendor_job_id = 'vendor_late'"), "mode_b_jobs_frozen");
+    });
+
     const s = await seed();
-    const id = await s.queue(1);
-    await claim(id);
-    await change(id, "ai_vendor_job_id = 'vendor_keep'");
-    await status(id, "failed");
+    const nullId = await s.queue(1);
+    await status(nullId, "failed");
+    const keepId = await s.queue(2);
+    await claim(keepId);
+    await change(keepId, "ai_vendor_job_id = 'vendor_keep'");
+    await status(keepId, "failed");
     await startDeletion(t.sql, s.order);
     await asApp(async () => {
-      await expectRefused(change(id, "ai_vendor_job_id = 'vendor_other'"), "mode_b_jobs_frozen");
+      await expectRefused(change(nullId, "ai_vendor_job_id = 'vendor_late'"), "mode_b_jobs_frozen");
+      await expectRefused(change(keepId, "ai_vendor_job_id = 'vendor_other'"), "mode_b_jobs_frozen");
     });
   });
 
