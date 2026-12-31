@@ -26,6 +26,10 @@ disabled accounts and roles not listed. It reads the role from the database each
 audited, up to 60 a minute per person and 60 for all strangers together, because the log cannot be
 pruned.
 
+The person passed to your handler is a snapshot for that request. Functions that manage users check
+the session again and throw `AccessDeniedError` if it has ended; `protect` answers and audits that too.
+If you call `requireRole` yourself, handle it yourself.
+
 Then run the agent drill in its test:
 
 ```ts
