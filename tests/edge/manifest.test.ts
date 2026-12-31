@@ -119,6 +119,15 @@ describe("evaluateGenericScan reads only the checked copy", () => {
     expect(scan(manifest, "withdrawn")).toEqual({ allowed: false, reason: "withdrawn_edition" });
   });
 
+  it("accepts times that leave out the seconds", () => {
+    const { signature_hex: _, ...unsigned } = signed();
+    const editions = { open: entry("open", { updated_at: "2026-12-31T10:00Z" }) };
+    const manifest = signEdgeManifest({ ...unsigned, generated_at: "2026-12-31T10:00Z", editions }, KEY);
+    expect(manifest.generated_at).toBe("2026-12-31T10:00Z");
+    expect(scan(manifest, "open").allowed).toBe(true);
+    expect(scan(manifest, "open", { now: new Date("2026-12-31T10:06:00Z") }).reason).toBe("stale_manifest");
+  });
+
   it.each(["constructor", "toString", "hasOwnProperty", "__proto__"])("does not know an edition called %s", (id) => {
     expect(scan(signed(), id)).toEqual({ allowed: false, reason: "unknown_edition" });
   });

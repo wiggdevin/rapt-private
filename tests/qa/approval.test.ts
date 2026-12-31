@@ -139,6 +139,18 @@ describe("qaAssetDisposition", () => {
     }
   });
 
+  it("accepts a review row whose times leave out the seconds", async () => {
+    const row = {
+      ...(await reviewed(blurry, "approve")),
+      createdAt: "2026-12-31T10:00Z",
+      claimedAt: "2026-12-31T10:00Z",
+      resolvedAt: "2026-12-31T10:05Z",
+      claimExpiresAt: "2026-12-31T10:15Z",
+    };
+    expect(QaExceptionRecordSchema.parse(row)).toEqual(row);
+    expect(qaAssetDisposition(blurry, row, policy)).toBe("printable");
+  });
+
   it("waits for a row that is open or claimed, and accepts every row the queue writes", async () => {
     const queue = new InMemoryExceptionQueue();
     const open = await queue.enqueue(blurry);

@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { IsoTimeSchema } from "../iso-time.js";
 
 export const EdgeEditionEntrySchema = z.object({
   edition_id: z.string().min(1),
@@ -11,7 +12,7 @@ export const EdgeEditionEntrySchema = z.object({
   status: z.enum(["active", "withdrawn"]),
   publication_rev: z.number().int().nonnegative(),
   release_epoch: z.number().int().nonnegative(),
-  updated_at: z.string().datetime(),
+  updated_at: IsoTimeSchema,
 });
 export type EdgeEditionEntry = z.infer<typeof EdgeEditionEntrySchema>;
 
@@ -19,7 +20,7 @@ export const UnsignedEdgeManifestSchema = z.object({
   manifest_version: z.literal(1),
   ledger_seq: z.number().int().nonnegative(),
   release_epoch: z.number().int().nonnegative(),
-  generated_at: z.string().datetime(),
+  generated_at: IsoTimeSchema,
   editions: z.record(z.string(), EdgeEditionEntrySchema),
   tombstoned_editions: z.array(z.string().min(1)),
   tombstoned_bundles: z.array(z.string().regex(/^[a-f0-9]{64}$/i)),
