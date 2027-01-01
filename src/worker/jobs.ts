@@ -158,7 +158,7 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
   return [
     ...LANES.map((lane) => drainJob(processor, lane, forMs)),
     sweepJob(deps),
-    ...cardJobs(new PostgresCardStore(deps.database, deps.config.emailHmacKey), deps.cards, forMs, describeError),
+    ...cardJobs(new PostgresCardStore(deps.database, deps.config.emailHmacKey), deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
     {
       name: "sign-in-cleanup", everyMs: HOUR, overdueAfterMs: 3 * HOUR,
       async run() {

@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import type { CardKeys } from "../cards/keys.js";
 import type { CardGrant } from "../cards/ledger.js";
 import type { PlaneCDatabase } from "./client.js";
@@ -9,11 +9,14 @@ import { cardBatches, cardEntitlements as cards, customers, orderFences, orderIt
 /** Why a person has to look at a paid order. Orders under a refund or a dispute are not in this list. */
 export type WaitingReason =
   | "no_customer"
+  | "customer_erased"
   | "no_address"
   /** Cards on a shelf were printed earlier, with links of their own. */
   | "from_stock"
   | "edition_unavailable"
   | "card_withdrawn"
+  /** It has cards, but not one for each copy of each line. */
+  | "cards_incomplete"
   /** Nothing stands in its way, so the worker should have made its cards or switched them on. */
   | "not_made"
   | "not_switched_on";
@@ -21,18 +24,38 @@ export type WaitingReason =
 /** Made for an order but never on. A card that was restricted is not among them, and only an owner can bring it back. */
 const neverOn = and(eq(cards.status, "pending_durable"), isNull(cards.restrictedAt));
 
+const hasCards: SQL = sql`exists (select 1 from card_entitlements c where c.order_id = o.id)`;
+/** Some line of the order `o` has more or fewer cards than copies. */
+const linesShort: SQL = sql`exists (select 1 from order_items i where i.order_id = o.id
+  and i.quantity <> (select count(*) from card_entitlements c where c.order_item_id = i.id))`;
+
 /** Null if the order `o` can go on. The same for making its cards and for switching them on. */
 const obstacle: SQL = sql`case
   when o.customer_id is null then 'no_customer'
+  when exists (select 1 from customers b where b.id = o.customer_id and b.erased_at is not null) then 'customer_erased'
   when not exists (select 1 from order_recipients r where r.order_id = o.id) then 'no_address'
   when exists (select 1 from order_items i join print_inventory p on p.sku = i.sku
     where i.order_id = o.id and p.stock_mode <> 'pod_unlimited') then 'from_stock'
   when exists (select 1 from order_items i where i.order_id = o.id and not exists (
     select 1 from edition_pointers e where e.edition_id = i.edition_id and e.status = 'active')) then 'edition_unavailable'
-  when exists (select 1 from card_entitlements c where c.order_id = o.id and c.status = 'withdrawn') then 'card_withdrawn'
+  when exists (select 1 from card_entitlements c where c.order_id = o.id
+    and (c.status = 'withdrawn' or (c.status <> 'active' and c.restricted_at is not null))) then 'card_withdrawn'
+  when ${hasCards} and ${linesShort} then 'cards_incomplete'
 end`;
-const toMake: SQL = sql`o.status = 'paid' and not exists (select 1 from card_entitlements c where c.order_id = o.id)`;
-const toSwitchOn: SQL = sql`o.id in (select c.order_id from card_entitlements c where c.status = 'pending_durable' and c.restricted_at is null)`;
+/**
+ * The payment stands. A full refund or a lost dispute can be reported before the restriction that follows from it, so the
+ * reports count too, as in `rapt_media_check`. That one locks, and has the last word when the cards go on.
+ */
+const paymentStands: SQL = sql`rapt_orders_may_play_or_print(o.id) and not exists (
+  select 1 from payments p where p.order_id = o.id and (
+    exists (select 1 from disputes d where d.status = 'lost'
+      and (d.stripe_payment_intent_id = p.stripe_payment_intent_id or d.stripe_charge_id = p.stripe_charge_id))
+    or exists (select 1 from refund_totals t where (t.fully_refunded or t.refunded_cents >= p.amount_cents)
+      and (t.stripe_payment_intent_id = p.stripe_payment_intent_id or t.stripe_charge_id = p.stripe_charge_id))
+    or (select sum(r.amount_cents) from refunds r where r.status = 'succeeded'
+      and (r.stripe_payment_intent_id = p.stripe_payment_intent_id or r.stripe_charge_id = p.stripe_charge_id)) >= p.amount_cents))`;
+const toMake: SQL = sql`o.status = 'paid' and not ${hasCards}`;
+const toSwitchOn: SQL = sql`o.id in (select c.order_id from card_entitlements c where c.order_id is not null and c.status = 'pending_durable' and c.restricted_at is null)`;
 
 /** The cards of paid orders, from the payment until they can play. */
 export class PostgresCardStore {
@@ -44,7 +67,7 @@ export class PostgresCardStore {
 
   private async next(due: SQL, seen: readonly string[], limit: number): Promise<string[]> {
     const { rows } = await this.database.db.execute<{ id: string }>(sql`select o.id from orders o
-      where ${due} and o.id <> all(${sql.param([...seen])}::text[]) and (${obstacle}) is null and rapt_orders_may_play_or_print(o.id)
+      where ${due} and o.id <> all(${sql.param([...seen])}::text[]) and (${obstacle}) is null and ${paymentStands}
       order by o.paid_at, o.id limit ${limit}`);
     return rows.map(({ id }) => id);
   }
@@ -69,7 +92,7 @@ export class PostgresCardStore {
       if (locked.rows.length === 0) return 0;
       // In a statement of its own, which sees what was committed before the lock.
       const due = await tx.execute(sql`select 1 from orders o where o.id = ${orderId} and ${toMake} and (${obstacle}) is null
-        and rapt_orders_may_play_or_print(o.id)`);
+        and ${paymentStands}`);
       if (due.rows.length === 0) return 0;
       const lines = await tx
         .select({ id: orderItems.id, editionId: orderItems.editionId, quantity: orderItems.quantity, generation: orderFences.orderGeneration })
@@ -114,15 +137,18 @@ export class PostgresCardStore {
   }
 
   /**
-   * Switches on the cards that the ledger has recorded, and puts the confirmation for the buyer in the outbox with them.
-   * Returns how many. A card that was withdrawn in the meantime stays off. A refund or a deletion refuses all of them.
+   * Switches on the cards of an order, all of them or none, and puts the confirmation for the buyer in the outbox with
+   * them. Returns how many. Zero if the order has changed since `recorded` went to the ledger, or another worker was first.
    */
   switchOn(orderId: string, recorded: readonly string[]): Promise<number> {
     return this.database.withTransaction(async (tx) => {
       await tx.select({ id: orders.id }).from(orders).where(eq(orders.id, orderId)).for("no key update");
-      const on = await tx.update(cards).set({ status: "active" })
-        .where(and(eq(cards.orderId, orderId), neverOn, inArray(cards.copyId, [...recorded]))).returning({ id: cards.copyId });
-      if (on.length === 0) return 0;
+      // In a statement of its own, which sees what was committed before the lock. No card can join the order after it.
+      const due = await tx.execute(sql`select 1 from orders o where o.id = ${orderId} and ${toSwitchOn} and (${obstacle}) is null
+        and not exists (select 1 from card_entitlements c where c.order_id = o.id and c.status <> 'active'
+          and c.copy_id <> all(${sql.param([...recorded])}::text[]))`);
+      if (due.rows.length === 0) return 0;
+      const on = await tx.update(cards).set({ status: "active" }).where(and(eq(cards.orderId, orderId), neverOn)).returning({ id: cards.copyId });
       const [order] = await tx
         .select({ customerId: customers.id, recipientEmail: customers.email, orderGeneration: orderFences.orderGeneration })
         .from(orders).innerJoin(customers, eq(customers.id, orders.customerId))
@@ -133,18 +159,25 @@ export class PostgresCardStore {
         ...order, id: newId("mail"), templateName: "order_confirmation", idempotencyKey: `order_confirmation/${orderId}`,
         orderId, templateRefs: { order_id: orderId },
       }, tx);
+      // A mail that is refused takes its own check with it. This one stays, and its locks keep a refund out until the commit.
+      await tx.execute(sql`select rapt_media_check(${orderId}, ${order.orderGeneration}, null)`);
       return on.length;
     });
   }
 
-  /** Paid orders that stand still for longer than `minutes`, oldest first, and how many there are. */
+  /**
+   * Paid orders whose cards are not all on after `minutes`, and how many there are. The oldest of each reason come first,
+   * so that many orders with one reason do not hide the others.
+   */
   async waiting(minutes: number, limit: number): Promise<{ count: number; orders: { orderId: string; reason: WaitingReason }[] }> {
     const { rows } = await this.database.db.execute<{ id: string; reason: WaitingReason; count: number }>(sql`
-      select o.id, coalesce(${obstacle}, case o.status when 'paid' then 'not_made' else 'not_switched_on' end) as reason,
-        (count(*) over ())::int as count
-      from orders o where (o.status = 'paid' or ${toSwitchOn}) and o.paid_at < now() - make_interval(mins => ${minutes})
-        and rapt_orders_may_play_or_print(o.id)
-      order by o.paid_at, o.id limit ${limit}`);
+      with waiting as (
+        select o.id, o.paid_at, coalesce(${obstacle}, case when ${hasCards} then 'not_switched_on' else 'not_made' end) as reason
+        from orders o where o.status in ('paid', 'generating') and o.paid_at < now() - make_interval(mins => ${minutes})
+          and (not ${hasCards} or ${linesShort} or exists (select 1 from card_entitlements c where c.order_id = o.id and c.status <> 'active'))
+          and ${paymentStands})
+      select id, reason, (count(*) over ())::int as count from waiting
+      order by row_number() over (partition by reason order by paid_at, id), paid_at, id limit ${limit}`);
     return { count: rows[0]?.count ?? 0, orders: rows.map(({ id, reason }) => ({ orderId: id, reason })) };
   }
 }

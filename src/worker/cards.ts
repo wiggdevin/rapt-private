@@ -1,6 +1,7 @@
 import type { CardKeys } from "../cards/keys.js";
 import type { CardLedgerPort } from "../cards/ledger.js";
 import type { PostgresCardStore } from "../db/card-store.js";
+import { callPort } from "../stripe/failures.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
 
 const SECOND = 1_000;
@@ -16,8 +17,13 @@ export interface CardWork {
   ledger?: CardLedgerPort;
 }
 
-/** Takes one order after the other. An order that fails does not hold up the others, and is tried again in the next run. */
+/**
+ * Takes one order after the other. An order that fails does not hold up the others: it stays in `failedBefore`, and the next
+ * run takes it after all the rest, the one that failed longest ago first. So not even an order that uses up a whole run each
+ * time can keep the others waiting.
+ */
 async function eachOrder(
+  failedBefore: Set<string>,
   next: (seen: readonly string[]) => Promise<string[]>,
   work: (orderId: string) => Promise<number>,
   signal: AbortSignal,
@@ -26,23 +32,35 @@ async function eachOrder(
 ): Promise<JobFacts | null> {
   const until = performance.now() + forMs;
   const seen: string[] = [];
-  const failed: JobFacts[] = [];
+  const last = [...failedBefore];
+  let again: string | undefined;
+  const failed: ({ orderId: string } & JobFacts)[] = [];
   let orders = 0;
   let cards = 0;
   const facts = () => ({ orders, cards, ...(failed.length > 0 && { failed: failed.slice(0, IDS_IN_A_LINE), failedCount: failed.length }) });
   const goOn = () => !signal.aborted && performance.now() < until;
   while (goOn()) {
-    const ids = await next(seen);
-    if (ids.length === 0) break;
+    const ids = await next([...seen, ...last]);
+    if (again && !ids.includes(again)) failedBefore.delete(again); // no longer due
+    again = undefined;
+    if (ids.length === 0) {
+      again = last.shift();
+      if (!again) break;
+      continue;
+    }
     for (const orderId of ids) {
       if (!goOn()) break;
       seen.push(orderId);
       try {
         const done = await work(orderId);
+        failedBefore.delete(orderId);
         if (done > 0) orders++;
         cards += done;
       } catch (error) {
-        failed.push({ orderId, ...describe(error) });
+        failed.push({ ...describe(error), orderId });
+        // At the end, behind those that failed before it.
+        failedBefore.delete(orderId);
+        failedBefore.add(orderId);
       }
     }
   }
@@ -51,8 +69,10 @@ async function eachOrder(
 }
 
 export function cardJobs(
-  store: PostgresCardStore, work: CardWork | undefined, forMs: number, describe: (error: unknown) => JobFacts,
+  store: PostgresCardStore, work: CardWork | undefined, options: { forMs: number; callTimeoutMs: number },
+  describe: (error: unknown) => JobFacts,
 ): Job[] {
+  const { forMs, callTimeoutMs } = options;
   const often = { everyMs: 5 * SECOND, overdueAfterMs: 5 * MINUTE };
   const jobs: Job[] = [{
     name: "orders-waiting", everyMs: HOUR, overdueAfterMs: 3 * HOUR,
@@ -63,19 +83,21 @@ export function cardJobs(
   }];
   if (!work) return jobs;
   const { keys, ledger } = work;
+  const notMade = new Set<string>();
   jobs.push({
     name: "cards-make", ...often,
-    run: (signal) => eachOrder((seen) => store.ordersToMake(seen), (orderId) => store.make(orderId, keys), signal, forMs, describe),
+    run: (signal) => eachOrder(notMade, (seen) => store.ordersToMake(seen), (orderId) => store.make(orderId, keys), signal, forMs, describe),
   });
   if (!ledger) return jobs;
+  const notSwitchedOn = new Set<string>();
   jobs.push({
     name: "cards-switch-on", ...often,
-    run: (signal) => eachOrder((seen) => store.ordersToSwitchOn(seen), async (orderId) => {
+    run: (signal) => eachOrder(notSwitchedOn, (seen) => store.ordersToSwitchOn(seen), async (orderId) => {
       const recorded: string[] = [];
       for (const grant of await store.grants(orderId)) {
         // The next run begins this order again. The ledger already knows the first grants then.
         if (signal.aborted) return 0;
-        await ledger.record(grant);
+        await callPort(() => ledger.record(grant), callTimeoutMs);
         if (grant.opType === "CREDENTIAL_MAPPED") recorded.push(grant.payload.copy_id);
       }
       return store.switchOn(orderId, recorded);

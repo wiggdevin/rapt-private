@@ -12,7 +12,8 @@ export interface CardLedgerPort {
   /**
    * Resolves only once the grant is final: committed in Log A and witnessed in B. Throws in every other case, also when
    * it does not know. The same grant comes again after a crash, and from two workers at once, with the same `opId` and
-   * payload. That must give one grant.
+   * payload. That must give one grant. The worker stops
+   * waiting after its call timeout, and the same grant comes again later.
    */
   record(grant: CardGrant): Promise<void>;
 }

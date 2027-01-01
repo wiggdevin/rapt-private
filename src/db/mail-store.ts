@@ -144,6 +144,9 @@ const permanentClaimRefusals = new Set([
   "email_outbox_suppressed", "email_erased", "customer_erased",
   "email_outbox_generation_check", "email_outbox_request", "email_outbox_receipt_check",
 ]);
+const enqueueRefusals = new Map<string, "exists" | "suppressed" | "erased">([
+  ["email_outbox_idempotency_idx", "exists"], ["email_outbox_suppressed", "suppressed"], ["email_erased", "erased"], ["customer_erased", "erased"],
+]);
 type PickedMail = { id: string; status: Delivery["status"]; attempts: number; leaseToken: string | null };
 
 /** Relational delivery queue. Render from references only after a successful claim. */
@@ -166,21 +169,19 @@ export class PostgresMailOutbox extends MailStore {
         .returning({ id: mail.id });
       return added.length ? "created" : "exists";
     };
+    if (within) await within.execute(sql`savepoint enqueue_mail`);
     try {
-      if (!within) return await this.database.withTransaction(add);
-      await within.execute(sql`savepoint enqueue_mail`);
-      return await add(within);
+      const result = within ? await add(within) : await this.database.withTransaction(add);
+      if (within) await within.execute(sql`release savepoint enqueue_mail`);
+      return result;
     } catch (error) {
-      // A refused insert ends the whole transaction unless it goes back to the savepoint. If the connection is gone,
-      // this fails too, and with it the transaction.
-      if (within) await within.execute(sql`rollback to savepoint enqueue_mail`);
-      switch (safeDbError(error).constraint) {
-        case "email_outbox_idempotency_idx": return "exists";
-        case "email_outbox_suppressed": return "suppressed";
-        case "email_erased":
-        case "customer_erased": return "erased";
-        default: throw error;
-      }
+      const { constraint } = safeDbError(error);
+      const answer = constraint ? enqueueRefusals.get(constraint) : undefined;
+      // Everything else ends the transaction around it too, which may have to run again as a whole.
+      if (!answer) throw error;
+      // The refused insert goes, the work before it stays.
+      if (within) await within.execute(sql`rollback to savepoint enqueue_mail; release savepoint enqueue_mail`);
+      return answer;
     }
   }
 

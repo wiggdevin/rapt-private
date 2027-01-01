@@ -43,7 +43,7 @@ describeWithDatabase("cards of paid orders", (t) => {
     await q("update orders set status = 'canceled' where status in ('paid', 'generating')");
   });
 
-  const jobs = (work: CardWork | undefined = { keys, ledger }, forMs = 60_000) => cardJobs(store, work, forMs, describeError);
+  const jobs = (work: CardWork | undefined = { keys, ledger }, forMs = 60_000) => cardJobs(store, work, { forMs, callTimeoutMs: 200 }, describeError);
   const run = (name: string, signal = QUIET, work?: CardWork) => (jobs(work).find((job) => job.name === name) as Job).run(signal);
   const make = (signal?: AbortSignal) => run("cards-make", signal);
   const switchOn = (signal?: AbortSignal) => run("cards-switch-on", signal);
@@ -169,7 +169,7 @@ describeWithDatabase("cards of paid orders", (t) => {
     await make();
     const [first, second] = await cardsOf(one.id);
     ledger.before = () => q("update card_entitlements set status = 'withdrawn' where copy_id = $1 and status <> 'withdrawn'", first.copy_id);
-    await failure(switchOn()); // the confirmation mail needs every card, so nothing changes
+    expect(await switchOn()).toBeNull(); // all of them or none
     expect(await states(one.id)).toEqual(["withdrawn", "pending_durable"]);
     expect(await waiting()).toEqual([{ orderId: one.id, reason: "card_withdrawn" }]);
     expect(await switchOn()).toBeNull();
@@ -217,6 +217,126 @@ describeWithDatabase("cards of paid orders", (t) => {
     expect(await mailOf(one.id)).toEqual([]);
   });
 
+  it("keeps the cards off for a refund report or a lost dispute that came alone, also without a mail", async () => {
+    const reports: ((intent: string) => Promise<void>)[] = [
+      (intent) => insert(t.sql, "refund_totals", { event_id: uid("evt"), stripe_payment_intent_id: intent, charged_cents: 900, refunded_cents: 900, fully_refunded: true, currency: "USD" }),
+      (intent) => insert(t.sql, "disputes", { stripe_dispute_id: uid("dp"), reason: "fraudulent", occurred_at: new Date(), stripe_payment_intent_id: intent, amount_cents: 900, currency: "USD", status: "lost" }),
+    ];
+    for (const report of reports) {
+      const before = await order();
+      await report(before.payment.intent);
+      expect(await make()).toBeNull();
+      expect(await statusOf(before.id)).toBe("paid");
+
+      const one = await order();
+      const [{ email }] = await q("select email from customers c join orders o on o.customer_id = c.id where o.id = $1", one.id);
+      await insert(t.sql, "email_suppressions", { email_hmac_hex: emailAddressHmac(email, MAIL_KEY), reason: "complaint" });
+      await make();
+      const copies = (await cardsOf(one.id)).map(({ copy_id }) => copy_id);
+      await report(one.payment.intent);
+      expect(await switchOn()).toBeNull();
+      expect(ledger.calls).toBe(0);
+      expect(await store.switchOn(one.id, copies).then((n) => n, () => "refused")).toBe("refused");
+      expect(await states(one.id)).toEqual(["pending_durable"]);
+    }
+  });
+
+  it("holds a refund back until the cards of a blocked address are on", async () => {
+    const one = await order();
+    const [{ email }] = await q("select email from customers c join orders o on o.customer_id = c.id where o.id = $1", one.id);
+    await insert(t.sql, "email_suppressions", { email_hmac_hex: emailAddressHmac(email, MAIL_KEY), reason: "complaint" });
+    await make();
+    const [{ copy_id }] = await cardsOf(one.id);
+    let locked: unknown;
+    const watched = new Proxy(app, {
+      get: (target, name) => name !== "withTransaction" ? Reflect.get(target, name, target) : (work: (tx: never) => Promise<unknown>) =>
+        target.withTransaction(async (tx) => {
+          const result = await work(tx as never);
+          // Before the commit: another connection cannot take the lock that a restriction needs first.
+          [locked] = await q("select pg_try_advisory_xact_lock(3, hashtext($1)) as free", one.payment.intent);
+          return result;
+        }),
+    });
+    expect(await new PostgresCardStore(watched, MAIL_KEY).switchOn(one.id, [copy_id])).toBe(1);
+    expect(locked).toEqual({ free: false });
+  });
+
+  it("switches on all cards of an order or none, and reports one that lacks a card", async () => {
+    const one = await order({ quantities: [3] });
+    await make();
+    const copies = (await cardsOf(one.id)).map(({ copy_id }) => copy_id);
+    expect(await store.switchOn(one.id, copies.slice(1))).toBe(0);
+    await q("set session_replication_role = replica");
+    await q("delete from card_entitlements where copy_id = $1", copies[0]);
+    await q("set session_replication_role = origin");
+    expect(await store.switchOn(one.id, copies.slice(1))).toBe(0);
+    expect(await switchOn()).toBeNull();
+    expect(await states(one.id)).toEqual(["pending_durable", "pending_durable"]);
+    expect(await mailOf(one.id)).toEqual([]);
+    expect(await waiting()).toEqual([{ orderId: one.id, reason: "cards_incomplete" }]);
+  });
+
+  it("leaves the cards of an erased buyer off and says so", async () => {
+    const early = await order();
+    const late = await order();
+    const erase = async (id: string) => {
+      const [{ customer_id, email }] = await q("select customer_id, email from customers c join orders o on o.customer_id = c.id where o.id = $1", id);
+      await q("select rapt_erase_customer($1, $2)", customer_id, emailAddressHmac(email, MAIL_KEY));
+    };
+    await erase(early.id);
+    expect(await make()).toEqual({ orders: 1, cards: 1 });
+    ledger.before = async (grant) => { if (grant.opType === "BATCH_MINTED") await erase(late.id); };
+    expect(await switchOn()).toBeNull();
+    expect(await states(late.id)).toEqual(["pending_durable"]);
+    expect(await waiting()).toEqual([{ orderId: early.id, reason: "customer_erased" }, { orderId: late.id, reason: "customer_erased" }]);
+  });
+
+  it("looks at the order again after the ledger has answered", async () => {
+    const one = await order();
+    await make();
+    const [{ copy_id }] = await cardsOf(one.id);
+    await q("update print_inventory set stock_mode = 'physical_stock' where sku = (select sku from order_items where order_id = $1)", one.id);
+    expect(await store.switchOn(one.id, [copy_id])).toBe(0);
+    expect(await waiting()).toEqual([{ orderId: one.id, reason: "from_stock" }]);
+  });
+
+  it("reports an order whose only card was withdrawn, and shows each reason even behind many of another", async () => {
+    const bare = [await order({ address: false }), await order({ address: false }), await order({ address: false })];
+    const one = await order();
+    await make();
+    await q("update card_entitlements set status = 'withdrawn' where order_id = $1", one.id);
+    expect(await store.waiting(0, 2)).toEqual({
+      count: 4, orders: [{ orderId: bare[0]!.id, reason: "no_address" }, { orderId: one.id, reason: "card_withdrawn" }],
+    });
+  });
+
+  it("gives up on a ledger that does not answer, and takes that order last in the next run", async () => {
+    const hanging = await order();
+    const shaky = await order();
+    const fine = await order();
+    await make();
+    let slow = [hanging.id, shaky.id];
+    ledger.before = (grant) => (grant.opType === "CREDENTIAL_MAPPED" && slow.includes(grant.payload.order_id) ? new Promise(() => undefined) : undefined);
+    // Each run has time for one order only, and the first one uses it up.
+    const short = jobs({ keys, ledger }, 100).find(({ name }) => name === "cards-switch-on") as Job;
+    expect(await failure(Promise.resolve(short.run(QUIET)))).toEqual({
+      failure: "orders_failed", orders: 0, cards: 0, failed: [{ orderId: hanging.id, failure: "call_timeout" }], failedCount: 1,
+    });
+    expect(await states(fine.id)).toEqual(["pending_durable"]);
+    const next = () => Promise.resolve(short.run(QUIET)).catch(() => undefined);
+    await next(); // the shaky one
+    await next(); // the fine one, then the hanging one again
+    expect(await states(fine.id)).toEqual(["active"]);
+    // The two take turns, so the one that works again is not stuck behind the other.
+    slow = [hanging.id];
+    await next();
+    await next();
+    expect(await states(shaky.id)).toEqual(["active"]);
+    slow = [];
+    expect(await short.run(QUIET)).toEqual({ orders: 1, cards: 1 });
+    expect(await short.run(QUIET)).toBeNull();
+  });
+
   it("stops between two grants, and leaves the cards off", async () => {
     const one = await order({ quantities: [3] });
     await make();
@@ -235,6 +355,6 @@ describeWithDatabase("cards of paid orders", (t) => {
 
   it("makes cards without a ledger and keeps them off, and only reports without a key", async () => {
     expect(jobs({ keys }).map(({ name }) => name)).toEqual(["orders-waiting", "cards-make"]);
-    expect(cardJobs(store, undefined, 1, describeError).map(({ name }) => name)).toEqual(["orders-waiting"]);
+    expect(cardJobs(store, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError).map(({ name }) => name)).toEqual(["orders-waiting"]);
   });
 });
