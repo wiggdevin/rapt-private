@@ -1,6 +1,8 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { clientAddressFromHeader, ServerConfigError, serverConfigFromEnv } from "../../src/server/config.js";
-import { runDrainLoop } from "../../src/server/worker.js";
+import { formatDrainError, runDrainLoop } from "../../src/server/worker.js";
+import { DrainIncompleteError } from "../../src/stripe/index.js";
 import { environment } from "./support.js";
 
 it("parses trusted proxy headers and drain interval safely", () => {
@@ -23,24 +25,50 @@ it("parses trusted proxy headers and drain interval safely", () => {
   expect(cf(new Request("https://example.test", { headers: { "cf-connecting-ip": "1.2.3.4, 5.6.7.8" } }))).toBeNull();
 });
 
-it("drains repeatedly, survives errors, and stops cleanly on abort", async () => {
+it("overlaps bounded drains while a prior drain is busy and stops promptly on abort", async () => {
   const controller = new AbortController();
+  let inFlight = 0;
+  let peak = 0;
   let calls = 0;
   const reports: number[] = [];
-  const errors: string[] = [];
-  await runDrainLoop({
-    intervalMs: 10,
+  const errors: Record<string, unknown>[] = [];
+  const loop = runDrainLoop({
+    intervalMs: 15,
+    maxInFlight: 2,
     signal: controller.signal,
     drain: async () => {
       calls++;
-      if (calls === 1) throw new Error("transient");
-      if (calls === 2) controller.abort();
-      return { processed: 1, retried: 0, leaseLost: 0, needsReview: [], stuck: [] };
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      try {
+        if (calls === 1) {
+          await sleep(60);
+          throw new DrainIncompleteError(
+            { processed: 2, retried: 1, leaseLost: 0, needsReview: [], stuck: [] },
+            "port_failed",
+          );
+        }
+        await sleep(10);
+        return { processed: 1, retried: 0, leaseLost: 0, needsReview: [], stuck: [] };
+      } finally {
+        inFlight--;
+      }
     },
     onReport: (r) => reports.push(r.processed),
-    onError: (e) => errors.push(e instanceof Error ? e.message : "unknown"),
+    onError: (e) => errors.push(formatDrainError(e)),
   });
-  expect(calls).toBe(2);
-  expect(errors).toEqual(["transient"]);
-  expect(reports).toEqual([1]);
+  await sleep(80);
+  controller.abort();
+  await loop;
+  expect(peak).toBe(2);
+  expect(reports.length).toBeGreaterThanOrEqual(1);
+  expect(errors).toEqual([{
+    event: "stripe_drain_incomplete",
+    code: "port_failed",
+    processed: 2,
+    retried: 1,
+    leaseLost: 0,
+    needsReview: 0,
+    stuck: 0,
+  }]);
 });

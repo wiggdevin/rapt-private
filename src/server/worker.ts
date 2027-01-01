@@ -3,31 +3,69 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AuthConfigError } from "../auth/config.js";
 import { PlaneCDatabase } from "../db/client.js";
-import { DatabaseConfigError, DatabaseUsageError } from "../db/errors.js";
-import { createStripeApi, type DrainReport } from "../stripe/index.js";
+import { DatabaseConfigError, DatabaseUsageError, safeDbError } from "../db/errors.js";
+import { createStripeApi, DrainIncompleteError, type DrainReport } from "../stripe/index.js";
 import { createStripeProcessor } from "./app.js";
 import { ServerConfigError, serverConfigFromEnv } from "./config.js";
 
 export interface DrainLoopDeps {
-  drain: () => Promise<DrainReport>;
+  drain: (signal: AbortSignal) => Promise<DrainReport>;
   intervalMs: number;
   signal: AbortSignal;
+  /** Maximum concurrent overlapping drain runs so a busy lane never starves new restrictions. Defaults to 2. */
+  maxInFlight?: number;
   onReport?: (report: DrainReport) => void;
   onError?: (error: unknown) => void;
 }
 
-/** Runs `drain()` until `signal` aborts. Never throws unhandled rejections out of the loop. */
-export async function runDrainLoop({ drain, intervalMs, signal, onReport, onError }: DrainLoopDeps): Promise<void> {
+/**
+ * Schedules bounded, overlapping `drain()` ticks on `intervalMs` until `signal` aborts, then waits
+ * for in-flight runs to finish cleanly. Per `docs/stripe/README.md`, overlapping drains keep
+ * restricting-lane events moving even while another lane has a backlog.
+ */
+export async function runDrainLoop({
+  drain,
+  intervalMs,
+  signal,
+  maxInFlight = 2,
+  onReport,
+  onError,
+}: DrainLoopDeps): Promise<void> {
+  const active = new Set<Promise<void>>();
+  const launch = () => {
+    if (signal.aborted || active.size >= maxInFlight) return;
+    const run = drain(signal)
+      .then((report) => { onReport?.(report); })
+      .catch((error: unknown) => { onError?.(error); })
+      .finally(() => { active.delete(run); });
+    active.add(run);
+  };
   while (!signal.aborted) {
-    try {
-      const report = await drain();
-      onReport?.(report);
-    } catch (error) {
-      onError?.(error);
-    }
-    if (signal.aborted) break;
+    launch();
     await sleep(intervalMs, undefined, { signal }).catch(() => {});
   }
+  await Promise.allSettled(active);
+}
+
+export function formatDrainError(error: unknown): Record<string, unknown> {
+  if (error instanceof DrainIncompleteError) {
+    return {
+      event: "stripe_drain_incomplete",
+      code: error.failure,
+      processed: error.report.processed,
+      retried: error.report.retried,
+      leaseLost: error.report.leaseLost,
+      needsReview: error.report.needsReview.length,
+      stuck: error.report.stuck.length,
+    };
+  }
+  const { sqlState, constraint } = safeDbError(error);
+  return {
+    event: "stripe_drain_error",
+    error: error instanceof Error ? error.name : "unknown",
+    sqlState,
+    constraint,
+  };
 }
 
 async function start(): Promise<void> {
@@ -48,7 +86,7 @@ async function start(): Promise<void> {
       database, restricting, stripe: createStripeApi(config.stripe), config,
     });
     await runDrainLoop({
-      drain: () => processor.drain(),
+      drain: (signal) => processor.drain({ signal }),
       intervalMs: config.drainIntervalMs,
       signal: controller.signal,
       onReport: (report) => {
@@ -64,10 +102,7 @@ async function start(): Promise<void> {
         }
       },
       onError: (error) => {
-        console.error(JSON.stringify({
-          event: "stripe_drain_error",
-          error: error instanceof Error ? error.name : "unknown",
-        }));
+        console.error(JSON.stringify(formatDrainError(error)));
       },
     });
   } finally {

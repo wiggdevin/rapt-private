@@ -123,22 +123,23 @@ export class StripeInboxProcessor {
    * hold up the books. An event that fails goes back with a later due time. Throws
    * `DrainIncompleteError` if the inbox itself fails, after all lanes have stopped.
    */
-  async drain(): Promise<DrainReport> {
+  async drain(options: { signal?: AbortSignal } = {}): Promise<DrainReport> {
+    const { signal } = options;
     const report: DrainReport = { processed: 0, needsReview: [], retried: 0, stuck: [], leaseLost: 0 };
     let books = Promise.resolve();
     /** One more look at the books, after the ones before it. If one fails, so do all after it. */
     const keepBooks = (): void => {
-      books = books.then(() => this.drainLane("accounting", report));
+      books = books.then(() => this.drainLane("accounting", report, undefined, signal));
       // Reported below. Until then it must not count as unhandled.
       books.catch(() => undefined);
     };
     keepBooks();
     // Every batch of withdrawals leaves bookkeeping behind.
-    const withdrawals = this.drainLane("restricting", report, keepBooks);
+    const withdrawals = this.drainLane("restricting", report, keepBooks, signal);
     const lanes = await Promise.allSettled([
       withdrawals,
       withdrawals.catch(() => undefined).then(() => books),
-      this.drainLane("standard", report),
+      this.drainLane("standard", report, undefined, signal),
     ]);
     for (const lane of lanes) {
       if (lane.status === "rejected") throw new DrainIncompleteError(report, failureCodeOf(lane.reason));
@@ -146,10 +147,16 @@ export class StripeInboxProcessor {
     return report;
   }
 
-  private async drainLane(lane: InboxLane, report: DrainReport, afterBatch?: () => void): Promise<void> {
+  private async drainLane(
+    lane: InboxLane,
+    report: DrainReport,
+    afterBatch?: () => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const { batchSize, leaseMs } = this.options;
     const inbox = lane === "restricting" ? this.restricting.inbox : this.inbox;
     for (;;) {
+      if (signal?.aborted) return;
       const batch = await this.call(() => inbox.claim({ lane, limit: batchSize, leaseMs }));
       if (batch.length === 0) return;
       const settled = await Promise.allSettled(batch.map((claimed) => this.process(claimed, report)));
