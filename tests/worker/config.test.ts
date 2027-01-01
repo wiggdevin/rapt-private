@@ -17,6 +17,13 @@ it("needs only its own settings and listens on this machine unless told otherwis
   expect(workerConfigFromEnv(env).cardMasterKey).toBeNull();
   const cardKey = Buffer.alloc(32, 2);
   expect(workerConfigFromEnv({ ...env, CARD_MASTER_KEY: cardKey.toString("base64") }).cardMasterKey).toEqual(cardKey);
+  expect(workerConfigFromEnv(env).mail).toBeNull();
+  const mail = { apiKey: `re_${KEY}`, replyTo: "help@example.test" };
+  expect(workerConfigFromEnv({ ...env, RESEND_API_KEY: mail.apiKey, MAIL_REPLY_TO: mail.replyTo }).mail).toEqual(mail);
+});
+
+it.each([undefined, "", "not a mailbox", "orders@send.raptcards.com"])("does not send mail with the reply address %s", (replyTo) => {
+  expect(() => workerConfigFromEnv({ ...env, RESEND_API_KEY: `re_${KEY}`, MAIL_REPLY_TO: replyTo })).toThrow(/^MAIL_REPLY_TO|MAIL_REPLY_TO$/);
 });
 
 it.each([
@@ -24,6 +31,7 @@ it.each([
   ["STRIPE_SWEEP_API_KEY", `rk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", undefined], ["STRIPE_SWEEP_API_KEY", env.STRIPE_API_KEY], ["WORKER_PORT", "0"],
   ["WORKER_HOST", ""], ["EMAIL_HMAC_KEY", undefined], ["EMAIL_HMAC_KEY", Buffer.alloc(31).toString("base64")], ["AUTH_SESSION_IDLE_MINUTES", "90"],
   ["CARD_MASTER_KEY", ""], ["CARD_MASTER_KEY", Buffer.alloc(31).toString("base64")], ["CARD_MASTER_KEY", env.EMAIL_HMAC_KEY],
+  ["RESEND_API_KEY", ""], ["RESEND_API_KEY", `whsec_${KEY}`],
 ])("refuses %s = %s and names it without its value", (name, value) => {
   let message = "";
   try {

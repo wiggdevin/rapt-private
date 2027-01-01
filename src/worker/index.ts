@@ -39,6 +39,7 @@ async function start(): Promise<void> {
       events: createStripeEventsApi({ apiKey: config.sweepApiKey, livemode }),
       // The coordinator is not connected yet, so cards stay off.
       ...(config.cardMasterKey && { cards: { keys: createCardKeys(config.cardMasterKey) } }),
+      ...(config.mail && { mail: config.mail }),
     });
     const runner = new JobRunner(jobs, logLine, describeError);
     const server = createHealthServer(runner);

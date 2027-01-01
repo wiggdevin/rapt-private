@@ -1,11 +1,13 @@
 import { createHmac, randomUUID } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
 import { isAsyncFunction, isPromise } from "node:util/types";
 import { and, eq, gt, lte, notInArray, or, sql } from "drizzle-orm";
+import type { MailOutboxState } from "../mailer/outbox.js";
 import type { MailSuppressionPort } from "../mailer/suppression.js";
 import { MailInvalidError, normalizeMailAddress } from "../mailer/types.js";
 import type { MailWebhookEvent, MailWebhookRecord, MailWebhookStorePort } from "../mailer/webhook.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
-import { DatabaseUsageError, safeDbError } from "./errors.js";
+import { DatabaseUsageError, isRetryableTransactionError, safeDbError } from "./errors.js";
 import { emailEvents, emailOutbox as mail, emailSuppressions as list } from "./schema.js";
 
 function checkKey(key: Buffer): void {
@@ -33,8 +35,50 @@ class MailStore {
   }
 }
 
+type MailLease = { id: string; leaseToken: string };
+const held = ({ id, leaseToken }: MailLease) => and(eq(mail.id, id), eq(mail.leaseToken, leaseToken), eq(mail.status, "sending"));
+
+/** The buyer has another address by now, and the one on the envelope may be somebody else's. */
+class AddressChanged extends Error {}
+
 export class PostgresMailSuppression extends MailStore implements MailSuppressionPort {
-  async whileNotSuppressed(address: string, start: () => undefined): Promise<boolean> {
+  whileNotSuppressed(address: string, start: () => undefined): Promise<boolean> {
+    return this.startUnlessSuppressed(address, start);
+  }
+
+  /**
+   * Rejects once the claim is over, because the lease ran out, or the buyer or the order was erased. False would say
+   * that the address is suppressed, and that is final. And everything that the claim checked is checked again, because the mailer may have waited since: the buyer
+   * still has this address, and nothing holds the order back. If that fails, the row is canceled, and the answer is false.
+   *
+   * All of it stays locked until the request has begun. An erasure or a refund that comes at that moment tries again.
+   */
+  async whileClaimed(claim: MailLease, address: string, start: () => undefined): Promise<boolean> {
+    let begun = false;
+    const once = (): undefined => {
+      begun = true;
+      return start();
+    };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.startUnlessSuppressed(address, once, claim);
+      } catch (error) {
+        if (begun) throw error;
+        const { sqlState, constraint } = safeDbError(error);
+        if (error instanceof AddressChanged || (sqlState === "23514" && constraint && retryRefusals.has(constraint))) {
+          await this.database.withTransaction((tx) => tx.update(mail).set({ status: "canceled" }).where(held(claim)));
+          return false;
+        }
+        // Somebody else has the order or the buyer, as a rule for a few milliseconds.
+        if (attempt >= 4 || !isRetryableTransactionError(error)) throw error;
+        await setTimeout(50 * 2 ** attempt);
+      }
+    }
+  }
+
+  private async startUnlessSuppressed(
+    address: string, start: () => undefined, claim?: MailLease,
+  ): Promise<boolean> {
     const digest = this.digest(address);
     const invalid = () => new DatabaseUsageError("Mail start must be synchronous");
     if (isAsyncFunction(start)) throw invalid();
@@ -47,8 +91,22 @@ export class PostgresMailSuppression extends MailStore implements MailSuppressio
       await tx.execute(sql`select pg_advisory_xact_lock_shared(5, hashtext(${digest}))`);
       // A separate statement sees complaints committed while the lock was pending.
       const [blocked] = await tx.select({ reason: list.reason }).from(list).where(eq(list.emailHmacHex, digest));
+      const claimed = !claim || (await tx.select({ id: mail.id }).from(mail).where(and(
+        held(claim), gt(mail.leaseExpiresAt, sql`clock_timestamp()`),
+      )).for("share")).length > 0;
+      if (claim && claimed && !blocked) {
+        // First the locks on the buyer and the address that an erasure needs, then what the claim checked.
+        await tx.execute(sql`select public.rapt_crm_order_live(order_id, recipient_email_hmac) from ${mail} where id = ${claim.id}`);
+        await tx.execute(sql`select public.rapt_email_check(m) from ${mail} m where id = ${claim.id}`);
+        const { rows: [now] } = await tx.execute<{ same: boolean }>(sql`select m.recipient_email = ${address}
+            and not exists (select 1 from public.orders o join public.customers c on c.id = o.customer_id
+              where o.id = m.order_id and c.email is distinct from m.recipient_email) as same
+          from ${mail} m where id = ${claim.id}`);
+        if (!now?.same) throw new AddressChanged();
+      }
       if (performance.now() >= deadline) throw new Error("Mail suppression check timed out");
       if (blocked) return false;
+      if (!claimed) throw new Error("The mail claim is over");
       const result: unknown = start();
       if (typeof (result as { then?: unknown } | null)?.then === "function") {
         if (isPromise(result)) void result.catch(() => {});
@@ -140,10 +198,12 @@ const retryRefusals = new Set([
   "email_outbox_refs_check", "order_not_active", "media_order_ineligible", "media_edition_restricted", "media_card_ineligible",
 ]);
 // These refusals cannot become eligible again under 0012, so claimNext cancels them via CAS instead of stalling the queue.
-const permanentClaimRefusals = new Set([
+export const permanentClaimRefusals: ReadonlySet<string> = new Set([
   "email_outbox_suppressed", "email_erased", "customer_erased",
   "email_outbox_generation_check", "email_outbox_request", "email_outbox_receipt_check",
 ]);
+/** What `onSkipped` gets for a mail whose order or buyer was locked. It is due again at once. */
+export const MAIL_BUSY = "busy";
 const enqueueRefusals = new Map<string, "exists" | "suppressed" | "erased">([
   ["email_outbox_idempotency_idx", "exists"], ["email_outbox_suppressed", "suppressed"], ["email_erased", "erased"], ["customer_erased", "erased"],
 ]);
@@ -188,7 +248,7 @@ export class PostgresMailOutbox extends MailStore {
   /**
    * Claims the next eligible due row. Permanently ineligible rows (suppressed, erased, superseded)
    * are canceled via CAS in a separate short transaction so they cannot stall the queue. Other
-   * eligibility refusals are skipped up to `maxSkips` and reported via `onSkipped`.
+   * eligibility refusals, and rows that stay locked through the retries, are skipped up to `maxSkips` and reported via `onSkipped`.
    */
   async claimNext(options: ClaimOptions): Promise<MailDeliveryClaim | null> {
     const maxSkips = options.maxSkips ?? 25;
@@ -206,6 +266,13 @@ export class PostgresMailOutbox extends MailStore {
         });
       } catch (error) {
         const { sqlState, constraint } = safeDbError(error);
+        // Somebody had the order or the buyer all through the retries. The mail after it need not wait for that.
+        if (picked && isRetryableTransactionError(error) && skipCount < maxSkips) {
+          options.onSkipped?.(picked.id, MAIL_BUSY);
+          skipCount++;
+          skipped.push(picked.id);
+          continue;
+        }
         if (!picked || sqlState !== "23514" || !constraint || !(retryRefusals.has(constraint) || permanentClaimRefusals.has(constraint))) {
           throw error;
         }
@@ -222,6 +289,31 @@ export class PostgresMailOutbox extends MailStore {
         skipped.push(picked.id);
       }
     }
+  }
+
+  /** Where the mail with this key stands, for a worker whose lease was no longer the row's. */
+  async stateOf(idempotencyKey: string, nowMs: number): Promise<MailOutboxState | null> {
+    const [row] = await this.database.db.select().from(mail).where(eq(mail.idempotencyKey, idempotencyKey));
+    if (!row) return null;
+    if (row.status === "sent" && row.providerMessageId) return { state: "sent", providerId: row.providerMessageId };
+    if (row.status === "suppressed") return { state: "suppressed", uncertainSinceMs: row.uncertainSinceAt?.getTime() ?? null };
+    if (row.status === "failed" || row.status === "canceled") {
+      return { state: "failed", code: row.status === "canceled" ? "canceled" : row.lastErrorCode ?? "failed" };
+    }
+    return {
+      state: "pending", code: row.lastErrorCode, retryAtMs: row.nextAttemptAt.getTime(), leased: (row.leaseExpiresAt?.getTime() ?? 0) > nowMs,
+    };
+  }
+
+  /** Cancels what has waited longer than this, and returns the ids. Not what a worker is sending at this moment. */
+  async cancelOlderThan(ageMs: number, limit = 500): Promise<string[]> {
+    return this.database.withTransaction(async (tx) => {
+      const { rows } = await tx.execute<{ id: string }>(sql`update ${mail} set status = 'canceled' where id in (
+        select id from ${mail} where (status = 'pending' or (status = 'sending' and lease_expires_at <= clock_timestamp()))
+          and created_at < now() - ${ageMs}::double precision * interval '1 millisecond'
+        order by created_at limit ${limit} for update skip locked) returning id`);
+      return rows.map(({ id }) => id);
+    });
   }
 
   /** Cancels a pending or expired-lease delivery without raw SQL. */
@@ -291,7 +383,7 @@ export class PostgresMailOutbox extends MailStore {
     if (outcome === "pending" && !(nextAttemptAt instanceof Date && Number.isFinite(nextAttemptAt.getTime()))) {
       throw new DatabaseUsageError("A pending settlement needs a valid nextAttemptAt");
     }
-    const holds = and(eq(mail.id, id), eq(mail.leaseToken, leaseToken), eq(mail.status, "sending"));
+    const holds = held({ id, leaseToken });
     try {
       return await this.database.withTransaction(async (tx) => {
         const changed = await tx.update(mail).set({

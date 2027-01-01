@@ -27,7 +27,7 @@ const LEASE_MS = 120_000;
 /** No request starts later than this into a lease, so it ends before another worker may take the row. */
 const LAST_START_MS = LEASE_MS - 2 * HTTP_TIMEOUT_MS;
 /** Long enough to outlast a wrong key or a used-up quota. Uncertain sends stop much earlier, see below. */
-const MAX_AGE_MS = 7 * 24 * 3_600_000;
+export const MAX_MAIL_AGE_MS = 7 * 24 * 3_600_000;
 /** Resend forgets an idempotency key after 24 h. Past that, repeating an uncertain send could deliver it twice. */
 const UNCERTAIN_LIMIT_MS = 23 * 3_600_000;
 
@@ -142,14 +142,15 @@ export class ResendMailer {
   /**
    * `startedMs` is the time BEFORE the claim was asked for, because the lease runs from there. The answer can come so
    * late that another worker has sent the email and the provider has forgotten the key. Then no request may start.
+   * How old the mail and its uncertainty are is another matter: the outbox's clock decides, see `claimedAtMs`.
    */
   private async deliver(claim: MailClaim, startedMs: number): Promise<MailResult> {
     const { mail } = claim;
-    if (claim.uncertainSinceMs !== null && startedMs - claim.uncertainSinceMs > UNCERTAIN_LIMIT_MS) {
-      return this.settle(claim, { state: "failed", code: "outcome_unknown" });
+    if (claim.uncertainSinceMs !== null && claim.claimedAtMs - claim.uncertainSinceMs > UNCERTAIN_LIMIT_MS) {
+      return this.settle(claim, { state: "failed", code: "outcome_unknown", uncertainSinceMs: claim.uncertainSinceMs });
     }
-    if (startedMs - claim.enqueuedAtMs > MAX_AGE_MS) {
-      return this.settle(claim, { state: "failed", code: "expired_in_outbox" });
+    if (claim.claimedAtMs - claim.enqueuedAtMs > MAX_MAIL_AGE_MS) {
+      return this.settle(claim, { state: "failed", code: "expired_in_outbox", uncertainSinceMs: claim.uncertainSinceMs });
     }
 
     let uncertainSinceMs = claim.uncertainSinceMs;
@@ -163,9 +164,9 @@ export class ResendMailer {
       const delivery = await begun.delivery;
       if (delivery.kind === "sent") return this.settle(claim, { state: "sent", providerId: delivery.providerId }, 200);
       if (delivery.kind === "permanent") {
-        return this.settle(claim, { state: "failed", code: delivery.code }, delivery.httpStatus);
+        return this.settle(claim, { state: "failed", code: delivery.code, uncertainSinceMs }, delivery.httpStatus);
       }
-      if (delivery.accepted === "unknown") uncertainSinceMs ??= startedMs;
+      if (delivery.accepted === "unknown") uncertainSinceMs ??= claim.claimedAtMs;
       const waitMs = (delivery.retryAfterMs ?? 0) + this.jitter(1000 * 2 ** (attempt - 1));
       if (!retryableNow(delivery) || attempt >= MAX_HTTP_TRIES || waitMs > MAX_IN_PROCESS_WAIT_MS) {
         return this.defer(claim, delivery, uncertainSinceMs);

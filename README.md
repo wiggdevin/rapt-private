@@ -62,6 +62,9 @@ clock. It never overlaps itself, and one that fails or hangs does not hold up th
 | `sign-in-cleanup` | 1 h | 3 h | Removes [expired sign-in rows](docs/db/auth.md) |
 | `cards-make` | 5 s | 5 min | Makes the [cards of paid orders](docs/db/cards.md#cards-of-a-paid-order), still off. Only with `CARD_MASTER_KEY` |
 | `cards-switch-on` | 5 s | 5 min | Records those cards in the ledger, switches them on and queues the confirmation mail. Not connected yet |
+| `mail-send` | 5 s | 15 min | Sends the [queued mail](docs/mailer/mailer.md#the-worker). Only with `RESEND_API_KEY` |
+| `mail-expire` | 1 h | 3 h | Cancels mail that nobody sent for 8 days, also without `RESEND_API_KEY`, because each row holds an address |
+| `orders-abandoned` | 1 h | 3 h | Cancels [shop orders that nobody paid](docs/db/orders.md) for 15 days |
 | `orders-waiting` | 1 h | 3 h | Names the paid orders that stand still for over 15 minutes, and why |
 
 A long backlog is worked off in runs of about a minute each.
@@ -77,12 +80,14 @@ hour. A job that runs every 5 seconds slows down to once a minute.
 | `EMAIL_HMAC_KEY` | The same key as the server's. With another one the worker would not recognise a buyer whose address was erased. |
 | `AUTH_SESSION_IDLE_MINUTES` | The same value as the server's. |
 | `CARD_MASTER_KEY` | Standard base64 of at least 32 random bytes, for the worker only. Keep a copy in the print vault: [every printed card depends on it](docs/db/cards.md#the-master-key). Without it no cards are made. |
+| `RESEND_API_KEY` | Optional, for sending only. **With it, real buyers get mail**, so the owner decides when to set it. |
+| `MAIL_REPLY_TO` | Required with `RESEND_API_KEY`: a mailbox that somebody reads, for the answers of buyers. Not on `send.raptcards.com`, which receives nothing. |
 | `WORKER_HOST`, `WORKER_PORT` | Where `GET /health` answers. Default `127.0.0.1:3001`. Keep it private. |
 
 - **Health.** `GET /health` answers 200, or 503 while a job is overdue, with the state of each job. Point the
   host's check at it and alert on 503.
 - **Log.** One JSON line per run that did something or failed, with ids, counts and fixed codes only. Alert on
-  `needsReview`, `stuck`, `lostFrom`, `waiting`, and on `ok: false` with a high `failuresInARow`.
+  `needsReview`, `stuck`, `lostFrom`, `waiting`, `notSent`, `leaseLost`, and on `ok: false` with a high `failuresInARow`.
 - **Two at once.** Safe, for example during a deploy. They share the inbox and the sweep's cursor.
 - **Stopping.** On SIGTERM or SIGINT it starts nothing more and gives running jobs 30 seconds. It exits with 1
   if one did not end. Events it had claimed come back when their lease ends.

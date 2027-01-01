@@ -299,7 +299,7 @@ describe("Resend mailer", () => {
     expect(await t.mailer.dispatchDue()).toEqual([]);
     t.clock.ms += 120_000;
     expect((await t.mailer.dispatchDue()).map((r) => r.status)).toEqual(["sent"]);
-    expect(await t.outbox.settle("k", dead!.leaseToken, { state: "failed", code: "late" })).toBe(false);
+    expect(await t.outbox.settle("k", dead!.leaseToken, { state: "failed", code: "late", uncertainSinceMs: null })).toBe(false);
     expect(await t.outbox.state("k", t.clock.ms)).toMatchObject({ state: "sent" });
   });
 
@@ -629,7 +629,7 @@ describe("Resend mailer", () => {
       t.during.request = async () => {
         t.clock.ms += 121_000;
         const thief = await t.outbox.claimNext(t.clock.ms, 120_000);
-        await t.outbox.settle(message.idempotencyKey, thief!.leaseToken, { state: "failed", code: "theirs" });
+        await t.outbox.settle(message.idempotencyKey, thief!.leaseToken, { state: "failed", code: "theirs", uncertainSinceMs: null });
       };
       expect(await t.mailer.send(message)).toEqual({ status: "failed", code: "theirs" });
       expect(t.logs).toEqual([expect.objectContaining({ status: "failed", code: "lease_lost", httpStatus: 200 })]);

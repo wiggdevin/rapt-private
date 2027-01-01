@@ -38,8 +38,8 @@ address, and the order gets both together with its payment.
    that was erased, before or after the order was made: it does not come back. Without a customer the order cannot
    get a recipient or go further than `paid`.
 
-`cancelAbandoned()` cancels shop orders that nobody has paid for 15 days after they were made. Nothing calls it yet. A
-payment that still arrives goes to a person as `order_closed`.
+`cancelAbandoned()` cancels shop orders that nobody has paid for 15 days after they were made. The worker calls it every
+hour. A payment that still arrives goes to a person as `order_closed`.
 
 ## Amounts
 
