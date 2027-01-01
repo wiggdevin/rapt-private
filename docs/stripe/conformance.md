@@ -164,8 +164,8 @@ may-play reads too, also for a delivery that has stored its event by then. These
   precision and samples actual claims on either side. It cannot freeze the database clock.
 - **Order inside one batch.** `claim` has to pick the right events. The processor works on them side by side.
 - **Timeouts, pool sizes and a separate pool for withdrawals.** See the table in the [README](README.md).
-- **The ledger.** `withdraw_playback` counts as applied only once Log A, Witness B and the decision file
-  have it. The kit asks the port, and does not look behind it.
+- **The ledger.** `withdraw_playback` counts as applied once the permanent restriction is in the database. The ledger gets
+  each card [after that](../db/cards.md#withdrawn-cards), and the kit does not look there.
 - **How long rows are kept.** An event whose row was deleted is a new one to every adapter.
 - **One refund or dispute id that comes back with another payment.** Stripe does not send that. The database
   should have a unique key on those ids.

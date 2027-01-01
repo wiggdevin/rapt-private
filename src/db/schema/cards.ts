@@ -148,6 +148,7 @@ export const cardWithdrawals = pgTable(
   (t) => [
     primaryKey({ columns: [t.copyId, t.round] }),
     unique("card_withdrawals_head_hash_key").on(t.headHash),
+    unique("card_withdrawals_ledger_seq_key").on(t.ledgerSeq),
     check("card_withdrawals_numbers_check", sql`round > 0 and ledger_seq > 0`),
     check("card_withdrawals_hash_check", hex64("head_hash")),
     check("card_withdrawals_times_check", usableTimes("recorded_at")),

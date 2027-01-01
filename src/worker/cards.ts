@@ -6,6 +6,7 @@ import { PostgresCardWithdrawals } from "../db/withdrawal-store.js";
 import { callPort } from "../stripe/failures.js";
 import { CardPrinting, type PrintWork } from "./print.js";
 import { Printer } from "./printer.js";
+import { CardWithdrawing } from "./withdraw.js";
 import { eachOrder, Retries } from "./each-order.js";
 import type { Job, JobFacts } from "./runner.js";
 
@@ -15,8 +16,6 @@ const HOUR = 60 * MINUTE;
 /** Enough for an address that Stripe reports a little later, and for a run that is tried again. */
 const WAITING_MINUTES = 15;
 const IDS_IN_A_LINE = 50;
-/** Of one order in one run, so that a large order does not hold up the others. */
-const WITHDRAWALS_AT_ONCE = 50;
 
 export interface CardWork {
   keys: CardKeys;
@@ -56,19 +55,15 @@ export function cardJobs(
     run: (signal) => eachOrder(notMade, (which) => store.ordersToMake(which), (orderId) => store.make(orderId, keys), signal, forMs, describe, cardCount),
   });
   if (withdrawals) {
-    const withdrawn = new PostgresCardWithdrawals(database);
+    const recorder = new CardWithdrawing(new PostgresCardWithdrawals(database), withdrawals, callTimeoutMs, describe);
     const notRecorded = new Retries();
     jobs.push({
       name: "cards-withdraw", ...often,
-      run: (signal) => eachOrder(notRecorded, (which) => withdrawn.due(which), async (orderId) => {
-        let recorded = 0;
-        for (const { copyId, round } of await withdrawn.cards(orderId, WITHDRAWALS_AT_ONCE)) {
-          if (signal.aborted) break;
-          await withdrawn.keep(copyId, round, await callPort(() => withdrawals(copyId, round), callTimeoutMs));
-          recorded++;
-        }
-        return recorded;
-      }, signal, forMs, describe, cardCount),
+      run: (signal) => {
+        const until = performance.now() + forMs;
+        const goOn = () => !signal.aborted && performance.now() < until;
+        return eachOrder(notRecorded, (which) => recorder.store.due(which), (orderId) => recorder.record(orderId, goOn), signal, forMs, describe, cardCount);
+      },
     });
   }
   if (!ledger) return jobs;

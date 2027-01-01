@@ -1,6 +1,8 @@
 import { beforeAll, beforeEach, expect, it } from "vitest";
 import { createCardKeys } from "../../src/cards/keys.js";
+import { sql } from "drizzle-orm";
 import { PostgresCardStore, PostgresCardWithdrawals } from "../../src/db/index.js";
+import { paymentStands } from "../../src/db/order-steps.js";
 import { cardJobs } from "../../src/worker/cards.js";
 import { describeError } from "../../src/worker/jobs.js";
 import { JobFailure, type Job } from "../../src/worker/runner.js";
@@ -100,26 +102,106 @@ describeWithDatabase("withdrawn cards in the ledger", (t) => {
     expect(calls).not.toContain(`${second} 1`);
   });
 
-  it("goes on where it stopped, and takes a large order in parts", async () => {
+  it("records the cards of every order that may no longer play, and of no other", async () => {
+    type Payment = Awaited<ReturnType<typeof order>>["payment"];
+    const amount = async (id: string) => Number((await q("select amount_cents from payments where order_id = $1", id))[0]!.amount_cents);
+    const byIntent = ({ intent }: Payment) => ({ stripe_payment_intent_id: intent });
+    const byCharge = ({ charge }: Payment) => ({ stripe_charge_id: charge });
+    const pending = (row: object) => insert(t.sql, "pending_restrictions", { event_id: uid("evt"), hold: "dispute", ...row });
+    const refund = (cents: number, row: object) => insert(t.sql, "refunds", { stripe_refund_id: uid("re"), occurred_at: new Date(), amount_cents: cents, currency: "USD", status: "succeeded", ...row });
+    const total = (cents: number, fully: boolean, row: object) => insert(t.sql, "refund_totals", { event_id: uid("evt"), charged_cents: 1_000_000, refunded_cents: cents, currency: "USD", fully_refunded: fully, ...row });
+    const dispute = (status: string, row: object) => insert(t.sql, "disputes", { stripe_dispute_id: uid("dp"), status, amount_cents: 1, currency: "USD", reason: "fraudulent", occurred_at: new Date(), ...row });
+    const status = async (id: string, next: string) => {
+      await q("set session_replication_role = replica");
+      try { await q("update orders set status = $2 where id = $1", id, next); } finally { await q("set session_replication_role = origin"); }
+    };
+    const ways: Record<string, [off: boolean, (id: string, payment: Payment, paid: number) => Promise<unknown>]> = {
+      "pending by intent": [true, (_, p) => pending(byIntent(p))],
+      "pending by charge": [true, (_, p) => pending(byCharge(p))],
+      "lost dispute by intent": [true, (_, p) => dispute("lost", byIntent(p))],
+      "lost dispute by charge": [true, (_, p) => dispute("lost", byCharge(p))],
+      "won dispute": [false, (_, p) => dispute("won", byIntent(p))],
+      "all refunded": [true, (_, p) => total(1, true, byIntent(p))],
+      "total of refunds": [true, (_, p, paid) => total(paid, false, byCharge(p))],
+      "part of the total": [false, (_, p, paid) => total(paid - 1, false, byCharge(p))],
+      "two refunds": [true, async (_, p, paid) => { await refund(1, byIntent(p)); await refund(paid - 1, { ...byIntent(p), ...byCharge(p) }); }],
+      "one refund of a part, by both ids": [false, (_, p, paid) => refund(paid - 1, { ...byIntent(p), ...byCharge(p) })],
+      "a refund that failed": [false, (_, p, paid) => refund(paid, { ...byIntent(p), status: "failed" })],
+      canceled: [true, (id) => status(id, "canceled")],
+      refunded: [true, (id) => status(id, "refunded")],
+      nothing: [false, async () => undefined],
+    };
+    const made: { name: string; off: boolean; id: string; copies: string[] }[] = [];
+    for (const [name, [off, happen]] of Object.entries(ways)) {
+      const { id, payment, copies } = await order();
+      await happen(id, payment, await amount(id));
+      made.push({ name, off, id, copies });
+      const { rows: [answer] } = await t.database.db.execute<{ stands: boolean }>(sql`select ${paymentStands} as stands from orders o where o.id = ${id}`);
+      expect(answer!.stands, name).toBe(!off); // the rule that keeps the cards from playing
+      expect(await new PostgresCardWithdrawals(t.database).due({ only: id }), name).toEqual(off ? [id] : []);
+    }
+    const off = made.filter((one) => one.off);
+    expect(await run()).toEqual({ orders: off.length, cards: off.length });
+    expect(calls.sort()).toEqual(off.map(({ copies }) => `${copies[0]} 1`).sort());
+  });
+
+  it("goes on past a card that the ledger refuses, and takes a large order in parts", async () => {
     const large = await order({ quantity: 60 });
     const small = await order();
     for (const { payment } of [large, small]) await hold({ stripe_payment_intent_id: payment.intent });
-    before = (copyId) => { if (copyId === large.copies[3]) throw new Error("gone"); };
-    expect(await failure(run())).toMatchObject({ failure: "orders_failed", orders: 1, cards: 1, failed: [{ orderId: large.id, failure: "port_failed" }] });
-    expect(await kept(large.id)).toHaveLength(3);
+    const refused = large.copies.slice(2, 5);
+    before = (copyId) => { if (refused.includes(copyId)) throw new Error("gone"); };
+    expect(await failure(run())).toMatchObject({
+      failure: "orders_failed", orders: 1, cards: 1, failed: [{ orderId: large.id, failure: "port_failed", recorded: 47, failedCards: refused }],
+    });
+    expect(await kept(large.id)).toHaveLength(47);
+
+    // One worker for more than one run, as it is in reality. It asks for the refused ones last.
+    const [worker] = jobs().filter(({ name }) => name === "cards-withdraw");
+    const again = await order({ quantity: 60 });
+    await hold({ stripe_payment_intent_id: again.payment.intent });
+    const bad = again.copies.slice(0, 50);
+    before = (copyId) => { if (bad.includes(copyId) || refused.includes(copyId)) throw new Error("gone"); };
+    await failure(worker!.run(QUIET));
+    expect(await kept(again.id)).toHaveLength(0);
+    await failure(worker!.run(QUIET));
+    expect(await kept(again.id)).toHaveLength(10);
     before = () => undefined;
     calls = [];
-    expect(await run()).toEqual({ orders: 1, cards: 50 });
-    expect(await run()).toEqual({ orders: 1, cards: 7 });
-    expect(calls).toEqual(large.copies.slice(3).map((copy) => `${copy} 1`));
+    await worker!.run(QUIET);
+    await worker!.run(QUIET);
+    expect(await kept(again.id)).toHaveLength(60);
+    expect(await kept(large.id)).toHaveLength(60);
+    expect(new Set(calls).size).toBe(calls.length);
+  });
 
+  it("stops with the run, and when its time is over", async () => {
     const stopped = await order({ quantity: 3 });
     await hold({ stripe_payment_intent_id: stopped.payment.intent });
     const stop = new AbortController();
     before = () => stop.abort();
     expect(await run("cards-withdraw", stop.signal)).toEqual({ orders: 1, cards: 1 });
-    expect(await kept(stopped.id)).toHaveLength(1);
-    expect(await run()).toEqual({ orders: 1, cards: 2 });
+    before = () => new Promise((resolve) => setTimeout(resolve, 150));
+    const [short] = jobs(100).filter(({ name }) => name === "cards-withdraw");
+    expect(await short!.run(QUIET)).toEqual({ orders: 1, cards: 1 });
+    before = () => undefined;
+    expect(await run()).toEqual({ orders: 1, cards: 1 });
+  });
+
+  it("does not withdraw a card that was brought back while the ones before it were recorded", async () => {
+    const { id, copies: [first, second] } = await order({ quantity: 2 });
+    for (const copy of [first, second]) await q("update card_entitlements set status = 'withdrawn' where copy_id = $1", copy);
+    const owner = await seedUser(t.sql, "owner");
+    before = async (copyId) => {
+      if (copyId !== first) return;
+      await q("begin");
+      await insert(t.sql, "reinstatements", { id: uid("rst"), subject_kind: "copy", subject_id: second, decided_by: owner, decision_ref: "review:2" });
+      await q("update card_entitlements set status = 'active' where copy_id = $1", second);
+      await q("commit");
+    };
+    expect(await run()).toEqual({ orders: 1, cards: 1 });
+    expect(calls).toEqual([`${first} 1`]);
+    expect(await kept(id)).toEqual([{ copy_id: first, round: 1 }]);
   });
 
   it("lets two workers record the same cards", async () => {
@@ -138,9 +220,9 @@ describeWithDatabase("withdrawn cards in the ledger", (t) => {
     expect(await kept(one.id)).toEqual([]);
     const held = new PostgresCardWithdrawals(t.database);
     const [copy] = one.copies;
-    await held.keep(copy!, 1, { ledgerSeq: 900_001, headHash: sha256(copy!) });
-    await held.keep(copy!, 1, { ledgerSeq: 900_001, headHash: sha256(copy!) });
-    await expect(held.keep(copy!, 1, { ledgerSeq: 900_002, headHash: sha256("other") })).rejects.toThrow("another WITHDRAW_COPY entry");
+    await held.keep({ copyId: copy!, round: 1 }, { ledgerSeq: 900_001, headHash: sha256(copy!) });
+    await held.keep({ copyId: copy!, round: 1 }, { ledgerSeq: 900_001, headHash: sha256(copy!) });
+    await expect(held.keep({ copyId: copy!, round: 1 }, { ledgerSeq: 900_002, headHash: sha256("other") })).rejects.toThrow("another WITHDRAW_COPY entry");
     expect(await run()).toBeNull();
   });
 });
