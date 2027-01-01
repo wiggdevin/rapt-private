@@ -154,21 +154,21 @@ describeWithDatabase("one order through Plane C", (t) => {
 
     const print = new PostgresPrintStore(database);
     const makeJob = () => ({
-      ...order, id: uid("print"), vendor: "prodigi", idempotencyKey: uid("submit"),
+      ...order, id: uid("print"), vendor: "cardly", idempotencyKey: uid("submit"),
       fulfillmentMode: "ship_to_buyer_blank_envelope", items: [{ orderItemId, copyId, artworkSha256: sha256("test artwork") }],
     });
     const job = makeJob();
     await print.enqueuePrintJob(job);
     const next = async () => (await staff("print-jobs/next", {})).json();
     const { job: lease } = await next();
-    expect(lease).toMatchObject({ id: job.id, attempts: 1, vendor: "prodigi" });
+    expect(lease).toMatchObject({ id: job.id, attempts: 1, vendor: "cardly" });
     const link = (use: string, expiresInSeconds?: number) => staff("media-links/" + use, { orderId, filename, expiresInSeconds });
     expect((await link("playback")).status).toBe(200);
     expect((await link("print", 136_799)).status).toBe(400);
     const signed = await link("print", MEDIA_LINK_MIN_SECONDS.print);
     expect(signed.status).toBe(200);
     const artwork: MediaLink = await signed.json();
-    const prodigi = async ({ url, expiresAtMs }: MediaLink) => {
+    const printer = async ({ url, expiresAtMs }: MediaLink) => {
       const asset = new URL(url);
       expect(asset.pathname).toBe(`/test-media/orders/${orderId}/${filename}`);
       expect(Number(asset.searchParams.get("X-Amz-Expires"))).toBe(136_800);
@@ -179,7 +179,7 @@ describeWithDatabase("one order through Plane C", (t) => {
     const copy = { kind: "print_vendor" as const, copyId: uid("external") };
     expect(await store.authorizeExternalCopy({ orderId, generation: 1, ...copy })).toEqual({ ok: true });
     expect(await print.markSubmitting(lease)).toBe(true);
-    const vendorOrderId = await prodigi(artwork);
+    const vendorOrderId = await printer(artwork);
     expect(await print.recordPrintSubmitted({ ...lease, vendorOrderId })).toBe(true);
     expect(await print.recordPrintOutcome({ id: job.id, vendorOrderId, status: "shipped" })).toBe(true);
     const reprint = makeJob();

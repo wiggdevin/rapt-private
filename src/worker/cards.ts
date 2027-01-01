@@ -5,6 +5,7 @@ import type { PlaneCDatabase } from "../db/client.js";
 import type { WhichOrders } from "../db/order-steps.js";
 import { callPort } from "../stripe/failures.js";
 import { CardPrinting, type PrintWork } from "./print.js";
+import { Printer } from "./printer.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
 
 const SECOND = 1_000;
@@ -127,5 +128,6 @@ export function cardJobs(
     name: "cards-print", ...often,
     run: (signal) => eachOrder(notQueued, (which) => printing.due(which), (orderId) => printing.prepare(orderId, signal), signal, forMs, describe),
   });
+  if (print.printer) jobs.push(...new Printer(database, { ...print.printer, files: print.files }, (file) => printing.mayPrint(file), { forMs }, describe).jobs());
   return jobs;
 }

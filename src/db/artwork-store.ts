@@ -39,6 +39,27 @@ export type CardToPrint = {
   fresh: boolean;
 } & ({ state: "none"; artwork: null } | { state: ArtworkState; artwork: Artwork });
 
+/** The printer takes an order in one request, with an entry for each card. */
+const CARDS_IN_A_JOB = 100;
+
+/** In the order in which each group begins. */
+function groups<T, K>(all: readonly T[], keyOf: (one: T) => K): Map<K, T[]> {
+  const found = new Map<K, T[]>();
+  for (const one of all) found.set(keyOf(one), [...found.get(keyOf(one)) ?? [], one]);
+  return found;
+}
+
+/** Whole lines, because a line can be in one open job only. A line has 99 cards at most. */
+function packed(cards: readonly CardToPrint[]): CardToPrint[][] {
+  const jobs: CardToPrint[][] = [];
+  for (const line of groups(cards, ({ orderItemId }) => orderItemId).values()) {
+    const last = jobs.at(-1);
+    if (last && last.length + line.length <= CARDS_IN_A_JOB) last.push(...line);
+    else jobs.push([...line]);
+  }
+  return jobs;
+}
+
 /** What the decision to queue a card was based on. */
 const basis = (cards: readonly CardToPrint[]) =>
   JSON.stringify(cards.map((c) => [c.copyId, c.orderGeneration, c.vendor, c.fulfillmentMode, c.state, c.artwork?.contentSha256]));
@@ -85,7 +106,7 @@ export class PostgresArtworkStore {
   }
 
   /**
-   * Queues all cards of an order that are in no job yet, one job for each printer, all of them or none. `checked` is what the
+   * Queues all cards of an order that are in no job yet, in one job or more for each printer, all of them or none. `checked` is what the
    * gate called printable. Zero if anything about it has changed since, and then nothing is queued. A product that changes
    * its printer meanwhile is not locked out: the order then counts as queued before the change, and a job keeps its printer.
    */
@@ -100,13 +121,20 @@ export class PostgresArtworkStore {
       const [first] = cards;
       if (!first || cards.some(({ state }) => state !== "approved") || basis(cards) !== basis(checked)) return 0;
       const jobs = new PostgresPrintStore(this.database);
-      for (const vendor of new Set(cards.map((card) => card.vendor))) {
-        const { orderGeneration, fulfillmentMode } = first;
-        await jobs.enqueuePrintJob({
-          id: `print_${orderId}_${vendor}`, idempotencyKey: `print-${orderId}-${vendor}-1`, orderId, orderGeneration, vendor, fulfillmentMode,
-          items: cards.filter((card) => card.vendor === vendor)
-            .map(({ orderItemId, copyId, artwork }) => ({ orderItemId, copyId, artworkSha256: artwork!.contentSha256 })),
-        }, tx);
+      const { orderGeneration, fulfillmentMode } = first;
+      for (const [vendor, own] of groups(cards, (card) => card.vendor)) {
+        const { rows } = await tx.execute<{ jobs: number }>(sql`select count(*)::int as jobs from print_jobs where order_id = ${orderId} and vendor = ${vendor}`);
+        let number = rows[0]!.jobs;
+        for (const part of packed(own)) {
+          number++;
+          // Also the reference at the printer and the id of an external copy. Both take 120 characters, and an order id has 64 at most.
+          const id = `print_${orderId}_${vendor}_${number}`;
+          if (id.length > 120) throw new DatabaseUsageError("The id of the print job is too long");
+          await jobs.enqueuePrintJob({
+            id, idempotencyKey: `print-${orderId}-${vendor}-${number}`, orderId, orderGeneration, vendor, fulfillmentMode,
+            items: part.map(({ orderItemId, copyId, artwork }) => ({ orderItemId, copyId, artworkSha256: artwork!.contentSha256 })),
+          }, tx);
+        }
       }
       // Its locks keep a refund out until the commit.
       await tx.execute(sql`select rapt_media_check(${orderId}, ${first.orderGeneration}, null)`);

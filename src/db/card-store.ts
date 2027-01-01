@@ -4,7 +4,7 @@ import type { CardGrant } from "../cards/ledger.js";
 import type { PlaneCDatabase } from "./client.js";
 import { newId } from "./ids.js";
 import { PostgresMailOutbox } from "./mail-store.js";
-import { allOn, hasCards, linesShort, nextOrders, obstacle, paymentStands, personalized, unqueued, type WhichOrders } from "./order-steps.js";
+import { allOn, hasCards, linesShort, nextOrders, obstacle, paymentStands, personalized, printProblem, unqueued, type WhichOrders } from "./order-steps.js";
 import { cardBatches, cardEntitlements as cards, customers, orderFences, orderItems, orders } from "./schema.js";
 
 /** Why a person has to look at a paid order. Orders under a refund or a dispute are not in this list. */
@@ -26,7 +26,15 @@ export type WaitingReason =
   | "personalized"
   /** Nobody may approve the artwork of a card, or a person said no. It is drawn again once the recipe has changed. */
   | "artwork_refused"
-  | "artwork_in_review";
+  | "artwork_in_review"
+  /** The printer will not take the order, or could not make it. */
+  | "print_failed"
+  /** Here or at the printer. Its cards are not queued again by themselves. */
+  | "print_cancelled"
+  /** It was sent, and nobody knows whether the printer has it. Look there before anything is sent again. */
+  | "print_unresolved"
+  /** Queued for over two hours. */
+  | "not_sent";
 
 /** Made for an order but never on. A card that was restricted is not among them, and only an owner can bring it back. */
 const neverOn = and(eq(cards.status, "pending_durable"), isNull(cards.restrictedAt));
@@ -140,19 +148,20 @@ export class PostgresCardStore {
   }
 
   /**
-   * Paid orders whose cards are not all on and in a print job after `minutes`, and how many there are. The oldest of each
+   * Paid orders whose cards are not all on and in a print job after `minutes`, or whose print job needs a person, and how many there are. The oldest of each
    * reason come first, so that many orders with one reason do not hide the others. `offset` is for the ones after those.
    */
   async waiting(minutes: number, limit: number, offset = 0): Promise<{ count: number; orders: { orderId: string; reason: WaitingReason }[] }> {
     const { rows } = await this.database.db.execute<{ id: string; reason: WaitingReason; count: number }>(sql`
       with waiting as (
-        select o.id, o.paid_at, coalesce(${obstacle}, case
+        select o.id, o.paid_at, case when o.status = 'printing' then ${printProblem} else coalesce(${obstacle}, case
             when not ${hasCards} then 'not_made' when not (${allOn}) then 'not_switched_on' when ${personalized} then 'personalized'
             when exists (select 1 from ${unqueued} u where u.state = 'refused') then 'artwork_refused'
             when exists (select 1 from ${unqueued} u where u.state = 'in_review') then 'artwork_in_review'
-            else 'not_queued' end) as reason
-        from orders o where o.status in ('paid', 'generating') and o.paid_at < now() - make_interval(mins => ${minutes})
-          and (not (${allOn}) or ${linesShort} or exists (select 1 from ${unqueued} u))
+            when exists (select 1 from ${unqueued} u) then 'not_queued' else ${printProblem} end) end as reason
+        from orders o where o.status in ('paid', 'generating', 'printing') and o.paid_at < now() - make_interval(mins => ${minutes})
+          and (${printProblem} is not null
+            or (o.status <> 'printing' and (not (${allOn}) or ${linesShort} or exists (select 1 from ${unqueued} u))))
           and ${paymentStands})
       select id, reason, (count(*) over ())::int as count from waiting
       order by row_number() over (partition by reason order by paid_at, id), paid_at, id limit ${limit} offset ${offset}`);

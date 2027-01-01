@@ -165,10 +165,16 @@ export class MediaLinkSigner {
     this.#now = options.now ?? Date.now;
   }
 
-  async sign(request: MediaLinkRequest): Promise<MediaLink> {
+  /** With `signedAtMs`, the link is the same one that was made at that time, and ends when that one does. */
+  async sign(request: MediaLinkRequest, signedAtMs?: number): Promise<MediaLink> {
     const checked = checkRequest(request);
     // Before the order is read, so that a slow read makes the link shorter and never longer.
-    const timestampMs = this.#now();
+    const now = this.#now();
+    const timestampMs = signedAtMs ?? now;
+    // A time that is still to come would give a longer life than the limit.
+    if (!Number.isSafeInteger(timestampMs) || timestampMs > now || (Math.floor(timestampMs / 1000) + checked.seconds) * 1000 <= now) {
+      throw new MediaLinkRefusedError("invalid_expiry");
+    }
     // Before signing, so that no link ever exists for an order that is not ACTIVE. After it, for a deletion that began
     // in between.
     await this.#requireActive(checked.orderId);

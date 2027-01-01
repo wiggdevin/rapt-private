@@ -53,7 +53,8 @@ Cards that are on go to [artwork and a print job](print.md#artwork).
 Both steps leave an order alone while it has no customer or address, the customer was erased, an edition of it is not
 active, a line comes from physical stock (those cards were printed earlier, with their own links), one of its cards was
 withdrawn, or a line does not have a card for each copy. `orders-waiting` names it with that reason. It also names orders
-whose cards are on and in no print job yet: `artwork_in_review`, `artwork_refused`, `personalized` or `not_queued`. The
+whose cards are on and in no print job yet: `artwork_in_review`, `artwork_refused`, `personalized` or `not_queued`, and orders whose
+[print job needs a person](print.md#at-the-printer). The
 oldest orders of each reason come first. An order under a refund, a dispute or a deletion is left alone without a report.
 
 ## The master key

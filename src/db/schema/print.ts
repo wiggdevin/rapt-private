@@ -30,7 +30,15 @@ export const printJobs = pgTable(
     /** Set while `submitting`, cleared by trigger when it ends. Nobody else may retry before it expires. */
     leaseOwner: text("lease_owner"),
     leaseExpiresAt: tstz("lease_expires_at"),
+    /** `cards_returned`: it never left, and its cards go into a new job. */
     lastErrorCode: text("last_error_code"),
+    /** When it was first sent to the printer, whatever came of it. The links to its files are signed with this time. */
+    handedOverAt: tstz("handed_over_at"),
+    /** Of all that was sent then. Nothing else is ever sent for this job. */
+    handoverSha256: text("handover_sha256"),
+    /** How the printer answered when the job had to be stopped there. */
+    withdrawal: text("withdrawal"),
+    withdrawAfter: tstz("withdraw_after"),
     submittedAt: tstz("submitted_at"),
     shippedAt: tstz("shipped_at"),
     deliveredAt: tstz("delivered_at"),
@@ -72,6 +80,10 @@ export const printJobs = pgTable(
     check("print_jobs_lease_check", sql`num_nonnulls(lease_owner, lease_expires_at) = case when status = 'submitting' then 2 else 0 end`),
     check("print_jobs_counts_check", sql`attempts >= 0 and (cost_cents is null or cost_cents >= 0)`),
     check("print_jobs_error_code_check", reasonCode("last_error_code")),
+    check("print_jobs_handover_check", sql`num_nonnulls(handed_over_at, handover_sha256) in (0, 2) and (handover_sha256 is null or ${hex64("handover_sha256")})`),
+    check("print_jobs_withdrawal_check", sql`(withdrawal is null or ${oneOf("withdrawal", ["cancelled", "refused", "not_found"])}) and (handed_over_at is not null or num_nonnulls(withdrawal, withdraw_after) = 0)`),
+    check("print_jobs_returned_check", sql`last_error_code is distinct from 'cards_returned' or (status = 'cancelled' and handed_over_at is null)`),
+    check("print_jobs_handover_times_check", usableTimes("handed_over_at", "withdraw_after")),
   ],
 );
 
