@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { PNG } from "pngjs";
 import { decodeQR } from "qr/decode.js";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -7,7 +7,9 @@ import { createCardKeys } from "../../src/cards/keys.js";
 import { type ArtworkReview, PostgresDeletionStore } from "../../src/db/index.js";
 import { IDENTITY_ROOT, type KnownBucket } from "../../src/deletion/bucket-identity.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS, effectiveHorizonMs, InMemoryMediaBucket } from "../../src/deletion/fence.js";
-import { MediaLinkSigner } from "../../src/edge/media-links.js";
+import { MEDIA_LINK_MAX_SECONDS, MEDIA_LINK_MIN_SECONDS, mediaLinkScope, MediaLinkSigner, type MediaLinkUse } from "../../src/edge/media-links.js";
+import { R2_REGION } from "../../src/edge/r2.js";
+import { presignUrl, sha256Hex } from "../../src/edge/sigv4.js";
 import { bindMediaBucket } from "../../src/operator/bind-media-bucket.js";
 import type { PrintOrder, PrintProgress, PrintVendorPort } from "../../src/print/vendor.js";
 import { createWorkerJobs } from "../../src/worker/jobs.js";
@@ -39,16 +41,17 @@ if (process.env["WHOLE_ORDER"] === "required" && !process.env["DATABASE_URL"]) t
 class LocalPrinter implements PrintVendorPort {
   readonly version = "local-1";
   readonly orders = new Map<string, { order: PrintOrder; vendorOrderId: string }>();
-  readonly printed: string[] = [];
+  /** The hash of the link on each card. The link itself is a secret, and a failed test would print it. */
+  readonly printed: { copyId: string; link: string }[] = [];
   progress: PrintProgress = { stage: "in_production", attention: null, parcels: [] };
   constructor(private readonly download: (url: string) => Promise<Uint8Array>) {}
 
   async submit(order: PrintOrder) {
     for (const item of order.items) {
       const png = await this.download(item.artworkUrl);
-      expect(createHash("sha256").update(png).digest("hex")).toBe(item.artworkSha256);
+      expect(sha256Hex(png)).toBe(item.artworkSha256);
       const { width, height, data } = PNG.sync.read(Buffer.from(png));
-      this.printed.push(decodeQR({ width, height, data }));
+      this.printed.push({ copyId: item.copyId, link: sha256Hex(decodeQR({ width, height, data })) });
     }
     const made = this.orders.get(order.idempotencyKey) ?? { order, vendorOrderId: uid("vendor") };
     this.orders.set(order.idempotencyKey, made);
@@ -70,12 +73,13 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
   let http: Awaited<ReturnType<typeof openServer>>;
   let shop: ShopClient;
   const strangers: string[] = [];
+  const answers = new Set<string>();
   const mails: { to: string; subject: string; text: string }[] = [];
   const skipped: string[] = [];
 
   beforeAll(async () => {
     http = await openServer(t);
-    const opened = await openShop(http.base);
+    const opened = await openShop(http.base, (answer) => answers.add(answer));
     shop = opened.client;
     process.stderr.write(`The shop is ${opened.source}\n`);
   });
@@ -117,8 +121,10 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     const { config, stripe } = deps;
 
     // What there is before the first buyer: two products with their cards, an owner, and a bucket of our own.
+    const editions = new Map<string, string>();
     for (const { productId } of CART) {
       const { editionId } = await seedSku(t.sql, { sku: productId });
+      editions.set(productId, editionId);
       await insert(t.sql, "edition_pointers", {
         edition_id: editionId, design_id: productId, bundle_sha256: sha256(editionId), bundle_url: "https://cdn.example.test/art", min_shell_version: "1.0.0",
       });
@@ -150,14 +156,27 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     expect(await bindMediaBucket(t.sql, bucket)).toBe("bound");
     const filesLeft = async () => (await media.keys()).filter((key) => !key.startsWith(IDENTITY_ROOT));
 
-    const download = async (url: string) => {
-      const path = new URL(url).pathname;
-      expect(path.startsWith(`/${config.media.bucket}/orders/`)).toBe(true);
+    /** As the bucket does it: only for a link that our key signed for this very file, and that is not over. */
+    const download = async (link: string, use: MediaLinkUse) => {
+      const url = new URL(link);
+      const path = decodeURIComponent(url.pathname);
+      expect(`${url.host}${path}`.startsWith(mediaLinkScope(config.media)), "a link to the finished files").toBe(true);
+      const seconds = Number(url.searchParams.get("X-Amz-Expires"));
+      const [, day, time] = /^(\d{8})T(\d{6})Z$/.exec(url.searchParams.get("X-Amz-Date") ?? "")!;
+      const signedAt = Date.parse(`${day!.replace(/(....)(..)(..)/, "$1-$2-$3")}T${time!.replace(/(..)(..)(..)/, "$1:$2:$3")}Z`);
+      const signed = presignUrl({ method: "GET", path, headers: { host: url.host } }, { credentials: config.media.credentials, region: R2_REGION, timestampMs: signedAt }, seconds);
+      // Not `toBe(signed)`, which would print a link that works.
+      expect(link === signed, "the signature").toBe(true);
+      expect(seconds).toBeGreaterThanOrEqual(MEDIA_LINK_MIN_SECONDS[use]);
+      expect(seconds).toBeLessThanOrEqual(MEDIA_LINK_MAX_SECONDS[use]);
+      expect(signedAt).toBeLessThanOrEqual(Date.now());
+      expect(signedAt + seconds * 1000).toBeGreaterThan(Date.now());
       return (await bucket.files.get(path.slice(config.media.bucket.length + 2)))!.body;
     };
-    const printer = new LocalPrinter(download);
+    const printer = new LocalPrinter((url) => download(url, "print"));
+    const keys = createCardKeys(randomBytes(32));
     const granted: CardGrant[] = [];
-    const withdrawn: string[] = [];
+    const withdrawn: { copyId: string; round: number }[] = [];
     const ledger = new TestLedger();
     const fronts = { ...SMALL, products: Object.fromEntries(CART.map(({ productId }) => [productId, SMALL.products[SKU]!])) };
     const jobs = createWorkerJobs({
@@ -165,10 +184,10 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
       events: { listEvents: async () => ({ events: [], hasMore: false }) },
       config: { callTimeoutMs: 5_000, emailHmacKey: config.emailHmacKey, livemode: false, sessionIdleMinutes: config.auth.sessionIdleMinutes },
       cards: {
-        keys: createCardKeys(randomBytes(32)),
+        keys,
         ledger: { record: async (grant) => void granted.push(grant) },
         withdrawals: async (copyId, round) => {
-          withdrawn.push(copyId);
+          withdrawn.push({ copyId, round });
           return { ledgerSeq: withdrawn.length, headHash: sha256(`${copyId}/${round}`) };
         },
         print: {
@@ -186,9 +205,12 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
       deletions: { bucket, append: ledger.append() },
       mail: { apiKey: `re_${"a".repeat(24)}`, replyTo: "help@example.test" },
     });
-    /** Runs every job, in the worker's own order, again and again until it is so. What does not go on by itself fails here. */
+    /**
+     * Runs every job, in the worker's own order, again and again until it is so. What does not go on by itself fails here.
+     * Returns what the jobs said.
+     */
     const until = async (what: string, isSo: () => Promise<boolean> | boolean) => {
-      const said: unknown[] = [];
+      const said: Record<string, unknown>[] = [];
       for (let round = 0; round < 6; round++) {
         for (const job of jobs) {
           const facts = await job.run(new AbortController().signal).catch((error: unknown) => {
@@ -196,7 +218,7 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
           });
           if (facts) said.push({ [job.name]: facts });
         }
-        if (await isSo()) return;
+        if (await isSo()) return said;
       }
       throw new Error(`The order did not get to: ${what}. The jobs said ${JSON.stringify(said)}`);
     };
@@ -237,7 +259,24 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     await signIn();
     const waiting = async (): Promise<ArtworkReview[]> => (await staff("artwork/reviews", { orderId })).reviews;
     await until("paid, with its artwork drawn", async () => await isAt("paid") && (await waiting()).length === CARDS);
-    expect(granted.filter(({ opType }) => opType === "CREDENTIAL_MAPPED")).toHaveLength(CARDS);
+
+    // The ledger knows every card, and its batch before it. `cards` is worked out here, from the catalog and the key.
+    const cards = (await rows(`select c.copy_id, c.batch_id, i.sku, b.quantity from card_entitlements c join order_items i on i.id = c.order_item_id
+      join card_batches b on b.id = c.batch_id where c.order_id = $1 order by c.batch_id, c.copy_id`, orderId)).map((row) => {
+      const [copyId, sku, editionId] = [row.copy_id as string, row.sku as string, editions.get(row.sku)!];
+      const secret = keys.secretOf(copyId);
+      return { copyId, sku, batchId: row.batch_id as string, size: row.quantity as number, editionId, hash: keys.hashOf(secret),
+        link: sha256Hex(`${LINK_BASE}/${sku}/${editionId}#v1.${keys.keyId}.${secret}`) };
+    });
+    expect(cards.map(({ sku }) => sku).sort()).toEqual(["snow-globe", "snow-globe", "teddy-bear"]);
+    const wanted = cards.flatMap(({ copyId, batchId, size, editionId, hash }, index): CardGrant[] => [
+      ...(cards[index - 1]?.batchId === batchId ? [] : [{ opId: `card-batch-${batchId}`, opType: "BATCH_MINTED" as const,
+        payload: { batch_id: batchId, edition_id: editionId, key_id: keys.keyId, size } }]),
+      { opId: `card-copy-${copyId}`, opType: "CREDENTIAL_MAPPED",
+        payload: { credential_hash: hash, copy_id: copyId, order_id: orderId, edition_id: editionId, batch_id: batchId } },
+    ]);
+    expect(wanted).toHaveLength(CARDS + CART.length);
+    expect(granted).toEqual(wanted);
     expect(mails).toHaveLength(1);
     expect(mails[0]).toMatchObject({ to: BUYER.email, text: expect.stringContaining(orderId) });
 
@@ -245,7 +284,7 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     expect(printer.orders.size).toBe(0);
     for (const { id, filename } of await waiting()) {
       const { link } = await staff("artwork/reviews/claim", { id });
-      expect(`${createHash("sha256").update(await download(link.url)).digest("hex")}.png`).toBe(filename);
+      expect(`${sha256Hex(await download(link.url, "playback"))}.png`).toBe(filename);
       expect(await staff("artwork/reviews/resolve", { id, resolution: "approve" })).toEqual({ result: "resolved" });
     }
     expect(await waiting()).toEqual([]);
@@ -255,9 +294,10 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     expect(printer.orders.size).toBe(1);
     const sent = [...printer.orders.values()][0]!.order;
     expect(sent.recipient).toMatchObject({ name: BUYER.shipTo.name, line1: BUYER.shipTo.line1, countryCode: "US" });
-    expect(sent.items.map(({ sku }) => sku).sort()).toEqual(["snow-globe", "snow-globe", "teddy-bear"]);
-    expect(new Set(printer.printed).size).toBe(CARDS);
-    for (const link of printer.printed) expect(link).toMatch(/^https:\/\/raptcards\.com\/c\/(snow-globe|teddy-bear)\/[^/#]+#v1\.[^.]+\.[^.]+$/);
+    const byCopy = <T extends { copyId: string }>(list: readonly T[]) => [...list].sort((a, b) => (a.copyId < b.copyId ? -1 : 1));
+    expect(byCopy(sent.items.map(({ copyId, sku }) => ({ copyId, sku })))).toEqual(byCopy(cards.map(({ copyId, sku }) => ({ copyId, sku }))));
+    expect(byCopy(printer.printed)).toEqual(byCopy(cards.map(({ copyId, link }) => ({ copyId, link }))));
+    expect(new Set(printer.printed.map(({ link }) => link)).size).toBe(CARDS);
 
     // Shipped.
     await pass(61 * MINUTE, "the printer is not asked in the first hour");
@@ -266,13 +306,16 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     expect(mails[1]).toMatchObject({ to: BUYER.email, text: expect.stringContaining(PARCEL.trackingUrl) });
 
     // Refunded: the cards are off at once, also in the ledger. The order is over a day later.
+    const mayPlay = async () => (await rows("select rapt_orders_may_play_or_print($1) as yes", orderId))[0]!.yes;
+    expect(await mayPlay()).toBe(true);
     await deliver("charge.refunded", {
       object: "charge", id: charge, payment_intent: intent, amount, amount_refunded: amount, refunded: true, currency: "usd",
     });
+    expect(await mayPlay()).toBe(false); // before the worker knows of it
     await deliver("refund.created", { object: "refund", id: uid("re"), charge, payment_intent: intent, amount, currency: "usd", status: "succeeded" });
-    const copies = (await rows("select copy_id from card_entitlements where order_id = $1", orderId)).map(({ copy_id }) => copy_id).sort();
+    const all = byCopy(cards.map(({ copyId }) => ({ copyId, round: 1 })));
     await until("the cards withdrawn", () => withdrawn.length === CARDS);
-    expect([...withdrawn].sort()).toEqual(copies);
+    expect(byCopy(withdrawn)).toEqual(all);
     expect(await isAt("shipped")).toBe(true);
     await pass(25 * HOUR, "a refund has to stand for a day");
     await until("refunded", async () => await isAt("refunded") && mails.length === 3);
@@ -292,10 +335,13 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     // The printer had the files and the address, so somebody has to ask there.
     await signIn();
     const outside: { copies: { copyId: string; confirmedAt: unknown }[] } = await staff("orders/copies", { orderId });
-    expect(outside.copies.length).toBeGreaterThan(0);
+    // One print job went out. That the files were looked at is no copy.
+    const copy = { copyId: sent.reference, kind: "print_vendor" };
+    expect(outside).toMatchObject({ state: "DELETED", receipt: "PROVISIONAL", copies: [{ ...copy, confirmedAt: null }] });
     for (const { copyId } of outside.copies) await staff("orders/copies/confirm", { orderId, copyId, evidenceRef: "ticket-1" });
     await until("the final receipt", () => mailed(/^Deletion receipt /) === 2);
     expect(mails.at(-1)!.subject).not.toContain("provisional");
+    expect(await staff("orders/copies", { orderId })).toMatchObject({ state: "DELETED", receipt: "FINAL", finding: null, copies: [{ ...copy, confirmedAt: expect.any(String) }] });
     expect(await isAt("refunded")).toBe(true);
 
     // Forgotten: nothing in any table names the buyer.
@@ -303,15 +349,22 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     await staff("orders/erase", { customerId });
     const tables = await rows("select table_name as name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE'");
     for (const { name } of tables) {
-      for (const trace of [BUYER.email, BUYER.name, BUYER.shipTo.line1]) {
-        expect(await rows(`select 1 from "${name}" x where strpos(x::text, $1) > 0`, trace), `${trace} in ${name}`).toEqual([]);
+      for (const trace of [BUYER.email, BUYER.name, BUYER.shipTo.line1, BUYER.shipTo.city, PARCEL.trackingNumber]) {
+        expect(await rows(`select 1 from "${name}" x where strpos(lower(x::text), lower($1)) > 0`, trace), `${trace} in ${name}`).toEqual([]);
       }
     }
-    await until("quiet", () => true);
+    const said = await until("quiet", () => true);
+    expect(said.filter((facts) => Object.values(facts).some((one) => (one as { alert?: unknown }).alert))).toEqual([]);
+    expect(byCopy(withdrawn)).toEqual(all);
+    expect(granted).toHaveLength(wanted.length);
     expect(mails).toHaveLength(6);
     expect(new Set(mails.map(({ to }) => to))).toEqual(new Set([BUYER.email]));
     expect(await filesLeft()).toEqual([]);
     expect(strangers).toEqual([]);
+    // As the server sent them. The shop's client may drop what it does not know.
+    expect([...answers].sort()).toEqual([
+      "/checkout-sessions 200 {id:string,url:string}", '/order-status 200 {items:[{productId:string,quantity:number}],stage:string}', "/order-status 404 {error:string}",
+    ]);
     process.stderr.write(`Time that was skipped:\n${skipped.map((one) => `  ${one}\n`).join("")}`);
   }, 120_000);
 });

@@ -17,11 +17,17 @@ export interface ShopClient {
 }
 type CreateClient = (options: { apiBase: string; fetch: typeof fetch }) => ShopClient;
 
+/** `{id:string}`: the names of everything in an answer, and none of its values. */
+const shapeOf = (value: unknown): string => Array.isArray(value) ? `[${[...new Set(value.map(shapeOf))].sort().join("|")}]`
+  : value !== null && typeof value === "object" ? `{${Object.entries(value).map(([name, one]) => `${name}:${shapeOf(one)}`).sort().join()}}`
+    : typeof value;
+
 /**
  * `fetch` as a browser does it for a page of the shop: it asks first, and the page gets to see an answer only if the
  * server names the shop's origin. Node would let everything through, and the shop would fail where the test passes.
+ * `onAnswer` hears the path, the status and the shape of each answer.
  */
-export const browserFetch = (server: string, origin = SHOP): typeof fetch => async (input, init = {}) => {
+export const browserFetch = (server: string, origin = SHOP, onAnswer?: (answer: string) => void): typeof fetch => async (input, init = {}) => {
   const url = new URL(String(input));
   if (url.origin !== API) throw new TypeError("The shop called something else than the API");
   const target = server + url.pathname + url.search;
@@ -37,6 +43,7 @@ export const browserFetch = (server: string, origin = SHOP): typeof fetch => asy
   headers.set("origin", origin);
   const answer = await fetch(target, { ...init, headers });
   if (!isLetIn(answer)) throw new TypeError("The browser did not show the answer");
+  onAnswer?.(`${url.pathname} ${answer.status} ${shapeOf(await answer.clone().json())}`);
   return answer;
 };
 
@@ -67,9 +74,9 @@ const standIn: CreateClient = ({ apiBase, fetch: send }) => {
  * The shop's own client, as it is in the commit `STOREFRONT_REF` of the repository `STOREFRONT_REPO`, which is only read.
  * Without that setting the stand-in, unless `WHOLE_ORDER=required` says that only the real one will do.
  */
-export async function openShop(server: string): Promise<{ client: ShopClient; source: string }> {
+export async function openShop(server: string, onAnswer: (answer: string) => void): Promise<{ client: ShopClient; source: string }> {
   const { STOREFRONT_REPO: repo, STOREFRONT_REF: ref = "HEAD", WHOLE_ORDER: mode } = process.env;
-  const options = { apiBase: API, fetch: browserFetch(server) };
+  const options = { apiBase: API, fetch: browserFetch(server, SHOP, onAnswer) };
   if (!repo) {
     if (mode === "required") throw new Error("STOREFRONT_REPO has to name the repository of the shop");
     return { client: standIn(options), source: "a stand-in for the shop's client" };

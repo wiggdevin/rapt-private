@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { PostgresOrderCommands } from "../../src/db/index.js";
 import type { CreateCheckoutSessionParams, StripeCheckoutSession } from "../../src/stripe/checkout.js";
 import type { MarkPaidCommand, RecordRefundCommand } from "../../src/stripe/commands.js";
-import { insert, pay, seedOrder, uid } from "./fixtures.js";
+import { insert, lineRow, pay, seedOrder, seedSku, uid } from "./fixtures.js";
 import { MAIL_KEY, openAsApp } from "./stripe-store.js";
 import { describeWithDatabase, expectRefused, twoConnections } from "./support.js";
 
@@ -162,11 +162,14 @@ describeWithDatabase("Stripe order commands", (t) => {
   });
 
   it("prices the catalog lines including shipping, tax and order-wide discounts", async () => {
-    const id = await order();
+    const sku = "paper-garden_2a";
+    const { editionId } = await seedSku(t.sql, { sku });
+    const id = await seedOrder(t.sql);
+    await insert(t.sql, "order_items", await lineRow(t.sql, id, { sku, edition_id: editionId }));
     await t.sql.query("update orders set shipping_cents = 50, tax_cents = 15 where id = $1", [id]);
     const read = () => orders().getCheckoutOrder(id);
     expect((await read())?.lines.map(({ description, unitAmount }) => [description, unitAmount.amountMinor]))
-      .toEqual([[expect.stringMatching(/^Sku [0-9a-z ]+$/), 900], ["Shipping", 50], ["Tax", 15]]);
+      .toEqual([["Paper Garden 2a", 900], ["Shipping", 50], ["Tax", 15]]);
     await t.sql.query("update orders set discount_cents = 100 where id = $1", [id]);
     expect((await read())?.lines).toMatchObject([{ quantity: 1, unitAmount: { amountMinor: 865 } }]);
   });
