@@ -82,6 +82,9 @@ Corrected receipts are off by default: rendering one throws unless the send
 config sets `allowCorrectedReceipts: true`. Whether customers are emailed a
 correction is the owner's decision.
 
+The key of an open receipt ends in its revision, `deletion_receipt/{receiptId}/provisional/r{revision}`, because a later
+one takes its place if it was overtaken before its email left. The dispatcher sends one of them at most.
+
 A corrected receipt's idempotency key is
 `deletion_receipt/{receiptId}/{provisional|final}/corrects-{correctsRevision}`,
 so it cannot collide with the receipt it replaces, and a second correction of the

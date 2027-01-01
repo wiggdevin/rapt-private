@@ -155,7 +155,7 @@ export class ResendMailer {
 
     let uncertainSinceMs = claim.uncertainSinceMs;
     for (let attempt = 1; ; attempt++) {
-      const begun = await this.begin(mail, startedMs);
+      const begun = await this.begin(mail, startedMs, uncertainSinceMs);
       if (begun === "suppressed") return this.settle(claim, { state: "suppressed", uncertainSinceMs });
       if (typeof begun === "string") {
         return this.defer(claim, { kind: "transient", code: begun, accepted: "no" }, uncertainSinceMs);
@@ -180,14 +180,14 @@ export class ResendMailer {
    * Starts one request, or says why not. While no slot is free it waits WITHOUT the address, so a complaint can be stored
    * in the meantime, and then it reads the list again.
    */
-  private async begin(mail: QueuedMail, startedMs: number): Promise<Begun> {
+  private async begin(mail: QueuedMail, startedMs: number, uncertainSinceMs: number | null): Promise<Begun> {
     const untilMs = this.now() + MAX_ADMISSION_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     // The clock cannot end a read or a sleep that never answers, and it can go back.
     const timeUp = new Promise<"time_up">((resolve) => (timer = setTimeout(resolve, MAX_ADMISSION_MS, "time_up")));
     try {
       for (;;) {
-        const begun = await this.tryToBegin(mail, startedMs, untilMs, timeUp);
+        const begun = await this.tryToBegin(mail, startedMs, untilMs, timeUp, uncertainSinceMs);
         if (typeof begun !== "number") return begun;
         if (this.now() + begun > untilMs) return "rate_limited";
         if ((await Promise.race([this.sleep(begun), timeUp])) === "time_up") return "rate_limited";
@@ -203,6 +203,7 @@ export class ResendMailer {
     startedMs: number,
     untilMs: number,
     timeUp: Promise<"time_up">,
+    uncertainSinceMs: number | null,
   ): Promise<Begun | number> {
     let begun: Begun | number | null = null;
     let open = true;
@@ -226,7 +227,7 @@ export class ResendMailer {
     };
     let allowed: boolean | "time_up" = true;
     try {
-      allowed = await Promise.race([this.#options.suppression.whileNotSuppressed(mail.to, start), timeUp]);
+      allowed = await Promise.race([this.#options.suppression.whileNotSuppressed(mail.to, start, uncertainSinceMs), timeUp]);
     } catch {
       // A request that has started counts, whatever happened to the lock after it.
     } finally {

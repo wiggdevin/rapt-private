@@ -122,8 +122,10 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
   }
 
   /** The mailer asks right before each request, and the claim may be over by then. */
-  async whileNotSuppressed(address: string, start: () => undefined): Promise<boolean> {
-    return this.claimed !== null && this.suppression.whileClaimed({ id: this.claimed.mailId, leaseToken: this.leaseToken }, address, start);
+  async whileNotSuppressed(address: string, start: () => undefined, uncertainSinceMs: number | null): Promise<boolean> {
+    const uncertainSinceAt = uncertainSinceMs === null ? null : new Date(uncertainSinceMs);
+    return this.claimed !== null
+      && this.suppression.whileClaimed({ id: this.claimed.mailId, leaseToken: this.leaseToken, uncertainSinceAt }, address, start);
   }
 
   private async render({ row }: MailDeliveryClaim): Promise<RenderedEmail> {

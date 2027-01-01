@@ -48,7 +48,7 @@ increment attempts once and supply a fresh token and future expiry. Return the
 records the first unsettled attempt and preserves it across expired leases. Settle
 with the ID and current token in the WHERE clause. A retry returns to `pending`
 with the outcome's uncertainty time; if a retry settlement hits an eligibility
-refusal, cancel the row rather than leaving it `sending`, and retry only on `40001`.
+refusal, cancel the row with the same uncertainty time rather than leaving it `sending`, and retry only on `40001`.
 
 Only `sending` and a late acknowledgement of a previously claimed `canceled` row
 (`attempts > 0`) can become `sent`. Record the unique provider ID and send time

@@ -18,19 +18,27 @@ export class PostgresDeletionWork {
     this.mail = new PostgresMailOutbox(database, emailHmacKey);
   }
 
-  /** Deletions with a step that need not wait for the horizon, or whose horizon has passed. The oldest first. */
+  /**
+   * Deletions with a step that need not wait for the horizon, or whose horizon has passed, and finished ones whose copies
+   * elsewhere have all been confirmed since. The oldest first. Not one where media turned up again: a person looks first.
+   */
   async due({ without = [], only, limit = 20 }: WhichOrders): Promise<string[]> {
     const wanted = only === undefined ? sql`f.order_id <> all(${sql.param([...without])}::text[])` : sql`f.order_id = ${only}`;
     const { rows } = await this.database.db.execute<{ id: string }>(sql`select f.order_id as id from order_fences f
-      where f.deletion_state = 'DELETING' and ${wanted} and (f.durable_delete_recorded_at is null or f.first_sweep_done_at is null
-        or f.external_copies_closed_at is null or f.horizon_expires_at <= rapt_deletion_clock())
+      where ${wanted} and ((f.deletion_state = 'DELETING' and (f.durable_delete_recorded_at is null or f.first_sweep_done_at is null
+          or f.external_copies_closed_at is null or f.horizon_expires_at <= rapt_deletion_clock()))
+        or (f.deletion_state = 'DELETED' and exists (select 1 from deletion_receipt_revisions r where r.order_id = f.order_id
+            and r.status = 'PROVISIONAL' and r.internal_prefix_empty_verified_at is not null
+            and not exists (select 1 from deletion_receipt_revisions n where n.order_id = r.order_id and n.revision > r.revision))
+          and not exists (select 1 from external_copies c where c.order_id = f.order_id and c.confirmed_at is null)))
       order by f.deletion_started_at, f.order_id limit ${limit}`);
     return rows.map(({ id }) => id);
   }
 
   /**
    * Queues a mail when a deletion has started, and one for each status of a receipt that may be sent. A receipt that
-   * corrects a final one is not sent by itself. `without` has the keys that were looked at already.
+   * corrects a final one is not sent by itself. If a provisional one was overtaken before its mail left, the next one is
+   * told instead, and otherwise never a second one. `without` has the keys that were looked at already.
    */
   async tellBuyers(without: readonly string[]): Promise<Told> {
     const { rows } = await this.database.db.execute<{
@@ -43,13 +51,14 @@ export class PostgresDeletionWork {
             f.deletion_started_at as since, null as receipt_id, null::integer as revision
           from order_fences f where f.deletion_state = 'DELETING'
         union all
-        select 'deletion_receipt/' || r.receipt_id || '/' || lower(r.status), 'deletion_receipt', f.order_id, f.order_generation,
+        select 'deletion_receipt/' || r.receipt_id || case r.status when 'FINAL' then '/final' else '/provisional/r' || r.revision end, 'deletion_receipt', f.order_id, f.order_generation,
             r.issued_at, r.receipt_id, r.revision
           from order_fences f join lateral (select * from deletion_receipt_revisions n where n.order_id = f.order_id
             order by n.revision desc limit 1) r on r.corrects_revision is null and r.horizon_satisfied
               and r.internal_prefix_empty_verified_at is not null
               and (r.status = 'FINAL' or 'outstanding' in (r.ai_vendor, r.downloaded_print_composite, r.print_vendor))
-          where f.deletion_state = 'DELETED'
+          where f.deletion_state = 'DELETED' and (r.status = 'FINAL' or not exists (select 1 from email_outbox e
+            where e.order_id = f.order_id and e.deletion_receipt_id = r.receipt_id and (e.status <> 'canceled' or e.uncertain_since_at is not null)))
       ) m join orders o on o.id = m.order_id join customers c on c.id = o.customer_id and c.erased_at is null
       where m.key <> all(${sql.param([...without])}::text[])
         and not exists (select 1 from email_outbox e where e.idempotency_key = m.key)

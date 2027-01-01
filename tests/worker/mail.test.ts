@@ -219,8 +219,41 @@ describeWithDatabase("outgoing mail", (t) => {
   it("does not send after a refund that began meanwhile", async () => {
     const { id, hold } = await queued();
     expect(await run(meanwhile(hold))).toMatchObject({ canceledCount: 1 });
-    expect((await rowOf(id)).status).toBe("canceled");
+    // No request began, so it cannot have reached the buyer.
+    expect(await rowOf(id)).toMatchObject({ status: "canceled", uncertain_since_at: null });
     expect(requests).toEqual([]);
+  });
+
+  it("still knows that an earlier attempt may have arrived when the next one is canceled", async () => {
+    const { id, hold } = await queued();
+    await force("update email_outbox set uncertain_since_at = clock_timestamp() - interval '1 hour', attempts = 1 where id = $1", id);
+    const { uncertain_since_at } = await rowOf(id);
+    expect(await run(meanwhile(hold))).toMatchObject({ canceledCount: 1 });
+    expect(await rowOf(id)).toMatchObject({ status: "canceled", uncertain_since_at });
+    expect(requests).toEqual([]);
+  });
+
+  it.each([[500, true], [429, false]])("knows whether its own request with the answer %i may have arrived when its next one is canceled", async (status, uncertain) => {
+    const { id, hold } = await queued();
+    answer = () => new Response("{}", { status });
+    expect(await run(open(60_000, { sleep: async () => void (await hold()) }))).toMatchObject({ canceledCount: 1 });
+    expect(requests).toHaveLength(1);
+    const row = await rowOf(id);
+    expect(row.status).toBe("canceled");
+    expect(row.uncertain_since_at !== null).toBe(uncertain);
+  });
+
+  it.each([[500, true], [429, false]])("knows it too when the answer %i comes after the refund began", async (status, uncertain) => {
+    const { id, hold } = await queued();
+    answer = async () => {
+      await hold();
+      return new Response("{}", { status, headers: { "retry-after": "3600" } });
+    };
+    await run().catch(() => undefined);
+    expect(requests).toHaveLength(1);
+    const row = await rowOf(id);
+    expect(row.status).toBe("canceled");
+    expect(row.uncertain_since_at !== null).toBe(uncertain);
   });
 
   it("puts a mail back whose claim ran out, and does not take its address for a suppressed one", async () => {

@@ -112,9 +112,18 @@ answers again. There is no need to wait. Another promotion gets another id and d
   both need an ACTIVE order. A print job that staff took has none yet, so the start itself adds one for every job that
   anybody ever took, also if it was canceled or failed afterwards. One for Prodigi counts only if its order was sent.
 - **The worker does this only after every server runs the version with the deletion lane.** An older one gives out print
-  links without adding their copy.
-- **Nothing calls `confirmExternalDeletion` or `scanForOrphans` yet.** So a receipt with a copy elsewhere stays
-  PROVISIONAL, and a file that turns up later is not found.
+  links without adding their copy. No worker of an older version may run either, also none without this lane: it does not know the key of
+  a provisional receipt and gives that mail up as `wrong_key`.
+- **The owner confirms copies elsewhere,** one by one, with `POST /api/staff/orders/copies/confirm`, and only once the
+  order is `DELETED`. A link from before the deletion could give out the file until the first sweep, or a file that came late
+  until the horizon, so an earlier proof may not cover everything. The server has no access to the bucket, so it only
+  stores that. After the last one, the worker looks at our storage again and makes the receipt FINAL.
+- **If that look finds media, the receipt stays PROVISIONAL,** and no job asks again: a limit of the horizon did not hold,
+  and a person has to find out why. The worker asks for this after it has its ticket and found nothing, with `mayCheckAgain`, so a finding of
+  another process at that moment counts too.
+- **The buyer gets one provisional mail at most.** If another copy was confirmed before it left, the next revision is told
+  instead. Corrections of a FINAL receipt are not sent.
+- **Nothing calls `scanForOrphans` yet.** So a file that turns up later is found only after the last copy is confirmed, and never after FINAL.
 
 ## Which bucket
 

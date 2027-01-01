@@ -312,7 +312,7 @@ describe("what both bodies show matches the input", SUITE, () => {
       expect(said).toContain(corrected && !final ? `${verified}. No action` : `${verified}, and we cannot restore the media.`);
       expect(said.includes(`(revision ${corrects})`)).toBe(corrected);
       expect(rendered.email.idempotencyKey).toBe(
-        `deletion_receipt/${data.receiptId}/${final ? "final" : "provisional"}${corrected ? `/corrects-${corrects}` : ""}`,
+        `deletion_receipt/${data.receiptId}/${final ? "final" : "provisional"}${corrected ? `/corrects-${corrects}` : final || data.revision === undefined ? "" : `/r${data.revision}`}`,
       );
       expect(rows(read)).toEqual(
         present([

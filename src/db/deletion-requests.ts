@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { sql } from "drizzle-orm";
-import type { OrderDeletionState } from "../deletion/ports.js";
+import { eq, sql } from "drizzle-orm";
+import type { DeletionReceiptRecord, ExternalCopyKind, ExternalCopyRecord, OrderDeletionState } from "../deletion/ports.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
-import { lockOrder, sheetMayBeOut, startDeletion } from "./deletion-store.js";
+import { confirmCopy, lockOrder, readCopies, readReceipt, sheetMayBeOut, startDeletion } from "./deletion-store.js";
+import { orderFences } from "./schema.js";
 
 /** What the owner has to know before the media of an order is gone for good. Ids, codes and numbers only. */
 export type DeletionConsequences = {
@@ -33,6 +34,31 @@ export type DeletionAnswer =
   | { result: "preview" | "changed"; state: "ACTIVE"; wouldLose: DeletionConsequences; confirm: string }
   | { result: "started" | "already"; state: Exclude<OrderDeletionState, "ACTIVE">; startedAt: string; horizonExpiresAt: string };
 
+/** A copy outside our storage, as the owner sees it. */
+export interface CopyElsewhere {
+  /** The id of the print job, if that is what it came from. */
+  copyId: string;
+  kind: ExternalCopyKind;
+  registeredAt: string;
+  /** Null while nobody has said that it is gone. */
+  confirmedAt: string | null;
+}
+
+export interface CopiesOfOrder {
+  state: OrderDeletionState;
+  /** Null before a deletion. */
+  receipt: DeletionReceiptRecord["status"] | null;
+  copies: CopyElsewhere[];
+}
+
+/** `deletion_not_finished`: a print link that is out may still work, or a file may still come late. */
+export type CopyConfirmed = { result: "confirmed" | "already"; copy: CopyElsewhere } | { result: "deletion_not_finished" };
+
+const copyElsewhere = ({ copyId, kind, registeredAtMs, confirmation }: ExternalCopyRecord): CopyElsewhere => ({
+  copyId, kind, registeredAt: new Date(registeredAtMs).toISOString(),
+  confirmedAt: confirmation ? new Date(confirmation.recordedAtMs).toISOString() : null,
+});
+
 interface DeletionRequestHooks {
   /** In the same transaction, before anything is read. Throws if the person may not do this any more. */
   authorize: (tx: PlaneCTransaction) => Promise<void>;
@@ -40,7 +66,7 @@ interface DeletionRequestHooks {
   onStart: (tx: PlaneCTransaction) => Promise<void>;
 }
 
-/** Starts the deletion of one order, after somebody has seen what it ends. Nothing else in this package starts one. */
+/** What the owner does about deletions. Only `request` starts one, after they have seen what it ends, and nothing else in this package does. */
 export class PostgresDeletionRequests {
   constructor(private readonly database: PlaneCDatabase, private readonly horizonMs: number) {}
 
@@ -68,6 +94,39 @@ export class PostgresDeletionRequests {
         result, state: order ? "DELETING" : fence.deletionState as "DELETING" | "DELETED",
         startedAt: new Date(startedAtMs).toISOString(), horizonExpiresAt: new Date(horizonMs).toISOString(),
       };
+    });
+  }
+
+  /** Null for an unknown order. The oldest copy first. */
+  async copies(orderId: string, authorize: DeletionRequestHooks["authorize"]): Promise<CopiesOfOrder | null> {
+    return this.database.withTransaction(async (tx) => {
+      await authorize(tx);
+      // So that the receipt and the copies are of one moment. Shared, because links and mails take that lock too.
+      const [fence] = await tx.select({ deletionState: orderFences.deletionState }).from(orderFences).where(eq(orderFences.orderId, orderId)).for("share");
+      if (!fence) return null;
+      const copies = (await readCopies(tx, orderId)).sort((a, b) => a.registeredAtMs - b.registeredAtMs || (a.copyId < b.copyId ? -1 : 1));
+      return { state: fence.deletionState, receipt: (await readReceipt(tx, orderId))?.status ?? null, copies: copies.map(copyElsewhere) };
+    });
+  }
+
+  /**
+   * Stores that a copy elsewhere is gone, for good: a person vouches for it, and `evidenceRef` says where the proof is.
+   * The worker then looks at our own storage again and finishes the receipt. Null for an unknown order or copy.
+   */
+  async confirmCopy(
+    { orderId, ...confirmation }: { orderId: string; copyId: string; confirmedBy: string; evidenceRef: string },
+    { authorize, onConfirm }: Pick<DeletionRequestHooks, "authorize"> & { onConfirm: (tx: PlaneCTransaction) => Promise<void> },
+  ): Promise<CopyConfirmed | null> {
+    return this.database.withTransaction(async (tx) => {
+      await authorize(tx);
+      const { fence, ...locked } = await lockOrder(tx, orderId);
+      if (!fence) return null;
+      // Until the horizon has passed, a link from before the deletion could give the file out once more.
+      if (fence.deletionState !== "DELETED") return { result: "deletion_not_finished" };
+      const confirmed = await confirmCopy({ ...locked, fence }, confirmation);
+      if (!confirmed) return null;
+      if (confirmed.isNew) await onConfirm(tx);
+      return { result: confirmed.isNew ? "confirmed" : "already", copy: copyElsewhere(confirmed.copy) };
     });
   }
 }
