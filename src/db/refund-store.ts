@@ -9,8 +9,6 @@ import { customers, orders, payments, refunds } from "./schema.js";
 const AT_ONCE = 100;
 /** Somebody can still take back a refund that was clicked by mistake. Then there is nothing to tell. */
 const TOLD_AFTER = sql`interval '15 minutes'`;
-/** An older one is no news, and mail is not kept longer than this either. */
-const TOLD_WITHIN = sql`interval '7 days'`;
 /** How long a full refund has to stand before the order is over. What follows from that cannot be undone. */
 const SETTLED_AFTER = sql`interval '1 day'`;
 
@@ -23,11 +21,13 @@ const ofPayment: SQL = sql`(r.stripe_payment_intent_id = p.stripe_payment_intent
   and r.currency = p.currency and r.amount_cents <= p.amount_cents`;
 
 /**
- * All of the payment `p` went back, and no report about it is younger than a day. That counts from when it was stored,
+ * All of the payment `p` went back, no report about it is younger than a day, and none waits to be booked. The day counts from when it was stored,
  * not from when Stripe made it: after an outage, the one that takes a refund back can still be waiting in the inbox.
  */
-const settledInFull: SQL = sql`(select sum(r.amount_cents) from refunds r where r.status = 'succeeded' and ${ofPayment}) >= p.amount_cents
-  and not exists (select 1 from refunds r where ${ofPayment} and r.updated_at > now() - ${SETTLED_AFTER})`;
+const settledInFull: SQL = sql`(select sum(r.amount_cents) from refunds r where r.status = 'succeeded' and ${ofPayment}) = p.amount_cents
+  and not exists (select 1 from refunds r where ${ofPayment} and r.updated_at > now() - ${SETTLED_AFTER})
+  and not exists (select 1 from pending_restrictions w
+    where w.stripe_payment_intent_id = p.stripe_payment_intent_id or w.stripe_charge_id = p.stripe_charge_id)`;
 
 const keyOf = (orderId: string, refundId: string): string => `refund_issued/${orderId}/${refundId}`;
 
@@ -48,8 +48,7 @@ export class PostgresRefundStore {
       from refunds r join payments p on ${ofPayment} join orders o on o.id = p.order_id
         join order_fences f on f.order_id = o.id and f.deletion_state = 'ACTIVE'
         join customers c on c.id = o.customer_id and c.erased_at is null
-      where r.status = 'succeeded' and r.amount_cents > 0
-        and r.updated_at between now() - ${TOLD_WITHIN} and now() - ${TOLD_AFTER}
+      where r.status = 'succeeded' and r.updated_at <= now() - ${TOLD_AFTER}
         and r.stripe_refund_id <> all(${sql.param([...without])}::text[])
         and not exists (select 1 from email_outbox m where m.idempotency_key = 'refund_issued/' || o.id || '/' || r.stripe_refund_id)
       order by r.updated_at, r.stripe_refund_id limit ${AT_ONCE}`);
@@ -71,12 +70,21 @@ export class PostgresRefundStore {
 
   /** Orders whose whole payment went back become `refunded`. That is final. Returns how many. */
   async finish(): Promise<number> {
-    const { rowCount } = await this.database.withTransaction((tx) => tx.execute(sql`
-      update orders set status = 'refunded' where id in (
-        select o.id from orders o join payments p on p.order_id = o.id
-          where o.paid_at is not null and o.status <> 'refunded' and ${settledInFull}
-          order by o.id limit ${AT_ONCE} for no key update of o skip locked)`));
-    return rowCount ?? 0;
+    const due = sql`o.paid_at is not null and o.status <> 'refunded' and ${settledInFull}`;
+    const { rows } = await this.database.db.execute<{ id: string; intent: string; charge: string }>(sql`
+      select o.id, p.stripe_payment_intent_id as intent, p.stripe_charge_id as charge
+        from orders o join payments p on p.order_id = o.id where ${due} order by o.id limit ${AT_ONCE}`);
+    let finished = 0;
+    for (const { id, intent, charge } of rows) {
+      finished += await this.database.withTransaction(async (tx) => {
+        // The books take the same lock, so a report that is being written is seen by the statement after it.
+        await tx.execute(sql`select rapt_payments_lock(${intent}, ${charge})`);
+        const { rowCount } = await tx.execute(sql`update orders o set status = 'refunded'
+          from payments p where p.order_id = o.id and o.id = ${id} and ${due}`);
+        return rowCount ?? 0;
+      });
+    }
+    return finished;
   }
 }
 

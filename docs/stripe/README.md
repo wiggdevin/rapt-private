@@ -330,9 +330,9 @@ The current adapter commits the database restriction only. Before live intake ea
 go through Log A, Witness B and the single decision file per operation. Keep the pending restriction
 until the ledger has the withdrawal and only then count `withdraw_playback` as applied.
 
-**Media deletion.** The plan is to delete customer media on a refund, and deletion cannot be undone.
+**Media deletion.** A refund does not delete media by itself: deletion cannot be undone, so the owner starts it.
 `fullyRefunded` means a full refund was issued, not that it arrived: it can be canceled within minutes
-or fail weeks later. Decide how long to wait. Starting it belongs to the adapter.
+or fail weeks later. When an order becomes `refunded` is in [payments.md](../db/payments.md#after-a-refund).
 
 **`StripeApi`** comes from `createStripeApi({ apiKey, livemode })`. Use the checkout config’s `livemode`.
 The client checks the key’s mode, calls `fetch` once against `https://api.stripe.com` and refuses redirects.

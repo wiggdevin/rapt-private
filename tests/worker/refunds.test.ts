@@ -1,5 +1,6 @@
-import { beforeEach, expect, it } from "vitest";
-import { emailAddressHmac } from "../../src/db/mail-store.js";
+import { beforeEach, expect, it, vi } from "vitest";
+import { emailAddressHmac, PostgresMailOutbox } from "../../src/db/mail-store.js";
+import { PostgresRefundStore } from "../../src/db/refund-store.js";
 import { createWorkerJobs } from "../../src/worker/jobs.js";
 import { mailJob } from "../../src/worker/mail.js";
 import { JobFailure } from "../../src/worker/runner.js";
@@ -71,9 +72,10 @@ describeWithDatabase("refunds", (t) => {
   it.each([
     ["is pending", { status: "pending" }], ["failed", { status: "failed" }], ["is in another currency", { currency: "EUR" }],
     ["is for more than was paid", { amount_cents: 901 }], ["names the charge of another payment", { stripe_charge_id: "ch_other" }],
+    ["names the intent of another payment", (charge: string) => ({ stripe_payment_intent_id: "pi_other", stripe_charge_id: charge })],
   ])("does nothing for a refund that %s", async (_why, overrides) => {
-    const { orderId, intent } = await paid();
-    await refund(intent, overrides);
+    const { orderId, intent, charge } = await paid();
+    await refund(intent, typeof overrides === "function" ? overrides(charge) : overrides);
     expect(await run()).toBeNull();
     expect(await statusOf(orderId)).toBe("paid");
     expect(await mailOf(orderId)).toEqual([]);
@@ -91,20 +93,65 @@ describeWithDatabase("refunds", (t) => {
     expect(await run()).toEqual({ refunded: 1 });
   });
 
-  it("tells nobody of a refund that is minutes or weeks old", async () => {
-    const [fresh, old] = [await paid(), await paid()];
-    await refund(fresh.intent, {}, "14 minutes");
-    await refund(old.intent, {}, "8 days");
+  it("waits for a report that is not booked yet", async () => {
+    const { orderId, intent } = await paid();
+    await refund(intent);
+    const event = uid("evt");
+    await insert(t.sql, "pending_restrictions", { event_id: event, stripe_payment_intent_id: intent, hold: "refund" });
+    expect(await run()).toEqual({ told: 1 });
+    await force("delete from pending_restrictions where event_id = $1", event);
     expect(await run()).toEqual({ refunded: 1 });
-    expect([await mailOf(fresh.orderId), await mailOf(old.orderId)]).toEqual([[], []]);
+    expect(await statusOf(orderId)).toBe("refunded");
   });
 
-  it("sends nothing for an order that is being deleted, and ends it all the same", async () => {
+  it("sees a failure that is being booked at that moment", async () => {
+    const { orderId, intent, charge } = await paid();
+    const refundId = await refund(intent);
+    await q("begin");
+    await q("select rapt_payments_lock($1, $2)", intent, charge);
+    await q("update refunds set status = 'failed' where stripe_refund_id = $1", refundId);
+    const running = new PostgresRefundStore(t.database, KEY).finish();
+    try {
+      await vi.waitFor(async () => expect(await q("select 1 from pg_locks where not granted")).not.toEqual([]), { timeout: 5_000 });
+    } finally {
+      await q("commit");
+    }
+    expect(await running).toBe(0);
+    expect(await statusOf(orderId)).toBe("paid");
+  });
+
+  it("tells nobody of a refund that is minutes old", async () => {
     const { orderId, intent } = await paid();
-    await startDeletion(t.sql, orderId);
-    await refund(intent);
-    expect(await run()).toEqual({ refunded: 1 });
+    await refund(intent, {}, "14 minutes");
+    expect(await run()).toBeNull();
     expect(await mailOf(orderId)).toEqual([]);
+  });
+
+  it("does not look at an order that is being deleted or whose buyer was erased, and ends it all the same", async () => {
+    const [deleted, erased] = [await paid(), await paid()];
+    await startDeletion(t.sql, deleted.orderId);
+    await q("select rapt_erase_customer(c.id, $2) from customers c join orders o on o.customer_id = c.id where o.id = $1", erased.orderId, "a".repeat(64));
+    await refund(deleted.intent);
+    await refund(erased.intent);
+    expect(await new PostgresRefundStore(t.database, KEY).tellBuyers([])).toEqual({ told: 0, seen: [] });
+    expect(await run()).toEqual({ refunded: 2 });
+  });
+
+  it("goes on with the next buyer when a deletion begins at that moment", async () => {
+    const [first, second] = [await paid(), await paid()];
+    await refund(first.intent, {}, "3 days");
+    await refund(second.intent);
+    const enqueue = PostgresMailOutbox.prototype.enqueue;
+    const spy = vi.spyOn(PostgresMailOutbox.prototype, "enqueue").mockImplementationOnce(async function (this: PostgresMailOutbox, ...args) {
+      await startDeletion(t.sql, first.orderId);
+      return enqueue.apply(this, args);
+    });
+    try {
+      expect(await run()).toEqual({ told: 1, refunded: 2 });
+    } finally {
+      spy.mockRestore();
+    }
+    expect([await mailOf(first.orderId), await mailOf(second.orderId)]).toMatchObject([[], [{ status: "pending" }]]);
   });
 
   it("goes past more refunds of blocked addresses than one look takes", async () => {

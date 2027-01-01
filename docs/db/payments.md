@@ -174,10 +174,11 @@ People make refunds at Stripe. The webhook turns the cards off at once. The work
 (`PostgresRefundStore`):
 
 - **The mail.** `refund_issued`, once for each refund that succeeded, also for a part of the price. It waits 15 minutes, because a
-  refund that was clicked by mistake can still be taken back. It leaves out refunds whose last report is over 7 days old, orders that
-  are being deleted and erased buyers. If the refund no longer stands when the mail is sent, the mail ends as `refund_gone`.
-- **The status.** `refunded`, once the refunds that succeeded add up to the whole payment and no refund of it was reported for a day.
-  Both wait from when the report was stored, so a backlog after an outage cannot hide a newer one. `refunded` is final.
+  refund that was clicked by mistake can still be taken back. Orders that are being deleted and erased buyers get none. If the
+  refund no longer stands when the mail is sent, the mail ends as `refund_gone`.
+- **The status.** `refunded`, once the refunds that succeeded add up to exactly the payment, no refund of it was reported for a day
+  and no report waits to be booked. The day counts from when the report was stored, so a backlog after an outage cannot hide a
+  newer one. The last look is under `rapt_payments_lock`, like the books. `refunded` is final.
 
 Only refunds that fit the payment count: neither id names another payment, the currency is the same and it is no more than was paid.
 `refund_totals` does not count here, because it says that a refund was issued, not that it succeeded. A lost dispute ends no order: that
