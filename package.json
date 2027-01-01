@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit && tsc -p tests/emails/tsconfig.json && tsc -p tests/deletion/tsconfig.json && tsc -p tests/auth/tsconfig.json && tsc -p tests/server/tsconfig.json",
     "build": "tsc",
     "start": "node dist/server/index.js",
+    "worker": "node dist/server/worker.js",
     "db:migrate": "npm run build && node dist/db/migrate.js",
     "test": "vitest run"
   },

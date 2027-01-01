@@ -6,10 +6,10 @@ import { AuthConfigError } from "../auth/config.js";
 import { createPlaneCAuth, type Handler } from "../auth/index.js";
 import { json } from "../auth/principal.js";
 import { PlaneCDatabase } from "../db/client.js";
-import { DatabaseUsageError } from "../db/errors.js";
+import { DatabaseConfigError, DatabaseUsageError } from "../db/errors.js";
 import { createStripeApi, MAX_WEBHOOK_BODY_BYTES } from "../stripe/index.js";
 import { BodyTooLarge, createPlaneCHandler, readBounded } from "./app.js";
-import { ServerConfigError, serverConfigFromEnv } from "./config.js";
+import { clientAddressFromHeader, ServerConfigError, serverConfigFromEnv } from "./config.js";
 
 async function adapt(message: IncomingMessage, origin: string): Promise<Request> {
   const { method, url } = message;
@@ -64,7 +64,9 @@ async function start() {
   const restricting = new PlaneCDatabase(config.connection, config.restrictingPool);
   const closePools = () => Promise.all([database.close(), restricting.close()]);
   try {
-    const auth = createPlaneCAuth(database, config.auth);
+    const auth = createPlaneCAuth(database, config.auth, {
+      clientAddress: clientAddressFromHeader(config.trustedProxyHeader),
+    });
     const handler = createPlaneCHandler({ database, restricting, auth, config, stripe: createStripeApi(config.stripe) });
     const server = createPlaneCServer(handler, config.auth.origin);
     await new Promise<void>((resolve, reject) => {
@@ -110,7 +112,12 @@ function isDirectEntry(): boolean {
 
 if (isDirectEntry()) {
   void start().catch((error: unknown) => {
-    if (error instanceof ServerConfigError || error instanceof AuthConfigError || error instanceof DatabaseUsageError) {
+    if (
+      error instanceof ServerConfigError ||
+      error instanceof AuthConfigError ||
+      error instanceof DatabaseConfigError ||
+      error instanceof DatabaseUsageError
+    ) {
       console.error(`Plane C could not start: ${error.name}: ${error.message}`);
     } else {
       console.error("Plane C could not start");

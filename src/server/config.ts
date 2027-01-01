@@ -33,8 +33,25 @@ function isStorefrontOrigin(value: string, livemode: boolean): boolean {
   return origin === value && (protocol === "https:" || local);
 }
 
-function integer(value: string, name: string, max: number): number {
-  if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > max) throw new ServerConfigError(`Invalid ${name}`);
+export type TrustedProxyHeader = "cf-connecting-ip" | "x-forwarded-for";
+const TRUSTED_PROXY_HEADERS = new Set<string>(["cf-connecting-ip", "x-forwarded-for"]);
+
+export function clientAddressFromHeader(
+  header: TrustedProxyHeader | undefined,
+): ((request: Request) => string | null) | undefined {
+  if (!header) return undefined;
+  return (request: Request) => {
+    const raw = request.headers.get(header)?.trim();
+    if (!raw) return null;
+    if (header === "cf-connecting-ip") return raw.includes(",") ? null : raw;
+    // Rightmost entry is appended by the trusted proxy; leftmost entries are client-supplied.
+    const parts = raw.split(",").map((part) => part.trim()).filter(Boolean);
+    return parts.at(-1) ?? null;
+  };
+}
+
+function integer(value: string, name: string, max: number, min = 1): number {
+  if (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max) throw new ServerConfigError(`Invalid ${name}`);
   return Number(value);
 }
 
@@ -59,7 +76,11 @@ export function serverConfigFromEnv(env: Env = process.env) {
     throw new ServerConfigError("EMAIL_HMAC_KEY must encode at least 32 bytes in base64");
   }
   const resendSecret = required(env, "RESEND_WEBHOOK_SECRET");
-  decodeSvixSecret(resendSecret);
+  try {
+    decodeSvixSecret(resendSecret);
+  } catch {
+    throw new ServerConfigError("Invalid RESEND_WEBHOOK_SECRET");
+  }
   const mode = required(env, "STRIPE_LIVEMODE");
   if (mode !== "true" && mode !== "false") throw new ServerConfigError("Invalid STRIPE_LIVEMODE");
   const livemode = mode === "true";
@@ -83,13 +104,26 @@ export function serverConfigFromEnv(env: Env = process.env) {
   // The first sweep removes artwork immediately. The second must outwait even the longest print GET.
   const { clockSkewSeconds, transactionDelaySeconds } = DEFAULT_DELETION_HORIZON_LIMITS;
   const maxGrantHorizonMs = (MEDIA_LINK_MAX_SECONDS.print + clockSkewSeconds + transactionDelaySeconds) * 1000;
-  const media = loadMediaBucket(env);
+  let media: ReturnType<typeof loadMediaBucket>;
+  try {
+    media = loadMediaBucket(env);
+  } catch {
+    throw new ServerConfigError("Invalid R2 media bucket configuration");
+  }
   const allowedHosts = required(env, "PRINT_ASSET_ALLOWED_HOSTS").split(",").map((s) => s.trim());
   if (!allowedHosts.includes(mediaLinkScope(media))) throw new ServerConfigError("Missing media scope in PRINT_ASSET_ALLOWED_HOSTS");
   const host = optional(env, "HOST");
+  const rawProxy = optional(env, "TRUSTED_PROXY_HEADER")?.toLowerCase();
+  if (rawProxy !== undefined && !TRUSTED_PROXY_HEADERS.has(rawProxy)) {
+    throw new ServerConfigError("TRUSTED_PROXY_HEADER must be cf-connecting-ip or x-forwarded-for");
+  }
+  const trustedProxyHeader = rawProxy as TrustedProxyHeader | undefined;
+  const drainIntervalMs = integer(env.STRIPE_DRAIN_INTERVAL_MS ?? "2000", "STRIPE_DRAIN_INTERVAL_MS", 60_000, 100);
   return {
     port: integer(env.PORT ?? "3000", "PORT", 65535),
     host,
+    trustedProxyHeader,
+    drainIntervalMs,
     connection, pool, restrictingPool, callTimeoutMs, emailHmacKey, resendSecret,
     auth: authConfigFromEnv(env), maxGrantHorizonMs, media: { ...media, allowedHosts },
     stripe: { apiKey, livemode }, webhook: webhook.data, checkout: checkout.data, storefrontOrigins,
