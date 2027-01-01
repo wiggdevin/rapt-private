@@ -108,12 +108,13 @@ export class PostgresMediaStore {
         });
       } catch (error) {
         const { sqlState, constraint } = safeDbError(error);
-        if (!candidateId || sqlState !== "23514" || !constraint || !mediaEligibilityRefusals.has(constraint) || skipCount >= maxSkips) {
+        if (!candidateId || sqlState !== "23514" || !constraint || !mediaEligibilityRefusals.has(constraint)) {
           throw error;
         }
+        onSkipped?.(candidateId, constraint);
+        if (skipCount >= maxSkips) throw error;
         skipCount++;
         skipped.push(candidateId);
-        onSkipped?.(candidateId, constraint);
       }
     }
   }

@@ -131,6 +131,7 @@ describeWithDatabase("Postgres print store", (t) => {
     expect(await store.cancelPrintJob({ id: heldIds[0]! })).toBe(true);
     expect(await store.cancelPrintJob({ id: heldIds[0]! })).toBe(false);
     expect(await store.cancelPrintJob({ id: other.job.id })).toBe(true);
+    await t.sql.query("update print_jobs set status = 'cancelled' where id = any($1::text[])", [heldIds.slice(1)]);
   });
 
   it("accepts a late vendor acknowledgement after a hold", async () => {

@@ -95,21 +95,20 @@ export class PostgresPrintStore {
         const { sqlState, constraint } = safeDbError(error);
         if (!picked || sqlState !== "23514" || !constraint || !printEligibilityRefusals.has(constraint)) throw error;
         if (picked.status === "queued" && deferCount < maxDeferrals) {
-          const deferred = await this.database.withTransaction(async (tx) => {
-            const changed = await tx.update(jobs).set({ nextAttemptAt: expiry(deferHoldMs) }).where(and(
+          deferCount++;
+          await this.database.withTransaction(async (tx) => {
+            await tx.update(jobs).set({ nextAttemptAt: expiry(deferHoldMs) }).where(and(
               eq(jobs.id, picked!.id), eq(jobs.status, "queued"), eq(jobs.attempts, picked!.attempts),
-            )).returning({ id: jobs.id });
-            return changed.length > 0;
+            ));
           });
-          if (deferred) deferCount++;
           skipped.push(picked.id);
           onSkipped?.(picked.id, constraint);
           continue;
         }
+        onSkipped?.(picked.id, constraint);
         if (skipCount >= maxSkips) throw error;
         skipCount++;
         skipped.push(picked.id);
-        onSkipped?.(picked.id, constraint);
       }
     }
   }

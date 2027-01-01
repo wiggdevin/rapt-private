@@ -198,18 +198,20 @@ export class PostgresMailOutbox extends MailStore {
         });
       } catch (error) {
         const { sqlState, constraint } = safeDbError(error);
-        if (!picked || sqlState !== "23514" || !constraint || !retryRefusals.has(constraint)) throw error;
+        if (!picked || sqlState !== "23514" || !constraint || !(retryRefusals.has(constraint) || permanentClaimRefusals.has(constraint))) {
+          throw error;
+        }
         if (permanentClaimRefusals.has(constraint) && cancelCount < maxCancels) {
+          cancelCount++;
           const canceled = await this.cancelPicked(picked);
-          if (canceled) cancelCount++;
-          else skipped.push(picked.id);
+          if (!canceled) skipped.push(picked.id);
           options.onSkipped?.(picked.id, constraint);
           continue;
         }
+        options.onSkipped?.(picked.id, constraint);
         if (skipCount >= maxSkips) throw error;
         skipCount++;
         skipped.push(picked.id);
-        options.onSkipped?.(picked.id, constraint);
       }
     }
   }
@@ -227,7 +229,7 @@ export class PostgresMailOutbox extends MailStore {
 
   private async cancelPicked(picked: PickedMail): Promise<boolean> {
     const unchanged = picked.status === "sending" && picked.leaseToken !== null
-      ? and(eq(mail.id, picked.id), eq(mail.status, "sending"), eq(mail.leaseToken, picked.leaseToken))
+      ? and(eq(mail.id, picked.id), eq(mail.status, "sending"), eq(mail.leaseToken, picked.leaseToken), lte(mail.leaseExpiresAt, sql`clock_timestamp()`))
       : and(eq(mail.id, picked.id), eq(mail.status, "pending"), eq(mail.attempts, picked.attempts));
     return this.database.withTransaction(async (tx) => {
       const changed = await tx.update(mail).set({ status: "canceled" }).where(unchanged).returning({ id: mail.id });

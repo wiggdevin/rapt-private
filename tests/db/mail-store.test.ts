@@ -180,8 +180,6 @@ describeWithDatabase("Postgres mail stores", (t) => {
   });
 
   it("cancels a suppressed head row, drains >maxSkips suppressed rows, uses DB clock, and validates pending settle", async () => {
-    const suppressed = address();
-    await events.record(bounce(suppressed));
     const blocked: string[] = [];
     for (let i = 0; i < 27; i++) {
       const row = await delivery();
