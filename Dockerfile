@@ -7,7 +7,7 @@ COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci --ignore-scripts
 
 COPY src ./src
-RUN npm run build && npm prune --omit=dev --ignore-scripts
+RUN npm run build && npm pkg delete devDependencies && npm prune --omit=dev --ignore-scripts
 
 FROM node:22-slim AS runtime
 WORKDIR /app
