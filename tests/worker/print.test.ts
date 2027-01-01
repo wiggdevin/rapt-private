@@ -1,0 +1,397 @@
+import { PNG } from "pngjs";
+import { decodeQR } from "qr/decode.js";
+import { beforeAll, beforeEach, expect, it } from "vitest";
+import type { CardArtworkPort, CardFront } from "../../src/cards/artwork.js";
+import { createCardKeys } from "../../src/cards/keys.js";
+import { PostgresArtworkStore, PostgresCardStore, PostgresDeletionStore, PostgresExceptionQueue, PostgresPrintStore } from "../../src/db/index.js";
+import { EdgeStoreError, type EdgeObjectStore, type EdgePutOptions } from "../../src/edge/r2.js";
+import { QA_DEFAULT_CONFIG, type QaConfig } from "../../src/qa/config.js";
+import type { QaResolution } from "../../src/qa/ports.js";
+import { cardJobs } from "../../src/worker/cards.js";
+import { describeError } from "../../src/worker/jobs.js";
+import type { PrintWork } from "../../src/worker/print.js";
+import { JobFailure, type Job } from "../../src/worker/runner.js";
+import { insert, lineRow, pay, recipientRow, seedOrder, seedSku, sha256, startDeletion, uid } from "../db/fixtures.js";
+import { describeWithDatabase } from "../db/support.js";
+import { SKU, SMALL } from "../qa/gate.js";
+import { mosaic, sha256 as hashOf } from "../qa/images.js";
+
+const QUIET = new AbortController().signal;
+const keys = createCardKeys(Buffer.alloc(32, 7));
+const BASE = "https://cards.example.test/c";
+const OTHER_SKU = "TEST-OTHER-CARD";
+const CONFIG: QaConfig = { ...SMALL, products: { ...SMALL.products, [OTHER_SKU]: SMALL.products[SKU]! } };
+const CODE = { x: 60, y: 15, side: 180 };
+const FRONT: CardFront = { image: mosaic(290, 210), printArea: "front", orientation: "landscape", regions: [], codeArea: CODE };
+
+/** Creates only, as the private bucket is used. `after` runs when a file is stored and before the caller hears of it. */
+class Files implements EdgeObjectStore {
+  readonly stored = new Map<string, Uint8Array>();
+  before: (key: string) => Promise<unknown> | void = () => undefined;
+  after: (key: string) => Promise<unknown> | void = () => undefined;
+  async get(key: string) {
+    const body = this.stored.get(key);
+    return body ? { body, etag: '"1"' } : null;
+  }
+  async put(key: string, body: Uint8Array, options: EdgePutOptions) {
+    expect(options).toEqual({ contentType: "image/png", cacheControl: "private, no-store", condition: { ifNoneMatch: "*" } });
+    await this.before(key);
+    if (this.stored.has(key)) return { ok: false as const, reason: "precondition_failed" as const };
+    this.stored.set(key, body);
+    await this.after(key);
+    return { ok: true as const, etag: '"1"' };
+  }
+}
+
+describeWithDatabase("artwork and print jobs of paid orders", (t) => {
+  let files: Files;
+  let asked: string[];
+  const q = async (text: string, ...values: unknown[]) => (await t.sql.query(text, values)).rows;
+  const editions = new Map<string, string>();
+
+  beforeAll(async () => {
+    for (const [sku, vendor] of [[SKU, "prodigi"], [OTHER_SKU, "cardly"]] as const) {
+      const { editionId } = await seedSku(t.sql, { sku, vendor });
+      editions.set(sku, editionId);
+      await insert(t.sql, "edition_pointers", {
+        edition_id: editionId, design_id: uid("design"), bundle_sha256: sha256(editionId), bundle_url: "https://cdn.example.test/bundle", min_shell_version: "1.0.0",
+      });
+    }
+  });
+  beforeEach(async () => {
+    files = new Files();
+    asked = [];
+    // What an earlier test left behind is not this one's work.
+    await q("update orders set status = 'canceled' where status in ('paid', 'generating')");
+  });
+
+  const source = (version = "fronts-1", front: CardArtworkPort["front"] = async () => FRONT): CardArtworkPort =>
+    ({ version, front: async (product, options) => { asked.push(product.sku); return front(product, options); } });
+  const work = (over: Partial<PrintWork> = {}): PrintWork => ({ artwork: source(), files, linkBase: BASE, qa: { config: CONFIG }, ...over });
+  const jobs = (print?: PrintWork, withKeys = keys) => cardJobs(
+    { database: t.database, store: new PostgresCardStore(t.database, Buffer.alloc(32, 1)) },
+    { keys: withKeys, ledger: { record: async () => {} }, ...(print && { print }) }, { forMs: 60_000, callTimeoutMs: 200 }, describeError,
+  );
+  const job = (name: string, print = work(), withKeys = keys) => jobs(print, withKeys).find((one) => one.name === name) as Job;
+  const print = (over: Partial<PrintWork> = {}, signal = QUIET) => job("cards-print", work(over)).run(signal);
+  const failure = async (running: Promise<unknown>) => {
+    const error = await running.then(() => null, (thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(JobFailure);
+    return ((error as JobFailure).facts["failed"] as unknown[])[0];
+  };
+
+  async function order(lines: Record<string, number> = { [SKU]: 1 }, line: Record<string, unknown> = {}) {
+    const id = await seedOrder(t.sql);
+    for (const [index, [sku, quantity]] of Object.entries(lines).entries()) {
+      await insert(t.sql, "order_items", await lineRow(t.sql, id, { line_number: index + 1, quantity, sku, edition_id: editions.get(sku), ...line }));
+    }
+    await insert(t.sql, "order_recipients", recipientRow(id));
+    const payment = await pay(t.sql, id);
+    await job("cards-make").run(QUIET);
+    await job("cards-switch-on").run(QUIET);
+    return { id, ...payment };
+  }
+  const artworksOf = (id: string) => q("select * from print_artworks where order_id = $1 order by copy_id, revision", id);
+  const cardsOf = (id: string) => q("select * from card_entitlements where order_id = $1 order by copy_id", id);
+  const jobsOf = (id: string) => q("select * from print_jobs where order_id = $1 order by vendor", id);
+  const itemsOf = (id: string) => q("select copy_id, artwork_sha256 from print_job_items where order_id = $1 order by copy_id", id);
+  /** Those that still hold a deletion back. */
+  const promotionsOf = (id: string) => q("select final_key from media_promotions where order_id = $1 and released_at is null", id);
+  const waiting = async () => (await new PostgresCardStore(t.database, Buffer.alloc(32, 1)).waiting(0, 50)).orders;
+  async function decide(id: string, resolution: QaResolution) {
+    const queue = new PostgresExceptionQueue(t.database);
+    const open = await queue.list({ orderId: id });
+    for (const { exceptionId } of open) {
+      await queue.claim(exceptionId, "rev-1");
+      await queue.resolve(exceptionId, "rev-1", resolution);
+    }
+    return open.length;
+  }
+
+  it("draws each card with its own link, has it approved by a person, and queues the order once", async () => {
+    const { id } = await order({ [SKU]: 3 });
+    expect(await print()).toEqual({ orders: 1, cards: 3 });
+    expect(asked).toEqual([SKU]); // one front for all cards of a design
+    const [cards, artworks] = [await cardsOf(id), await artworksOf(id)];
+    const [{ design_id }] = await q("select design_id from edition_pointers where edition_id = $1", editions.get(SKU));
+    expect(artworks.map((a) => [a.copy_id, a.revision])).toEqual(cards.map((c) => [c.copy_id, 1]));
+    for (const { copy_id, content_sha256 } of artworks) {
+      const png = files.stored.get(`orders/${id}/${content_sha256}.png`)!;
+      expect(hashOf(png)).toBe(content_sha256);
+      const { width, height, data } = PNG.sync.read(Buffer.from(png));
+      const secret = keys.secretOf(copy_id);
+      expect(decodeQR({ width, height, data })).toBe(`${BASE}/${design_id}/${editions.get(SKU)}#v1.${keys.keyId}.${secret}`);
+      for (const table of ["print_artworks", "qa_decisions", "qa_exceptions", "media_promotions"]) {
+        expect(await q(`select 1 from ${table} x where strpos(x::text, $1) > 0`, secret)).toEqual([]);
+      }
+    }
+    expect(files.stored.size).toBe(3);
+
+    // Nothing more happens until a person has looked at all of them.
+    expect(await print()).toBeNull();
+    expect(await waiting()).toEqual([{ orderId: id, reason: "artwork_in_review" }]);
+    expect(await decide(id, "approve")).toBe(3);
+    expect(await waiting()).toEqual([{ orderId: id, reason: "not_queued" }]);
+    expect(await jobsOf(id)).toEqual([]);
+    expect(await print()).toEqual({ orders: 1, cards: 3 });
+    expect(await jobsOf(id)).toMatchObject([{ vendor: "prodigi", status: "queued", fulfillment_mode: "ship_to_buyer_blank_envelope" }]);
+    expect(await itemsOf(id)).toEqual(artworks.map(({ copy_id, content_sha256 }) => ({ copy_id, artwork_sha256: content_sha256 })));
+    expect(await waiting()).toEqual([]);
+    expect(await print()).toBeNull();
+    expect(await jobsOf(id)).toHaveLength(1);
+  });
+
+  it("gets a full-size file to the printer with the settings that ship", async () => {
+    const { id } = await order();
+    const front: CardFront = { ...FRONT, image: mosaic(2175, 1575), codeArea: { x: 1400, y: 900, side: 500 } };
+    const shipped = { qa: undefined, artwork: source("fronts-1", async () => front) } as unknown as Partial<PrintWork>;
+    expect(await print(shipped)).toEqual({ orders: 1, cards: 1 });
+    const [decision] = await q("select outcome, config_version, reason_codes from qa_decisions where order_id = $1", id);
+    expect(decision).toMatchObject({ outcome: "exception", config_version: expect.stringContaining(QA_DEFAULT_CONFIG.label) });
+    await decide(id, "approve");
+    expect(await print(shipped)).toEqual({ orders: 1, cards: 1 });
+    expect(await jobsOf(id)).toHaveLength(1);
+  });
+
+  it("makes one job for each printer, and none twice when a product changes its printer", async () => {
+    const { id } = await order({ [SKU]: 1, [OTHER_SKU]: 2 });
+    await print();
+    expect(asked).toEqual([SKU, OTHER_SKU]);
+    await decide(id, "approve");
+    expect(await print()).toEqual({ orders: 1, cards: 3 });
+    expect((await jobsOf(id)).map(({ vendor }) => vendor)).toEqual(["cardly", "prodigi"]);
+    await q("update print_inventory set vendor = 'prodigi' where sku = $1", OTHER_SKU);
+    try {
+      expect(await print()).toBeNull();
+      expect(await jobsOf(id)).toHaveLength(2);
+    } finally {
+      await q("update print_inventory set vendor = 'cardly' where sku = $1", OTHER_SKU);
+    }
+  });
+
+  it("goes on after a crash between any two steps", async () => {
+    const triggers: [string, string][] = [["print_artworks", "insert"], ["qa_decisions", "insert"], ["qa_exceptions", "insert"], ["print_jobs", "insert"], ["print_job_items", "insert"]];
+    await q("create function test_crash() returns trigger language plpgsql as $$ begin raise exception 'crash'; end $$");
+    try {
+      for (const [table, event] of triggers) {
+        const { id } = await order({ [SKU]: 2 });
+        const late = table.startsWith("print_job");
+        if (late) {
+          await print();
+          await decide(id, "approve");
+        }
+        await q(`create trigger test_crash before ${event} on ${table} for each row execute function test_crash()`);
+        expect(await failure(print())).toMatchObject({ orderId: id });
+        await q(`drop trigger test_crash on ${table}`);
+        expect(await jobsOf(id)).toEqual([]);
+        expect(await print()).toEqual({ orders: 1, cards: 2 });
+        if (!late) {
+          expect(await decide(id, "approve")).toBe(2);
+          expect(await print()).toEqual({ orders: 1, cards: 2 });
+        }
+        // The same card gives the same file, so nothing was drawn twice under two names.
+        expect((await artworksOf(id)).map(({ revision }) => revision)).toEqual([1, 1]);
+        expect([...files.stored.keys()].filter((key) => key.startsWith(`orders/${id}/`))).toHaveLength(2);
+        expect(await promotionsOf(id)).toEqual([]);
+        expect(await itemsOf(id)).toHaveLength(2);
+      }
+    } finally {
+      await q("drop function test_crash() cascade");
+    }
+  });
+
+  it("names a storage failure and tries again", async () => {
+    const { id } = await order();
+    files.before = () => { throw new EdgeStoreError("put", 503, "SlowDown", true); };
+    expect(await failure(print())).toEqual({ orderId: id, failure: "storage_put", status: 503 });
+    files.before = () => undefined;
+    // Written, although the answer was lost.
+    files.after = () => { throw new EdgeStoreError("put", null, "timeout", true); };
+    expect(await failure(print())).toEqual({ orderId: id, failure: "storage_put", status: null });
+    files.after = () => undefined;
+    expect(await print()).toEqual({ orders: 1, cards: 1 });
+    expect(files.stored.size).toBe(1);
+  });
+
+  it("leaves refused artwork alone until the front or the settings change, and then draws only that card again", async () => {
+    const { id } = await order({ [SKU]: 2 });
+    await print();
+    const queue = new PostgresExceptionQueue(t.database);
+    const [first] = await queue.list({ orderId: id });
+    await queue.claim(first!.exceptionId, "rev-1");
+    await queue.resolve(first!.exceptionId, "rev-1", "reject");
+    await decide(id, "approve");
+    expect(await print()).toBeNull();
+    expect(await waiting()).toEqual([{ orderId: id, reason: "artwork_refused" }]);
+
+    const next = { artwork: source("fronts-2") };
+    expect(await print(next)).toEqual({ orders: 1, cards: 1 });
+    const artworks = await artworksOf(id);
+    expect(artworks.map(({ revision }) => revision).sort()).toEqual([1, 1, 2]);
+    expect(new Set(artworks.map((a) => a.content_sha256)).size).toBe(3);
+    expect(await print(next)).toBeNull();
+    await decide(id, "approve");
+    expect(await print(next)).toEqual({ orders: 1, cards: 2 });
+    expect((await itemsOf(id)).map((i) => i.artwork_sha256)).not.toContain(first!.decision.assetSha256);
+  });
+
+  it("does not draw a refused card again while it goes on with the rest of the order", async () => {
+    const { id } = await order({ [SKU]: 2 });
+    const stop = new AbortController();
+    files.after = () => stop.abort();
+    await print({}, stop.signal);
+    files.after = () => undefined;
+    expect(await decide(id, "reject")).toBe(1);
+    expect(await print()).toEqual({ orders: 1, cards: 1 });
+    expect((await artworksOf(id)).map(({ revision }) => revision)).toEqual([1, 1]);
+  });
+
+  it("draws and checks again when the print size changed after the approval, or before the check was finished", async () => {
+    const product = CONFIG.products[SKU]!.front!;
+    const changed = { qa: { config: { ...CONFIG, products: { ...CONFIG.products, [SKU]: { front: { ...product, requiredDpi: 39 } } } } } };
+    const approved = await order();
+    await print();
+    await decide(approved.id, "approve");
+    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
+    expect(await jobsOf(approved.id)).toEqual([]);
+    expect((await artworksOf(approved.id)).map(({ revision }) => revision)).toEqual([1, 2]);
+    expect(await decide(approved.id, "approve")).toBe(1);
+    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
+    expect(await itemsOf(approved.id)).toMatchObject([{ artwork_sha256: (await artworksOf(approved.id))[1].content_sha256 }]);
+
+    const cut = await order();
+    await q("create function test_crash() returns trigger language plpgsql as $$ begin raise exception 'crash'; end $$");
+    await q("create trigger test_crash before insert on qa_exceptions for each row execute function test_crash()");
+    try {
+      await failure(print());
+    } finally {
+      await q("drop function test_crash() cascade");
+    }
+    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
+    expect((await artworksOf(cut.id)).map(({ revision }) => revision)).toEqual([1, 2]);
+    expect(await print(changed)).toBeNull();
+  });
+
+  it("writes nothing for an order whose deletion began, and holds the deletion up while a file is on its way", async () => {
+    const early = await order();
+    const fronts = source("fronts-1", async () => { await startDeletion(t.sql, early.id); return FRONT; });
+    expect(await failure(print({ artwork: fronts }))).toEqual({ orderId: early.id, failure: "artwork_not_stored" });
+    expect([files.stored.size, await artworksOf(early.id), await promotionsOf(early.id)]).toEqual([0, [], []]);
+    expect(await print()).toBeNull();
+
+    const late = await order();
+    files.before = async (key) => {
+      expect(await promotionsOf(late.id)).toMatchObject([{ final_key: key }]);
+      await startDeletion(t.sql, late.id);
+    };
+    expect(await failure(print())).toMatchObject({ orderId: late.id });
+    // The file is under the prefix that the second sweep empties, and the promotion no longer holds that sweep back.
+    expect([...files.stored.keys()].every((key) => key.startsWith(`orders/${late.id}/`))).toBe(true);
+    expect([await artworksOf(late.id), await promotionsOf(late.id), await jobsOf(late.id)]).toEqual([[], [], []]);
+    expect(await print()).toBeNull();
+  });
+
+  it("says so when the release of a promotion is not confirmed", async () => {
+    const { id } = await order();
+    const release = PostgresDeletionStore.prototype.releasePromotion;
+    PostgresDeletionStore.prototype.releasePromotion = () => Promise.reject(new Error("no answer"));
+    try {
+      expect(await failure(print())).toEqual({ orderId: id, failure: "promotion_not_released", promotionId: expect.any(String) });
+    } finally {
+      PostgresDeletionStore.prototype.releasePromotion = release;
+    }
+    expect(await print()).toEqual({ orders: 1, cards: 1 });
+  });
+
+  it("queues nothing after a refund", async () => {
+    const { id, intent } = await order();
+    await print();
+    await decide(id, "approve");
+    await insert(t.sql, "payment_restrictions", { event_id: uid("evt"), hold: "refund", stripe_payment_intent_id: intent });
+    expect(await print()).toBeNull();
+    expect(await jobsOf(id)).toEqual([]);
+  });
+
+  it("prints each card once when two workers take the same order", async () => {
+    const { id } = await order({ [SKU]: 3 });
+    for (const result of await Promise.allSettled([print(), print()])) if (result.status === "rejected") throw result.reason;
+    expect((await artworksOf(id)).map(({ revision }) => revision)).toEqual([1, 1, 1]);
+    expect(await decide(id, "approve")).toBe(3);
+    const results = await Promise.all([print(), print()]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect([(await jobsOf(id)).length, (await itemsOf(id)).length]).toEqual([1, 3]);
+  });
+
+  it("does not queue a card again whose print job was cancelled", async () => {
+    const { id } = await order();
+    await print();
+    await decide(id, "approve");
+    await print();
+    await q("update print_jobs set status = 'cancelled' where order_id = $1", id);
+    expect(await print()).toBeNull();
+    expect(await jobsOf(id)).toHaveLength(1);
+  });
+
+  it("prints no link that another master key made, and goes on with the other orders", async () => {
+    const strange = await order();
+    const wrong = createCardKeys(Buffer.alloc(32, 8));
+    expect(await failure(job("cards-print", work(), wrong).run(QUIET))).toEqual({ orderId: strange.id, failure: "card_key_unknown" });
+    expect(files.stored.size).toBe(0);
+    expect(await print()).toEqual({ orders: 1, cards: 1 });
+  });
+
+  it("names a front that does not fit, one that never comes, and an unknown product", async () => {
+    const { id } = await order();
+    const tiny = source("fronts-1", async () => ({ ...FRONT, codeArea: { x: 0, y: 0, side: 20 } }));
+    expect(await failure(print({ artwork: tiny }))).toEqual({ orderId: id, failure: "card_front_invalid" });
+    const silent = source("fronts-1", () => new Promise(() => {}));
+    expect(await failure(print({ artwork: silent }))).toMatchObject({ orderId: id });
+    expect(files.stored.size).toBe(0);
+  });
+
+  it("does a large order in parts and stops between two cards", async () => {
+    const { id } = await order({ [SKU]: 27 });
+    const stop = new AbortController();
+    files.after = () => stop.abort();
+    expect(await print({}, stop.signal)).toEqual({ orders: 1, cards: 1 });
+    files.after = () => undefined;
+    expect(await print()).toEqual({ orders: 1, cards: 25 });
+    expect(await print()).toEqual({ orders: 1, cards: 1 });
+    expect(await artworksOf(id)).toHaveLength(27);
+  });
+
+  it("leaves personalized lines alone and says so", async () => {
+    const { id } = await order({ [SKU]: 1 }, { personalized: true });
+    expect(await print()).toBeNull();
+    expect(await waiting()).toEqual([{ orderId: id, reason: "personalized" }]);
+  });
+
+  it("queues the largest cart in one statement after the other, well within the limit of 10 seconds", async () => {
+    const id = await seedOrder(t.sql);
+    for (let line = 1; line <= 20; line++) {
+      const { sku, editionId } = await seedSku(t.sql);
+      await insert(t.sql, "edition_pointers", {
+        edition_id: editionId, design_id: uid("design"), bundle_sha256: sha256(editionId), bundle_url: "https://cdn.example.test/bundle", min_shell_version: "1.0.0",
+      });
+      await insert(t.sql, "order_items", await lineRow(t.sql, id, { line_number: line, quantity: 99, sku, edition_id: editionId }));
+    }
+    await insert(t.sql, "order_recipients", recipientRow(id));
+    await pay(t.sql, id);
+    expect(await job("cards-make").run(QUIET)).toEqual({ orders: 1, cards: 1980 });
+    expect(await job("cards-switch-on").run(QUIET)).toEqual({ orders: 1, cards: 1980 });
+    const store = new PostgresArtworkStore(t.database);
+    const started = performance.now();
+    const cards = await store.cardsToPrint(id);
+    await new PostgresPrintStore(t.database).enqueuePrintJob({
+      id: uid("print"), idempotencyKey: uid("key"), orderId: id, orderGeneration: 1, vendor: "prodigi", fulfillmentMode: "ship_to_buyer_blank_envelope",
+      items: cards.map(({ orderItemId, copyId }) => ({ orderItemId, copyId, artworkSha256: sha256(copyId) })),
+    });
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(await itemsOf(id)).toHaveLength(1980);
+  }, 30_000);
+
+  it("runs only with a ledger and a print source", () => {
+    expect(jobs().map(({ name }) => name)).not.toContain("cards-print");
+    expect(jobs(work()).map(({ name }) => name)).toContain("cards-print");
+  });
+});

@@ -37,7 +37,7 @@ async function start(): Promise<void> {
       database, restricting, config,
       stripe: createStripeApi({ apiKey: config.apiKey, livemode }),
       events: createStripeEventsApi({ apiKey: config.sweepApiKey, livemode }),
-      // The coordinator is not connected yet, so cards stay off.
+      // The coordinator is not connected yet, so cards stay off. There is no source of card fronts either, so none are printed.
       ...(config.cardMasterKey && { cards: { keys: createCardKeys(config.cardMasterKey) } }),
       ...(config.mail && { mail: config.mail }),
     });

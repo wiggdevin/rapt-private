@@ -1,6 +1,6 @@
 # Card-bound print jobs
 
-[Migration 0010](../../drizzle/0010_print.sql) adds two `keep_rows` tables. Both have
+[Migration 0010](../../drizzle/0010_print.sql) adds two `keep_rows` tables, and 0019 adds [`print_artworks`](#artwork). The two have
 row security and grant `rapt_app` SELECT and INSERT. Neither grants DELETE or table-wide UPDATE.
 
 | Table | Contents | Columns the application can update |
@@ -22,6 +22,36 @@ The worker must hash the actual card artwork and verify that digest before hando
 A digest cannot be assigned to another copy, even after cancellation. To replace a
 withdrawn copy, close its open job and bind the new active card and new artwork in a new job.
 An active sibling never authorizes the old artwork.
+
+## Artwork
+
+`cards-print` in the [worker](../../README.md#worker) takes an order whose cards are all on to a queued print job. Each step is
+stored before the next one begins, so a crash repeats at most one step of one card.
+
+1. **Draw.** It prints the card's link as a QR code on the front of its design. The fronts come from
+   [`CardArtworkPort`](../../src/cards/artwork.ts), which never sees a link. The same card, front and revision give the same bytes.
+2. **Store.** The file goes to `orders/<order>/<sha256>.png` through the [deletion fence](../deletion/fence.md), then a row to
+   `print_artworks`. That table is `append_only`. It holds the hash and what the check needs to know, never the link.
+3. **Check.** The [quality gate](../qa/README.md) reads the stored file back and compares its code with the link of that card.
+   Automatic approval is off, so a person looks at every file that passes.
+4. **Queue.** Once every card of the order is approved, it makes one job for each printer. Ids are derived from the order, so a second
+   worker cannot make them twice. A card that was ever in a job is not queued again on its own, also not after that job was
+   cancelled or its product changed printer.
+
+Artwork that was refused stays refused until something changes that could give another file: the renderer, the fronts, the base of
+the links or the settings of the gate. Then only the refused cards are drawn again, as the next revision. An approval that the gate no longer
+accepts, for example after a new print size, is drawn and reviewed again too. A card has 100 revisions at most.
+
+`approved` in the rows is not enough to print. Ask `disposition()` of the gate again right before the file goes to the printer.
+
+Not there yet: a source of fronts, the coordinator, and artwork for personalized lines. So the lane is not connected in
+`src/worker/index.ts`. The links must begin with the address that printed cards should have for as long as they exist.
+
+| Refusal | Meaning |
+|---|---|
+| `print_artworks_card_ineligible` | The card is not active, or belongs to another order or generation |
+| `print_artworks_revision_order` | A revision was left out |
+| `print_artworks_content_key` | The file belongs to another card |
 
 ## Claims and restrictive writes (BLOCK 5)
 

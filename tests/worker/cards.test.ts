@@ -43,7 +43,7 @@ describeWithDatabase("cards of paid orders", (t) => {
     await q("update orders set status = 'canceled' where status in ('paid', 'generating')");
   });
 
-  const jobs = (work: CardWork | undefined = { keys, ledger }, forMs = 60_000) => cardJobs(store, work, { forMs, callTimeoutMs: 200 }, describeError);
+  const jobs = (work: CardWork | undefined = { keys, ledger }, forMs = 60_000) => cardJobs({ database: app, store }, work, { forMs, callTimeoutMs: 200 }, describeError);
   const run = (name: string, signal = QUIET, work?: CardWork) => (jobs(work).find((job) => job.name === name) as Job).run(signal);
   const make = (signal?: AbortSignal) => run("cards-make", signal);
   const switchOn = (signal?: AbortSignal) => run("cards-switch-on", signal);
@@ -382,6 +382,6 @@ describeWithDatabase("cards of paid orders", (t) => {
 
   it("makes cards without a ledger and keeps them off, and only reports without a key", async () => {
     expect(jobs({ keys }).map(({ name }) => name)).toEqual(["orders-waiting", "cards-make"]);
-    expect(cardJobs(store, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError).map(({ name }) => name)).toEqual(["orders-waiting"]);
+    expect(cardJobs({ database: app, store }, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError).map(({ name }) => name)).toEqual(["orders-waiting"]);
   });
 });

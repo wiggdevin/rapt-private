@@ -48,9 +48,13 @@ The [worker](../../README.md#worker) takes a paid order through two steps.
 
 Until the coordinator is connected there is no ledger, so the second step does not run and the cards stay off.
 
-Both steps leave an order alone while it has no customer or address, the customer was erased, an edition of it is not active, a line comes from
-physical stock (those cards were printed earlier, with their own links), one of its cards was withdrawn, or a line does not
-have a card for each copy. `orders-waiting` names it with that reason, and shows the oldest orders of each reason first. An order under a refund, a dispute or a deletion is left alone without a report.
+Cards that are on go to [artwork and a print job](print.md#artwork).
+
+Both steps leave an order alone while it has no customer or address, the customer was erased, an edition of it is not
+active, a line comes from physical stock (those cards were printed earlier, with their own links), one of its cards was
+withdrawn, or a line does not have a card for each copy. `orders-waiting` names it with that reason. It also names orders
+whose cards are on and in no print job yet: `artwork_in_review`, `artwork_refused`, `personalized` or `not_queued`. The
+oldest orders of each reason come first. An order under a refund, a dispute or a deletion is left alone without a report.
 
 ## The master key
 

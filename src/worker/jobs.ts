@@ -6,6 +6,10 @@ import type { PlaneCDatabase } from "../db/client.js";
 import { PostgresStorefrontOrders } from "../db/storefront-orders.js";
 import { PostgresWebhookInbox } from "../db/stripe-inbox.js";
 import { PostgresOrderCommands } from "../db/stripe-orders.js";
+import { ArtworkError } from "../cards/artwork.js";
+import { PromotionReleaseError } from "../deletion/promotion.js";
+import { EdgeStoreError } from "../edge/r2.js";
+import { QaGateError } from "../qa/service.js";
 import { PostgresSweepCursor } from "../db/stripe-sweep-cursor.js";
 import {
   DrainIncompleteError, StripeEventSweep, StripeInboxProcessor, SweepIncompleteError, systemClock, WrongStripeModeError,
@@ -90,6 +94,11 @@ export function describeError(error: unknown): JobFacts {
   if (error instanceof DatabaseBusyError) return { failure: `database_${error.reason}` };
   if (error instanceof CommitOutcomeUnknownError) return { failure: "commit_unknown" };
   if (error instanceof PlaneCDatabaseError) return { failure: "database_error", sqlState: safeDbError(error).sqlState };
+  if (error instanceof ArtworkError) return { failure: error.code };
+  if (error instanceof QaGateError) return { failure: `qa_${error.code}` };
+  if (error instanceof EdgeStoreError) return { failure: `storage_${error.operation}`, status: error.status };
+  // Somebody has to release it, or a deletion of this order waits for it.
+  if (error instanceof PromotionReleaseError) return { failure: "promotion_not_released", promotionId: error.promotionId };
   return { failure: failureCodeOf(error) };
 }
 
@@ -179,7 +188,7 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
   return [
     ...LANES.map((lane) => drainJob(processor, lane, forMs)),
     sweepJob(deps),
-    ...cardJobs(new PostgresCardStore(deps.database, deps.config.emailHmacKey), deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
+    ...cardJobs({ database: deps.database, store: new PostgresCardStore(deps.database, deps.config.emailHmacKey) }, deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
     ...(deps.mail ? [mailJob(deps.database, deps.config.emailHmacKey, deps.mail, { forMs })] : []),
     staleMailJob(deps.database, deps.config.emailHmacKey, forMs),
     abandonedJob(deps.database, forMs),

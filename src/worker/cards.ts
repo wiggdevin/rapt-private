@@ -1,7 +1,10 @@
 import type { CardKeys } from "../cards/keys.js";
 import type { CardLedgerPort } from "../cards/ledger.js";
-import type { PostgresCardStore, WhichOrders } from "../db/card-store.js";
+import type { PostgresCardStore } from "../db/card-store.js";
+import type { PlaneCDatabase } from "../db/client.js";
+import type { WhichOrders } from "../db/order-steps.js";
 import { callPort } from "../stripe/failures.js";
+import { CardPrinting, type PrintWork } from "./print.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
 
 const SECOND = 1_000;
@@ -15,6 +18,8 @@ export interface CardWork {
   keys: CardKeys;
   /** Without one, cards are made and stay off. */
   ledger?: CardLedgerPort;
+  /** Without it, cards are switched on and never printed. It needs the ledger, because only a card that is on is printed. */
+  print?: PrintWork;
 }
 
 /** Orders that failed in an earlier run, the one that has waited longest first. Kept in memory: after a restart all are new. */
@@ -75,7 +80,7 @@ async function eachOrder(
 }
 
 export function cardJobs(
-  store: PostgresCardStore, work: CardWork | undefined, options: { forMs: number; callTimeoutMs: number },
+  { database, store }: { database: PlaneCDatabase; store: PostgresCardStore }, work: CardWork | undefined, options: { forMs: number; callTimeoutMs: number },
   describe: (error: unknown) => JobFacts,
 ): Job[] {
   const { forMs, callTimeoutMs } = options;
@@ -88,7 +93,7 @@ export function cardJobs(
     },
   }];
   if (!work) return jobs;
-  const { keys, ledger } = work;
+  const { keys, ledger, print } = work;
   const notMade = new Retries();
   jobs.push({
     name: "cards-make", ...often,
@@ -108,6 +113,13 @@ export function cardJobs(
       }
       return store.switchOn(orderId, recorded);
     }, signal, forMs, describe),
+  });
+  if (!print) return jobs;
+  const printing = new CardPrinting(database, print, keys, callTimeoutMs);
+  const notQueued = new Retries();
+  jobs.push({
+    name: "cards-print", ...often,
+    run: (signal) => eachOrder(notQueued, (which) => printing.due(which), (orderId) => printing.prepare(orderId, signal), signal, forMs, describe),
   });
   return jobs;
 }
