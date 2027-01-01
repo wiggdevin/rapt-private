@@ -1,0 +1,107 @@
+import { beforeEach, expect, it } from "vitest";
+import { PostgresPrintStore } from "../../src/db/index.js";
+import { insert, pay, seedOrder, sha256, uid } from "./fixtures.js";
+import { describeWithDatabase, expectRefused } from "./support.js";
+
+describeWithDatabase("Postgres print store", (t) => {
+  let store: PostgresPrintStore;
+  beforeEach(() => { store = new PostgresPrintStore(t.database); });
+
+  const sale = async () => {
+    const orderId = await seedOrder(t.sql, { lines: 1 });
+    const { charge } = await pay(t.sql, orderId);
+    const { rows: [item] } = await t.sql.query("select id, edition_id from order_items where order_id = $1", [orderId]);
+    const edition_id = item.edition_id;
+    const [batch, keyId, copyId] = [uid("batch"), uid("key"), uid("copy")];
+    await insert(t.sql, "edition_pointers", {
+      edition_id, design_id: uid("design"), bundle_sha256: sha256(edition_id),
+      bundle_url: "https://cdn.example.test/art", min_shell_version: "1",
+    });
+    await insert(t.sql, "card_batches", { id: batch, edition_id, key_id: keyId, quantity: 1 });
+    await insert(t.sql, "card_entitlements", {
+      order_id: orderId, order_generation: 1, order_item_id: item.id, copy_id: copyId,
+      edition_id, batch_id: batch, key_id: keyId, secret_hmac_hex: sha256(copyId),
+    });
+    const job = {
+      id: uid("print"), orderId, orderGeneration: 1, vendor: "prodigi", idempotencyKey: uid("key"),
+      fulfillmentMode: "ship_to_buyer_blank_envelope", items: [{ orderItemId: item.id, copyId, artworkSha256: sha256(copyId) }],
+    };
+    const hold = () => insert(t.sql, "payment_restrictions", { stripe_charge_id: charge, hold: "refund" });
+    return { job, hold };
+  };
+  const claim = (leaseMs = 60_000) => store.claimNextPrintJob({ leaseOwner: "worker", leaseMs });
+  const read = async (id: string) => (await t.sql.query(`select status, attempts, lease_owner, vendor_order_id,
+    submitted_at, shipped_at, delivered_at from print_jobs where id = $1`, [id])).rows[0];
+
+  it("claims once, checks the worker and attempt, and binds progress to the accepted vendor order", async () => {
+    const { job } = await sale();
+    const { id } = job;
+    await store.enqueuePrintJob(job);
+    const lease = { id, leaseOwner: "worker", attempts: 1 };
+    expect(await claim()).toMatchObject({ ...lease, status: "submitting" });
+    expect(await claim()).toBeNull();
+    const vendorOrderId = uid("vendor");
+    for (const stale of [{ ...lease, leaseOwner: "other" }, { ...lease, attempts: 0 }]) {
+      expect(await store.markSubmitting(stale)).toBe(false);
+      expect(await store.recordPrintSubmitted({ ...stale, vendorOrderId })).toBe(false);
+      expect(await store.recordPrintOutcome({ ...stale, status: "failed", lastErrorCode: "timeout" })).toBe(false);
+      expect(await store.cancelPrintJob(stale)).toBe(false);
+    }
+    expect(await store.markSubmitting({ ...lease, leaseMs: 120_000 })).toBe(true);
+    expect(await store.recordPrintSubmitted({ ...lease, vendorOrderId })).toBe(true);
+    expect(await store.recordPrintSubmitted({ ...lease, vendorOrderId: uid("other") })).toBe(false);
+    expect(await store.recordPrintOutcome({ id, vendorOrderId: uid("other"), status: "shipped" })).toBe(false);
+    for (const status of ["in_production", "shipped", "delivered"] as const) {
+      expect(await store.recordPrintOutcome({ id, vendorOrderId, status })).toBe(true);
+    }
+    expect(await read(id)).toEqual({
+      status: "delivered", attempts: 1, lease_owner: null, vendor_order_id: vendorOrderId,
+      submitted_at: expect.any(Date), shipped_at: expect.any(Date), delivered_at: expect.any(Date),
+    });
+    expect(await store.cancelPrintJob({ id })).toBe(false);
+  });
+
+  it("skips a locked job, preserves its key across reclaim, and rechecks holds before handoff", async () => {
+    const { job, hold } = await sale();
+    const { id } = job;
+    await store.enqueuePrintJob(job);
+    await t.sql.query("begin");
+    try {
+      await t.sql.query("select id from print_jobs where id = $1 for update", [id]);
+      expect(await claim()).toBeNull();
+    } finally {
+      await t.sql.query("rollback");
+    }
+    const first = (await claim(100))!;
+    await t.sql.query("select pg_sleep(0.11)");
+    expect(await store.markSubmitting(first)).toBe(false);
+    const next = (await claim())!;
+    expect(next).toMatchObject({ id, attempts: 2, idempotencyKey: job.idempotencyKey });
+    expect(await store.recordPrintSubmitted({ ...first, vendorOrderId: uid("vendor") })).toBe(false);
+    await hold();
+    await expectRefused(store.markSubmitting(next), "print_jobs_order_ineligible");
+    expect(await store.cancelPrintJob(next)).toBe(true);
+    expect(await read(id)).toMatchObject({ status: "cancelled", lease_owner: null });
+  });
+
+  it("rolls back invalid lines and refuses a held job without consuming an attempt", async () => {
+    const { job, hold } = await sale();
+    const { id } = job;
+    const wrong = { ...job.items[0]!, copyId: uid("other") };
+    await expectRefused(store.enqueuePrintJob({ ...job, items: [wrong] }), "print_jobs_card_ineligible");
+    await store.enqueuePrintJob(job);
+    await hold();
+    await expectRefused(claim(), "print_jobs_order_ineligible");
+    expect(await read(id)).toMatchObject({ status: "queued", attempts: 0 });
+    expect(await store.cancelPrintJob({ id })).toBe(true);
+  });
+
+  it("accepts a late vendor acknowledgement after a hold", async () => {
+    const { job, hold } = await sale();
+    await store.enqueuePrintJob(job);
+    const lease = (await claim())!;
+    await hold();
+    expect(await store.recordPrintSubmitted({ ...lease, vendorOrderId: uid("vendor") })).toBe(true);
+    expect(await read(job.id)).toMatchObject({ status: "accepted", lease_owner: null });
+  });
+});
