@@ -1,8 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { clientAddressFromHeader, ServerConfigError, serverConfigFromEnv } from "../../src/server/config.js";
-import { formatDrainError, runDrainLoop } from "../../src/server/worker.js";
-import { DrainIncompleteError } from "../../src/stripe/index.js";
+import { formatDrainError, runDrainLoop, runWorkerLoops } from "../../src/server/worker.js";
+import { DrainIncompleteError, StripeInboxProcessor, type ClaimedEvent, type WebhookInbox } from "../../src/stripe/index.js";
 import { environment } from "./support.js";
 
 it("parses trusted proxy headers and drain interval safely", () => {
@@ -25,44 +25,99 @@ it("parses trusted proxy headers and drain interval safely", () => {
   expect(cf(new Request("https://example.test", { headers: { "cf-connecting-ip": "1.2.3.4, 5.6.7.8" } }))).toBeNull();
 });
 
-it("overlaps bounded drains while a prior drain is busy and stops promptly on abort", async () => {
+const deferred = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => { resolve = r; });
+  return { promise, resolve };
+};
+
+it("keeps polling restricting lane while all full-drain slots are occupied on standard work", async () => {
   const controller = new AbortController();
-  let inFlight = 0;
-  let peak = 0;
-  let calls = 0;
-  const reports: number[] = [];
-  const errors: Record<string, unknown>[] = [];
-  const loop = runDrainLoop({
+  const releaseStandard = deferred();
+  const bothOccupied = deferred();
+  const restrictionSeen = deferred();
+  let standardHeld = 0;
+  let restrictionArrived = false;
+  let restrictionPollsAfterArrival = 0;
+
+  const inbox = {
+    claim: async ({ lane }: { lane: string }) => {
+      if (lane === "restricting" && restrictionArrived) {
+        restrictionPollsAfterArrival++;
+        restrictionSeen.resolve();
+      }
+      if (lane === "standard") {
+        if (++standardHeld === 2) bothOccupied.resolve();
+        await releaseStandard.promise;
+      }
+      return [];
+    },
+  } as unknown as WebhookInbox;
+  const processor = new StripeInboxProcessor({ inbox, orders: { apply: async () => ({ outcome: "applied" }) }, stripe: { getChargeId: async () => "ch_test", getBuyer: async () => ({ email: "buyer@example.test", name: "Buyer", shipTo: null }) } });
+
+  const loop = runWorkerLoops({
     intervalMs: 15,
     maxInFlight: 2,
     signal: controller.signal,
-    drain: async () => {
-      calls++;
-      inFlight++;
-      peak = Math.max(peak, inFlight);
-      try {
-        if (calls === 1) {
-          await sleep(60);
-          throw new DrainIncompleteError(
-            { processed: 2, retried: 1, leaseLost: 0, needsReview: [], stuck: [] },
-            "port_failed",
-          );
-        }
-        await sleep(10);
-        return { processed: 1, retried: 0, leaseLost: 0, needsReview: [], stuck: [] };
-      } finally {
-        inFlight--;
-      }
-    },
-    onReport: (r) => reports.push(r.processed),
-    onError: (e) => errors.push(formatDrainError(e)),
+    drain: (signal) => processor.drain({ signal }),
+    drainRestricting: (signal) => processor.drainRestricting({ signal }),
   });
-  await sleep(80);
+
+  await bothOccupied.promise;
+  restrictionArrived = true;
+  await restrictionSeen.promise;
+  expect(restrictionPollsAfterArrival).toBeGreaterThanOrEqual(1);
   controller.abort();
+  releaseStandard.resolve();
   await loop;
-  expect(peak).toBe(2);
-  expect(reports.length).toBeGreaterThanOrEqual(1);
-  expect(errors).toEqual([{
+});
+
+it("stops claiming further batches immediately when aborted mid-batch and formats incomplete drains", async () => {
+  const controller = new AbortController();
+  let claims = 0;
+  const inbox = {
+    claim: async ({ lane }: { lane: string }): Promise<ClaimedEvent[]> => {
+      if (lane !== "standard") return [];
+      claims++;
+      controller.abort();
+      return [{
+        lane: "standard",
+        attempt: 1,
+        leaseToken: "tok",
+        event: {
+          eventId: "evt_1", type: "checkout.session.completed", livemode: false,
+          handled: true, lane: "standard", facts: { kind: "checkout_completed", orderId: "ord_1", sessionId: "cs_1", paymentIntentId: "pi_1", amountTotalCents: 900, currency: "usd", customerEmail: null, customerName: null },
+        },
+      } as unknown as ClaimedEvent];
+    },
+    complete: async () => true,
+    release: async () => true,
+  } as unknown as WebhookInbox;
+  const processor = new StripeInboxProcessor({
+    inbox,
+    orders: { apply: async () => ({ outcome: "applied" }) },
+    stripe: { getChargeId: async () => "ch_test", getBuyer: async () => ({ email: "buyer@example.test", name: "Buyer", shipTo: null }) },
+  });
+  await processor.drain({ signal: controller.signal });
+  expect(claims).toBe(1);
+
+  const started = performance.now();
+  const sleepAbort = new AbortController();
+  const waitLoop = runDrainLoop({
+    intervalMs: 60_000,
+    signal: sleepAbort.signal,
+    drain: async () => ({ processed: 0, retried: 0, leaseLost: 0, needsReview: [], stuck: [] }),
+    onError: () => { throw new Error("observer failure"); },
+  });
+  await sleep(15);
+  sleepAbort.abort();
+  await waitLoop;
+  expect(performance.now() - started).toBeLessThan(1_000);
+
+  expect(formatDrainError(new DrainIncompleteError(
+    { processed: 2, retried: 1, leaseLost: 0, needsReview: [], stuck: [] },
+    "port_failed",
+  ))).toEqual({
     event: "stripe_drain_incomplete",
     code: "port_failed",
     processed: 2,
@@ -70,5 +125,5 @@ it("overlaps bounded drains while a prior drain is busy and stops promptly on ab
     leaseLost: 0,
     needsReview: 0,
     stuck: 0,
-  }]);
+  });
 });

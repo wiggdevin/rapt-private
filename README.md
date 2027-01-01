@@ -6,9 +6,10 @@ Rapt AR Cards — Isolated Plane C customer, orders/CRM/inventory, Stripe, edge 
 Run `npm run build` and `npm start` after applying the existing migrations (inside the container image,
 run `node dist/db/migrate.js`). Run `npm run worker` (`node dist/server/worker.js`) as a separate process
 to drain the Stripe inbox on `STRIPE_DRAIN_INTERVAL_MS` (default 2,000 ms, 100–60,000 ms). The server
-listens on `PORT` (default 3000) and optional `HOST`. Set `TRUSTED_PROXY_HEADER` to `cf-connecting-ip`
-(only when origin is unreachable outside Cloudflare) or `x-forwarded-for` (rightmost entry behind a
-single trusted proxy hop) to enable per-client sign-in rate limits. Terminate HTTPS at a trusted proxy and keep cookies, URL query strings (including
+listens on `PORT` (default 3000) and optional `HOST` (bind loopback or a private interface behind the
+HTTPS proxy). Set `TRUSTED_PROXY_HEADER` to `cf-connecting-ip` or `x-forwarded-for` (rightmost entry
+behind a single trusted proxy hop) only when the origin is unreachable outside that proxy, so clients
+cannot spoof either header. Terminate HTTPS at a trusted proxy and keep cookies, URL query strings (including
 `sessionId`), signed links, webhook headers and bodies out of access logs. The request limit is 1 MiB.
 
 | Settings | Purpose |

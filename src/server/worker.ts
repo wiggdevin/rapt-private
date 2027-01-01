@@ -12,7 +12,7 @@ export interface DrainLoopDeps {
   drain: (signal: AbortSignal) => Promise<DrainReport>;
   intervalMs: number;
   signal: AbortSignal;
-  /** Maximum concurrent overlapping drain runs so a busy lane never starves new restrictions. Defaults to 2. */
+  /** Maximum concurrent overlapping runs on this schedule. Defaults to 2. */
   maxInFlight?: number;
   onReport?: (report: DrainReport) => void;
   onError?: (error: unknown) => void;
@@ -20,8 +20,7 @@ export interface DrainLoopDeps {
 
 /**
  * Schedules bounded, overlapping `drain()` ticks on `intervalMs` until `signal` aborts, then waits
- * for in-flight runs to finish cleanly. Per `docs/stripe/README.md`, overlapping drains keep
- * restricting-lane events moving even while another lane has a backlog.
+ * for in-flight runs to finish cleanly.
  */
 export async function runDrainLoop({
   drain,
@@ -32,11 +31,18 @@ export async function runDrainLoop({
   onError,
 }: DrainLoopDeps): Promise<void> {
   const active = new Set<Promise<void>>();
+  const safeCall = <T>(fn: ((arg: T) => void) | undefined, arg: T) => {
+    try {
+      fn?.(arg);
+    } catch {
+      // Never let observer hooks produce unhandled rejections inside the worker loop.
+    }
+  };
   const launch = () => {
     if (signal.aborted || active.size >= maxInFlight) return;
     const run = drain(signal)
-      .then((report) => { onReport?.(report); })
-      .catch((error: unknown) => { onError?.(error); })
+      .then((report) => { safeCall(onReport, report); })
+      .catch((error: unknown) => { safeCall(onError, error); })
       .finally(() => { active.delete(run); });
     active.add(run);
   };
@@ -45,6 +51,20 @@ export async function runDrainLoop({
     await sleep(intervalMs, undefined, { signal }).catch(() => {});
   }
   await Promise.allSettled(active);
+}
+
+/**
+ * Runs independent restricting-lane and full-drain schedules side by side so saturated
+ * standard-lane slots can never starve newly arriving refunds or disputes.
+ */
+export async function runWorkerLoops(deps: DrainLoopDeps & {
+  drainRestricting: (signal: AbortSignal) => Promise<DrainReport>;
+}): Promise<void> {
+  const { drain, drainRestricting, ...rest } = deps;
+  await Promise.all([
+    runDrainLoop({ ...rest, drain: drainRestricting }),
+    runDrainLoop({ ...rest, drain }),
+  ]);
 }
 
 export function formatDrainError(error: unknown): Record<string, unknown> {
@@ -85,8 +105,9 @@ async function start(): Promise<void> {
     const processor = createStripeProcessor({
       database, restricting, stripe: createStripeApi(config.stripe), config,
     });
-    await runDrainLoop({
+    await runWorkerLoops({
       drain: (signal) => processor.drain({ signal }),
+      drainRestricting: (signal) => processor.drainRestricting({ signal }),
       intervalMs: config.drainIntervalMs,
       signal: controller.signal,
       onReport: (report) => {
