@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { writeAudit } from "../db/audit.js";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "../db/client.js";
-import { DatabaseUsageError } from "../db/errors.js";
+import { DatabaseUsageError, violatesConstraint } from "../db/errors.js";
 import { newId } from "../db/ids.js";
 import { auditLog, authEnrollmentInvites, authPasskeys, authSessions, authUsers, consumedApprovals, publicationApprovals } from "../db/schema.js";
 import { assertPrincipalCurrent, type ConsoleRole, type HumanPrincipal } from "./principal.js";
@@ -65,7 +65,10 @@ export async function isInviteReplaced(db: PlaneCQueryable, token: string, userI
   return !!cancelled;
 }
 
-/** Spends an invite. One UPDATE, so exactly one of several concurrent attempts gets true. */
+/**
+ * Spends an invite. One UPDATE, so exactly one of several concurrent attempts gets true.
+ * Assumes a standalone queryable (`database.db`), not an outer transaction without a savepoint.
+ */
 export async function consumeInvite(db: PlaneCQueryable, token: string, userId: string, credentialID: string): Promise<boolean> {
   const rows = await db
     .update(authEnrollmentInvites)
@@ -79,7 +82,12 @@ export async function consumeInvite(db: PlaneCQueryable, token: string, userId: 
         gt(authEnrollmentInvites.expiresAt, sql`clock_timestamp()`),
       ),
     )
-    .returning({ id: authEnrollmentInvites.id });
+    .returning({ id: authEnrollmentInvites.id })
+    .catch((error: unknown) => {
+      // Better Auth maps a refused invite to a 4xx, but an unhandled database error to 500.
+      if (violatesConstraint(error, "auth_enrollment_invites_credential_exists")) return [];
+      throw error;
+    });
   return rows.length === 1;
 }
 
