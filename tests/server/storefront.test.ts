@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   ABANDONED_AFTER_DAYS, emailAddressHmac, PostgresDeletionStore, PostgresStorefrontOrders, storefrontOrderId,
 } from "../../src/db/index.js";
-import { createStripeProcessor } from "../../src/server/app.js";
+import { createStripeProcessor } from "../../src/worker/jobs.js";
 import { FAKE_BUYER, type Buyer } from "../../src/stripe/index.js";
 import { insert, pay, recipientRow, seedCustomer, seedOrder, seedSku, startDeletion, uid, type Row } from "../db/fixtures.js";
 import { describeWithDatabase, expectRefused } from "../db/support.js";

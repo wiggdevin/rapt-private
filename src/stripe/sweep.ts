@@ -93,7 +93,7 @@ export type SweepFailure =
   | "event_unreadable"
   /** Stripe's list does not add up, so it can have left events out. See `newPageCheck`. */
   | "list_inconsistent"
-  /** The run used up its pages or its time before it was through. */
+  /** The run used up its pages or its time, or was told to stop, before it was through. */
   | "limit_reached";
 
 /**
@@ -135,10 +135,13 @@ function newPageCheck(types: readonly HandledEventType[]): (page: StripeEventPag
   };
 }
 
+type SweepInbox = Pick<WebhookInbox, "insertIfNew" | "ensurePending">;
+
 /** One run on its way. */
 interface Run {
   createdFrom: number;
   endMs: number;
+  signal: AbortSignal | undefined;
   pagesLeft: number;
   report: SweepReport;
   failures: Set<SweepFailure>;
@@ -154,7 +157,8 @@ interface Run {
  */
 export class StripeEventSweep {
   private readonly livemode: boolean;
-  private readonly inbox: Pick<WebhookInbox, "insertIfNew" | "ensurePending">;
+  private readonly inbox: SweepInbox;
+  private readonly restrictingInbox: SweepInbox;
   private readonly stripe: StripeEventsApi;
   private readonly clock: Clock;
   private readonly options: z.output<typeof SweepOptionsSchema>;
@@ -162,13 +166,16 @@ export class StripeEventSweep {
   constructor(deps: {
     /** True in production. Nothing from the other mode is stored. */
     livemode: boolean;
-    inbox: Pick<WebhookInbox, "insertIfNew" | "ensurePending">;
+    inbox: SweepInbox;
+    /** For refunds and disputes, with a pool of its own, so that they do not wait behind payments. */
+    restrictingInbox?: SweepInbox;
     stripe: StripeEventsApi;
     clock?: Clock;
     options?: SweepOptions;
   }) {
     this.livemode = deps.livemode;
     this.inbox = deps.inbox;
+    this.restrictingInbox = deps.restrictingInbox ?? deps.inbox;
     this.stripe = deps.stripe;
     this.clock = deps.clock ?? systemClock;
     this.options = SweepOptionsSchema.parse(deps.options ?? {});
@@ -178,9 +185,10 @@ export class StripeEventSweep {
    * One run over the whole period. It returns only if every event Stripe listed is in the inbox, and
    * throws `SweepIncompleteError` if not. The next run starts over, and needs the `nextFrom` of that
    * error as `from`. Throws `WrongStripeModeError` at an event from the other mode, and `PortError`
-   * if the clock fails at the start.
+   * if the clock fails at the start. After `signal` fires it only finishes the page or event it is at, and
+   * fails with `limit_reached`.
    */
-  async run({ from }: { from?: number | null } = {}): Promise<SweepReport> {
+  async run({ from, signal }: { from?: number | null; signal?: AbortSignal } = {}): Promise<SweepReport> {
     const { lookbackDays, maxPages, maxDurationMs } = this.options;
     const startMs = await readClock(this.clock);
     const start = Math.floor(startMs / 1000);
@@ -189,6 +197,7 @@ export class StripeEventSweep {
       // No later than now, or a time in milliseconds would change nothing, and nobody would notice.
       createdFrom: Math.min(z.number().int().min(0).max(start).nullish().parse(from) ?? createdFrom, createdFrom),
       endMs: startMs + maxDurationMs,
+      signal,
       pagesLeft: maxPages,
       report: { checked: 0, replayed: [], unreadable: [], notStored: [] },
       failures: new Set(),
@@ -208,7 +217,8 @@ export class StripeEventSweep {
   /** Throws if Stripe fails, and stops early if its list does not add up, the inbox is down or a limit is reached. */
   private async pass(types: HandledEventType[], run: Run): Promise<void> {
     const { createdFrom, failures } = run;
-    const outOfTime = async (): Promise<boolean> => (await readClock(this.clock)) >= run.endMs;
+    const outOfTime = async (): Promise<boolean> =>
+      run.signal?.aborted === true || (await readClock(this.clock)) >= run.endMs;
     const canFollow = newPageCheck(types);
     let startingAfter: string | null = null;
     let failuresInARow = 0;
@@ -260,7 +270,9 @@ export class StripeEventSweep {
 
     const { eventId, type: eventType, createdAt } = event;
     try {
-      const stored = await this.call(() => storeEvent(this.inbox, event));
+      // The whole first pass, or an accounting event that cannot be stored would hold up the refunds after it.
+      const inbox = event.facts.kind === "checkout_session" ? this.inbox : this.restrictingInbox;
+      const stored = await this.call(() => storeEvent(inbox, event));
       if (stored === "inserted") report.replayed.push({ eventId, eventType, createdAt });
       return true;
     } catch (error) {

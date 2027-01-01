@@ -167,7 +167,6 @@ person or per anonymous reason. Excess refusals produce an
 `access.refusals_suppressed` summary when the window rolls over or is pruned.
 Approval decision refusals have separate audit records and HTTP rate limits.
 
-Schedule `pruneExpiredAuthRows(database, config.sessionIdleMinutes)` hourly to remove
-expired and idle sessions, challenges, invites and counters. This module has no
-scheduler. Expired entries are refused even before cleanup. Registration challenges
+The [worker](../../README.md#worker) runs `pruneExpiredAuthRows(database, sessionIdleMinutes)`
+hourly to remove expired and idle sessions, challenges, invites and counters. Expired entries are refused even before cleanup. Registration challenges
 may contain the person's ID, name and email until used or pruned.

@@ -6,7 +6,7 @@ import {
 } from "../../src/db/index.js";
 import { InMemoryMediaBucket, RaceFreeDeletionFence } from "../../src/deletion/fence.js";
 import { MEDIA_LINK_MIN_SECONDS, type MediaLink } from "../../src/edge/media-links.js";
-import { createStripeProcessor } from "../../src/server/app.js";
+import { createStripeProcessor } from "../../src/worker/jobs.js";
 import { bootstrap, Browser } from "../auth/support.js";
 import { replaceClock, TestLedger } from "../db/deletion-fixture.js";
 import { insert, seedCustomer, seedSku, sha256, uid } from "../db/fixtures.js";

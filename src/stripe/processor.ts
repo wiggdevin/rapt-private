@@ -47,6 +47,8 @@ export interface DrainReport {
   leaseLost: number;
 }
 
+const emptyReport = (): DrainReport => ({ processed: 0, needsReview: [], retried: 0, stuck: [], leaseLost: 0 });
+
 /**
  * The inbox failed, so the drain stopped early. Nothing is lost: unfinished events come back when
  * their lease runs out. `report` covers what was finished, and `failure` is the first failure.
@@ -124,21 +126,21 @@ export class StripeInboxProcessor {
    * `DrainIncompleteError` if the inbox itself fails, after all lanes have stopped.
    */
   async drain(): Promise<DrainReport> {
-    const report: DrainReport = { processed: 0, needsReview: [], retried: 0, stuck: [], leaseLost: 0 };
+    const report = emptyReport();
     let books = Promise.resolve();
     /** One more look at the books, after the ones before it. If one fails, so do all after it. */
     const keepBooks = (): void => {
-      books = books.then(() => this.drainLane("accounting", report));
+      books = books.then(() => this.workOff("accounting", report));
       // Reported below. Until then it must not count as unhandled.
       books.catch(() => undefined);
     };
     keepBooks();
     // Every batch of withdrawals leaves bookkeeping behind.
-    const withdrawals = this.drainLane("restricting", report, keepBooks);
+    const withdrawals = this.workOff("restricting", report, { afterBatch: keepBooks });
     const lanes = await Promise.allSettled([
       withdrawals,
       withdrawals.catch(() => undefined).then(() => books),
-      this.drainLane("standard", report),
+      this.workOff("standard", report),
     ]);
     for (const lane of lanes) {
       if (lane.status === "rejected") throw new DrainIncompleteError(report, failureCodeOf(lane.reason));
@@ -146,10 +148,29 @@ export class StripeInboxProcessor {
     return report;
   }
 
-  private async drainLane(lane: InboxLane, report: DrainReport, afterBatch?: () => void): Promise<void> {
+  /**
+   * Everything that is due in one lane, for a worker that gives each lane a schedule of its own. Then a
+   * lane that is stuck does not even delay the next look at the others. Withdrawals leave bookkeeping
+   * behind for the accounting lane. After `signal` fires it finishes its batch and claims no other.
+   */
+  async drainLane(lane: InboxLane, signal?: AbortSignal): Promise<DrainReport> {
+    const report = emptyReport();
+    try {
+      await this.workOff(lane, report, { signal });
+    } catch (error) {
+      throw new DrainIncompleteError(report, failureCodeOf(error));
+    }
+    return report;
+  }
+
+  private async workOff(
+    lane: InboxLane,
+    report: DrainReport,
+    { afterBatch, signal }: { afterBatch?: () => void; signal?: AbortSignal | undefined } = {},
+  ): Promise<void> {
     const { batchSize, leaseMs } = this.options;
     const inbox = lane === "restricting" ? this.restricting.inbox : this.inbox;
-    for (;;) {
+    while (!signal?.aborted) {
       const batch = await this.call(() => inbox.claim({ lane, limit: batchSize, leaseMs }));
       if (batch.length === 0) return;
       const settled = await Promise.allSettled(batch.map((claimed) => this.process(claimed, report)));

@@ -16,7 +16,7 @@ function required(env: Env, name: string): string {
   return value;
 }
 
-function optional(env: Env, name: string): string | undefined {
+export function optional(env: Env, name: string): string | undefined {
   const value = env[name];
   if (value === undefined) return undefined;
   if (!value || value !== value.trim()) throw new ServerConfigError(`Invalid ${name}`);
@@ -33,12 +33,13 @@ function isStorefrontOrigin(value: string, livemode: boolean): boolean {
   return origin === value && (protocol === "https:" || local);
 }
 
-function integer(value: string, name: string, max: number): number {
+export function integer(value: string, name: string, max: number): number {
   if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > max) throw new ServerConfigError(`Invalid ${name}`);
   return Number(value);
 }
 
-export function serverConfigFromEnv(env: Env = process.env) {
+/** Two pools on one server. The second serves only refunds and disputes. */
+export function databaseConfigFromEnv(env: Env) {
   const connection = connectionConfigFromEnv("DATABASE_URL", env);
   const callTimeoutMs = 10_000;
   // Both pools serve inbox calls. A per-transaction limit alone won't shorten pg's query_timeout.
@@ -52,20 +53,40 @@ export function serverConfigFromEnv(env: Env = process.env) {
     ...pool, applicationName: "rapt-stripe-restricting",
     max: integer(env.STRIPE_RESTRICTING_POOL_MAX ?? "2", "STRIPE_RESTRICTING_POOL_MAX", MAX_POOL_MAX),
   };
+  return { connection, pool, restrictingPool, callTimeoutMs };
+}
 
+/** Said outright, so that a key of the wrong mode is refused. */
+export function livemodeFromEnv(env: Env): boolean {
+  const mode = required(env, "STRIPE_LIVEMODE");
+  if (mode !== "true" && mode !== "false") throw new ServerConfigError("Invalid STRIPE_LIVEMODE");
+  return mode === "true";
+}
+
+export function stripeKeyFromEnv(env: Env, name: string, livemode: boolean): string {
+  const value = required(env, name);
+  const key = /^(?:sk|rk)_(test|live)_[A-Za-z0-9]+$/.exec(value);
+  if (!key || (key[1] === "live") !== livemode) throw new ServerConfigError(`Invalid ${name} for STRIPE_LIVEMODE`);
+  return value;
+}
+
+/** One key for the server, the worker and the mail: it decides which addresses count as the same. */
+export function emailHmacKeyFromEnv(env: Env): Buffer {
   const encoded = required(env, "EMAIL_HMAC_KEY");
   const emailHmacKey = Buffer.from(encoded, "base64");
   if (emailHmacKey.length < 32 || emailHmacKey.toString("base64") !== encoded) {
     throw new ServerConfigError("EMAIL_HMAC_KEY must encode at least 32 bytes in base64");
   }
+  return emailHmacKey;
+}
+
+export function serverConfigFromEnv(env: Env = process.env) {
+  const database = databaseConfigFromEnv(env);
+  const emailHmacKey = emailHmacKeyFromEnv(env);
   const resendSecret = required(env, "RESEND_WEBHOOK_SECRET");
   decodeSvixSecret(resendSecret);
-  const mode = required(env, "STRIPE_LIVEMODE");
-  if (mode !== "true" && mode !== "false") throw new ServerConfigError("Invalid STRIPE_LIVEMODE");
-  const livemode = mode === "true";
-  const apiKey = required(env, "STRIPE_API_KEY");
-  const key = /^(?:sk|rk)_(test|live)_[A-Za-z0-9]+$/.exec(apiKey);
-  if (!key || (key[1] === "live") !== livemode) throw new ServerConfigError("Invalid STRIPE_API_KEY for STRIPE_LIVEMODE");
+  const livemode = livemodeFromEnv(env);
+  const apiKey = stripeKeyFromEnv(env, "STRIPE_API_KEY", livemode);
   const previousSigningSecret = optional(env, "STRIPE_PREVIOUS_WEBHOOK_SECRET");
   const webhook = StripeWebhookConfigSchema.safeParse({
     signingSecret: required(env, "STRIPE_WEBHOOK_SECRET"),
@@ -90,7 +111,7 @@ export function serverConfigFromEnv(env: Env = process.env) {
   return {
     port: integer(env.PORT ?? "3000", "PORT", 65535),
     host,
-    connection, pool, restrictingPool, callTimeoutMs, emailHmacKey, resendSecret,
+    ...database, emailHmacKey, resendSecret,
     auth: authConfigFromEnv(env), maxGrantHorizonMs, media: { ...media, allowedHosts },
     stripe: { apiKey, livemode }, webhook: webhook.data, checkout: checkout.data, storefrontOrigins,
   };
