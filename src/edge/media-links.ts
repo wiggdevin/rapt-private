@@ -129,6 +129,9 @@ function signChecked(
   };
 }
 
+/** How far the clock that gave `signedAtMs` can be ahead of this one. */
+const CLOCKS_APART_MS = 5 * 60_000;
+
 export interface MediaLinkSignerOptions extends MediaLocation {
   /** Read it from the primary, never from a replica or a cache. */
   orders: Pick<DeletionAuthorizationStore, "getOrder">;
@@ -165,10 +168,15 @@ export class MediaLinkSigner {
     this.#now = options.now ?? Date.now;
   }
 
-  async sign(request: MediaLinkRequest): Promise<MediaLink> {
+  /** With `signedAtMs`, the link is the same one that was made at that time, and ends when that one does. */
+  async sign(request: MediaLinkRequest, signedAtMs?: number): Promise<MediaLink> {
     const checked = checkRequest(request);
     // Before the order is read, so that a slow read makes the link shorter and never longer.
-    const timestampMs = this.#now();
+    const now = this.#now();
+    const timestampMs = signedAtMs ?? now;
+    if (!Number.isSafeInteger(timestampMs) || timestampMs > now + CLOCKS_APART_MS || timestampMs + checked.seconds * 1000 <= now) {
+      throw new MediaLinkRefusedError("invalid_expiry");
+    }
     // Before signing, so that no link ever exists for an order that is not ACTIVE. After it, for a deletion that began
     // in between.
     await this.#requireActive(checked.orderId);

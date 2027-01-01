@@ -56,7 +56,7 @@ sweep waits for the sum of five limits:
 const fence = new RaceFreeDeletionFence({ media, others: [backup] }, store, { limits, jobs });
 
 await fence.initiateDeletion(orderId); // now
-await store.closeExternalCopies({ orderId, copies }); // when every copy outside our storage is known
+await store.closeExternalCopies({ orderId, copies }); // when every other copy outside our storage is known. Print jobs are added by themselves
 await fence.finalizeSweepAndIssueReceipt({ orderId }); // at horizonExpiresAtMs or later
 await fence.confirmExternalDeletion({ orderId, copyId, confirmedBy, evidenceRef }); // for each copy that is gone
 await fence.scanForOrphans(); // on a schedule, at least daily

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { assertTimestampMs, deadlineAfter, grantSettledAtMs, resolveHorizonLimits, type DeletionHorizonLimits } from "../deletion/horizon.js";
 import { assertReference, plainCopyId, plainCopyIds } from "../deletion/input.js";
 import { assertFencedOrderId, isFinalKeyOf } from "../deletion/keys.js";
@@ -35,6 +35,7 @@ import {
   externalCopies,
   mediaPromotions,
   orderFences,
+  printJobs,
   stagingGrants,
 } from "./schema.js";
 import { HEX64 } from "./schema/columns.js";
@@ -198,7 +199,11 @@ export class PostgresDeletionStore implements DurableDeletionStore {
     return this.stepOnKnown(orderId, async (order) => {
       const { tx, fence, nowMs } = order;
       if (fence.deletionState === "ACTIVE") throw new Error(`Order ${orderId} is not being deleted`);
-      const copies = await declareCopies(order, given);
+      // A printer keeps what it was sent, also after it cancelled the order. No job can be handed over any more, because that
+      // needs an ACTIVE order under lock.
+      const printed = await tx.select({ copyId: printJobs.id }).from(printJobs)
+        .where(and(eq(printJobs.orderId, orderId), isNotNull(printJobs.handedOverAt)));
+      const copies = await declareCopies(order, [...given, ...printed.map(({ copyId }) => ({ copyId, kind: "print_vendor" as const }))]);
       const closedAt = fence.externalCopiesClosedAt ?? new Date(nowMs);
       if (!fence.externalCopiesClosedAt) {
         await updateFence(tx, orderId, { externalCopiesClosedAt: closedAt });

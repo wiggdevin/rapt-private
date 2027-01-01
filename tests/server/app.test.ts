@@ -300,15 +300,32 @@ describeWithDatabase("Plane C HTTP", (t) => {
   }, 30_000);
 });
 
-describeWithDatabase("Plane C print cancellation", (t) => {
+describeWithDatabase("Plane C print jobs", (t) => {
   let http: Awaited<ReturnType<typeof openServer>>;
-  beforeAll(async () => { http = await openServer(t); });
-  afterAll(async () => { await http?.close(); });
-
-  it("says that the vendor has to cancel too once it may have the print job", async () => {
-    const browser = new Browser(http.browser);
+  let browser: Browser;
+  beforeAll(async () => {
+    http = await openServer(t);
+    browser = new Browser(http.browser);
     expect((await browser.enroll(await bootstrap(t))).status).toBe(200);
     expect((await browser.signIn()).status).toBe(200);
+  });
+  afterAll(async () => { await http?.close(); });
+
+  it("hands out no job that the worker sends by itself", async () => {
+    const store = new PostgresPrintStore(http.deps.database);
+    const next = async () => {
+      const { headers } = browser.request("POST", "/session");
+      return (await http.send("/api/staff/print-jobs/next", { ...post({}), headers })).json();
+    };
+    const [own, other] = [(await seedPrintable(t.sql)).job, { ...(await seedPrintable(t.sql)).job, vendor: "cardly" }];
+    await store.enqueuePrintJob(own);
+    expect(await next()).toEqual({ skipped: [], job: null });
+    await store.enqueuePrintJob(other);
+    expect(await next()).toMatchObject({ job: { id: other.id, vendor: "cardly" } });
+    for (const { id } of [own, other]) await store.cancelPrintJob({ id });
+  });
+
+  it("says that the vendor has to cancel too once it may have the print job", async () => {
     const store = new PostgresPrintStore(http.deps.database);
     const cancel = async (id: string) => {
       const { headers } = browser.request("POST", "/session");

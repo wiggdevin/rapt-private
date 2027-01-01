@@ -95,6 +95,20 @@ describe("links to private media", () => {
     expect(await open(link.url)).toEqual([200, "the film"]);
   });
 
+  it("makes the same link again for the time it was signed, and never one that lasts longer", async () => {
+    const print = { orderId: "ord-1", filename: "final.mp4", use: "print" as const };
+    const at = clock.ms;
+    const first = await signer.sign(print);
+    clock.ms += 20 * 3600_000;
+    expect(await signer.sign(print, at)).toEqual(first);
+    expect((await signer.sign(print)).url).not.toBe(first.url);
+    clock.ms = at + 48 * 3600_000 - 1;
+    expect(await signer.sign(print, at)).toEqual(first);
+    for (const wrong of [at - 1, clock.ms + 5 * 60_000 + 1, NaN, at + 0.5]) {
+      await expect(signer.sign(print, wrong)).rejects.toMatchObject({ code: "invalid_expiry" });
+    }
+  });
+
   it.each<[string, (url: string) => string]>([
     ["another file of the order", (u) => u.replace("final.mp4", "other.mp4")],
     ["the same file of another order", (u) => u.replace("/ord-1/", "/ord-2/")],

@@ -8,6 +8,7 @@ AWS Signature Version 4 in the query, is `presignUrl` in `src/edge/sigv4.ts`, ch
 const bucket = loadMediaBucket(process.env);
 const signer = new MediaLinkSigner({ ...bucket, orders, allowedHosts });
 const { url, expiresAtMs } = await signer.sign({ orderId, filename }); // for playback
+// The same link again, as it was signed at an earlier time: signer.sign(request, signedAtMs)
 ```
 
 | `use` | Shortest life | Longest life, also when no life is given | For |

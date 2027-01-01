@@ -10,6 +10,7 @@ import type { QaResolution } from "../../src/qa/ports.js";
 import { QaGateService } from "../../src/qa/service.js";
 import { cardJobs } from "../../src/worker/cards.js";
 import { describeError } from "../../src/worker/jobs.js";
+import type { PrintOrder, PrintVendorPort } from "../../src/print/vendor.js";
 import type { PrintWork } from "../../src/worker/print.js";
 import { JobFailure, type Job } from "../../src/worker/runner.js";
 import { insert, lineRow, pay, recipientRow, seedOrder, seedSku, sha256, startDeletion, uid } from "../db/fixtures.js";
@@ -92,6 +93,7 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     await job("cards-switch-on").run(QUIET);
     return { id, ...payment };
   }
+  const force = (text: string) => q(`set session_replication_role = replica; ${text}; set session_replication_role = origin`);
   const artworksOf = (id: string) => q("select * from print_artworks where order_id = $1 order by copy_id, revision", id);
   const anHourLater = (id: string) => q(`set session_replication_role = replica;
     update print_artworks set created_at = created_at - interval '61 minutes' where order_id = '${id}';
@@ -110,6 +112,33 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
       await queue.resolve(exceptionId, "rev-1", resolution);
     }
     return open.length;
+  }
+
+  /** An order with a line of each size, and approved artwork for every card. */
+  async function approved(quantities: number[]) {
+    // Drawing and checking them all takes too long for a test, so the rows are copied from one real card.
+    const cards = quantities.reduce((sum, quantity) => sum + quantity, 0);
+    const model = await order();
+    await print();
+    const id = await seedOrder(t.sql);
+    for (const [index, quantity] of quantities.entries()) {
+      const { sku, editionId } = await seedSku(t.sql);
+      await insert(t.sql, "edition_pointers", {
+        edition_id: editionId, design_id: uid("design"), bundle_sha256: sha256(editionId), bundle_url: "https://cdn.example.test/bundle", min_shell_version: "1.0.0",
+      });
+      await insert(t.sql, "order_items", await lineRow(t.sql, id, { line_number: index + 1, quantity, sku, edition_id: editionId }));
+    }
+    await insert(t.sql, "order_recipients", recipientRow(id));
+    await pay(t.sql, id);
+    expect(await job("cards-make").run(QUIET)).toEqual({ orders: 1, cards });
+    expect(await job("cards-switch-on").run(QUIET)).toEqual({ orders: 1, cards });
+    await q(`insert into print_artworks (copy_id, revision, order_id, order_generation, content_sha256, placement, recipe)
+      select c.copy_id, 1, c.order_id, 1, encode(sha256(convert_to(c.copy_id, 'UTF8')), 'hex'), a.placement, a.recipe
+      from card_entitlements c, print_artworks a where c.order_id = $1 and a.order_id = $2`, id, model.id);
+    await q(`insert into qa_decisions select (jsonb_populate_record(d, jsonb_build_object('decision_id', 'qad_' || a.content_sha256,
+        'order_id', a.order_id, 'asset_sha256', a.content_sha256, 'outcome', 'auto_approve', 'reason_codes', '[]'::jsonb))).*
+      from qa_decisions d, print_artworks a where d.order_id = $2 and a.order_id = $1`, id, model.id);
+    return id;
   }
 
   it("draws each card with its own link, has it approved by a person, and queues the order once", async () => {
@@ -172,6 +201,45 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     } finally {
       await q("update print_inventory set vendor = 'cardly' where sku = $1", OTHER_SKU);
     }
+  });
+
+  it("puts whole lines together into jobs of up to 100 cards", async () => {
+    const id = await approved([60, 40, 1]);
+    const store = new PostgresArtworkStore(t.database);
+    expect(await store.queue(id, await store.cardsToPrint(id))).toBe(101);
+    expect(await q("select j.id, j.idempotency_key, count(*)::int as cards from print_jobs j join print_job_items i on i.print_job_id = j.id where j.order_id = $1 group by j.id order by j.id", id))
+      .toEqual([{ id: `print_${id}_prodigi_1`, idempotency_key: `print-${id}-prodigi-1`, cards: 100 }, { id: `print_${id}_prodigi_2`, idempotency_key: `print-${id}-prodigi-2`, cards: 1 }]);
+  });
+
+  it("sends the order to the printer, and draws the cards again if the settings change before that", async () => {
+    const sent: PrintOrder[] = [];
+    const vendor: PrintVendorPort = {
+      version: "printer-1", lookup: async () => null, cancel: async () => "cancelled",
+      submit: async (one) => { sent.push(one); return { vendorOrderId: uid("vendor"), canceled: false }; },
+    };
+    const printer = { vendor, links: { sign: async ({ filename }: { filename: string }) => ({ method: "GET" as const, url: `https://files.example.test/${filename}`, expiresAtMs: 0 }) } };
+    const { id } = await order({ [SKU]: 2 });
+    await print();
+    await decide(id, "approve");
+    await print();
+    const product = CONFIG.products[SKU]!.front!;
+    const changed = { qa: { config: { ...CONFIG, products: { ...CONFIG.products, [SKU]: { front: { ...product, requiredDpi: 39 } } } } }, printer };
+    const submit = () => job("print-submit", work(changed)).run(QUIET);
+    expect(await submit()).toBeNull();
+    await force(`update print_jobs set created_at = created_at - interval '61 minutes' where order_id = '${id}'`);
+    await anHourLater(id);
+    expect(await submit()).toMatchObject({ returnedCount: 1 });
+    expect(await print(changed)).toEqual({ orders: 1, cards: 2 });
+    expect(await decide(id, "approve")).toBe(2);
+    expect(await print(changed)).toEqual({ orders: 1, cards: 2 });
+    expect(await submit()).toMatchObject({ submitted: [`print_${id}_prodigi_2`] });
+    expect(sent).toHaveLength(1);
+    const latest = (await artworksOf(id)).filter(({ revision }) => revision === 2).map(({ copy_id, content_sha256 }) => [copy_id, content_sha256]);
+    expect(sent[0]!.items.map((item) => [item.copyId, item.artworkSha256])).toEqual(latest);
+    expect(sent[0]!.items.every((item) => item.sku === SKU && item.artworkUrl.endsWith(`/${item.artworkSha256}.png`))).toBe(true);
+    expect(await submit()).toEqual({ printing: 1 });
+    expect(await q("select status from orders where id = $1", id)).toEqual([{ status: "printing" }]);
+    expect(await waiting()).toEqual([]);
   });
 
   it("goes on after a crash between any two steps", async () => {
@@ -540,27 +608,7 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
   });
 
   it("queues the largest cart in one transaction, well within the limit of 10 seconds", async () => {
-    // Drawing and checking them all takes too long for a test, so the rows are copied from one real card.
-    const model = await order();
-    await print();
-    const id = await seedOrder(t.sql);
-    for (let line = 1; line <= 20; line++) {
-      const { sku, editionId } = await seedSku(t.sql);
-      await insert(t.sql, "edition_pointers", {
-        edition_id: editionId, design_id: uid("design"), bundle_sha256: sha256(editionId), bundle_url: "https://cdn.example.test/bundle", min_shell_version: "1.0.0",
-      });
-      await insert(t.sql, "order_items", await lineRow(t.sql, id, { line_number: line, quantity: 99, sku, edition_id: editionId }));
-    }
-    await insert(t.sql, "order_recipients", recipientRow(id));
-    await pay(t.sql, id);
-    expect(await job("cards-make").run(QUIET)).toEqual({ orders: 1, cards: 1980 });
-    expect(await job("cards-switch-on").run(QUIET)).toEqual({ orders: 1, cards: 1980 });
-    await q(`insert into print_artworks (copy_id, revision, order_id, order_generation, content_sha256, placement, recipe)
-      select c.copy_id, 1, c.order_id, 1, encode(sha256(convert_to(c.copy_id, 'UTF8')), 'hex'), a.placement, a.recipe
-      from card_entitlements c, print_artworks a where c.order_id = $1 and a.order_id = $2`, id, model.id);
-    await q(`insert into qa_decisions select (jsonb_populate_record(d, jsonb_build_object('decision_id', 'qad_' || a.content_sha256,
-        'order_id', a.order_id, 'asset_sha256', a.content_sha256, 'outcome', 'auto_approve', 'reason_codes', '[]'::jsonb))).*
-      from qa_decisions d, print_artworks a where d.order_id = $2 and a.order_id = $1`, id, model.id);
+    const id = await approved(Array.from({ length: 20 }, () => 99));
     const disposition = QaGateService.prototype.disposition;
     QaGateService.prototype.disposition = async () => "printable";
     const queue = PostgresArtworkStore.prototype.queue;
@@ -584,5 +632,6 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
   it("runs only with a ledger and a print source", () => {
     expect(jobs().map(({ name }) => name)).not.toContain("cards-print");
     expect(jobs(work()).map(({ name }) => name)).toContain("cards-print");
+    expect(jobs(work()).map(({ name }) => name)).not.toContain("print-submit");
   });
 });

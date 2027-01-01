@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { DatabaseUsageError, safeDbError } from "./errors.js";
 import { printJobItems, printJobs as jobs } from "./schema.js";
@@ -7,6 +7,12 @@ const printEligibilityRefusals = new Set([
   "order_not_active", "print_jobs_order_ineligible", "print_jobs_edition_restricted", "print_jobs_card_ineligible",
   "print_jobs_need_recipient",
 ]);
+
+/** The order may not print now. That says nothing about the database, and trying again at once does not help. */
+export function isPrintRefusal(error: unknown): boolean {
+  const { sqlState, constraint } = safeDbError(error);
+  return sqlState === "23514" && constraint !== null && constraint !== undefined && printEligibilityRefusals.has(constraint);
+}
 
 type Job = typeof jobs.$inferSelect;
 type Lease = Pick<Job, "id" | "attempts"> & { leaseOwner: string };
@@ -69,6 +75,7 @@ export class PostgresPrintStore {
     maxDeferrals = 100,
     deferHoldMs = 300_000,
     excludeIds,
+    notFor,
     onSkipped,
     onClaimed,
   }: {
@@ -78,6 +85,8 @@ export class PostgresPrintStore {
     maxDeferrals?: number;
     deferHoldMs?: number;
     excludeIds?: readonly string[];
+    /** A printer whose jobs somebody else sends. */
+    notFor?: Job["vendor"];
     onSkipped?: (id: string, constraint: string) => void;
     onClaimed?: (tx: PlaneCTransaction, job: Job & Lease) => Promise<void>;
   }): Promise<(Job & Lease) | null> {
@@ -96,6 +105,7 @@ export class PostgresPrintStore {
           // waiting, releases the probe locks, then checks again at commit. Contention raises 40001.
           const [next] = await tx.select({ id: jobs.id, status: jobs.status, attempts: jobs.attempts }).from(jobs).where(and(
             skipped.length ? notInArray(jobs.id, skipped) : undefined,
+            notFor === undefined ? undefined : ne(jobs.vendor, notFor),
             lte(jobs.nextAttemptAt, due),
             or(eq(jobs.status, "queued"), and(eq(jobs.status, "submitting"), lte(jobs.leaseExpiresAt, due))),
           )).orderBy(jobs.nextAttemptAt, jobs.id).limit(1).for("update", { skipLocked: true });

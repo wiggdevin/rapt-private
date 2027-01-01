@@ -176,7 +176,7 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
         let job;
         try {
           job = await store.claimNextPrintJob({
-            leaseOwner: person.userId, leaseMs: 300_000,
+            leaseOwner: person.userId, leaseMs: 300_000, notFor: "prodigi", // The worker sends those.
             onSkipped: (id, constraint) => skipped.push({ id, constraint }),
             onClaimed: (tx, row) => writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "print_job", id: row.id } }),
           });

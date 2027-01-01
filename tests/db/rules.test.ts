@@ -59,7 +59,7 @@ const rights: Record<string, string> = {
   print_artworks: "INSERT,SELECT",
   print_inventory: "DELETE,INSERT,SELECT", // and UPDATE of the columns that no trigger maintains
   print_job_items: "INSERT,SELECT", // and filling in the artwork digest once
-  print_jobs: "INSERT,SELECT", // and UPDATE of submission and fulfillment fields
+  print_jobs: "INSERT,SELECT", // and UPDATE of submission, fulfillment and withdrawal fields
   publication_approvals: "INSERT,SELECT", // and UPDATE of decision fields
   qa_decisions: "INSERT,SELECT",
   qa_exceptions: "INSERT,SELECT", // and UPDATE of the claim and the resolution
@@ -204,7 +204,7 @@ describeWithDatabase("shared rules", (t) => {
       "rapt_media_check", "rapt_media_copy_guard", "rapt_media_eligibility", "rapt_media_job_guard",
       "rapt_orders_audit", "rapt_orders_customer_guard", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_may_play_or_print", "rapt_orders_need_active", "rapt_orders_recipient_customer", "rapt_orders_recipient_guard", "rapt_outdate_sweeps",
       "rapt_payments_audit", "rapt_payments_created", "rapt_payments_guard", "rapt_payments_handover", "rapt_payments_lock", "rapt_payments_order_paid", "rapt_payments_pay_order", "rapt_payments_report",
-      "rapt_print_artworks_guard", "rapt_print_check_claim", "rapt_print_commit_claim", "rapt_print_job_items_guard", "rapt_print_jobs_guard", "rapt_print_lock_order", "rapt_print_mark_restriction", "rapt_print_need_recipient",
+      "rapt_print_artworks_guard", "rapt_print_check_claim", "rapt_print_commit_claim", "rapt_print_handover_guard", "rapt_print_job_items_guard", "rapt_print_jobs_guard", "rapt_print_lock_order", "rapt_print_mark_restriction", "rapt_print_need_recipient",
       "rapt_publication_approval_guard", "rapt_qa_clock", "rapt_qa_exception_guard", "rapt_qa_forget_order", "rapt_qa_review_event", "rapt_reinstatement_guard", "rapt_restricted_again", "rapt_restriction_guard", "rapt_stripe_checkout_guard", "rapt_stripe_events_guard", "rapt_stripe_events_restricted"];
     expect(rows).toEqual(names.map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
     // It fits the call in rapt_generated_id better than the real one, which takes a regclass.

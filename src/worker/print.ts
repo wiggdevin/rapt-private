@@ -12,9 +12,10 @@ import { QA_DEFAULT_APPROVAL_POLICY } from "../qa/approval.js";
 import { QA_DEFAULT_CONFIG, qaConfigVersion, qaContentHash, type QaConfig } from "../qa/config.js";
 import { qaPrintAreaOf } from "../qa/measured-against.js";
 import { PixelQrVerifier } from "../qa/qr.js";
-import { QaGateError, QaGateService, type QaGateServiceDeps } from "../qa/service.js";
+import { QaGateError, QaGateService, type QaDispositionAnswer, type QaGateServiceDeps } from "../qa/service.js";
 import { QA_DECISION_VERSION, QaEvaluateInputSchema, type QaEvaluateInput } from "../qa/types.js";
 import { callPort } from "../stripe/failures.js";
+import type { PrinterWork } from "./printer.js";
 
 export interface PrintWork {
   artwork: CardArtworkPort;
@@ -24,6 +25,8 @@ export interface PrintWork {
   linkBase: string;
   /** Without these, the shipped settings: everything that passes the checks goes to a person. */
   qa?: Partial<Pick<QaGateServiceDeps, "config" | "approvalPolicy" | "vision" | "logger">>;
+  /** Without it, print jobs stay in the queue. */
+  printer?: PrinterWork;
 }
 
 /** So that a large order does not use up a run. A card takes about half a second. */
@@ -93,7 +96,7 @@ export class CardPrinting {
     const stale: CardToPrint[] = [];
     for (const card of cards) {
       if (signal.aborted) return 0;
-      const answer = await this.gate.disposition({ ...this.fileOf(orderId, card, card.artwork!), assetKind: "print_composite" });
+      const answer = await this.mayPrint(this.fileOf(orderId, card, card.artwork!));
       // The rows say that it is approved, but these settings no longer accept the answer. The gate gives one for each file.
       if (answer === "needs_reevaluation") stale.push(card);
       else if (answer !== "printable") return 0;
@@ -101,6 +104,11 @@ export class CardPrinting {
     if (stale.length === 0) return this.store.queue(orderId, cards);
     // Another version of the worker may have had them checked and still be running. The two would draw over each other.
     return this.draw(orderId, stale.filter(({ fresh }) => !fresh), signal);
+  }
+
+  /** What the gate says about a file now. Ask again right before it goes to the printer. */
+  mayPrint(file: { orderId: string; orderGeneration: number; assetSha256: string }): Promise<QaDispositionAnswer> {
+    return this.gate.disposition({ ...file, assetKind: "print_composite" });
   }
 
   /** A recipe that the card has had does not count, or two versions of the worker would draw over each other during a deployment. */

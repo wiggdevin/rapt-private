@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PrintRejectedError } from "../print/vendor.js";
 import type { Clock } from "./ports.js";
 
 export type StripeApiErrorKind =
@@ -29,6 +30,7 @@ export const FAILURE_CODES = [
   "stripe_idempotency_mismatch",
   "stripe_rejected",
   "stripe_unavailable",
+  "printer_rejected",
   /** The stored facts do not match what this release expects, or the event type they are stored under. */
   "stored_event_unreadable",
   /** The commands port turned a withdrawal away, which it never may. */
@@ -64,7 +66,7 @@ export function failureCodeOf(error: unknown): FailureCode {
   return inspect((): FailureCode => {
     if (error instanceof PortError) return FAILURE_CODES.find((known) => known === error.code) ?? "port_failed";
     if (error instanceof StripeApiError) return `stripe_${stripeErrorKindOf(error)}`;
-    return "port_failed";
+    return error instanceof PrintRejectedError ? "printer_rejected" : "port_failed";
   }, "port_failed");
 }
 
