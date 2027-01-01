@@ -534,8 +534,8 @@ describeWithDatabase("Plane C deletions", (t) => {
     expect(await finding()).toMatchObject({ id: 2, reviewed: true });
     const audit = await q("select actor_id from audit_log where target_id = $1 and action = 'orders.finding_review'", orderId);
     expect(audit).toHaveLength(1);
-    expect(await q("select sweep_seq, reviewed_by, evidence_ref from deletion_reviews where order_id = $1", orderId)).toEqual([
-      { sweep_seq: 2, reviewed_by: audit[0].actor_id, evidence_ref: "ticket-1" },
+    expect(await q("select finding, reviewed_by, evidence_ref from deletion_reviews where order_id = $1", orderId)).toEqual([
+      { finding: 2, reviewed_by: audit[0].actor_id, evidence_ref: "ticket-1" },
     ]);
     await found(3);
     expect(await finding()).toMatchObject({ id: 3, reviewed: false });

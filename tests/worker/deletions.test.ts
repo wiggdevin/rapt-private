@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { AppendDeleteOrder } from "../../src/db/deletion-store.js";
 import { emailAddressHmac, PostgresDeletionRequests, PostgresDeletionStore, PostgresMailOutbox, PostgresPrintStore } from "../../src/db/index.js";
@@ -535,6 +536,50 @@ describeWithDatabase("deletions", (t) => {
     await pass(1_000);
     expect(await run()).toEqual({ confirmed: 1, told: 1 });
     expect(await store().getReceipt(orderId)).toMatchObject({ status: "FINAL" });
+  });
+
+  it.each([["the older", 0], ["the younger", 1]])("a review does not count for a sweep that began before it and found more after it, %s one", async (_, first) => {
+    const { orderId } = await waitingFor({ sheet: "print_vendor" });
+    await pass(1_000);
+    const begin = async () => {
+      const begun = await store().beginSweep({ orderId, kind: "second" });
+      if (!begun.ok) throw new Error(begun.reason);
+      return begun.ticket.seq;
+    };
+    const tickets = [await begin(), await begin()];
+    const finding = async () => (await new PostgresDeletionRequests(t.database, HORIZON).copies(orderId, hooks.authorize))!.finding;
+    await store().recordSweep({ orderId, seq: tickets[first]!, leftovers: 1 });
+    const seen = (await finding())!;
+    expect(await review(orderId)).toEqual({ result: "reviewed" });
+    expect(await due()).toEqual([orderId]);
+    await pass(1_000);
+    await store().recordSweep({ orderId, seq: tickets[1 - first]!, leftovers: 1 });
+    expect(await due()).toEqual([]);
+    expect(await watch()).toMatchObject({ findings: [{ orderId, reviewed: false }] });
+    const now = (await finding())!;
+    expect(now).toMatchObject({ id: seen.id + 1, reviewed: false });
+    expect(Date.parse(now.foundAt) - Date.parse(seen.foundAt)).toBeGreaterThanOrEqual(1_000);
+    const requests = new PostgresDeletionRequests(t.database, HORIZON);
+    expect(await requests.reviewFinding({ orderId, finding: seen.id, reviewedBy: "owner", evidenceRef: "t" }, { authorize: hooks.authorize, onReview: async () => {} }))
+      .toEqual({ result: "no_finding" });
+    // Nor can anybody answer for one that is still to come.
+    await expect(t.database.db.execute(sql`insert into deletion_reviews (order_id, finding, reviewed_by, evidence_ref) values (${orderId}, ${now.id + 1}, 'owner', 't')`))
+      .rejects.toMatchObject({ constraint: "deletion_reviews_latest" });
+  });
+
+  it("names a receipt that nobody finished after the last copy was confirmed", async () => {
+    const { orderId, confirm } = await waitingFor({ sheet: "print_vendor" });
+    await pass(3 * HOUR);
+    expect(await watch()).toBeNull();
+    await confirm("sheet");
+    await pass(HOUR - 1_000);
+    expect(await watch()).toBeNull();
+    await pass(2_000);
+    expect(await watch({ deletions: undefined })).toEqual({
+      alert: true, standingStillCount: 1, standingStill: [{ orderId, step: "receipt", since: expect.stringMatching(/Z$/) }],
+    });
+    await run();
+    expect(await watch()).toBeNull();
   });
 
   it("scans for media of finished deletions, and leaves every other folder alone", async () => {

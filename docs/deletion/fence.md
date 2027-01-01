@@ -130,13 +130,14 @@ The job `deletions-watch` reads the database every hour. It logs these with `"al
 
 | Fact | Meaning |
 |---|---|
-| `standingStill` | A step is over an hour late. `begin`: the first steps since the start. `end`: the second sweep since the horizon. `order-deletions` may not be running |
+| `standingStill` | A step is over an hour late. `begin`: the first steps since the start. `end`: the second sweep since the horizon. `receipt`: the last look since the last copy was confirmed. `order-deletions` may not be running |
 | `findings` | Media turned up again. `reviewed` says whether somebody found out why. If it stays true, `order-deletions` does not get on |
 | `copiesOpen` | Copies elsewhere that nobody confirmed for 14 days since the start |
-| `mailFailed` | A mail about a deletion that failed in the last 7 days. The buyer heard nothing |
-| `erasedWithMedia` | The buyer was erased, and the media of the order is still there. The owner has to start that deletion |
+| `mailFailed` | A mail about a deletion that failed in the last 7 days. The buyer probably heard nothing |
+| `erasedWithMedia` | The buyer was erased, and the order has or may have media, such as an upload link that was given out. The owner has to start that deletion |
 
-`refundedWithMedia` has the refunded orders whose media is still there. It is no alert.
+`refundedWithMedia` has the refunded orders for which the same holds. It is no alert. Each list names at most 50, the oldest or
+first by id, and its `…Count` says how many there are.
 
 ## Which bucket
 
@@ -217,12 +218,12 @@ it.
 | `cleaned` | Media of a `DELETED` order, recorded and removed. Find out which limit did not hold |
 | `failed` | It could not be recorded or not be removed, or more media came in the meantime. Scan again |
 | `unclear` | The first listing had media and the second had none. Nothing was recorded. Scan again |
-| `unknownOrders` | Folders without an order in the store. Never deleted here |
+| `unknownOrders` | Folders without an order in the store, and the keys of files that are in no folder. Never deleted here |
 
 The receipt is then PROVISIONAL again. Neither the scan nor a later confirmation makes it FINAL. That takes a new
 `finalizeSweepAndIssueReceipt`, called after the cause is known. The worker calls it once the owner has sent
 `POST /api/staff/orders/findings/review`. `deletion_reviews` keeps who it was and the reference to the proof. A review counts
-for one finding: if that look or a later scan finds more, somebody has to look again.
+for one finding, which is numbered by how many sweeps had left media by then: if anything more is found, somebody has to look again.
 
 ## Receipts
 
@@ -244,6 +245,9 @@ Check `isSendableDeletionReceipt(receipt)` before `toDeletionReceiptInput`: the 
 - **Two calls at the same moment.** A sweep reads the state of the order, or records what it found, right before it
   removes what it listed. If another call finishes the deletion between those two steps, a file that arrives in that
   moment under a listed key can be removed without a record.
+- **A late file that is replaced while it is removed.** A scan records what it listed and then removes it by key. If another
+  file took the same key in between, that one is removed too, and the record says nothing about it. The order has a finding
+  by then, so its receipt waits for a person. Neither R2 nor B2 documents a delete that depends on the ETag.
 - **Provider page markers.** The fence follows the provider's continuation markers. A marker that skips an item
   can leave media behind even when both listings agree and the receipt reaches FINAL. The adapter cannot infer
   the boundary from the last returned item. Before the live drill, check how the provider paginates a known set

@@ -239,25 +239,23 @@ export const deletionSweeps = pgTable(
 );
 
 /**
- * Append-only. A person found out why media turned up again after a deletion. It counts for the findings up to this sweep
- * (`outdated_up_to_seq` of the fence), so the next finding needs a review of its own.
+ * Append-only. A person found out why media turned up again after a deletion. `finding` is how many sweeps
+ * had left media by then, so the next finding needs a review of its own, whichever sweep records it.
  */
 export const deletionReviews = pgTable(
   "deletion_reviews",
   {
-    orderId: text("order_id").notNull(),
-    sweepSeq: integer("sweep_seq").notNull(),
+    orderId: text("order_id").notNull().references(() => orderFences.orderId),
+    finding: integer("finding").notNull(),
     reviewedBy: text("reviewed_by").notNull(),
     evidenceRef: text("evidence_ref").notNull(),
     reviewedAt: tstz("reviewed_at").notNull().defaultNow(),
   },
   (t) => [
-    primaryKey({ columns: [t.orderId, t.sweepSeq] }),
-    foreignKey({
-      name: "deletion_reviews_sweep_fk", columns: [t.orderId, t.sweepSeq], foreignColumns: [deletionSweeps.orderId, deletionSweeps.seq],
-    }),
+    primaryKey({ columns: [t.orderId, t.finding] }),
     check("deletion_reviews_reviewed_by_check", reasonCode("reviewed_by")),
     check("deletion_reviews_evidence_check", reasonCode("evidence_ref")),
+    check("deletion_reviews_times_check", usableTimes("reviewed_at")),
   ],
 );
 

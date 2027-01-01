@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { DeletionReceiptRecord, ExternalCopyKind, ExternalCopyRecord, OrderDeletionState } from "../deletion/ports.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { confirmCopy, lockOrder, readCopies, readReceipt, sheetMayBeOut, startDeletion } from "./deletion-store.js";
+import { findingsOf } from "./deletion-work.js";
 import { deletionReviews, orderFences } from "./schema.js";
 
 /** What the owner has to know before the media of an order is gone for good. Ids, codes and numbers only. */
@@ -107,14 +108,12 @@ export class PostgresDeletionRequests {
     return this.database.withTransaction(async (tx) => {
       await authorize(tx);
       // So that the receipt and the copies are of one moment. Shared, because links and mails take that lock too.
-      const [fence] = await tx.select({ deletionState: orderFences.deletionState, outdatedUpToSeq: orderFences.outdatedUpToSeq }).from(orderFences).where(eq(orderFences.orderId, orderId)).for("share");
+      const [fence] = await tx.select({ deletionState: orderFences.deletionState }).from(orderFences).where(eq(orderFences.orderId, orderId)).for("share");
       if (!fence) return null;
       const copies = (await readCopies(tx, orderId)).sort((a, b) => a.registeredAtMs - b.registeredAtMs || (a.copyId < b.copyId ? -1 : 1));
       const receipt = await readReceipt(tx, orderId);
       const isFinding = fence.deletionState === "DELETED" && receipt?.internalPrefixEmptyVerifiedAt === null;
-      const finding = isFinding ? {
-        id: fence.outdatedUpToSeq, foundAt: receipt.issuedAt, reviewed: (await reviewOf(tx, orderId, fence.outdatedUpToSeq)).length > 0,
-      } : null;
+      const finding = isFinding ? await lastFinding(tx, orderId) : null;
       return { state: fence.deletionState, receipt: receipt?.status ?? null, copies: copies.map(copyElsewhere), finding };
     });
   }
@@ -131,10 +130,11 @@ export class PostgresDeletionRequests {
       await authorize(tx);
       const { fence } = await lockOrder(tx, orderId);
       if (!fence) return null;
-      if (fence.deletionState !== "DELETED" || fence.outdatedUpToSeq !== finding
-        || (await readReceipt(tx, orderId))?.internalPrefixEmptyVerifiedAt !== null) return { result: "no_finding" };
-      if ((await reviewOf(tx, orderId, finding)).length > 0) return { result: "already" };
-      await tx.insert(deletionReviews).values({ orderId, sweepSeq: finding, reviewedBy, evidenceRef });
+      if (fence.deletionState !== "DELETED" || (await readReceipt(tx, orderId))?.internalPrefixEmptyVerifiedAt !== null) return { result: "no_finding" };
+      const last = await lastFinding(tx, orderId);
+      if (last.id !== finding) return { result: "no_finding" };
+      if (last.reviewed) return { result: "already" };
+      await tx.insert(deletionReviews).values({ orderId, finding, reviewedBy, evidenceRef });
       await onReview(tx);
       return { result: "reviewed" };
     });
@@ -162,8 +162,13 @@ export class PostgresDeletionRequests {
   }
 }
 
-const reviewOf = (tx: PlaneCTransaction, orderId: string, sweepSeq: number) => tx.select({ by: deletionReviews.reviewedBy })
-  .from(deletionReviews).where(and(eq(deletionReviews.orderId, orderId), eq(deletionReviews.sweepSeq, sweepSeq)));
+async function lastFinding(tx: PlaneCTransaction, orderId: string): Promise<{ id: number; foundAt: string; reviewed: boolean }> {
+  const { rows: [row] } = await tx.execute<{ id: number; foundAtMs: number; reviewed: boolean }>(sql`select f.id,
+      (select extract(epoch from max(w.recorded_at)) * 1000 from deletion_sweeps w where w.order_id = ${orderId} and w.leftovers > 0)::float8 as "foundAtMs",
+      exists (select 1 from deletion_reviews v where v.order_id = ${orderId} and v.finding = f.id) as reviewed
+    from (select ${findingsOf(sql`${orderId}`)} as id) f`);
+  return { id: row!.id, foundAt: new Date(row!.foundAtMs).toISOString(), reviewed: row!.reviewed };
+}
 
 /** One statement, and every list in a fixed order: the same facts always give the same digest. */
 async function consequencesOf(tx: PlaneCTransaction, orderId: string): Promise<DeletionConsequences> {

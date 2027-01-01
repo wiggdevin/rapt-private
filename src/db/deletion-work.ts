@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { isSendableDeletionReceipt, summarizeExternalCopies } from "../deletion/receipts.js";
 import { toDeletionReceiptInput, type DeletionReceiptInput, type DeletionRequestReceivedInput } from "../emails/index.js";
 import { queueBuyerMail, type Told } from "./buyer-mail.js";
@@ -9,6 +9,9 @@ import type { WhichOrders } from "./order-steps.js";
 import { customers, deletionReceiptRevisions, externalCopies, orderFences, orders } from "./schema.js";
 
 const AT_ONCE = 100;
+
+/** How many sweeps of the order left media. While a receipt has no verification time, this is the id of the last finding. */
+export const findingsOf = (orderId: SQL) => sql`(select count(*)::integer from deletion_sweeps w where w.order_id = ${orderId} and w.leftovers > 0)`;
 
 /** Which deletions can go on, and which buyers have not heard of theirs. */
 export class PostgresDeletionWork {
@@ -30,7 +33,7 @@ export class PostgresDeletionWork {
         or (f.deletion_state = 'DELETED' and exists (select 1 from deletion_receipt_revisions r where r.order_id = f.order_id
             and r.status = 'PROVISIONAL' and not exists (select 1 from deletion_receipt_revisions n where n.order_id = r.order_id and n.revision > r.revision)
             and case when r.internal_prefix_empty_verified_at is null
-              then exists (select 1 from deletion_reviews v where v.order_id = f.order_id and v.sweep_seq = f.outdated_up_to_seq)
+              then exists (select 1 from deletion_reviews v where v.order_id = f.order_id and v.finding = ${findingsOf(sql`f.order_id`)})
               else not exists (select 1 from external_copies c where c.order_id = f.order_id and c.confirmed_at is null) end)))
       order by f.deletion_started_at, f.order_id limit ${limit}`);
     return rows.map(({ id }) => id);

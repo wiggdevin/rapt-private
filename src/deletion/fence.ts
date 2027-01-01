@@ -108,7 +108,7 @@ export interface FenceOrphanScan {
   failed: string[];
   /** DELETED orders with media in the first listing and none in the second. Either proves nothing. Scan again. */
   unclear: string[];
-  /** First path segments that belong to no known order. Never deleted here. */
+  /** First path segments that belong to no known order, and whole keys of files in no folder. Never deleted here. */
   unknownOrders: string[];
 }
 
@@ -254,15 +254,19 @@ export class RaceFreeDeletionFence {
    */
   async scanForOrphans(signal?: AbortSignal): Promise<FenceOrphanScan> {
     const orderIds = new Set<string>();
+    const loose = new Set<string>();
     for (const bucket of this.allBuckets) {
       for (const root of MEDIA_ROOTS) {
         for await (const { key } of listUnder(bucket, root)) {
           signal?.throwIfAborted();
-          orderIds.add(key.slice(root.length).split("/")[0] ?? "");
+          const [folder = "", ...rest] = key.slice(root.length).split("/");
+          // A file beside the folders is in none of them, whatever its name is.
+          if (rest.length > 0) orderIds.add(folder);
+          else loose.add(key);
         }
       }
     }
-    const scan: FenceOrphanScan = { cleaned: [], failed: [], unclear: [], unknownOrders: [] };
+    const scan: FenceOrphanScan = { cleaned: [], failed: [], unclear: [], unknownOrders: [...loose].sort() };
     for (const orderId of [...orderIds].sort()) {
       signal?.throwIfAborted();
       const found = await this.scanOrder(orderId).catch(() => "failed" as const); // The others still get their turn.

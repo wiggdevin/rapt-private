@@ -1,6 +1,6 @@
 # The deletion tables
 
-Eight tables hold where an order stands in its deletion, what it had allowed, its sweeps, and its receipts. The rules
+Nine tables hold where an order stands in its deletion, what it had allowed, its sweeps, its receipts, and who looked into media that turned up later. The rules
 of the store that writes them are in [`src/deletion/ports.ts`](../../src/deletion/ports.ts). The columns are described
 in [`src/db/schema/deletion.ts`](../../src/db/schema/deletion.ts).
 
@@ -19,10 +19,11 @@ these names. A name that ends in `_check` is a constraint of its table.
 | `fence_outdated` | Taking back that a sweep is outdated, or a number above the last sweep that began |
 | `sweep_begins` | A sweep that skips a number, has another horizon than its order, or already has a result |
 | `sweep_second`, `sweep_promotions` | A second sweep that begins before the horizon, before `DELETE_ORDER`, the first sweep and the closed list are recorded, or while a promotion is not released |
+| `deletion_reviews_latest` | A review for another finding than the last one. Findings count the sweeps that left media |
 | `deletion_time` | A step that is not dated with the present time, see below |
 | `read_committed_required` | In a transaction with another isolation level: a change of an order, a new grant, promotion, external copy or revision, the beginning of a sweep, and a finding. A clean result is taken: a confirmation that it does not see is not counted, so it proves less |
 | `staging_grants_limits_check`, `staging_grants_expires_check` | A grant that `grantSettledAtMs` could not read. This check alone judges what a limit is; a proof only looks whether one is missing. The limits are exactly the five of `DeletionHorizonLimits`, in whole seconds that are one year or less together, and the expiry is before the year 9999 |
-| `order_fences_times_check`, and the same for the six other tables with times | `infinity`, and a time before 1970 or after the year 9999, in every time column |
+| `order_fences_times_check`, and the same for the seven other tables with times | `infinity`, and a time before 1970 or after the year 9999, in every time column |
 | `media_promotions_key_check` | A final key that `isFinalKeyOf` does not accept for this order |
 | `write_once`, `append_only` | Changing a time, a release, a confirmation or the result of a sweep that is set, and registering a promotion under an id that was only released |
 | `receipt_revision_order`, `receipt_needs_deletion` | A revision that does not follow the last one of the same receipt, or belongs to another generation |

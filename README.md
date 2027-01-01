@@ -121,7 +121,7 @@ started deletion waits with its media still there. The worker refuses to print w
 
 - **Health.** `GET /health` answers 200, or 503 while a job is overdue, with the state of each job. Point the
   host's check at it and alert on 503.
-- **Log.** One JSON line per run that did something or failed, with ids, counts and fixed codes only. Alert on
+- **Log.** One JSON line per run that did something or failed, with ids, counts and fixed codes only. Alert on `"alert": true`,
   `needsReview`, `stuck`, `lostFrom`, `waiting`, `notSent`, `leaseLost`, `notStored`, and on `ok: false` with a high `failuresInARow`.
 - **Two at once.** Safe, for example during a deploy. They share the inbox and the sweep's cursor.
 - **Stopping.** On SIGTERM or SIGINT it starts nothing more and gives running jobs 30 seconds. It exits with 1
