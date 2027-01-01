@@ -4,7 +4,7 @@ import { decodeQR } from "qr/decode.js";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { CardGrant } from "../../src/cards/ledger.js";
 import { createCardKeys } from "../../src/cards/keys.js";
-import { PostgresDeletionStore, PostgresExceptionQueue } from "../../src/db/index.js";
+import { type ArtworkReview, PostgresDeletionStore } from "../../src/db/index.js";
 import { IDENTITY_ROOT, type KnownBucket } from "../../src/deletion/bucket-identity.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS, effectiveHorizonMs, InMemoryMediaBucket } from "../../src/deletion/fence.js";
 import { MediaLinkSigner } from "../../src/edge/media-links.js";
@@ -150,11 +150,12 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     expect(await bindMediaBucket(t.sql, bucket)).toBe("bound");
     const filesLeft = async () => (await media.keys()).filter((key) => !key.startsWith(IDENTITY_ROOT));
 
-    const printer = new LocalPrinter(async (url) => {
+    const download = async (url: string) => {
       const path = new URL(url).pathname;
       expect(path.startsWith(`/${config.media.bucket}/orders/`)).toBe(true);
       return (await bucket.files.get(path.slice(config.media.bucket.length + 2)))!.body;
-    });
+    };
+    const printer = new LocalPrinter(download);
     const granted: CardGrant[] = [];
     const withdrawn: string[] = [];
     const ledger = new TestLedger();
@@ -230,18 +231,21 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
       payment_intent: intent, amount_total: amount, currency: "usd", metadata: { order_id: orderId },
     });
     expect(await isAt("pending")).toBe(true); // stored, and not yet worked on
-    const queue = new PostgresExceptionQueue(deps.database);
-    await until("paid, with its artwork drawn", async () => await isAt("paid") && (await queue.list({ orderId })).length === CARDS);
+    await signIn();
+    const waiting = async (): Promise<ArtworkReview[]> => (await staff("artwork/reviews", { orderId })).reviews;
+    await until("paid, with its artwork drawn", async () => await isAt("paid") && (await waiting()).length === CARDS);
     expect(granted.filter(({ opType }) => opType === "CREDENTIAL_MAPPED")).toHaveLength(CARDS);
     expect(mails).toHaveLength(1);
     expect(mails[0]).toMatchObject({ to: BUYER.email, text: expect.stringContaining(orderId) });
 
-    // A person looks at every card. There is no page for this yet, so the queue is used directly.
+    // A person opens the file of every card and approves it.
     expect(printer.orders.size).toBe(0);
-    for (const { exceptionId } of await queue.list({ orderId })) {
-      await queue.claim(exceptionId, "reviewer");
-      await queue.resolve(exceptionId, "reviewer", "approve");
+    for (const { id, filename } of await waiting()) {
+      const { link } = await staff("artwork/reviews/claim", { id });
+      expect(`${createHash("sha256").update(await download(link.url)).digest("hex")}.png`).toBe(filename);
+      expect(await staff("artwork/reviews/resolve", { id, resolution: "approve" })).toEqual({ result: "resolved" });
     }
+    expect(await waiting()).toEqual([]);
 
     // Printed: every card has its own code, and the code is a link to that card.
     await until("printing", () => isAt("printing"));

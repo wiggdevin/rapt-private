@@ -155,5 +155,4 @@ STOREFRONT_REPO=../shop STOREFRONT_REF=HEAD npm run order:local
 - **The shop.** `STOREFRONT_REPO` is a checkout of the shop, which has `web/shop/checkout-client.js`. The command loads that file from the commit that
   `STOREFRONT_REF` names and sends its requests the way a browser does. `npm test` and CI do not have the shop, so they use a
   stand-in with the same requests.
-- **What it does not show.** Stripe, Resend, the printer, the bucket, the ledger and the card fronts are stand-ins. The reviewer
-  approves through the database, because there is no page for that yet.
+- **What it does not show.** Stripe, Resend, the printer, the bucket, the ledger and the card fronts are stand-ins.

@@ -28,6 +28,7 @@ export class CardWithdrawing {
       try {
         // The calls before this one take time. An owner can have brought the card back meanwhile.
         if (!await this.store.isDue(orderId, card)) continue;
+        if (!goOn()) break;
         await this.store.keep(card, await callPort(() => this.append(copyId, round), this.callTimeoutMs));
         recorded++;
       } catch (error) {
