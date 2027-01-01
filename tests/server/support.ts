@@ -55,12 +55,12 @@ export const shop = (body: unknown, key?: string, origin: string = SHOP) => ({
   headers: { origin, "content-type": "application/json", ...(key ? { "idempotency-key": key } : {}) },
 });
 
-export async function openServer(t: TestDatabase) {
-  const config = serverConfigFromEnv(environment());
+export async function openServer(t: TestDatabase, settings: Record<string, string> = {}) {
+  const config = serverConfigFromEnv({ ...environment(), ...settings });
   const queries = { main: 0, restricting: 0 };
   const database = openAsApp(t, { ...config.pool, onQuery: () => queries.main++ });
   const restricting = openAsApp(t, { ...config.restrictingPool, onQuery: () => queries.restricting++ });
-  const auth = createPlaneCAuth(database, config.auth);
+  const auth = createPlaneCAuth(database, config.auth, { clientAddress: config.clientAddress });
   const stripe = new FakeStripeApi(systemClock);
   const deps = { config, database, restricting, auth, stripe };
   let handle = createPlaneCHandler(deps);
