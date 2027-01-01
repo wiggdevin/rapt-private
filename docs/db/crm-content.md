@@ -11,7 +11,7 @@ In a short READ COMMITTED transaction, read the customer's current email
 `FOR UPDATE`. Compute the same keyed HMAC used by [transactional email](email.md)
 over the [normalized address](../../src/mailer/types.ts). Call
 `select public.rapt_erase_customer($1, $2)` with the ID and 64 lowercase hex
-digits. Retry the entire transaction on SQLSTATE `40001`. Repeating a completed
+digits. Retry the entire transaction on SQLSTATE `40001` or `40P01`. Repeating a completed
 erasure leaves it unchanged. PostgreSQL checks the digest shape and detects a
 conflicting CRM address digest. Only the application has the key and can verify
 the HMAC. Never supply an unkeyed address hash.
@@ -42,8 +42,16 @@ standalone contact whose address belongs to a live customer is refused; erase th
 customer record instead. Use a new contact for a new address. Use tags only for
 shared categories.
 
-All erasure sweeps use nonblocking `FOR UPDATE NOWAIT` locks and convert contention
-to SQLSTATE `40001`.
+If a standalone contact shares a live customer's email but its stored digest
+differs from the correct HMAC, customer erasure fails with `customer_erasure_digest`.
+In a fresh transaction, lock the customer as above. Insert the contact's stored
+`email_hmac_hex` into `erased_email_hashes` to sweep the contact, then call
+`rapt_erase_customer` with the customer's ID and the correct HMAC.
+
+Erasure sweeps use `FOR UPDATE NOWAIT` and report lock contention as `40001`.
+The join table `crm_contact_tags` has no UPDATE grant, so its sweep uses a plain
+`DELETE`, which can wait. Concurrent tag inserts take `FOR SHARE NOWAIT` on the
+parent `crm_contacts` row, serializing them with erasure.
 
 ## Application grants
 
@@ -64,5 +72,6 @@ The editable item title is internal. Publish only the immutable revision's body
 and optional HTTPS asset. A revision has one decision. Composite foreign keys
 bind the author to that revision and the reviewer to an enabled human principal.
 The reviewer must differ from the author. Scheduling, publishing and publication
-require approval of that exact revision. Once `published`, a post row is terminal.
-After rejection, submit a new revision.
+require approval of that exact revision. Supply the optional `content_posts.post_url`
+in the same write that sets the status to `published`. Earlier states prohibit a URL,
+and a published post cannot change. After rejection, submit a new revision.

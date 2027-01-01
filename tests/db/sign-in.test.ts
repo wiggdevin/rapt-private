@@ -38,6 +38,19 @@ describeWithDatabase("sign-in tables", (t) => {
     return owner;
   };
   const inviteOf = async (id: string) => (await q("select * from auth_enrollment_invites where id = $1", [id])).rows[0];
+  /** Keep testing the enrolment rules for invites already spent before migration 0014. */
+  const previouslySpent = async (invite: string, credential: string) => {
+    await expectRefused(spendInvite(t.sql, invite, credential), "auth_enrollment_invites_credential_exists");
+    await q("begin");
+    try {
+      await q("set local session_replication_role = replica");
+      await spendInvite(t.sql, invite, credential);
+      await q("commit");
+    } catch (error) {
+      await q("rollback");
+      throw error;
+    }
+  };
   const auditOf = async (type: string, id: string) =>
     (await q("select action, actor_id, actor_kind, actor_role, outcome, details from audit_log where target_type = $1 and target_id = $2 order by id", [type, id])).rows;
   const waitsForLock = async (client: pg.Client) => {
@@ -355,7 +368,7 @@ describeWithDatabase("sign-in tables", (t) => {
     const [owner, person] = [await seedInviter(), await seedUser(t.sql, "operator")];
     const { credentialId } = await seedPasskey(t.sql, person);
     const second = await seedInvite(t.sql, person, { created_by: owner });
-    await spendInvite(t.sql, second, credentialId);
+    await previouslySpent(second, credentialId);
     const invites = schema.authEnrollmentInvites;
     await expectRefused(t.database.db.update(invites).set({ enrolledAt: new Date() }).where(eq(invites.id, second)), "auth_enrollment_invites_enrolled_idx");
     await undone(async () => {
@@ -469,9 +482,9 @@ describeWithDatabase("sign-in tables", (t) => {
     // Another person's passkey does not make an invite used, and one is not used and cancelled at once.
     const { credentialId: foreign } = await seedPasskey(t.sql, await seedUser(t.sql, "operator"));
     const third = await seedInvite(t.sql, person);
-    await spendInvite(t.sql, third, foreign);
+    await previouslySpent(third, foreign);
     await refuse("auth_enrollment_invites_enrolled_passkey", ...set(third, "enrolled_at = now()"));
-    await spendInvite(t.sql, next, credentialId);
+    await previouslySpent(next, credentialId);
     await refuse("auth_enrollment_invites_enrolled_check", ...set(next, "enrolled_at = now(), cancelled_at = now()"));
     // Nor does another passkey of the same person.
     const last = await seedInvite(t.sql, somebody, { created_by: owner });
