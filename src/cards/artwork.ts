@@ -34,6 +34,8 @@ export class ArtworkError extends Error {
   override readonly name = "ArtworkError";
   constructor(
     readonly code:
+      /** The stored file is missing, or is not the one that was approved. */
+      | "print_file_changed"
       /** The card was made with another master key, so this worker cannot make its link. */
       | "card_key_unknown"
       /** The front does not fit its own numbers, or its code area is too small for a link. */

@@ -1,5 +1,6 @@
+import { readFile } from "node:fs/promises";
 import { beforeEach, expect, it } from "vitest";
-import { PostgresCardStore, PostgresDeletionStore, PostgresPrintStore } from "../../src/db/index.js";
+import { PostgresCardStore, PostgresDeletionStore, PostgresPrinterStore, PostgresPrintStore } from "../../src/db/index.js";
 import { mediaLinkScope, MediaLinkSigner } from "../../src/edge/media-links.js";
 import { PrintRejectedError, type PrintOrder, type PrintVendorPort } from "../../src/print/vendor.js";
 import { describeError } from "../../src/worker/jobs.js";
@@ -58,6 +59,7 @@ class FakePrinter implements PrintVendorPort {
 
 describeWithDatabase("print jobs at the printer", (t) => {
   let printer: FakePrinter;
+  let files: Map<string, Buffer>;
   let gate: (file: { orderId: string }) => Promise<"printable" | "needs_reevaluation" | "blocked">;
   const q = async (text: string, ...values: unknown[]) => (await t.sql.query(text, values)).rows;
   /** Changes rows as no application can, for example to make them older. */
@@ -66,6 +68,7 @@ describeWithDatabase("print jobs at the printer", (t) => {
   beforeEach(async () => {
     printer = new FakePrinter();
     gate = async () => "printable";
+    files = new Map();
     // What an earlier test left behind is not this one's work.
     await force(`update print_jobs set status = 'failed', lease_owner = null, lease_expires_at = null, last_error_code = null;
       update orders set status = 'canceled' where status <> 'pending_payment'`);
@@ -73,7 +76,7 @@ describeWithDatabase("print jobs at the printer", (t) => {
 
   const links = (now = Date.now) => new MediaLinkSigner({ ...BUCKET, now, orders: new PostgresDeletionStore(t.database, () => Promise.reject(new Error())), allowedHosts: [mediaLinkScope(BUCKET)] });
   const worker = (over: { links?: Pick<MediaLinkSigner, "sign">; timeout?: number } = {}) => {
-    const jobs = new Printer(t.database, { vendor: printer, links: over.links ?? links() }, (file) => gate(file), { forMs: 60_000, printerTimeoutMs: over.timeout ?? 2_000 }, describeError).jobs();
+    const jobs = new Printer(t.database, { vendor: printer, links: over.links ?? links(), files: { get: async (key) => { const body = files.get(key); return body ? { body, etag: "test" } : null; } } }, (file) => gate(file), { forMs: 60_000, printerTimeoutMs: over.timeout ?? 2_000 }, describeError).jobs();
     return { submit: (signal = QUIET) => jobs[0]!.run(signal), withdraw: (signal = QUIET) => jobs[1]!.run(signal) };
   };
   const submit = () => worker().submit();
@@ -84,9 +87,12 @@ describeWithDatabase("print jobs at the printer", (t) => {
     return (error as JobFailure).facts;
   };
 
+  const fileOf = (orderId: string, { artworkSha256 }: { artworkSha256: string }) => `orders/${orderId}/${artworkSha256}.png`;
   async function queued() {
     const { job, hold } = await seedPrintable(t.sql);
     await new PostgresPrintStore(t.database).enqueuePrintJob(job);
+    // The fixture takes the hash of the copy id for that of the file.
+    files.set(fileOf(job.orderId, job.items[0]!), Buffer.from(job.items[0]!.copyId));
     return { id: job.id, orderId: job.orderId, item: job.items[0]!, hold };
   }
   const row = async (id: string) => (await q("select * from print_jobs where id = $1", id))[0];
@@ -129,6 +135,60 @@ describeWithDatabase("print jobs at the printer", (t) => {
     gate = async () => "blocked";
     expect(await submit()).toBeNull();
     expect(await q("select status from orders where id = $1", orderId)).toEqual([{ status: "generating" }]);
+  });
+
+  it("goes on sending while an order that is being deleted is still printed", async () => {
+    const { id, orderId } = await queued();
+    await submit();
+    await q("update orders set status = 'generating' where id = $1", orderId);
+    await startDeletion(t.sql, orderId);
+    printer.cancelling = "refused";
+    await withdraw();
+    expect(await row(id)).toMatchObject({ status: "accepted", withdrawal: "refused" });
+    const next = await queued();
+    expect(await submit()).toEqual({ submitted: [next.id], submittedCount: 1 });
+  });
+
+  it("sends nothing but the files that were approved", async () => {
+    const [missing, changed, good] = [await queued(), await queued(), await queued()];
+    files.delete(fileOf(missing.orderId, missing.item));
+    files.set(fileOf(changed.orderId, changed.item), Buffer.from("another"));
+    const facts = await failed(submit());
+    expect(facts).toMatchObject({ submitted: [good.id], failedCount: 2 });
+    expect(facts["failed"]).toEqual(expect.arrayContaining([missing, changed].map(({ id }) => ({ failure: "print_file_changed", printJobId: id }))));
+    expect(printer.calls).toEqual([`submit ${good.id}`]);
+  });
+
+  it("sends no card that came to the job after the gate was asked", async () => {
+    const { id } = await queued();
+    gate = async () => {
+      await force(`insert into print_job_items select (jsonb_populate_record(i, jsonb_build_object('copy_id', c.copy_id, 'artwork_sha256', repeat('e', 64)))).*
+        from print_job_items i, card_entitlements c where i.print_job_id = '${id}' and c.copy_id <> i.copy_id limit 1`);
+      return "printable";
+    };
+    await queued().then(({ id: other }) => q("update print_jobs set status = 'cancelled' where id = $1", other));
+    expect(await submit()).toBeNull();
+    expect(printer.calls).toEqual([]);
+    await force(`delete from print_job_items where artwork_sha256 = repeat('e', 64)`);
+  });
+
+  it("sends nothing when a deletion begins while the links are signed", async () => {
+    const { id, orderId } = await queued();
+    const late = { sign: async (...args: Parameters<MediaLinkSigner["sign"]>) => { await startDeletion(t.sql, orderId); return links().sign(...args); } };
+    expect(await worker({ links: late }).submit()).toBeNull();
+    expect(printer.calls).toEqual([]);
+    expect(await row(id)).toMatchObject({ handed_over_at: null });
+  });
+
+  it("works with a clock that is behind that of the database", async () => {
+    const { id } = await queued();
+    const now = Date.now;
+    Date.now = () => now() - 5_000;
+    try {
+      expect(await submit()).toMatchObject({ submitted: [id] });
+    } finally {
+      Date.now = now;
+    }
   });
 
   it("asks first when an answer was lost, and never sends such an order again", async () => {
@@ -178,6 +238,9 @@ describeWithDatabase("print jobs at the printer", (t) => {
     printer.calls.length = 0;
     expect(await submit()).toBeNull();
     expect(printer.calls).toEqual([`lookup ${id}`]);
+    await older(id, "30 hours", true); // the links ended too, and that is no failure
+    expect(await worker().submit()).toBeNull();
+    expect(printer.calls).toEqual([`lookup ${id}`, `lookup ${id}`]);
     expect(await row(id)).toMatchObject({ status: "submitting", vendor_order_id: null });
     expect(await waiting()).toEqual([{ orderId: first.order_id, reason: "print_unresolved" }]);
   });
@@ -438,16 +501,36 @@ describeWithDatabase("print jobs at the printer", (t) => {
   it("names every order that went to a printer as a copy outside when the order is deleted", async () => {
     const [sent, waits] = [await queued(), await queued()];
     gate = async ({ orderId }) => (orderId === sent.orderId ? "printable" : "blocked");
-    await submit();
-    await withdraw();
+    printer.submitting = "down";
+    await failed(submit()); // it may have arrived
     for (const { orderId } of [sent, waits]) await startDeletion(t.sql, orderId);
     const store = new PostgresDeletionStore(t.database, () => Promise.reject(new Error()));
     const own = { copyId: uid("external"), kind: "ai_vendor" as const };
+    await withdraw();
     const { copies } = await store.closeExternalCopies({ orderId: sent.orderId, copies: [own] });
     expect(copies.map(({ copyId, kind }) => ({ copyId, kind }))).toEqual(expect.arrayContaining([own, { copyId: sent.id, kind: "print_vendor" }]));
     expect(copies).toHaveLength(2);
     expect((await store.closeExternalCopies({ orderId: sent.orderId, copies: [{ copyId: sent.id, kind: "print_vendor" }] })).copies).toHaveLength(2);
     expect((await store.closeExternalCopies({ orderId: waits.orderId, copies: [] })).copies).toEqual([]);
+  });
+
+  it("never says that an order is not there when its number is known", async () => {
+    const { id } = await queued();
+    await submit();
+    await q("update print_jobs set status = 'cancelled' where id = $1", id);
+    const store = new PostgresPrinterStore(t.database);
+    expect(await store.endWithdrawal(id, "not_found")).toBe(false);
+    expect(await row(id)).toMatchObject({ withdrawal: null });
+    expect(await withdraw()).toEqual({ withdrawn: [id], withdrawnCount: 1 });
+  });
+
+  it("does not migrate a database in which somebody claimed a job of this printer by hand", async () => {
+    const [check] = (await readFile("drizzle/0020_print_handover.sql", "utf8")).split("--> statement-breakpoint");
+    await force("delete from print_job_items; delete from print_jobs");
+    await queued();
+    await q(check!);
+    await q("update print_jobs set status = 'submitting', attempts = 1, lease_owner = 'w', lease_expires_at = now() + interval '5 minutes'");
+    await expect(q(check!)).rejects.toThrow("settle it first");
   });
 
   it("keeps the facts of a handover in the database", async () => {

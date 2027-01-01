@@ -102,11 +102,14 @@ describe("links to private media", () => {
     clock.ms += 20 * 3600_000;
     expect(await signer.sign(print, at)).toEqual(first);
     expect((await signer.sign(print)).url).not.toBe(first.url);
-    clock.ms = at + 48 * 3600_000 - 1;
+    const end = Math.floor(at / 1000) * 1000 + 48 * 3600_000; // the signed time has no fraction
+    clock.ms = end - 1;
     expect(await signer.sign(print, at)).toEqual(first);
-    for (const wrong of [at - 1, clock.ms + 5 * 60_000 + 1, NaN, at + 0.5]) {
+    for (const wrong of [at - 1000, clock.ms + 1, NaN, at + 0.5]) {
       await expect(signer.sign(print, wrong)).rejects.toMatchObject({ code: "invalid_expiry" });
     }
+    clock.ms = end;
+    await expect(signer.sign(print, at)).rejects.toMatchObject({ code: "invalid_expiry" });
   });
 
   it.each<[string, (url: string) => string]>([

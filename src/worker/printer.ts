@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { ArtworkError } from "../cards/artwork.js";
 import type { PlaneCDatabase } from "../db/client.js";
 import { newId } from "../db/ids.js";
 import { PostgresPrinterStore, type DueJob } from "../db/printer-store.js";
-import type { MediaLinkSigner } from "../edge/media-links.js";
+import { finalPrefixFor } from "../deletion/fence.js";
+import { MediaLinkRefusedError, type MediaLinkSigner } from "../edge/media-links.js";
+import type { EdgeObjectStore } from "../edge/r2.js";
 import type { PrintOrder, PrintVendorPort } from "../print/vendor.js";
 import type { QaDispositionAnswer } from "../qa/service.js";
 import { callPort, PortError } from "../stripe/failures.js";
@@ -12,6 +15,7 @@ import { JobFailure, type Job, type JobFacts } from "./runner.js";
 /** The coordinator gives the printer 95 seconds. */
 const PRINTER_TIMEOUT_MS = 100_000;
 const IDS_IN_A_LINE = 50;
+const FILES_AT_ONCE = 4;
 
 const VendorOrderSchema = z.object({ vendorOrderId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/), canceled: z.boolean() });
 const WithdrawalSchema = z.enum(["cancelled", "refused"]);
@@ -37,7 +41,7 @@ export class Printer {
   private readonly owner = newId("worker");
 
   constructor(
-    database: PlaneCDatabase, private readonly work: PrinterWork, private readonly gate: Gate,
+    database: PlaneCDatabase, private readonly work: PrinterWork & { files: Pick<EdgeObjectStore, "get"> }, private readonly gate: Gate,
     private readonly options: { forMs: number; printerTimeoutMs?: number }, private readonly describe: (error: unknown) => JobFacts,
   ) {
     this.store = new PostgresPrinterStore(database);
@@ -111,16 +115,26 @@ export class Printer {
     if (job.handedOver) {
       const known = await this.lookup(job.id);
       if (known) return this.accept(job.id, known);
-      if (answer !== "printable") return null;
+      if (answer !== "printable" || !claim.maySend) return null;
     }
 
+    await this.checkFiles(job);
+    // As late as possible, so that a corrected address still counts.
     const found = await this.store.orderOf(job.id);
-    if (!found) return null;
+    // A job takes no more lines once it is claimed. The gate was asked before that.
+    if (!found || found.items.map(({ artworkSha256 }) => artworkSha256).sort().join() !== [...job.files].sort().join()) return null;
     const { orderId, items, ...rest } = found;
+    // The clock of the database can be ahead of this one, and a link is never of a time to come.
+    if (!job.handedOver) claim.signedAtMs = Math.min(claim.signedAtMs, Date.now());
     const signed: PrintOrder["items"] = [];
-    for (const item of items) {
-      const { url } = await this.work.links.sign({ orderId, filename: `${item.artworkSha256}.png`, use: "print" }, claim.signedAtMs);
-      signed.push({ ...item, artworkUrl: url });
+    try {
+      for (const item of items) {
+        const { url } = await this.work.links.sign({ orderId, filename: `${item.artworkSha256}.png`, use: "print" }, claim.signedAtMs);
+        signed.push({ ...item, artworkUrl: url });
+      }
+    } catch (error) {
+      if (error instanceof MediaLinkRefusedError && error.code === "order_not_active") return null; // its deletion just began
+      throw error;
     }
     const order: PrintOrder = { ...rest, items: signed };
     // The links are signed with a secret key, so nobody can find an address by trying what gives this hash.
@@ -150,7 +164,10 @@ export class Printer {
       const known = await this.lookup(id);
       if (!known) return begun.surelyKnown && await this.store.endWithdrawal(id, "not_found") ? "notAtPrinter" : null;
       await this.store.accept(id, known);
-      if (known.canceled) return "withdrawn";
+      if (known.canceled) {
+        await this.store.endWithdrawal(id, "cancelled"); // in case the number was there by now
+        return "withdrawn";
+      }
       vendorOrderId = known.vendorOrderId;
     }
     const order = { reference: id, vendorOrderId };
@@ -165,6 +182,16 @@ export class Printer {
       if (answer !== "printable") return answer;
     }
     return "printable";
+  }
+
+  /** The name of a file is the hash of what was approved. The printer fetches the file itself, so this is the last look at it. */
+  private async checkFiles({ orderId, files }: DueJob): Promise<void> {
+    for (let at = 0; at < files.length; at += FILES_AT_ONCE) {
+      await Promise.all(files.slice(at, at + FILES_AT_ONCE).map(async (sha256) => {
+        const file = await this.work.files.get(`${finalPrefixFor(orderId)}${sha256}.png`);
+        if (!file || createHash("sha256").update(file.body).digest("hex") !== sha256) throw new ArtworkError("print_file_changed");
+      }));
+    }
   }
 
   private lookup(reference: string) {

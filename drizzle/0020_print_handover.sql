@@ -1,3 +1,11 @@
+-- A job of this printer that somebody claimed by hand may be there already, and nothing below would know of it. No release ever
+-- sent one, so there should be none. If there is, find out what became of it and close it before this runs.
+do $$ begin
+  if exists (select 1 from public.print_jobs where vendor = 'prodigi' and attempts > 0) then
+    raise exception 'a prodigi print job was claimed before 0020: settle it first';
+  end if;
+end $$;
+--> statement-breakpoint
 -- When a job was first sent to its printer, with what, and how it was stopped there.
 ALTER TABLE "print_jobs" ADD COLUMN "handed_over_at" timestamp with time zone;
 --> statement-breakpoint

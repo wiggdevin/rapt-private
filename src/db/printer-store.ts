@@ -54,6 +54,8 @@ export interface PrintClaim {
   leaseOwner: string;
   /** What the links are signed with: the first handover, or now if there was none. */
   signedAtMs: number;
+  /** False once it is too late to send the order again. */
+  maySend: boolean;
 }
 
 export interface JobToStop {
@@ -85,14 +87,15 @@ export class PostgresPrinterStore {
    */
   claim({ id, attempts }: Pick<DueJob, "id" | "attempts">, leaseOwner: string): Promise<PrintClaim | null> {
     return orNull(this.database.withTransaction(async (tx) => {
-      const { rows } = await tx.execute<{ attempts: number; signedAtMs: string }>(sql`
+      const { rows } = await tx.execute<{ attempts: number; signedAtMs: string; maySend: boolean }>(sql`
         update print_jobs j set status = 'submitting', lease_owner = ${leaseOwner}, lease_expires_at = clock_timestamp() + ${LEASE},
           attempts = j.attempts + 1,
           next_attempt_at = clock_timestamp() + least(interval '5 minutes' * power(2, least(j.attempts, 10)), interval '6 hours')
         where j.id = ${id} and j.vendor = ${VENDOR} and ${open} and j.attempts = ${attempts}
-        returning j.attempts, floor(extract(epoch from coalesce(j.handed_over_at, clock_timestamp())) * 1000)::text as "signedAtMs"`);
+        returning j.attempts, floor(extract(epoch from coalesce(j.handed_over_at, clock_timestamp())) * 1000)::text as "signedAtMs",
+          coalesce(j.handed_over_at > clock_timestamp() - ${SEND_AGAIN_FOR}, true) as "maySend"`);
       const [row] = rows;
-      return row ? { id, leaseOwner, attempts: row.attempts, signedAtMs: Number(row.signedAtMs) } : null;
+      return row ? { id, leaseOwner, attempts: row.attempts, signedAtMs: Number(row.signedAtMs), maySend: row.maySend } : null;
     }));
   }
 
@@ -112,17 +115,21 @@ export class PostgresPrinterStore {
 
   /**
    * Call it right before the order is sent, and send only if it says true. In one step it asks the database again whether the
-   * order may print, and keeps when it was sent and what. A later try must be the same and soon enough.
+   * order may print, and keeps when it was sent and what. The copy at the printer is on the list for a deletion from then on. A later try must be the same and soon enough.
    */
   handOver({ id, attempts, leaseOwner, signedAtMs }: PrintClaim, digest: string): Promise<boolean> {
     return orNull(this.database.withTransaction(async (tx) => {
-      const { rowCount } = await tx.execute(sql`
+      const { rows } = await tx.execute<{ orderId: string }>(sql`
         update print_jobs j set status = 'submitting', lease_expires_at = greatest(j.lease_expires_at, clock_timestamp() + ${LEASE}),
           handed_over_at = coalesce(j.handed_over_at, to_timestamp(${signedAtMs}::double precision / 1000)), handover_sha256 = ${digest}
         where j.id = ${id} and j.status = 'submitting' and j.attempts = ${attempts} and j.lease_owner = ${leaseOwner}
           and j.lease_expires_at > clock_timestamp()
-          and (j.handed_over_at is null or (j.handover_sha256 = ${digest} and j.handed_over_at > clock_timestamp() - ${SEND_AGAIN_FOR}))`);
-      return (rowCount ?? 0) > 0;
+          and (j.handed_over_at is null or (j.handover_sha256 = ${digest} and j.handed_over_at > clock_timestamp() - ${SEND_AGAIN_FOR}))
+        returning j.order_id as "orderId"`);
+      if (!rows[0]) return false;
+      await tx.execute(sql`insert into external_copies (copy_id, order_id, kind, registered_at)
+        values (${id}, ${rows[0].orderId}, 'print_vendor', clock_timestamp()) on conflict (copy_id) do nothing`);
+      return true;
     })).then((done) => done ?? false);
   }
 
@@ -155,15 +162,18 @@ export class PostgresPrinterStore {
 
   /** Orders with every card at a printer go on to `printing`. Returns how many. */
   async startPrinting(): Promise<number> {
-    return this.database.withTransaction(async (tx) => {
+    // A deletion that begins at this very moment refuses the whole update. The next run leaves that order out.
+    return await orNull(this.database.withTransaction(async (tx) => {
       const { rowCount } = await tx.execute(sql`update orders set status = 'printing' where id in (
-        select o.id from orders o where o.status = 'generating' and exists (select 1 from card_entitlements c where c.order_id = o.id)
+        select o.id from orders o where o.status = 'generating'
+          and exists (select 1 from order_fences f where f.order_id = o.id and f.deletion_state = 'ACTIVE')
+          and exists (select 1 from card_entitlements c where c.order_id = o.id)
           and not exists (select 1 from card_entitlements c where c.order_id = o.id and not exists (
             select 1 from print_job_items i join print_jobs j on j.id = i.print_job_id
             where i.copy_id = c.copy_id and j.status in ('accepted', 'in_production', 'shipped', 'delivered')))
         order by o.id limit 100 for no key update of o skip locked)`);
       return rowCount ?? 0;
-    });
+    })) ?? 0;
   }
 
   /** The next job that must not be printed any more, here or at the printer. */
@@ -200,7 +210,8 @@ export class PostgresPrinterStore {
   endWithdrawal(id: string, answer: "cancelled" | "refused" | "not_found"): Promise<boolean> {
     return this.changed(sql`update print_jobs j set withdrawal = ${answer},
         status = case when ${answer} = 'refused' then j.status else 'cancelled' end
-      where j.id = ${id} and j.withdrawal is null and j.status in ('cancelled', 'accepted', 'in_production')`);
+      where j.id = ${id} and j.withdrawal is null and j.status in ('cancelled', 'accepted', 'in_production')
+        and (${answer} <> 'not_found' or j.vendor_order_id is null)`);
   }
 
   private changed(statement: SQL): Promise<boolean> {

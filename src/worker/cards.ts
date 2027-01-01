@@ -128,6 +128,6 @@ export function cardJobs(
     name: "cards-print", ...often,
     run: (signal) => eachOrder(notQueued, (which) => printing.due(which), (orderId) => printing.prepare(orderId, signal), signal, forMs, describe),
   });
-  if (print.printer) jobs.push(...new Printer(database, print.printer, (file) => printing.mayPrint(file), { forMs }, describe).jobs());
+  if (print.printer) jobs.push(...new Printer(database, { ...print.printer, files: print.files }, (file) => printing.mayPrint(file), { forMs }, describe).jobs());
   return jobs;
 }

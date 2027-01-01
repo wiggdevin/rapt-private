@@ -70,8 +70,10 @@ the other printers are for people, who claim them with `POST /api/staff/print-jo
    hour, in which another version of the worker can send it. Then it is cancelled with `cards_returned`, and its cards are drawn again.
 2. It claims the job. The next try is set in the same step: after 5 minutes, then twice as long each time, up to 6 hours.
 3. If the job was sent before, it first asks the printer for it by its id. If the printer has it, that is the end.
-4. It signs the links with the time of the first handover, so that they are the same each time. Then `handed_over_at` and
-   `handover_sha256` are written in the update that checks again whether the order may print. Only after that commit is the order sent.
+4. It reads each file from storage and compares it with the hash that was approved. A file that is missing or changed stops the job
+   as `print_file_changed`. Then it signs the links with the time of the first handover, so that they are the same each time. Then `handed_over_at` and
+   `handover_sha256` are written in the update that checks again whether the order may print, together with the
+   [external copy](../deletion/fence.md) for a later deletion. Only after that commit is the order sent.
 5. An acceptance counts whoever holds the job by then. On a job that was cancelled meanwhile only the number is kept.
 
 What was sent once is only ever sent again as exactly the same request under the same key, and for 23 hours. The links last 48, and the
@@ -89,8 +91,8 @@ A rejection ends the job as `failed` only if it answers the first try. After a t
 | An open dispute, a refund in progress, an edition or card that is not on, no address | Waits. Nothing is sent, and what was sent is left alone, because a cancelled order does not come back |
 
 `withdrawal` keeps how that ended: `cancelled`, `refused` if it is being printed already, or `not_found` if the printer still does not know
-the order 24 hours after the handover. A cancelled order is no proof that the printer erased the files. So the deletion of an order
-counts every job that was ever handed over as an [external copy](../deletion/fence.md), whatever became of it.
+the order 24 hours after the handover. A cancelled order is no proof that the printer erased the files. So every job that
+was ever handed over stays on the list of external copies, whatever became of it.
 
 An order goes from `generating` to `printing` once each of its cards is in a job that a printer accepted. `orders-waiting` names the rest:
 
