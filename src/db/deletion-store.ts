@@ -379,9 +379,9 @@ export async function lockOrder(tx: PlaneCTransaction, orderId: string): Promise
 
 /**
  * Who took a print job may have its sheet, whatever became of the job. The worker takes those for Prodigi, and there the
- * sheet only leaves with the order that it sends.
+ * sheet only leaves with the order that it sends. A number from the printer says so too, whoever stored it.
  */
-export const sheetMayBeOut: SQL = sql`(attempts > 0 and (vendor <> 'prodigi' or handed_over_at is not null))`;
+export const sheetMayBeOut: SQL = sql`(attempts > 0 and (vendor <> 'prodigi' or handed_over_at is not null or vendor_order_id is not null))`;
 
 /** Inside the transaction of a caller that holds the lock, so that what it checked still holds when the deletion starts. */
 export async function startDeletion({ tx, fence, inFlight, nowMs }: LockedOrder, horizonMs: number): Promise<FencedOrderRecord> {

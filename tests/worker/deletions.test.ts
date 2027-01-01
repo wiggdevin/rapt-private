@@ -375,21 +375,23 @@ describeWithDatabase("deletions", (t) => {
 
   it("counts a sheet that somebody took before the job was canceled, and none that nobody took", async () => {
     const queue = new PostgresPrintStore(t.database);
-    const [taken, unsent, waiting] = [
-      { ...(await seedPrintable(t.sql)).job, vendor: "cardly" }, (await seedPrintable(t.sql)).job, { ...(await seedPrintable(t.sql)).job, vendor: "cardly" },
+    const [taken, unsent, known, waiting] = [
+      { ...(await seedPrintable(t.sql)).job, vendor: "cardly" }, (await seedPrintable(t.sql)).job, (await seedPrintable(t.sql)).job, { ...(await seedPrintable(t.sql)).job, vendor: "cardly" },
     ] as const;
-    // The worker took the one for Prodigi, and the order was stopped before it was sent.
-    for (const job of [taken, unsent]) {
+    // The worker took two for Prodigi. One order was stopped before it was sent, and the printer has given the other a number.
+    for (const job of [taken, unsent, known]) {
       await queue.enqueuePrintJob(job as never);
-      expect(await queue.claimNextPrintJob({ leaseOwner: "somebody", leaseMs: 60_000 })).toMatchObject({ id: job.id });
+      const lease = await queue.claimNextPrintJob({ leaseOwner: "somebody", leaseMs: 60_000 });
+      expect(lease).toMatchObject({ id: job.id });
+      if (job === known) expect(await queue.recordPrintSubmitted({ ...lease!, vendorOrderId: `vendor-${job.id}` })).toBe(true);
       await q("update print_jobs set status = 'cancelled', lease_owner = null, lease_expires_at = null where id = $1", job.id);
     }
     await queue.enqueuePrintJob(waiting as never);
-    for (const { orderId } of [taken, unsent, waiting]) await startedByOwner(orderId);
+    for (const { orderId } of [taken, unsent, known, waiting]) await startedByOwner(orderId);
     await run();
     await pass(HORIZON);
     await run();
-    expect(await store().getReceipt(taken.orderId)).toMatchObject({ status: "PROVISIONAL" });
+    for (const { orderId } of [taken, known]) expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL" });
     for (const { orderId } of [unsent, waiting]) expect(await store().getReceipt(orderId)).toMatchObject({ status: "FINAL" });
   });
 
