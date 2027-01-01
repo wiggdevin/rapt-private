@@ -210,7 +210,8 @@ describeWithDatabase("card-bound printing", (t) => {
       where table_schema = 'public' and table_name = $1 and grantee = 'rapt_app' and privilege_type = 'UPDATE'
       order by column_name`, [table])).rows.map((r) => r.column_name);
     expect(await writable("print_jobs")).toEqual(["attempts", "cost_cents", "delivered_at", "fulfillment_mode",
-      "last_error_code", "lease_expires_at", "lease_owner", "next_attempt_at", "shipped_at", "status", "submitted_at", "vendor_order_id"]);
+      "handed_over_at", "handover_sha256", "last_error_code", "lease_expires_at", "lease_owner", "next_attempt_at", "shipped_at",
+      "status", "submitted_at", "vendor_order_id", "withdraw_after", "withdrawal"]);
     expect(await writable("print_job_items")).toEqual(["artwork_sha256"]);
     const { id, copy, line } = await seed(false);
     await q("set role rapt_app");
