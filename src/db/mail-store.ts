@@ -48,8 +48,9 @@ export class PostgresMailSuppression extends MailStore implements MailSuppressio
 
   /**
    * Rejects once the claim is over, because the lease ran out, or the buyer or the order was erased. False would say
-   * that the address is suppressed, and that is final. And everything that the claim checked is checked again, because the mailer may have waited since: the buyer
-   * still has this address, and nothing holds the order back. If that fails, the row is canceled, and the answer is false.
+   * that the address is suppressed, and that is final. And everything that the claim checked is checked again, because
+   * the mailer may have waited since: the buyer still has this address, and nothing holds the order back. If that fails,
+   * the row is canceled, and the answer is false.
    *
    * All of it stays locked until the request has begun. An erasure or a refund that comes at that moment tries again.
    */
@@ -164,7 +165,8 @@ export type MailEnqueue = Pick<typeof mail.$inferInsert,
 > & { orderId: string; orderGeneration: number; recipientEmail: string };
 
 type ClaimOptions = {
-  nowMs: number;
+  /** Takes nothing that is due later than this. Without it, the database's clock alone decides. */
+  nowMs?: number;
   leaseMs: number;
   /** Bound on non-permanent ineligible rows skipped in a single `claimNext` scan. Defaults to 25. */
   maxSkips?: number;
@@ -347,10 +349,10 @@ export class PostgresMailOutbox extends MailStore {
     skipped: string[] = [],
     onPicked?: (picked: PickedMail | undefined) => void,
   ): Promise<MailDeliveryClaim | null> {
-    if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isSafeInteger(leaseMs) || leaseMs <= 0 ||
-        nowMs + leaseMs >= Date.UTC(10000, 0)) throw new DatabaseUsageError("Invalid mail lease times");
+    if (!Number.isSafeInteger(nowMs ?? 0) || (nowMs ?? 0) < 0 || !Number.isSafeInteger(leaseMs) || leaseMs <= 0 ||
+        (nowMs ?? 0) + leaseMs >= Date.UTC(10000, 0)) throw new DatabaseUsageError("Invalid mail lease times");
     // Include the whole requested millisecond (Postgres stores microseconds), capped by the server clock.
-    const due = sql`least(statement_timestamp(), to_timestamp(${nowMs}::double precision / 1000) + interval '999 microseconds')`;
+    const due = nowMs === undefined ? sql`statement_timestamp()` : sql`least(statement_timestamp(), to_timestamp(${nowMs}::double precision / 1000) + interval '999 microseconds')`;
     return this.database.withTransaction(async (tx) => {
       onPicked?.(undefined);
       const [before] = await tx.select({

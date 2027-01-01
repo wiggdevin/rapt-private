@@ -173,6 +173,21 @@ describeWithDatabase("outgoing mail", (t) => {
     expect(await run(job)).toBeNull();
   });
 
+  it("remembers every mail that waits for the outage, but not one that is on hold by now", async () => {
+    const [first, second] = [await queued(), await queued()];
+    answer = () => Response.json({ name: "missing_api_key" }, { status: 401 });
+    const job = open();
+    await failure(run(job));
+    await failure(run(job));
+    await new PostgresMailOutbox(t.database, KEY).cancel({ id: second.id });
+    expect(await failure(run(job))).toMatchObject({ failure: "mail_outage" });
+    await first.hold();
+    expect(await failure(run(job))).toMatchObject({ failure: "mail_outage" });
+    await force("update email_outbox set next_attempt_at = clock_timestamp() where id = $1", first.id);
+    expect(await run(job)).toMatchObject({ held: [{ mailId: first.id }] });
+    expect(await run(job)).toBeNull();
+  });
+
   /** While the mailer waits for a slot with the claim in hand. */
   const meanwhile = (then: () => Promise<unknown>) => {
     let asked = 0;
@@ -218,8 +233,6 @@ describeWithDatabase("outgoing mail", (t) => {
   it("goes by the database's clock when the worker's is wrong", async () => {
     for (const aheadMs of [5 * 60_000, -90 * 60_000]) {
       const { id } = await queued();
-      // A worker that is behind takes mail only when it thinks it is due.
-      await force("update email_outbox set next_attempt_at = now() - interval '2 hours' where id = $1", id);
       answer = () => Promise.reject(new Error("no answer"));
       const real = Date.now;
       const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + aheadMs);
@@ -271,6 +284,24 @@ describeWithDatabase("outgoing mail", (t) => {
     });
     expect((await rowOf(good.id)).status).toBe("sent");
     expect(await run()).toEqual({ sent: 1 });
+  });
+
+  it("goes on with the next mail when the buyer stays locked after the claim", async () => {
+    const [stuck, good] = [await queued(), await queued()];
+    await second(async (client) => {
+      const job = meanwhile(async () => {
+        await client.query("begin");
+        await client.query("select 1 from customers where id = $1 for update", [stuck.customerId]);
+      });
+      expect(await run(job)).toEqual({
+        sent: 1, notStoredCount: 1, notStored: [{ mailId: stuck.id, template: "order_confirmation", orderId: stuck.orderId }],
+      });
+      await client.query("rollback");
+    });
+    expect([(await rowOf(stuck.id)).status, (await rowOf(good.id)).status]).toEqual(["sending", "sent"]);
+    await force("update email_outbox set lease_expires_at = clock_timestamp() where id = $1", stuck.id);
+    expect(await run()).toEqual({ sent: 1 });
+    expect(requests.map(({ key }) => key)).toEqual([good, stuck].map(({ orderId }) => `order_confirmation/${orderId}`));
   });
 
   it("starts a request only for a live claim, and waits for a change to it that is under way", async () => {

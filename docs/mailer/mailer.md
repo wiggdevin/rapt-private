@@ -213,17 +213,19 @@ references only, so each mail is written from the order as it is when it is sent
   the row ends as `sent`, without the address.
 - **A claim that ran out** before the request sends nothing. The mail goes back into the outbox.
 - **A locked order or buyer** holds up its own mail only. The run goes on with the next one and looks at
-  this one again a minute later.
+  this one again a minute later. If the lock comes after the claim, the result cannot be stored: `notStored` names the
+  mail, and once its lease is over it is tried again under the same key.
 - **One confirmation for each order.** A row whose key is not the one that the template gives ends as `failed`, with
   `wrong_key`: the provider tells two mails apart by their keys only.
-- **Clocks.** The database's clock says how old a mail and its uncertainty are, and when its next try is.
+- **Clocks.** The database's clock says how old a mail and its uncertainty are, and when its next try is
+  due. A `Retry-After` that is a date counts from the `Date` of the same response.
 - **The buyer's own text.** If a template refuses the name or the address, for example a name with a web address in it,
   the confirmation goes out without both.
 - **A mail that cannot be written** stays `pending` for another try, with `render_refused` or a similar code, and fails
   after 7 days.
 - **An outage.** The run ends at the first mail that has to wait. The next run begins with the mail after it. A run that
-  finds nothing to send while that mail waits fails too, as `mail_outage`, until a mail was sent or that one is done
-  with. After 15 minutes without a good run the worker is unhealthy.
+  finds nothing to send while such mail waits fails too, as `mail_outage`, until a mail was sent or none of it is left.
+  Mail that was put on hold meanwhile no longer counts. After 15 minutes without a good run the worker is unhealthy.
 - **A second try with other words.** Resend refuses another text under the same key with `invalid_idempotent_request`.
   That can only happen if the order's address or our template changed between two tries, and it means that Resend has the
   first one. The row ends as `failed`, although the buyer probably has the mail.

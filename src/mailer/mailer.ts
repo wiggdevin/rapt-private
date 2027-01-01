@@ -273,7 +273,7 @@ export class ResendMailer {
     } catch {
       body = null;
     }
-    return classifyResendResponse(res.status, body, res.headers.get("retry-after"), this.now());
+    return classifyResendResponse(res.status, body, res.headers.get("retry-after"), Date.parse(res.headers.get("date") ?? "") || this.now());
   }
 
   private defer(
@@ -358,6 +358,7 @@ function classifyResendResponse(
   status: number,
   body: unknown,
   retryAfter: string | null,
+  /** The provider's own time if it gave one, because a `Retry-After` can be a date. */
   nowMs: number,
 ): Delivery {
   const field = (name: string): string | undefined => {

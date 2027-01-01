@@ -1,4 +1,5 @@
 import type { PlaneCDatabase } from "../db/client.js";
+import { isRetryableTransactionError } from "../db/errors.js";
 import { MAIL_BUSY, permanentClaimRefusals, PostgresMailOutbox, PostgresMailSuppression, type MailDeliveryClaim } from "../db/mail-store.js";
 import { orderConfirmationOf } from "../db/order-mail.js";
 import { EmailValidationError, renderEmail, SENDING_DOMAIN, type EmailSendConfig, type RenderedEmail } from "../emails/index.js";
@@ -79,7 +80,7 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
     const now = performance.now();
     for (const [id, until] of this.heldUntil) if (until <= now) this.heldUntil.delete(id);
     const claim = await this.outbox.claimNext({
-      nowMs, leaseMs, maxSkips: MAX_HELD, maxCancels: MAX_HELD, excludeIds: [...this.heldUntil.keys()],
+      leaseMs, maxSkips: MAX_HELD, maxCancels: MAX_HELD, excludeIds: [...this.heldUntil.keys()],
       onSkipped: (mailId, reason) => {
         if (permanentClaimRefusals.has(reason)) return void this.canceled.push({ mailId, reason });
         this.heldUntil.set(mailId, now + (reason === MAIL_BUSY ? MINUTE : HELD_FOR_MS));
@@ -175,7 +176,8 @@ const some = (name: string, entries: readonly JobFacts[]): JobFacts =>
  * same outage. It has its own time for another try, so the next run begins with the mail after it.
  *
  * With nothing else to send, a run finds the outbox empty until then. That says nothing about the outage, so those runs
- * count as failures too, until a mail was sent or the one that waits is done with.
+ * count as failures too, until a mail was sent or none of those that wait for it is left. One that is on hold by now
+ * waits for something else.
  */
 export function mailJob(database: PlaneCDatabase, emailHmacKey: Buffer, work: MailWork, { forMs, ...transport }: MailJobOptions): Job {
   const outbox = new OrderMailOutbox(database, emailHmacKey, sendConfigOf(work));
@@ -184,7 +186,7 @@ export function mailJob(database: PlaneCDatabase, emailHmacKey: Buffer, work: Ma
     outbox, suppression: outbox, log: (event) => void events.push(event),
   });
   let events: MailLogEvent[] = [];
-  let outage: { key: string; facts: JobFacts } | null = null;
+  const waiting = new Map<string, { key: string; facts: JobFacts }>();
   return {
     name: "mail-send", everyMs: 5 * SECOND, overdueAfterMs: 15 * MINUTE,
     async run(signal) {
@@ -193,6 +195,7 @@ export function mailJob(database: PlaneCDatabase, emailHmacKey: Buffer, work: Ma
       outbox.canceled = [];
       const notSent: JobFacts[] = [];
       const leaseLost: JobFacts[] = [];
+      const notStored: JobFacts[] = [];
       const counts: Record<string, number> = {};
       const count = (name: string) => (counts[name] = (counts[name] ?? 0) + 1);
       let waits = false;
@@ -203,31 +206,43 @@ export function mailJob(database: PlaneCDatabase, emailHmacKey: Buffer, work: Ma
           if (!result) break;
           for (const { status } of events) if (status === "retrying") count("retried");
           const last = events.at(-1);
+          const mailId = outbox.claimed?.mailId ?? "";
+          waiting.delete(mailId);
           const httpStatus = last?.httpStatus === undefined ? {} : { httpStatus: last.httpStatus };
           if (result.status === "failed" && result.code === "canceled") {
-            outbox.canceled.push({ mailId: outbox.claimed?.mailId ?? "", reason: "erased_or_ineligible" });
+            outbox.canceled.push({ mailId, reason: "erased_or_ineligible" });
           } else if (last?.code === "lease_lost") {
             // What is stored now is another worker's result, so that one reports it.
             leaseLost.push({ ...outbox.claimed, stored: result.status, ...httpStatus });
           } else if (result.status === "deferred") {
             waits = true;
             notSent.push({ ...outbox.claimed, failure: result.code, ...httpStatus });
-            outage = { key: outbox.claimedKey, facts: { failure: result.code, ...httpStatus } };
+            waiting.set(mailId, { key: outbox.claimedKey, facts: { failure: result.code, ...httpStatus } });
           } else if (result.status === "failed") {
             notSent.push({ ...outbox.claimed, failure: result.code, final: true, ...httpStatus });
           } else {
             count(result.status);
-            if (result.status === "sent") outage = null;
+            if (result.status === "sent") waiting.clear();
           }
         } catch (error) {
+          if (outbox.claimed && isRetryableTransactionError(error)) {
+            // Somebody had the buyer or the order all through the retries. The lease runs out, and then the mail is tried
+            // again under the same key. The one after it need not wait for that.
+            notStored.push({ ...outbox.claimed });
+            continue;
+          }
           if (!(error instanceof NotRendered)) throw error;
+          waiting.delete(outbox.claimed?.mailId ?? "");
           notSent.push({ ...outbox.claimed, failure: error.code });
         }
       }
-      const facts = { ...counts, ...some("held", outbox.held), ...some("canceled", outbox.canceled), ...some("leaseLost", leaseLost), ...some("notSent", notSent) };
+      const facts = { ...counts, ...some("held", outbox.held), ...some("canceled", outbox.canceled), ...some("leaseLost", leaseLost), ...some("notStored", notStored), ...some("notSent", notSent) };
       if (notSent.length > 0) throw new JobFailure({ failure: "mail_not_sent", ...facts });
-      if (outage && (await outbox.state(outage.key, Date.now()))?.state !== "pending") outage = null;
-      if (outage) throw new JobFailure({ failure: "mail_outage", outage: outage.facts, ...facts });
+      for (const { mailId, reason } of outbox.held) if (reason !== MAIL_BUSY) waiting.delete(mailId);
+      for (const [mailId, { key, facts: outage }] of waiting) {
+        if ((await outbox.state(key, Date.now()))?.state === "pending") throw new JobFailure({ failure: "mail_outage", outage, ...facts });
+        waiting.delete(mailId);
+      }
       return Object.keys(facts).length > 0 ? facts : null;
     },
   };

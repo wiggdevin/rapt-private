@@ -149,6 +149,11 @@ describe("Resend mailer", () => {
     const dated = setup([error(429, "rate_limit_exceeded", { "retry-after": date })]);
     await dated.mailer.send(message);
     expect(dated.waits).toEqual([6000]);
+    // By the provider's clock, when that one is an hour behind ours.
+    const at = (ms: number) => new Date(T0 - 3_600_000 + ms).toUTCString();
+    const behind = setup([error(429, "rate_limit_exceeded", { date: at(0), "retry-after": at(7_000) })]);
+    await behind.mailer.send(message);
+    expect(behind.waits).toEqual([8000]);
     const down = setup([error(503, "service_unavailable", { "retry-after": "5" })]);
     await down.mailer.send(message);
     expect(down.waits).toEqual([6000]);
