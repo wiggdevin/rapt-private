@@ -62,8 +62,8 @@ await fence.confirmExternalDeletion({ orderId, copyId, confirmedBy, evidenceRef 
 await fence.scanForOrphans(); // on a schedule, at least daily
 ```
 
-**The fence starts no timers.** Something has to call the later steps. `horizonExpiresAtMs` is in the result of the
-first one. The second sweep refuses an ACTIVE order, so a stray retry cannot start a deletion.
+**The fence starts no timers.** [The worker](#who-calls-the-steps) calls the later steps. `horizonExpiresAtMs` is in the
+result of the first one. The second sweep refuses an ACTIVE order, so a stray retry cannot start a deletion.
 
 A crash, a lost connection or a storage error between two steps loses nothing: call the same method again. The same holds
 when `PostgresDeletionStore` refuses a step with `deletion_time`, because the clock of the database went back. The one
@@ -99,6 +99,42 @@ answers again. There is no need to wait. Another promotion gets another id and d
 
 **A copy whose answer was lost** is released right away, although storage may still finish the copy. Only
 `maxJobRuntimeSeconds` covers that case.
+
+## Who calls the steps
+
+- **Only the owner starts a deletion,** with `POST /api/staff/orders/delete` and after seeing what it ends. No refund,
+  erased customer or order status does. Buyers are grouped by an address that nobody verified, and a refund can still
+  fail later.
+- **The worker's job `order-deletions` does the rest,** once a minute: `DELETE_ORDER` in the ledger, the first sweep, the
+  closed list, the second sweep and both mails. It logs orders that wait for something other than time under `waiting`.
+- **The list of copies can be closed at once.** Print jobs and print links add their copy before they leave, and both need
+  an ACTIVE order.
+- **Nothing calls `confirmExternalDeletion` or `scanForOrphans` yet.** So a receipt with a copy elsewhere stays
+  PROVISIONAL, and a file that turns up later is not found.
+
+## Which bucket
+
+An empty listing is the proof of a deletion, and the wrong bucket is empty too. So each bucket carries the name of one
+database: a single file under `identity/`, which no sweep touches. The database has the same name in
+`media_bucket_identity`, where the application can only read it.
+
+`IdentifiedMediaBucket` compares the two before every listing, removal and copy, through the client that does the work.
+Artwork for print is written only after the same file was found. Otherwise `WrongBucketError` stops the step:
+
+| `code` | Meaning |
+|---|---|
+| `bucket_not_bound` | The database names no bucket yet |
+| `wrong_bucket` | The bucket has no name, another one, or more than one. Check the settings. Never copy the file over |
+
+Bind them once per database, before the first media is stored, with the four R2 settings and the `DATABASE_DIRECT_URL` of
+the database's owner:
+
+```sh
+npm run media:bind
+```
+
+It can be repeated after a failure. It refuses a bucket that has media or another name, and a database that belongs to
+another bucket. A moved bucket therefore needs a decision by a person. Nobody has run it against R2 yet.
 
 ## Buckets
 

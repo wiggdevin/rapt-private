@@ -5,11 +5,13 @@ import {
 } from "../auth/index.js";
 import { json } from "../auth/principal.js";
 import {
-  customers, DatabaseBusyError, emailAddressHmac, type PlaneCDatabase, type PlaneCTransaction,
+  customers, DatabaseBusyError, emailAddressHmac, newId, type PlaneCDatabase, type PlaneCTransaction,
+  PostgresDeletionRequests,
   PostgresMailWebhookStore, PostgresOrderCommands, PostgresPrintStore, PostgresStorefrontOrders, PostgresWebhookInbox, safeDbError, StorefrontOrderError, writeAudit,
 } from "../db/index.js";
-import { readFencedOrder } from "../db/deletion-store.js";
-import { OPAQUE_ID } from "../db/schema/columns.js";
+import { addExternalCopy, readFencedOrder } from "../db/deletion-store.js";
+import { HEX64, OPAQUE_ID } from "../db/schema/columns.js";
+import { DEFAULT_DELETION_HORIZON_LIMITS, effectiveHorizonMs } from "../deletion/horizon.js";
 import { MediaLinkRefusedError, MediaLinkSigner } from "../edge/media-links.js";
 import { MailWebhookError, ResendWebhookHandler } from "../mailer/webhook.js";
 import {
@@ -22,6 +24,7 @@ import type { ServerConfig } from "./config.js";
 export const STAFF_ROUTES = [
   { method: "POST", path: "/api/staff/media-links/playback", action: "media.playback" },
   { method: "POST", path: "/api/staff/media-links/print", action: "media.print" },
+  { method: "POST", path: "/api/staff/orders/delete", action: "orders.delete" },
   { method: "POST", path: "/api/staff/orders/erase", action: "orders.erase" },
   { method: "POST", path: "/api/staff/print-jobs/next", action: "print.claim" },
   { method: "POST", path: "/api/staff/print-jobs/cancel", action: "print.cancel" },
@@ -46,6 +49,8 @@ const statusInput = z.strictObject({ sessionId: z.string().regex(/^cs_[A-Za-z0-9
 /** What `crypto.randomUUID()` gives. Nothing shorter: who knows the key can open the checkout page. */
 const IDEMPOTENCY_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_STOREFRONT_BODY_BYTES = 16 * 1024;
+/** `confirm` is what the answer without it gave. */
+const deleteInput = z.strictObject({ orderId: OrderIdSchema, confirm: z.string().regex(HEX64).optional() });
 const eraseInput = z.strictObject({ customerId: id });
 const cancelInput = z.strictObject({ id });
 
@@ -150,9 +155,22 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
           await tx.execute(sql`select rapt_media_check(${link.orderId}, ${order.orderGeneration}, null)`);
           const signer = new MediaLinkSigner({ ...config.media, orders: { getOrder } });
           const signed = await signer.sign({ ...link, use });
+          // Whoever has a print link can keep the file, and storage does not say whether they do. So each link counts as a
+          // copy that somebody has to confirm, and a deletion says so until then.
+          const copyId = use === "print" ? newId("sheet") : undefined;
+          if (copyId) await addExternalCopy(tx, link.orderId, { copyId, kind: "downloaded_print_composite" });
           await writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "order", id: link.orderId } });
-          return json(signed);
+          return json({ ...signed, ...(copyId && { copyId }) });
         });
+      }
+      case "orders.delete": {
+        const { orderId, confirm } = await input(request, deleteInput);
+        const horizonMs = effectiveHorizonMs(DEFAULT_DELETION_HORIZON_LIMITS, config.maxGrantHorizonMs);
+        const answer = await new PostgresDeletionRequests(database, horizonMs).request(orderId, confirm, {
+          authorize, onStart: (tx) => writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "order", id: orderId } }),
+        });
+        if (!answer) return notFound();
+        return json(answer, answer.result === "changed" ? 409 : 200);
       }
       case "orders.erase": {
         const { customerId } = await input(request, eraseInput);

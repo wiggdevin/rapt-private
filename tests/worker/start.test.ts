@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cardWorkOf, runWorker } from "../../src/worker/index.js";
+import { cardWorkOf, deletionWorkOf, runWorker } from "../../src/worker/index.js";
 
 const ledger = { record: async () => {} };
 const cardMasterKey = Buffer.alloc(32, 2);
@@ -30,4 +30,13 @@ it("says by name what is missing, and never a value", async () => {
   expect(printed).toHaveLength(1);
   expect(String(printed[0])).toMatch(/^The worker could not start: ServerConfigError: .*STRIPE_LIVEMODE/);
   expect(String(printed[0])).not.toContain("secret-value");
+});
+
+it("deletes media only with both the bucket and the ledger", () => {
+  const media = { accountId: "local", bucket: "test-media", credentials: { accessKeyId: "a", secretAccessKey: "b" } };
+  const deletions = async () => ({ ledgerSeq: 1, headHash: "a".repeat(64) });
+  expect(deletionWorkOf({ media: null }, {})).toBeUndefined();
+  expect(deletionWorkOf({ media }, {})).toBeUndefined();
+  expect(deletionWorkOf({ media: null }, { deletions })).toBeUndefined();
+  expect(deletionWorkOf({ media }, { deletions })).toMatchObject({ append: deletions, media: expect.anything() });
 });

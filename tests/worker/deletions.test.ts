@@ -1,0 +1,345 @@
+import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import type { AppendDeleteOrder } from "../../src/db/deletion-store.js";
+import { emailAddressHmac, PostgresDeletionRequests, PostgresDeletionStore, PostgresPrintStore } from "../../src/db/index.js";
+import { PostgresDeletionWork } from "../../src/db/deletion-work.js";
+import { identityKeyOf } from "../../src/deletion/bucket-identity.js";
+import { DEFAULT_DELETION_HORIZON_LIMITS, effectiveHorizonMs, InMemoryMediaBucket, RaceFreeDeletionFence, type StoredMedia } from "../../src/deletion/fence.js";
+import { BucketError } from "../../src/deletion/s3-bucket.js";
+import { MAX_GRANT_HORIZON_MS } from "../../src/server/config.js";
+import { createWorkerJobs } from "../../src/worker/jobs.js";
+import { mailJob } from "../../src/worker/mail.js";
+import { JobFailure, type JobFacts } from "../../src/worker/runner.js";
+import { replaceClock, TestLedger } from "../db/deletion-fixture.js";
+import { insert, pay, seedCustomer, seedOrder, seedPrintable, sha256 } from "../db/fixtures.js";
+import { describeWithDatabase } from "../db/support.js";
+
+const QUIET = new AbortController().signal;
+const KEY = Buffer.alloc(32, 1);
+const IDENTITY = "a".repeat(64);
+const HORIZON = effectiveHorizonMs(DEFAULT_DELETION_HORIZON_LIMITS, MAX_GRANT_HORIZON_MS);
+const hooks = { authorize: async () => {}, onStart: async () => {} };
+
+describeWithDatabase("deletions", (t) => {
+  const q = async (text: string, ...values: unknown[]) => (await t.sql.query(text, values)).rows;
+  /** The application cannot remove these. */
+  const asOwner = (text: string) => q("set session_replication_role = replica").then(() => q(text)).finally(() => q("set session_replication_role = origin"));
+  let setClock: (now: Date | string) => Promise<void>;
+  let now = 0;
+  const pass = async (ms: number) => setClock(new Date(now += ms));
+  let media: InMemoryMediaBucket;
+  let ledger: TestLedger;
+  let append: AppendDeleteOrder;
+
+  beforeAll(async () => {
+    setClock = await replaceClock(t);
+    await insert(t.sql, "media_bucket_identity", { identity: IDENTITY, bucket_sha256: sha256("bucket") });
+  });
+  beforeEach(async () => {
+    now = Date.now();
+    await pass(0);
+    media = new InMemoryMediaBucket();
+    await media.putObject(identityKeyOf(IDENTITY), "x");
+    ledger = new TestLedger();
+    append = ledger.append();
+    // Only what a test starts itself is due.
+    await asOwner("delete from email_outbox; delete from orders; delete from order_fences");
+  });
+
+  const jobs = (extra: object = {}) => createWorkerJobs({
+    database: t.database, restricting: {}, config: { emailHmacKey: KEY, callTimeoutMs: 1_000, livemode: false, sessionIdleMinutes: 30 },
+    deletions: { media, append: (...entry: Parameters<AppendDeleteOrder>) => append(...entry) }, ...extra,
+  } as unknown as Parameters<typeof createWorkerJobs>[0]);
+  const job = () => jobs().find(({ name }) => name === "order-deletions")!;
+  const run = () => job().run(QUIET);
+  const failureOf = (running: Promise<unknown>): Promise<JobFacts> =>
+    running.then(() => { throw new Error("The run was good"); }, (error: unknown) => {
+      if (error instanceof JobFailure) return error.facts;
+      throw error;
+    });
+  const store = () => new PostgresDeletionStore(t.database, append);
+  const filesOf = async (orderId: string) => (await media.keys()).filter((key) => key.includes(orderId));
+  const mailOf = (orderId: string) => q("select idempotency_key as key, status from email_outbox where order_id = $1 order by created_at, id", orderId);
+
+  /** A paid order with a file under each root. */
+  async function withMedia(overrides: Record<string, unknown> = {}) {
+    const orderId = await seedOrder(t.sql, { lines: 1, ...overrides });
+    await pay(t.sql, orderId);
+    for (const root of ["orders", "staging", "tmp"]) await media.putObject(`${root}/${orderId}/file.jpg`, "x");
+    return orderId;
+  }
+  /** As the owner does it: look, then confirm. */
+  async function startedByOwner(orderId: string) {
+    const requests = new PostgresDeletionRequests(t.database, HORIZON);
+    const look = await requests.request(orderId, undefined, hooks);
+    if (look?.result !== "preview") throw new Error("There is nothing to confirm");
+    expect(await requests.request(orderId, look.confirm, hooks)).toMatchObject({ result: "started", state: "DELETING" });
+  }
+  const begun = async (overrides?: Record<string, unknown>) => {
+    const orderId = await withMedia(overrides);
+    await startedByOwner(orderId);
+    return orderId;
+  };
+
+  it("removes everything, waits for the horizon, removes what came late and tells the buyer twice", async () => {
+    const orderId = await begun();
+    const other = await withMedia();
+    expect(await run()).toEqual({ started: 1, told: 1 });
+    expect(await filesOf(orderId)).toEqual([]);
+    expect(ledger.generationsOf(orderId)).toEqual([[2], [2]]);
+    expect(await run()).toBeNull();
+
+    await pass(HORIZON - 1);
+    expect(await run()).toBeNull();
+    await media.putObject(`staging/${orderId}/late.jpg`, "x");
+    media.startMultipartUpload(`staging/${orderId}/later.jpg`);
+    await pass(1);
+    expect(await run()).toEqual({ finished: 1, told: 1 });
+    expect(await filesOf(orderId)).toEqual([]);
+    expect(await filesOf(other)).toHaveLength(3);
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "FINAL", horizonSatisfied: true });
+    expect(await mailOf(orderId)).toEqual([
+      // Nobody sent it in time, and then it was no longer true.
+      { key: `deletion_request_received/${orderId}`, status: "canceled" },
+      { key: `deletion_receipt/del-${orderId}-g2/final`, status: "pending" },
+    ]);
+    expect(await run()).toBeNull();
+  });
+
+  it("sends both mails with what is known then, and without a name that the templates refuse", async () => {
+    const sent: { subject: string; text: string }[] = [];
+    const send = async () => mailJob(t.database, KEY, { apiKey: `re_${"a".repeat(24)}`, replyTo: "help@example.test" }, {
+      forMs: 5_000, sleep: async () => {},
+      rateLimiter: { take: () => 0 },
+      fetch: async (_url, init) => {
+        sent.push(JSON.parse(String(init!.body)));
+        return new Response(JSON.stringify({ id: `mail-${sent.length}` }), { status: 200, headers: { "content-type": "application/json" } });
+      },
+    }).run(QUIET);
+    const orderId = await withMedia({ customer_id: await seedCustomer(t.sql, { name: "https://example.test/x" }) });
+    await q("insert into external_copies (order_id, copy_id, kind, registered_at) values ($1, $2, 'print_vendor', date_trunc('milliseconds', rapt_deletion_clock()))", orderId, `copy-${orderId}`);
+    await startedByOwner(orderId);
+    await run();
+    await send();
+    await pass(HORIZON);
+    expect(await run()).toMatchObject({ finished: 1, told: 1 });
+    await send();
+    expect(sent.map(({ subject }) => subject)).toEqual([
+      `Media deletion started for order ${orderId}`, `Deletion receipt for order ${orderId} (provisional)`,
+    ]);
+    expect(sent[0]!.text).toContain("Our storage: Not yet verified empty");
+    expect(sent[1]!.text).toContain("Print partner: Not yet confirmed deleted");
+    for (const { text } of sent) expect(text).not.toContain("example.test/x");
+    expect((await mailOf(orderId)).map(({ status }) => status)).toEqual(["sent", "sent"]);
+  });
+
+  it("never starts a deletion, whatever became of the order", async () => {
+    const orderId = await withMedia();
+    await q("update orders set status = 'canceled' where id = $1", orderId);
+    expect(await run()).toBeNull();
+    expect(await store().getOrder(orderId)).toMatchObject({ deletionState: "ACTIVE" });
+    expect(await filesOf(orderId)).toHaveLength(3);
+  });
+
+  it("starts none even if it is handed an order that nobody confirmed", async () => {
+    const orderId = await withMedia();
+    const due = vi.spyOn(PostgresDeletionWork.prototype, "due").mockImplementation(async ({ only, without = [] }) => only || without.includes(orderId) ? [] : [orderId]);
+    try {
+      await run();
+      expect(due).toHaveBeenCalled();
+    } finally {
+      due.mockRestore();
+    }
+    expect(await store().getOrder(orderId)).toMatchObject({ deletionState: "ACTIVE" });
+  });
+
+  it("is started by nobody who lost the right to, even with the right answer", async () => {
+    const orderId = await withMedia();
+    const requests = new PostgresDeletionRequests(t.database, HORIZON);
+    const look = await requests.request(orderId, undefined, hooks);
+    if (look?.result !== "preview") throw new Error("There is nothing to confirm");
+    const authorize = async () => { throw new Error("no longer allowed"); };
+    await expect(requests.request(orderId, look.confirm, { ...hooks, authorize })).rejects.toThrow("no longer allowed");
+    expect(await store().getOrder(orderId)).toMatchObject({ deletionState: "ACTIVE" });
+  });
+
+  it("waits for the longest print link, also after a start with a shorter horizon", async () => {
+    const orderId = await withMedia();
+    await store().beginDeletion({ orderId, horizonMs: 1_000 });
+    await run();
+    const order = await store().getOrder(orderId);
+    expect(order!.horizonExpiresAtMs! - order!.deletionStartedAtMs!).toBeGreaterThanOrEqual(HORIZON);
+  });
+
+  it("sends no second receipt by itself when a final one had to be corrected", async () => {
+    const orderId = await begun();
+    await run();
+    await pass(HORIZON);
+    expect(await run()).toMatchObject({ finished: 1, told: 1 });
+    await media.putObject(`orders/${orderId}/back.jpg`, "x");
+    const fence = new RaceFreeDeletionFence({ media, others: [] }, store(), { maxGrantHorizonMs: MAX_GRANT_HORIZON_MS });
+    await pass(1_000);
+    expect(await fence.scanForOrphans()).toMatchObject({ cleaned: [orderId] });
+    await pass(1_000);
+    expect(await fence.finalizeSweepAndIssueReceipt({ orderId })).toMatchObject({ status: "FINAL", correctsRevision: expect.any(Number) });
+    // As if the first one had never been queued: its key would hide the correction.
+    await asOwner("delete from email_outbox");
+    expect(await run()).toBeNull();
+  });
+
+  it("neither lists nor removes in a bucket that is not the one of this database", async () => {
+    const orderId = await begun();
+    const right = media;
+    const marks: Record<string, string[]> = {
+      none: [], another: ["b".repeat(64)], both: [IDENTITY, "b".repeat(64)],
+    };
+    for (const identities of Object.values(marks)) {
+      media = new InMemoryMediaBucket();
+      for (const identity of identities) await media.putObject(identityKeyOf(identity), "x");
+      await media.putObject(`orders/${orderId}/file.jpg`, "x");
+      expect(await failureOf(run())).toMatchObject({ failure: "orders_failed", failed: [{ orderId, failure: "wrong_bucket" }] });
+      expect(await filesOf(orderId)).toHaveLength(1);
+    }
+    // An unfinished upload under that name is not the mark.
+    media = new InMemoryMediaBucket();
+    media.startMultipartUpload(identityKeyOf(IDENTITY));
+    expect(await failureOf(run())).toMatchObject({ failed: [{ failure: "wrong_bucket" }] });
+    expect(await store().listSweeps(orderId)).not.toContainEqual(expect.objectContaining({ result: expect.anything() }));
+
+    media = right;
+    expect(await run()).toMatchObject({ started: 1 });
+  });
+
+  it("does nothing in a database that no bucket was bound to", async () => {
+    const orderId = await begun();
+    await asOwner("delete from media_bucket_identity");
+    try {
+      expect(await failureOf(run())).toMatchObject({ failed: [{ orderId, failure: "bucket_not_bound" }] });
+      expect(await filesOf(orderId)).toHaveLength(3);
+    } finally {
+      await insert(t.sql, "media_bucket_identity", { identity: IDENTITY, bucket_sha256: sha256("bucket") });
+    }
+  });
+
+  it("removes nothing before both logs have the deletion, and still tells the buyers", async () => {
+    const orderId = await begun();
+    const works = append;
+    append = async () => { throw new Error("secret of the ledger"); };
+    const failure = await failureOf(run());
+    expect(failure).toMatchObject({ failure: "orders_failed", told: 1, failed: [{ orderId }] });
+    expect(JSON.stringify(failure)).not.toContain("secret");
+    expect(await filesOf(orderId)).toHaveLength(3);
+    append = works;
+    expect(await run()).toEqual({ started: 1 });
+  });
+
+  it("one order that fails keeps no other, and a file that stays is no finished sweep", async () => {
+    const [stuck, fine] = [await begun(), await begun()];
+    const remove = media.removeMedia.bind(media);
+    media.removeMedia = async (items: readonly StoredMedia[]) => {
+      if (items.some(({ key }) => key.includes(stuck))) throw new BucketError("remove", 503, "SlowDown");
+      await remove(items);
+    };
+    expect(await failureOf(run())).toMatchObject({
+      started: 1, told: 2, failedCount: 1,
+      failed: [{ orderId: stuck, failure: "deletion_media_remains", cause: { failure: "bucket_remove", status: 503, code: "SlowDown" } }],
+    });
+    expect(await store().getOrder(fine)).toHaveProperty("firstSweepDoneAtMs", expect.any(Number));
+    expect((await store().getOrder(stuck))?.firstSweepDoneAtMs).toBeUndefined();
+    media.removeMedia = remove;
+    expect(await run()).toEqual({ started: 1 });
+  });
+
+  it("names what a deletion waits for, and goes on once that is over", async () => {
+    const orderId = await withMedia();
+    const finalKey = `orders/${orderId}/late.jpg`;
+    expect(await store().registerPromotion({ orderId, generation: 1, promotionId: "promotion-1", finalKey })).toMatchObject({ ok: true });
+    await startedByOwner(orderId);
+    expect(await run()).toEqual({ started: 1, told: 1 });
+    await pass(HORIZON);
+    expect(await run()).toEqual({ waiting: [{ orderId, reason: "promotions_in_flight" }], waitingCount: 1 });
+    await media.putObject(finalKey, "x");
+    await store().releasePromotion(orderId, "promotion-1");
+    expect(await run()).toMatchObject({ finished: 1 });
+    expect(await filesOf(orderId)).toEqual([]);
+  });
+
+  it("goes on after a stop between any two steps", async () => {
+    const orderId = await begun();
+    for (const at of ["ledger", "first sweep", "second sweep"]) {
+      const stop = new AbortController();
+      if (at === "ledger") {
+        const works = append;
+        append = async (...entry) => { stop.abort(); append = works; return works(...entry); };
+      } else {
+        const list = media.listMedia.bind(media);
+        media.listMedia = (prefix) => { stop.abort(); return list(prefix); };
+        if (at === "second sweep") await pass(HORIZON);
+      }
+      await job().run(stop.signal);
+      if (at !== "ledger") media.listMedia = InMemoryMediaBucket.prototype.listMedia.bind(media);
+    }
+    await run();
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "FINAL" });
+    expect(await filesOf(orderId)).toEqual([]);
+  });
+
+  it("gives one result when two workers do the same", async () => {
+    const orderIds = [await begun(), await begun(), await begun()];
+    await Promise.all([run(), run()]);
+    await pass(HORIZON);
+    await Promise.all([run(), run()]);
+    for (const orderId of orderIds) {
+      expect(await store().getReceipt(orderId)).toMatchObject({ status: "FINAL" });
+      expect(ledger.generationsOf(orderId)).toEqual([[2], [2]]);
+      expect((await mailOf(orderId)).map(({ key }) => key)).toEqual([`deletion_request_received/${orderId}`, `deletion_receipt/del-${orderId}-g2/final`]);
+    }
+  });
+
+  it("finishes without a mail for an erased buyer, and asks once about a blocked address", async () => {
+    const gone = await withMedia();
+    const [buyer] = await q("select c.id, c.email from customers c join orders o on o.customer_id = c.id where o.id = $1", gone);
+    await startedByOwner(gone);
+    await q("select rapt_erase_customer($1, $2)", buyer.id, emailAddressHmac(buyer.email, KEY));
+    const blocked = await begun();
+    const [{ email }] = await q("select c.email from customers c join orders o on o.customer_id = c.id where o.id = $1", blocked);
+    await insert(t.sql, "email_suppressions", { email_hmac_hex: emailAddressHmac(email, KEY), reason: "manual" });
+    expect(await run()).toEqual({ started: 2 });
+    await pass(HORIZON);
+    expect(await run()).toEqual({ finished: 2 });
+    for (const orderId of [gone, blocked]) expect(await mailOf(orderId)).toEqual([]);
+  });
+
+  it("goes on through a dispute and with a job at the printer, whose copy stays open", async () => {
+    const { job: print } = await seedPrintable(t.sql);
+    const { orderId } = print;
+    const queue = new PostgresPrintStore(t.database);
+    await queue.enqueuePrintJob(print as never);
+    expect(await queue.claimNextPrintJob({ leaseOwner: "worker", leaseMs: 60_000 })).toMatchObject({ id: print.id, status: "submitting" });
+    await q("insert into external_copies (order_id, copy_id, kind, registered_at) values ($1, $2, 'print_vendor', date_trunc('milliseconds', rapt_deletion_clock()))", orderId, print.id);
+    await startedByOwner(orderId);
+    expect(await run()).toMatchObject({ started: 1 });
+    const [payment] = await q("select stripe_payment_intent_id as intent, stripe_charge_id as charge from payments where order_id = $1", orderId);
+    await insert(t.sql, "payment_restrictions", { stripe_charge_id: payment.charge, hold: "dispute" });
+    await pass(HORIZON);
+    expect(await run()).toMatchObject({ finished: 1 });
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", horizonSatisfied: true, externalCopies: { print_vendor: "outstanding" } });
+  });
+
+  it("leaves the other jobs working in a database that has no place for the bucket yet", async () => {
+    await q("alter table media_bucket_identity rename to not_there_yet");
+    try {
+      const others = jobs({ deletions: undefined }).filter(({ name }) => name.startsWith("orders-") || name === "mail-expire" || name === "sign-in-cleanup");
+      expect(others).toHaveLength(5);
+      for (const other of others) await other.run(QUIET);
+    } finally {
+      await q("alter table not_there_yet rename to media_bucket_identity");
+    }
+  });
+
+  it("is not there without the bucket and the ledger, and then nothing may be printed either", () => {
+    const names = (extra: object) => jobs(extra).map(({ name }) => name);
+    expect(names({})).toContain("order-deletions");
+    expect(names({ deletions: undefined })).not.toContain("order-deletions");
+    expect(() => jobs({ deletions: undefined, cards: { print: { files: {} } } })).toThrow("Printing needs the deletions");
+  });
+});

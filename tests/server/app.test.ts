@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { request } from "node:http";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createEnrollmentInvite, createPlaneCAuth } from "../../src/auth/index.js";
 import { runAgentDenialDrill } from "../../src/auth/testing.js";
 import { PlaneCDatabase } from "../../src/db/client.js";
@@ -10,7 +10,7 @@ import { ServerConfigError, serverConfigFromEnv } from "../../src/server/config.
 import { startupFailure } from "../../src/server/index.js";
 import { FakeStripeApi, MAX_WEBHOOK_BODY_BYTES, StripeInboxProcessor, StripeWebhookIntake, systemClock } from "../../src/stripe/index.js";
 import { bootstrap, Browser, ORIGIN } from "../auth/support.js";
-import { pay, seedCustomer, seedOrder, seedPrintable, uid } from "../db/fixtures.js";
+import { insert, pay, seedCustomer, seedOrder, seedPrintable, uid } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
 import { harness, observe, signatureHeader, stripeEvent, WEBHOOK_CONFIG } from "../stripe/support.js";
 import { environment, openServer, post, shop, signedBounce, signedStripe } from "./support.js";
@@ -285,7 +285,7 @@ describeWithDatabase("Plane C HTTP", (t) => {
     await pay(t.sql, orderId);
     const body = action === "orders.erase" ? { customerId: await seedCustomer(t.sql) }
       : action === "print.cancel" ? { id: uid("print") }
-        : action === "print.claim" ? {} : { orderId, filename: "card.png" };
+        : action === "print.claim" ? {} : action === "orders.delete" ? { orderId } : { orderId, filename: "card.png" };
     const direct = t.open({});
     try {
       const result = await runAgentDenialDrill({
@@ -293,7 +293,7 @@ describeWithDatabase("Plane C HTTP", (t) => {
         createRequest: () => new Request(ORIGIN + path, post(body)),
       });
       expect(result.denied).toEqual(expect.arrayContaining(["agent with a session", "no identity", "disabled person"]));
-      if (action === "orders.erase") expect(result.denied).toContain("person without the role");
+      if (action === "orders.erase" || action === "orders.delete") expect(result.denied).toContain("person without the role");
     } finally {
       await direct.close();
     }
@@ -349,5 +349,114 @@ describeWithDatabase("Plane C print jobs", (t) => {
       expect(await cancel(id)).toEqual({ canceled: true, previousStatus, vendorCancellationNeeded: previousStatus !== "queued" });
       expect(await cancel(id)).toEqual({ canceled: false });
     }
+  });
+});
+
+describeWithDatabase("Plane C deletions", (t) => {
+  let http: Awaited<ReturnType<typeof openServer>>;
+  let browser: Browser;
+  beforeAll(async () => {
+    http = await openServer(t);
+    browser = new Browser(http.browser);
+    expect((await browser.enroll(await bootstrap(t))).status).toBe(200);
+    expect((await browser.signIn()).status).toBe(200);
+  });
+  afterAll(async () => { await http?.close(); });
+
+  const q = async (text: string, ...values: unknown[]) => (await t.sql.query(text, values)).rows;
+  const ask = async (path: string, body: unknown) => {
+    const reply = await http.send(`/api/staff/${path}`, { ...post(body), headers: browser.request("POST", "/session").headers });
+    return { status: reply.status, body: await reply.json() };
+  };
+  const remove = (body: unknown) => ask("orders/delete", body);
+  const stateOf = async (orderId: string) => (await q("select deletion_state as s from order_fences where order_id = $1", orderId))[0].s;
+  const audits = (orderId: string) => q("select action from audit_log where target_id = $1 and action = 'orders.delete'", orderId);
+  const nothing = { cardsThatStopPlaying: 0, unsentMail: [], printJobs: [], openDisputes: [], copiesElsewhere: [] };
+
+  it("shows what would be lost, and starts only once that was confirmed", async () => {
+    const { job } = await seedPrintable(t.sql);
+    const { orderId } = job;
+    await new PostgresPrintStore(http.deps.database).enqueuePrintJob(job);
+    const [{ stripe_charge_id: charge, stripe_payment_intent_id: intent }] = await q("select * from payments where order_id = $1", orderId);
+    const dispute = (status: string) => insert(t.sql, "disputes", {
+      stripe_dispute_id: uid("dp"), stripe_charge_id: charge, amount_cents: 900, currency: "USD", status, reason: "fraudulent", occurred_at: new Date(),
+    });
+    await dispute("won");
+    const look = await remove({ orderId });
+    expect(look).toEqual({ status: 200, body: {
+      result: "preview", state: "ACTIVE", confirm: expect.stringMatching(/^[0-9a-f]{64}$/),
+      wouldLose: { ...nothing, orderStatus: "paid", cardsThatStopPlaying: 1, printJobs: [{ id: job.id, vendor: "prodigi", status: "queued" }] },
+    } });
+    expect(await remove({ orderId })).toEqual(look);
+    expect(await stateOf(orderId)).toBe("ACTIVE");
+
+    // Something else is at stake now, so what was confirmed is no longer what would happen.
+    await insert(t.sql, "disputes", {
+      stripe_dispute_id: uid("dp"), stripe_payment_intent_id: intent, amount_cents: 900, currency: "USD", status: "needs_response", reason: "fraudulent", occurred_at: new Date(),
+    });
+    const changed = await remove({ orderId, confirm: look.body.confirm });
+    expect(changed).toMatchObject({ status: 409, body: { result: "changed", wouldLose: { openDisputes: [{ status: "needs_response" }] } } });
+    expect(await stateOf(orderId)).toBe("ACTIVE");
+    expect(await audits(orderId)).toEqual([]);
+
+    const started = await remove({ orderId, confirm: changed.body.confirm });
+    expect(started).toMatchObject({ status: 200, body: { result: "started", state: "DELETING" } });
+    const { startedAt, horizonExpiresAt } = started.body;
+    expect(Date.parse(horizonExpiresAt) - Date.parse(startedAt)).toBeGreaterThanOrEqual(http.deps.config.maxGrantHorizonMs);
+    for (const confirm of [undefined, changed.body.confirm]) {
+      expect(await remove({ orderId, confirm })).toEqual({ status: 200, body: { ...started.body, result: "already" } });
+    }
+    expect(await audits(orderId)).toHaveLength(1);
+  });
+
+  it("counts cards, mail and copies, and takes a fence without an order", async () => {
+    const { job: { orderId } } = await seedPrintable(t.sql);
+    const [{ customer_id }] = await q("select customer_id from orders where id = $1", orderId);
+    await insert(t.sql, "email_outbox", {
+      id: uid("mail"), idempotency_key: uid("key"), template_name: "order_confirmation", order_id: orderId, order_generation: 1, customer_id,
+      recipient_email: "a@example.test", recipient_email_hmac: "a".repeat(64), template_refs: { order_id: orderId },
+    });
+    await insert(t.sql, "external_copies", { copy_id: uid("sheet"), order_id: orderId, kind: "ai_vendor", registered_at: new Date() });
+    expect((await remove({ orderId })).body.wouldLose).toMatchObject({
+      unsentMail: [{ template: "order_confirmation", count: 1 }], copiesElsewhere: [{ kind: "ai_vendor", count: 1 }],
+    });
+    const bare = uid("ord");
+    await insert(t.sql, "order_fences", { order_id: bare });
+    const { body } = await remove({ orderId: bare });
+    expect(body.wouldLose).toEqual({ ...nothing, orderStatus: null });
+    expect((await remove({ orderId: bare, confirm: body.confirm })).body).toMatchObject({ result: "started" });
+  });
+
+  it("knows no other orders and takes no other input", async () => {
+    expect((await remove({ orderId: "ord_unknown" })).status).toBe(404);
+    const orderId = await seedOrder(t.sql);
+    for (const body of [{}, { orderId, confirm: true }, { orderId, confirm: "yes" }, { orderId, now: true }]) expect((await remove(body)).status).toBe(400);
+    expect(await stateOf(orderId)).toBe("ACTIVE");
+  });
+
+  it("starts nothing when the audit entry cannot be written", async () => {
+    const orderId = await seedOrder(t.sql);
+    const { body: { confirm } } = await remove({ orderId });
+    await q("alter table audit_log add constraint no_more check (false) not valid");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await remove({ orderId, confirm })).status).toBe(500);
+    } finally {
+      vi.restoreAllMocks();
+      await q("alter table audit_log drop constraint no_more");
+    }
+    expect(await stateOf(orderId)).toBe("ACTIVE");
+  });
+
+  it("counts every print link as a copy outside, and no playback link", async () => {
+    const orderId = await seedOrder(t.sql, { lines: 1 });
+    await pay(t.sql, orderId);
+    const link = { orderId, filename: "card.png" };
+    const copies = () => q("select copy_id, kind, confirmed_at from external_copies where order_id = $1", orderId);
+    expect((await ask("media-links/playback", link)).body).not.toHaveProperty("copyId");
+    expect(await copies()).toEqual([]);
+    const { status, body } = await ask("media-links/print", link);
+    expect(status).toBe(200);
+    expect(await copies()).toEqual([{ copy_id: body.copyId, kind: "downloaded_print_composite", confirmed_at: null }]);
   });
 });

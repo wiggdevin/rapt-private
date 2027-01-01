@@ -242,13 +242,17 @@ describeWithDatabase("one order through Plane C", (t) => {
     await expect(fence.finalizeSweepAndIssueReceipt({ orderId })).rejects.toMatchObject({ code: "horizon_not_passed" });
     await advance(new Date(deleting.horizonExpiresAtMs!));
     const provisional = await fence.finalizeSweepAndIssueReceipt({ orderId });
-    expect(provisional).toMatchObject({ status: "PROVISIONAL", horizonSatisfied: true, externalCopies: { print_vendor: "outstanding" } });
+    expect(provisional).toMatchObject({ status: "PROVISIONAL", horizonSatisfied: true, externalCopies: { print_vendor: "outstanding", downloaded_print_composite: "outstanding" } });
     expect((await store.getOrder(orderId))?.deletionState).toBe("DELETED");
     expect(await mailState(request.id)).toEqual({ status: "canceled", cleared: true });
     expect(await rows("select 1 from order_recipients where order_id=$1", orderId)).toEqual([]);
-    const proof = await fence.confirmExternalDeletion({
-      orderId, copyId: copy.copyId, confirmedBy: "prodigi", evidenceRef: uid("confirmation"),
+    const confirm = (copyId: string) => fence.confirmExternalDeletion({
+      orderId, copyId, confirmedBy: "prodigi", evidenceRef: uid("confirmation"),
     });
+    // The print link that staff took counts as a copy of its own.
+    const [downloaded] = await rows("select copy_id from external_copies where order_id=$1 and kind='downloaded_print_composite'", orderId);
+    expect(await confirm(downloaded.copy_id)).toMatchObject({ status: "PROVISIONAL" });
+    const proof = await confirm(copy.copyId);
     if (proof?.status !== "FINAL") throw new Error("Missing final receipt");
     const receipt = () => mail("deletion_receipt", {
       orderGeneration: proof.orderGeneration, deletionReceiptId: proof.receiptId, deletionReceiptRevision: proof.revision,

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { assertBucketName } from "../edge/r2.js";
+import { assertBucketName, R2_REGION, r2Host, type R2Location } from "../edge/r2.js";
 import { amzDate, encodeRfc3986, encodeS3Path, sha256Hex, signHeaders, type SigV4Credentials } from "../edge/sigv4.js";
 import type { CopyObjectResult, MediaBucket, StoredMedia } from "./bucket.js";
 import { isExactEtag } from "./keys.js";
@@ -97,6 +97,10 @@ function supportsStorage(version: unknown) {
   return match && match.slice(1).every(n => Number.isSafeInteger(Number(n))) &&
     Number(match[2]) >= (match[1] === "22" ? 23 : 17);
 }
+
+/** Throws if the account or the name cannot be one. */
+export const r2MediaBucket = ({ accountId, bucket, credentials }: R2Location): MediaBucket =>
+  new S3MediaBucket({ host: r2Host(accountId), region: R2_REGION, bucket, credentials });
 
 export class S3MediaBucket implements MediaBucket {
   readonly #keepsVersions: boolean;

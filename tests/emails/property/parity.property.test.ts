@@ -266,7 +266,7 @@ describe("what both bodies show matches the input", SUITE, () => {
     } as const;
     const states = {
       confirmed: "Deleted and confirmed",
-      outstanding: "Deletion requested, awaiting confirmation",
+      outstanding: "Not yet confirmed deleted",
       not_applicable: "No copy was held",
     } as const;
     forAll(cases, ({ data, config }) => {
@@ -293,7 +293,7 @@ describe("what both bodies show matches the input", SUITE, () => {
           : final
             ? "Every digital copy listed in this receipt is accounted for. This is your final receipt."
             : "Your media is deleted from our storage. A final receipt will follow.",
-        reason: `You are receiving this email because a deletion was requested for ${brandOf(config)} order ${data.orderId}.`,
+        reason: `You are receiving this email because the media of your ${brandOf(config)} order ${data.orderId} was deleted.`,
         kind: ORDER_KIND,
       });
       const outstanding = (Object.keys(labels) as Array<keyof typeof labels>)
@@ -451,17 +451,17 @@ describe("what both bodies show matches the input", SUITE, () => {
       const rendered = render({ request: { template: "deletion_request_received", data }, config });
       const { read } = rendered;
       expectFrame(rendered, config, {
-        subject: `Deletion request received for order ${data.orderId}`,
-        fallback: "Deletion request received",
-        heading: "We recorded your deletion request",
-        preheader: "Your request is recorded. A deletion receipt will follow.",
-        reason: `You are receiving this email because a deletion was requested for ${brandOf(config)} order ${data.orderId}.`,
+        subject: `Media deletion started for order ${data.orderId}`,
+        fallback: "Media deletion started",
+        heading: "We started deleting your media",
+        preheader: "We are deleting the media for your order. A deletion receipt will follow.",
+        reason: `You are receiving this email because the media of your ${brandOf(config)} order ${data.orderId} is being deleted.`,
         kind: ORDER_KIND,
       });
       const verified = data.internalPrefixEmptyVerifiedAt ? dateTime(data.internalPrefixEmptyVerifiedAt) : null;
       expect(rows(read)).toEqual([
         ["Order number", data.orderId],
-        ["Request recorded", dateTime(data.requestedAt)],
+        ["Deletion started", dateTime(data.requestedAt)],
         verified ? ["Our storage verified empty", verified] : ["Our storage", "Not yet verified empty"],
         ...(Object.keys(labels) as Array<keyof typeof labels>).map((key): [string, string] => [
           labels[key],

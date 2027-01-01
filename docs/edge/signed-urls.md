@@ -34,7 +34,8 @@ Links are never in the edge manifest, which is public.
 
 1. Check that the requester may see the order. The signer only knows whether the order is ACTIVE.
 2. For `print`, also call `authorizeExternalCopy` with kind `print_vendor` right before the job leaves, or the deletion
-   receipt will not know about the vendor's copy. The signer does not do this.
+   receipt will not know about the vendor's copy. The signer does not do this. The staff route for print links adds a
+   copy of its own for each link.
 3. **Never put a link into a log, an error message, a receipt or an email.** Whoever has it can use it. It also shows the
    account id, the bucket name and the access key id, but not the secret.
 

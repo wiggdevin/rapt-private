@@ -186,7 +186,7 @@ describe("subject length", () => {
     ["Your order is delayed", { template: "print_delayed", data: { ...printDelayedFixture, orderId: longId } }],
     ["The carrier reports delivery", { template: "card_delivered", data: { ...cardDeliveredFixture, orderId: longId } }],
     [
-      "Deletion request received",
+      "Media deletion started",
       { template: "deletion_request_received", data: { ...deletionRequestFixture, orderId: longId } },
     ],
     [
@@ -567,7 +567,7 @@ describe("refund and deletion receipt", () => {
   it("says provisional when a copy is still outstanding", () => {
     expect(provisional.subject).toBe("Refund and deletion receipt for order ord_test_1001 (provisional)");
     expect(provisional.text).toContain("Receipt status: Provisional");
-    expect(provisional.text).toContain("Print partner: Deletion requested, awaiting confirmation");
+    expect(provisional.text).toContain("Print partner: Not yet confirmed deleted");
     expect(provisional.text).toContain("AI image provider: Deleted and confirmed");
     expect(provisional.text).toContain("Downloaded print file: No copy was held");
     expect(provisional.text).toContain("Deletion is not yet confirmed for: Print partner.");
@@ -583,7 +583,7 @@ describe("refund and deletion receipt", () => {
     expect(final.text).toContain("every digital copy listed below is accounted for");
     expect(final.text).toContain("Finalized: January 22, 2027 at 08:10 UTC");
     expect(final.text).toContain("Our storage verified empty: January 20, 2027 at 16:45 UTC");
-    expect(final.text).not.toContain("awaiting confirmation");
+    expect(final.text).not.toContain("Not yet confirmed");
     expect(final.text).not.toContain("refunded");
   });
 

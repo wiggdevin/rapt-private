@@ -1,6 +1,7 @@
 import type { PlaneCDatabase } from "../db/client.js";
 import { isRetryableTransactionError } from "../db/errors.js";
 import { MAIL_BUSY, permanentClaimRefusals, PostgresMailOutbox, PostgresMailSuppression, type MailDeliveryClaim } from "../db/mail-store.js";
+import { deletionReceiptOf, deletionStartedOf } from "../db/deletion-work.js";
 import { cardShippedOf, orderConfirmationOf } from "../db/order-mail.js";
 import { refundIssuedOf } from "../db/refund-store.js";
 import { EmailValidationError, renderEmail, SENDING_DOMAIN, type EmailSendConfig, type RenderedEmail } from "../emails/index.js";
@@ -109,7 +110,7 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
       const code = error instanceof NotRendered ? error.code
         : error instanceof EmailValidationError || error instanceof MailInvalidError ? "render_refused" : "render_failed";
       // Nothing was sent by this claim, so what was known about the ones before it stays as it was.
-      const final = ["wrong_key", "parcel_gone", "refund_gone"].includes(code) || claimedAtMs - row.createdAt.getTime() > MAX_MAIL_AGE_MS;
+      const final = ["wrong_key", "parcel_gone", "refund_gone", "deletion_gone"].includes(code) || claimedAtMs - row.createdAt.getTime() > MAX_MAIL_AGE_MS;
       await this.outbox.settle({
         id: row.id, leaseToken: row.leaseToken, lastErrorCode: code, uncertainSinceAt: previousUncertainSinceAt,
         ...(final ? { outcome: "failed" } : { outcome: "pending", nextAttemptAt: new Date(claimedAtMs + (code === "render_failed" ? MINUTE : HOUR)) }),
@@ -126,6 +127,17 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
   private async render({ row }: MailDeliveryClaim): Promise<RenderedEmail> {
     if (row.templateName === "card_shipped") return this.renderShipped(row.orderId, row.idempotencyKey.slice("card_shipped/".length));
     if (row.templateName === "refund_issued") return this.renderRefund(row.orderId, row.idempotencyKey.split("/")[2] ?? "");
+    if (row.templateName === "deletion_request_received") {
+      const data = row.orderId === null ? null : await deletionStartedOf(this.database, row.orderId);
+      if (!data) throw new NotRendered("deletion_gone");
+      return this.withoutNameIfRefused(data, (said) => renderEmail({ template: "deletion_request_received", data: said }, this.config));
+    }
+    if (row.templateName === "deletion_receipt") {
+      const { orderId, deletionReceiptRevision: revision } = row;
+      const data = orderId === null || revision === null ? null : await deletionReceiptOf(this.database, orderId, revision);
+      if (!data) throw new NotRendered("deletion_gone");
+      return this.withoutNameIfRefused(data, (said) => renderEmail({ template: "deletion_receipt", data: said }, this.config));
+    }
     if (row.templateName !== "order_confirmation" || row.orderId === null) throw new NotRendered("no_template");
     const data = await orderConfirmationOf(this.database, row.orderId);
     if (!data) throw new NotRendered("order_not_paid");
@@ -161,12 +173,17 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
   private async renderRefund(orderId: string | null, refundId: string): Promise<RenderedEmail> {
     const data = orderId === null ? null : await refundIssuedOf(this.database, orderId, refundId);
     if (!data) throw new NotRendered("refund_gone");
+    return this.withoutNameIfRefused(data, (said) => renderEmail({ template: "refund_issued", data: said }, this.config));
+  }
+
+  /** The name is the buyer's own text, and the templates refuse some of it. */
+  private withoutNameIfRefused<T extends { customerName?: string | undefined }>(data: T, write: (data: T) => RenderedEmail): RenderedEmail {
     try {
-      return renderEmail({ template: "refund_issued", data }, this.config);
+      return write(data);
     } catch (error) {
       if (!(error instanceof EmailValidationError) || data.customerName === undefined) throw error;
       const { customerName: _name, ...rest } = data;
-      return renderEmail({ template: "refund_issued", data: rest }, this.config);
+      return write(rest as T);
     }
   }
 

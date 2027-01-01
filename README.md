@@ -37,9 +37,15 @@ same order and page. [How a shop order is made](docs/db/orders.md#an-order-of-th
 
 The staff media routes take `orderId`, `filename` and optional `expiresInSeconds`. Print links last
 136,800 to 172,800 seconds, allowing 24 hours for the vendor and at least 14 for queueing and retries.
-Every production `RaceFreeDeletionFence` must receive `config.maxGrantHorizonMs`. With default skew
+Every production `RaceFreeDeletionFence` must receive `MAX_GRANT_HORIZON_MS`. With default skew
 and transaction delay, the second sweep must wait at least 172,840,000 ms to outlast the longest
-link. The first sweep runs immediately. Already downloaded copies still require external confirmation.
+link. The first sweep runs immediately. Each print link counts as a copy outside our storage, under the `copyId` in
+its answer. A deletion receipt stays provisional until that copy is confirmed gone.
+
+`POST /api/staff/orders/delete` deletes the media of an order, for owners only. With `{ "orderId" }` it changes nothing:
+it answers `preview` with what would be lost and a `confirm` value. Sending that value back starts the deletion, and
+**nothing can take it back**. If the facts changed in between, the answer is 409 with `changed`, the new facts and a new
+value. [The worker does the rest](docs/deletion/fence.md#who-calls-the-steps).
 
 Owners and operators may sign links and claim (`POST /api/staff/print-jobs/next`) or cancel print
 jobs. The jobs of `prodigi` are not handed out, because the worker sends those. Cancellation takes `id`, returns `previousStatus` and `vendorCancellationNeeded` when a job
@@ -69,6 +75,7 @@ clock. It never overlaps itself, and one that fails or hangs does not hold up th
 | `mail-send` | 5 s | 15 min | Sends the [queued mail](docs/mailer/mailer.md#the-worker). Only with `RESEND_API_KEY` |
 | `mail-expire` | 1 h | 3 h | Cancels mail that nobody sent for 8 days, also without `RESEND_API_KEY`, because each row holds an address |
 | `orders-refunded` | 1 min | 15 min | Ends [orders whose payment went back](docs/db/payments.md#after-a-refund) and queues a mail for each refund |
+| `order-deletions` | 1 min | 15 min | Carries on the [deletions that the owner started](docs/deletion/fence.md#who-calls-the-steps) and queues their mails. Only with the media bucket, and when [started with the ledger](#with-the-ledger) |
 | `orders-abandoned` | 1 h | 3 h | Cancels [shop orders that nobody paid](docs/db/orders.md) for 15 days |
 | `orders-waiting` | 1 h | 3 h | Names the paid orders that stand still for over 15 minutes, and why |
 
@@ -85,6 +92,7 @@ hour. A job that runs every 5 seconds slows down to once a minute.
 | `EMAIL_HMAC_KEY` | The same key as the server's. With another one the worker would not recognise a buyer whose address was erased. |
 | `AUTH_SESSION_IDLE_MINUTES` | The same value as the server's. |
 | `CARD_MASTER_KEY` | Standard base64 of at least 32 random bytes, for the worker only. Keep a copy in the print vault: [every printed card depends on it](docs/db/cards.md#the-master-key). Without it no cards are made. |
+| `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_MEDIA`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | The media bucket, for deletions. All four or none: with only some of them the worker does not start. [Bind the bucket](docs/deletion/fence.md#which-bucket) first. |
 | `RESEND_API_KEY` | Optional, for sending only. **With it, real buyers get mail**, so the owner decides when to set it. |
 | `MAIL_REPLY_TO` | Required with `RESEND_API_KEY`: a mailbox that somebody reads, for the answers of buyers. Not on `send.raptcards.com`, which receives nothing. |
 | `WORKER_HOST`, `WORKER_PORT` | Where `GET /health` answers. Default `127.0.0.1:3001`. Keep it private. |
@@ -92,8 +100,10 @@ hour. A job that runs every 5 seconds slows down to once a minute.
 ### With the ledger
 
 The ledger lives in `rapt-coordinator`, which this package does not know. So that side starts the worker: it imports
-`dist/worker/index.js` and calls `runWorker({ ledger })` with its `CardLedgerPort` (`src/cards/ledger.ts`). The settings are the
-same, and `CARD_MASTER_KEY` is required then. `npm run start:worker` starts it without the ledger, and cards stay off.
+`dist/worker/index.js` and calls `runWorker({ ledger, deletions })`. `ledger` is its `CardLedgerPort` (`src/cards/ledger.ts`), and
+`deletions` its `AppendDeleteOrder` ([what it must answer](docs/db/deletion-store.md#the-ledger)). The settings are the
+same, and `CARD_MASTER_KEY` is required then. `npm run start:worker` starts it without the ledger: cards stay off, and a
+started deletion waits with its media still there. The worker refuses to print without the deletions.
 
 ### Running it
 

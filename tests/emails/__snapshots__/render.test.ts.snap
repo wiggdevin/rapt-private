@@ -94,7 +94,7 @@ exports[`transactional email snapshots > deletion-request-received renders stabl
   "html": undefined,
   "idempotencyKey": "deletion_request_received/ord_test_1001",
   "replyTo": "help@example.com",
-  "subject": "Deletion request received for order ord_test_1001",
+  "subject": "Media deletion started for order ord_test_1001",
   "tags": [
     {
       "name": "template",

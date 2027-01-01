@@ -14,7 +14,7 @@ Receipt status: Provisional
 Our storage verified empty: January 20, 2027 at 16:45 UTC
 AI image provider: Deleted and confirmed
 Downloaded print file: No copy was held
-Print partner: Deletion requested, awaiting confirmation
+Print partner: Not yet confirmed deleted
 Receipt issued: January 20, 2027 at 16:45 UTC
 
 This receipt covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of this deletion.
@@ -22,7 +22,7 @@ This receipt covers digital files only. Printed cards that were already made or 
 Keep this email as your record. Our storage was verified empty on January 20, 2027 at 16:45 UTC, and we cannot restore the media. No action is needed from you.
 
 --
-You are receiving this email because a deletion was requested for Rapt Cards order ord_test_1001.
+You are receiving this email because the media of your Rapt Cards order ord_test_1001 was deleted.
 This is a service message about your order, not marketing.
 Questions? Email help@example.com.
 Rapt Cards · https://raptcards.com/

@@ -21,6 +21,7 @@
     { "idx": 18, "tag": "0018_qa_stores" },
     { "idx": 19, "tag": "0019_print_artworks" },
     { "idx": 20, "tag": "0020_print_handover" },
-    { "idx": 21, "tag": "0021_print_parcels" }
+    { "idx": 21, "tag": "0021_print_parcels" },
+    { "idx": 22, "tag": "0022_media_bucket_identity" }
   ]
 }

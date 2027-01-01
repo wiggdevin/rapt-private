@@ -46,6 +46,7 @@ const rights: Record<string, string> = {
   inventory_movements: "INSERT,SELECT",
   inventory_reservations: "INSERT,SELECT,UPDATE",
   kept_stripe_commands: "DELETE,INSERT,SELECT",
+  media_bucket_identity: "SELECT",
   media_promotions: "INSERT,SELECT", // and UPDATE of the release
   mode_b_jobs: "INSERT,SELECT", // and UPDATE of processing and lease fields
   order_checkouts: "INSERT,SELECT", // and filling in either half of a checkout once
