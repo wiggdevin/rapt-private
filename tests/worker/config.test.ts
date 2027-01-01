@@ -14,12 +14,16 @@ it("needs only its own settings and listens on this machine unless told otherwis
   });
   expect(workerConfigFromEnv({ ...env, WORKER_HOST: "10.0.0.5", WORKER_PORT: "8080", AUTH_SESSION_IDLE_MINUTES: "15" }))
     .toMatchObject({ host: "10.0.0.5", port: 8080, sessionIdleMinutes: 15 });
+  expect(workerConfigFromEnv(env).cardMasterKey).toBeNull();
+  const cardKey = Buffer.alloc(32, 2);
+  expect(workerConfigFromEnv({ ...env, CARD_MASTER_KEY: cardKey.toString("base64") }).cardMasterKey).toEqual(cardKey);
 });
 
 it.each([
   ["STRIPE_LIVEMODE", "yes"], ["STRIPE_API_KEY", `sk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", `sk_test_${KEY}`],
   ["STRIPE_SWEEP_API_KEY", `rk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", undefined], ["STRIPE_SWEEP_API_KEY", env.STRIPE_API_KEY], ["WORKER_PORT", "0"],
   ["WORKER_HOST", ""], ["EMAIL_HMAC_KEY", undefined], ["EMAIL_HMAC_KEY", Buffer.alloc(31).toString("base64")], ["AUTH_SESSION_IDLE_MINUTES", "90"],
+  ["CARD_MASTER_KEY", ""], ["CARD_MASTER_KEY", Buffer.alloc(31).toString("base64")], ["CARD_MASTER_KEY", env.EMAIL_HMAC_KEY],
 ])("refuses %s = %s and names it without its value", (name, value) => {
   let message = "";
   try {

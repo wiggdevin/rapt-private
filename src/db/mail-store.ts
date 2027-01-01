@@ -4,7 +4,7 @@ import { and, eq, gt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { MailSuppressionPort } from "../mailer/suppression.js";
 import { MailInvalidError, normalizeMailAddress } from "../mailer/types.js";
 import type { MailWebhookEvent, MailWebhookRecord, MailWebhookStorePort } from "../mailer/webhook.js";
-import type { PlaneCDatabase } from "./client.js";
+import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { DatabaseUsageError, safeDbError } from "./errors.js";
 import { emailEvents, emailOutbox as mail, emailSuppressions as list } from "./schema.js";
 
@@ -144,11 +144,15 @@ const permanentClaimRefusals = new Set([
   "email_outbox_suppressed", "email_erased", "customer_erased",
   "email_outbox_generation_check", "email_outbox_request", "email_outbox_receipt_check",
 ]);
+const enqueueRefusals = new Map<string, "exists" | "suppressed" | "erased">([
+  ["email_outbox_idempotency_idx", "exists"], ["email_outbox_suppressed", "suppressed"], ["email_erased", "erased"], ["customer_erased", "erased"],
+]);
 type PickedMail = { id: string; status: Delivery["status"]; attempts: number; leaseToken: string | null };
 
 /** Relational delivery queue. Render from references only after a successful claim. */
 export class PostgresMailOutbox extends MailStore {
-  async enqueue(input: MailEnqueue): Promise<"created" | "exists" | "suppressed" | "erased"> {
+  /** With `within`, the mail and the work of that transaction are stored together or not at all. */
+  async enqueue(input: MailEnqueue, within?: PlaneCTransaction): Promise<"created" | "exists" | "suppressed" | "erased"> {
     const { id, templateName, idempotencyKey, orderId, orderGeneration, orderItemId, customerId,
       deletionReceiptId, deletionReceiptRevision, recipientEmail, templateRefs } = input;
     const delivery = {
@@ -156,24 +160,28 @@ export class PostgresMailOutbox extends MailStore {
       deletionReceiptId, deletionReceiptRevision, recipientEmail, recipientEmailHmac: this.digest(recipientEmail),
       templateRefs: structuredClone(templateRefs),
     };
+    const add = async (tx: PlaneCTransaction) => {
+      // Check idempotency before insert: BEFORE INSERT triggers fire before ON CONFLICT DO NOTHING,
+      // so redeliveries after a later hold, suppression, or erasure would otherwise throw or misclassify.
+      const [existing] = await tx.select({ id: mail.id }).from(mail).where(eq(mail.idempotencyKey, idempotencyKey));
+      if (existing) return "exists";
+      const added = await tx.insert(mail).values(delivery).onConflictDoNothing({ target: mail.idempotencyKey })
+        .returning({ id: mail.id });
+      return added.length ? "created" : "exists";
+    };
+    if (within) await within.execute(sql`savepoint enqueue_mail`);
     try {
-      return await this.database.withTransaction(async (tx) => {
-        // Check idempotency before insert: BEFORE INSERT triggers fire before ON CONFLICT DO NOTHING,
-        // so redeliveries after a later hold, suppression, or erasure would otherwise throw or misclassify.
-        const [existing] = await tx.select({ id: mail.id }).from(mail).where(eq(mail.idempotencyKey, idempotencyKey));
-        if (existing) return "exists";
-        const added = await tx.insert(mail).values(delivery).onConflictDoNothing({ target: mail.idempotencyKey })
-          .returning({ id: mail.id });
-        return added.length ? "created" : "exists";
-      });
+      const result = within ? await add(within) : await this.database.withTransaction(add);
+      if (within) await within.execute(sql`release savepoint enqueue_mail`);
+      return result;
     } catch (error) {
-      switch (safeDbError(error).constraint) {
-        case "email_outbox_idempotency_idx": return "exists";
-        case "email_outbox_suppressed": return "suppressed";
-        case "email_erased":
-        case "customer_erased": return "erased";
-        default: throw error;
-      }
+      const { constraint } = safeDbError(error);
+      const answer = constraint ? enqueueRefusals.get(constraint) : undefined;
+      // Everything else ends the transaction around it too, which may have to run again as a whole.
+      if (!answer) throw error;
+      // The refused insert goes, the work before it stays.
+      if (within) await within.execute(sql`rollback to savepoint enqueue_mail; release savepoint enqueue_mail`);
+      return answer;
     }
   }
 

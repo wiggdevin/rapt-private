@@ -34,6 +34,40 @@ restricted status again renews the restriction and invalidates earlier decisions
 The coordinator must still record the operation in Log A, Witness B and the atomic decision
 object before expanding access.
 
+## Cards of a paid order
+
+The [worker](../../README.md#worker) takes a paid order through two steps.
+
+1. **Make.** One transaction inserts a batch for each order line and a card for each copy, all `pending_durable`, and
+   moves the order from `paid` to `generating`. So two workers, or a crash, cannot make them twice.
+2. **Switch on.** Each batch, then each of its cards, goes to the [ledger](../../src/cards/ledger.ts) as
+   `BATCH_MINTED` and `CREDENTIAL_MAPPED`. Only when all are final does one transaction activate the cards and put
+   `order_confirmation` in the outbox. A run that was cut off sends the same operations again. The transaction looks at the
+   order once more and switches on all of its cards or none. `rapt_media_check` runs in it on its own, because a mail that
+   is refused takes its checks with it.
+
+Until the coordinator is connected there is no ledger, so the second step does not run and the cards stay off.
+
+Both steps leave an order alone while it has no customer or address, the customer was erased, an edition of it is not active, a line comes from
+physical stock (those cards were printed earlier, with their own links), one of its cards was withdrawn, or a line does not
+have a card for each copy. `orders-waiting` names it with that reason, and shows the oldest orders of each reason first. An order under a refund, a dispute or a deletion is left alone without a report.
+
+## The master key
+
+A card's secret is the first 128 bits of `HMAC(secret key, copy id)`. It is stored nowhere, so the artwork can be made again
+after a crash. The database and the ledger hold `HMAC(hash key, secret)`. Both keys are derived from `CARD_MASTER_KEY`.
+Looking a card up needs the hash key only, and that key cannot make a link. `key_id` is a fingerprint of the hash key.
+
+- Whoever has the master key and a copy id can make that card's link. Only the worker gets it. If it leaks, a new key is not
+  enough: every card with the old `key_id` has to be withdrawn.
+- A new master key gives a new `key_id`. Cards printed before need the old hash key for as long as they should play, and
+  artwork of an older `key_id` needs the old master key. So finish what is in print before changing it, and keep every key.
+- If it is lost, printed cards still play as long as the hash key is kept, but no link can be made again.
+- Nothing hands out the hash key yet. Until the step that connects the edge does, the master key is the only copy of both,
+  so it belongs in the vault before the first card is made.
+- `key_id` is 32 bits, enough to tell a handful of keys apart and short enough for the printed code. Before a new key goes
+  into use, check that `card_batches` does not hold its `key_id` yet.
+
 ## Approval lock order
 
 Use READ COMMITTED. Auth verifies the WebAuthn assertion and updates its counter.

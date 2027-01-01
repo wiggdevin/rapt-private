@@ -102,6 +102,7 @@ export const cardEntitlements = pgTable(
     uniqueIndex("card_entitlements_hmac_idx").on(t.keyId, t.secretHmacHex),
     index("card_entitlements_order_idx").on(t.orderId),
     index("card_entitlements_item_idx").on(t.orderItemId),
+    index("card_entitlements_never_on_idx").on(t.orderId).where(sql`order_id is not null and status = 'pending_durable' and restricted_at is null`),
     foreignKey({
       name: "card_entitlements_item_fk",
       columns: [t.orderItemId, t.orderId, t.editionId],

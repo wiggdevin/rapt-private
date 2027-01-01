@@ -11,6 +11,7 @@ export {
   type TransactionOptions,
 } from "./client.js";
 export { connectionConfigFromEnv, poolMaxFromEnv, type DatabaseUrlName } from "./config.js";
+export { PostgresCardStore, type WaitingReason } from "./card-store.js";
 export { PostgresDeletionStore, type AppendDeleteOrder } from "./deletion-store.js";
 export {
   CommitOutcomeUnknownError,
