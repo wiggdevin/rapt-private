@@ -108,6 +108,7 @@ describeWithDatabase("card-bound printing", (t) => {
 
   it("holds off an erasure while a claim is open, and the claim while an erasure is", async () => {
     const [claimed, erased] = [await seed(), await seed()];
+    const left = await seed();
     const buyer = async (order: string) => (await q("select customer_id as id from orders where id = $1", [order])).rows[0].id as string;
     const erase = (client: Client, id: string) => client.query("select rapt_erase_customer($1, $2)", [id, sha256(id)]);
     const buyers = [await buyer(claimed.order), await buyer(erased.order)] as const;
@@ -122,6 +123,14 @@ describeWithDatabase("card-bound printing", (t) => {
       await eraser.query("commit");
     });
     await expectRefused(claim(erased.id), "print_jobs_need_recipient");
+
+    // After a claim as well: no longer lease, and no second attempt. What the vendor took still counts.
+    await claim(left.id, t.sql, "300 milliseconds");
+    await erase(t.sql, await buyer(left.order));
+    await expectRefused(change(left.id, "lease_expires_at = lease_expires_at + interval '1 minute'"), "print_jobs_need_recipient");
+    await q("select pg_sleep(0.31)");
+    await expectRefused(claim(left.id), "print_jobs_need_recipient");
+    await change(left.id, "status = 'accepted', vendor_order_id = 'vendor_left'");
   });
 
   it("requires an active edition at insert and on every attempt", async () => {
