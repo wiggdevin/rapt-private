@@ -243,16 +243,31 @@ async function withdraw(ports: StripePorts, event: HandledEvent): Promise<void> 
  * The same beside another worker. If it is asked again, the event is claimed by then. That is for the
  * claim and the move: only a delivery may put off the withdrawal itself.
  */
-function withdrawing(event: HandledEvent, beside: "delivery" | "payment" | "read") {
+function withdrawing(event: HandledEvent, beside: "delivery" | "payment" | "read", repeats = { begun: 0, ended: 0 }) {
   let claimed: ClaimedEvent | undefined;
   return async (ports: StripePorts): Promise<void> => {
-    claimed ??= await mustClaim(ports, "restricting", event);
+    const { ended } = repeats;
+    claimed ??= await mustClaim(ports, "restricting", event).catch((error: unknown) => {
+      // A claim skips a locked row, and a repeat may lock it. Then the worker asks again after the repeat.
+      if (repeats.begun > ended) throw new Error("not yet: the repeat may have the event");
+      throw error;
+    });
     await takeOff(ports, event).catch((error: unknown) => {
       if (beside === "delivery") throw error;
       assert.fail(`a ${beside} put off the withdrawal: ${String(error)}`);
     });
     await moveOn(ports, claimed);
   };
+}
+
+/** A repeat and the handover beside it, which knows when a repeat was on its way. */
+function repeatAndWithdrawal(event: HandledEvent) {
+  const repeats = { begun: 0, ended: 0 };
+  const repeat = async (ports: StripePorts) => {
+    repeats.begun += 1;
+    return receive(ports, event).finally(() => (repeats.ended += 1));
+  };
+  return { repeat, withdrawal: withdrawing(event, "delivery", repeats) };
 }
 
 const pageOf = (id: string, total: Money = TOTAL): StripeCheckoutSession => ({
@@ -1517,7 +1532,17 @@ const RESTRICTING: ConformanceCase[] = [
   atEveryStep("a repeat in the middle of the handover leaves no restriction behind", async (store, moment) => {
     const event = refunded("refund", "a");
     await receive(await store.worker(), event);
-    await meet(store, moment, withdrawing(event, "delivery"), (ports) => receive(ports, event));
+    const { repeat, withdrawal: handover } = repeatAndWithdrawal(event);
+    await meet(store, moment, handover, repeat);
+    await isHandedOver(store, purchase("a"));
+  }),
+
+  atEveryStep("a claim in the middle of a repeat hands the event out, at the latest after the repeat", async (store, moment) => {
+    const event = refunded("refund", "a");
+    await receive(await store.worker(), event);
+    const { repeat, withdrawal: handover } = repeatAndWithdrawal(event);
+    const [answer] = await meet(store, moment, repeat, handover);
+    assert.equal(answer, "duplicate");
     await isHandedOver(store, purchase("a"));
   }),
 

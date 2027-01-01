@@ -818,6 +818,20 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
     }),
   ],
   [
+    "sets the pending restriction again after every repeat, whatever became of the event",
+    "a claim in the middle of a repeat",
+    ({ inbox, restrictions }, atStep) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const answer = await inbox.insertIfNew(event, pending);
+          await atStep();
+          if (answer === "duplicate" && pending) restrictions.addPending(pending);
+          return answer;
+        },
+      },
+    }),
+  ],
+  [
     "goes by the lane to see if a restriction is missing, and moves the event last",
     "a repeat in the middle of the handover",
     (parts, atStep) => ({

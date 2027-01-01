@@ -104,7 +104,11 @@ describeWithDatabase("Postgres media store", (t) => {
     await store.recordUploadGrant(other.grant);
     await store.enqueueModeBJob({ ...other.job, availableAt: new Date(Date.now() - 5_000) });
     const skipped: Array<[string, string]> = [];
-    await expectRefused(store.claimNextModeBJob({ leaseOwner: "worker", leaseMs: 60_000, maxSkips: 0 }), "media_order_ineligible");
+    const last: Array<[string, string]> = [];
+    await expectRefused(store.claimNextModeBJob({
+      leaseOwner: "worker", leaseMs: 60_000, maxSkips: 0, onSkipped: (...skip) => { last.push(skip); },
+    }), "media_order_ineligible");
+    expect(last).toEqual([[job.id, "media_order_ineligible"]]);
     const firstClaim = (await store.claimNextModeBJob({
       leaseOwner: "worker",
       leaseMs: 60_000,
