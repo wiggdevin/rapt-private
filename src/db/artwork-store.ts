@@ -65,6 +65,13 @@ export class PostgresArtworkStore {
     return rows as CardToPrint[];
   }
 
+  /** Whether the order has artwork of this recipe and then also of one that came later. */
+  async outdated(orderId: string, recipe: string): Promise<boolean> {
+    const { rows } = await this.database.db.execute<{ recipe: string }>(sql`select recipe from print_artworks where order_id = ${orderId}
+      group by recipe order by min(created_at) desc, recipe`);
+    return rows.findIndex((used) => used.recipe === recipe) > 0;
+  }
+
   /**
    * Call it when the file is stored. Returns the artwork that counts, which is another worker's if that one was first.
    */

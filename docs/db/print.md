@@ -42,9 +42,9 @@ stored before the next one begins, so a crash repeats at most one step of one ca
 Artwork that was refused stays refused until something changes that could give another file: the renderer, the fronts, the base of
 the links or the settings of the gate. Then only the refused cards are drawn again, as the next revision. Going back to
 an earlier state does not count, so that two versions of the worker cannot draw over each other during a deployment. An approval that the gate no longer
-accepts, for example after a new print size, is drawn and reviewed again too, also once for each state of the settings. A worker whose
-settings the card has already had reports `artwork_outdated` instead: normal for the old version during a deployment, and after
-going back to old settings a sign that the fronts need a new version. A card has 100 revisions at most. After that the worker reports
+accepts, for example after a new print size, is drawn and reviewed again too. Only the newest settings of an order may
+replace artwork that is there. A worker with older ones reports `artwork_outdated`: normal for the old version during a deployment,
+and after going back to old settings a sign that the fronts need a new version. A card has 100 revisions at most. After that the worker reports
 `artwork_exhausted`, or the order stays listed as `artwork_refused`.
 
 `approved` in the rows is not enough to print. Ask `disposition()` of the gate again right before the file goes to the printer.

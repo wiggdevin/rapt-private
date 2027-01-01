@@ -417,6 +417,34 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     expect(await itemsOf(id)).toMatchObject([{ artwork_sha256: (await artworksOf(id))[1].content_sha256 }]);
   });
 
+  it("finishes an order of two versions of the worker with the newer one, whichever card each of them drew", async () => {
+    const product = CONFIG.products[SKU]!.front!;
+    const changed = { qa: { config: { ...CONFIG, products: { ...CONFIG.products, [SKU]: { front: { ...product, requiredDpi: 39 } } } } } };
+    const { id } = await order({ [SKU]: 2 });
+    const stop = new AbortController();
+    files.after = () => stop.abort();
+    await print({}, stop.signal);
+    files.after = () => undefined;
+    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
+    expect(await decide(id, "approve")).toBe(2);
+    expect(await failure(print())).toEqual({ orderId: id, failure: "artwork_outdated" });
+
+    // The older one had looked just before the first file of the newer one was recorded.
+    const { outdated } = PostgresArtworkStore.prototype;
+    PostgresArtworkStore.prototype.outdated = async () => false;
+    try {
+      expect(await print()).toEqual({ orders: 1, cards: 1 });
+    } finally {
+      PostgresArtworkStore.prototype.outdated = outdated;
+    }
+    await decide(id, "approve");
+    expect(await print(changed)).toEqual({ orders: 1, cards: 2 });
+    expect(await decide(id, "approve")).toBe(2);
+    expect(await failure(print())).toEqual({ orderId: id, failure: "artwork_outdated" });
+    expect(await print(changed)).toEqual({ orders: 1, cards: 2 });
+    expect([(await itemsOf(id)).length, (await artworksOf(id)).length]).toEqual([2, 5]);
+  });
+
   it("stops at the last revision before it stores a file, and says so", async () => {
     const { id } = await order();
     await print();

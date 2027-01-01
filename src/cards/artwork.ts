@@ -42,7 +42,7 @@ export class ArtworkError extends Error {
       | "artwork_not_stored"
       /** The gate does not accept what it has just checked itself. */
       | "artwork_not_settled"
-      /** The answer about the file does not count with these settings, and the card has had them before. */
+      /** The card needs another file, but newer settings than these have been used for the order. */
       | "artwork_outdated"
       /** The card has had as many revisions as it can have. */
       | "artwork_exhausted",

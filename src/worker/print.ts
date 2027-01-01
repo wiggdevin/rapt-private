@@ -37,7 +37,7 @@ export class CardPrinting {
   private readonly gate: QaGateService;
   private readonly config: QaConfig;
   private readonly linkOf: ReturnType<typeof createCardLinks>;
-  /** All that decides on a file and on the answer about it. Artwork that does not count is drawn again once per recipe. */
+  /** All that decides on a file and on the answer about it. Only the newest one of an order may draw its cards again. */
   private readonly recipe: string;
 
   constructor(database: PlaneCDatabase, private readonly work: PrintWork, keys: CardKeys, private readonly callTimeoutMs: number) {
@@ -97,9 +97,7 @@ export class CardPrinting {
       if (answer === "needs_reevaluation") stale.push(card);
       else if (answer !== "printable") return 0;
     }
-    if (stale.length === 0) return this.store.queue(orderId, cards);
-    const fresh = stale.filter(({ recipes }) => !recipes.includes(this.recipe));
-    return this.draw(orderId, fresh.length > 0 ? fresh : stale, signal);
+    return stale.length > 0 ? this.draw(orderId, stale, signal) : this.store.queue(orderId, cards);
   }
 
   /** A recipe that the card has had does not count, or two versions of the worker would draw over each other during a deployment. */
@@ -116,8 +114,8 @@ export class CardPrinting {
       this.linkOf(card);
       const checked = card.state === "unchecked" && await this.accepts(orderId, card, card.artwork);
       if (!checked) {
-        // Another version of the worker has replaced this recipe. Drawing it again would go back and forth between the two.
-        if (card.recipes.includes(this.recipe)) throw new ArtworkError("artwork_outdated");
+        // Two versions of the worker would otherwise draw over each other, or each finish only a part of the order.
+        if (card.artwork && await this.store.outdated(orderId, this.recipe)) throw new ArtworkError("artwork_outdated");
         if (card.artwork && card.artwork.revision >= MAX_REVISIONS) throw new ArtworkError("artwork_exhausted");
         if (last?.sku !== card.sku) last = { sku: card.sku, front: await this.front(card, signal) };
         if (!await this.accepts(orderId, card, await this.storeNew(orderId, card, last.front))) throw new ArtworkError("artwork_not_settled");
