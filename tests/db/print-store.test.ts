@@ -1,35 +1,15 @@
-import { beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
 import { PostgresPrintStore } from "../../src/db/index.js";
-import { insert, pay, recipientRow, seedOrder, sha256, uid } from "./fixtures.js";
+import { seedPrintable, uid } from "./fixtures.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
 
 describeWithDatabase("Postgres print store", (t) => {
   let store: PostgresPrintStore;
   beforeEach(() => { store = new PostgresPrintStore(t.database); });
+  // Also after a test that failed, or the next one would claim what it left behind.
+  afterEach(() => t.sql.query("update print_jobs set status = 'cancelled' where status in ('queued', 'submitting')"));
 
-  const sale = async () => {
-    const orderId = await seedOrder(t.sql, { lines: 1 });
-    const { charge } = await pay(t.sql, orderId);
-    await insert(t.sql, "order_recipients", recipientRow(orderId));
-    const { rows: [item] } = await t.sql.query("select id, edition_id from order_items where order_id = $1", [orderId]);
-    const edition_id = item.edition_id;
-    const [batch, keyId, copyId] = [uid("batch"), uid("key"), uid("copy")];
-    await insert(t.sql, "edition_pointers", {
-      edition_id, design_id: uid("design"), bundle_sha256: sha256(edition_id),
-      bundle_url: "https://cdn.example.test/art", min_shell_version: "1",
-    });
-    await insert(t.sql, "card_batches", { id: batch, edition_id, key_id: keyId, quantity: 1 });
-    await insert(t.sql, "card_entitlements", {
-      order_id: orderId, order_generation: 1, order_item_id: item.id, copy_id: copyId,
-      edition_id, batch_id: batch, key_id: keyId, secret_hmac_hex: sha256(copyId),
-    });
-    const job = {
-      id: uid("print"), orderId, orderGeneration: 1, vendor: "prodigi", idempotencyKey: uid("key"),
-      fulfillmentMode: "ship_to_buyer_blank_envelope", items: [{ orderItemId: item.id, copyId, artworkSha256: sha256(copyId) }],
-    };
-    const hold = () => insert(t.sql, "payment_restrictions", { stripe_charge_id: charge, hold: "refund" });
-    return { job, hold };
-  };
+  const sale = () => seedPrintable(t.sql);
   const claim = (leaseMs = 60_000) => store.claimNextPrintJob({ leaseOwner: "worker", leaseMs });
   const read = async (id: string) => (await t.sql.query(`select status, attempts, lease_owner, vendor_order_id,
     submitted_at, shipped_at, delivered_at from print_jobs where id = $1`, [id])).rows[0];
@@ -132,7 +112,6 @@ describeWithDatabase("Postgres print store", (t) => {
     expect(await store.cancelPrintJob({ id: heldIds[0]! })).toBe(true);
     expect(await store.cancelPrintJob({ id: heldIds[0]! })).toBe(false);
     expect(await store.cancelPrintJob({ id: other.job.id })).toBe(true);
-    await t.sql.query("update print_jobs set status = 'cancelled' where id = any($1::text[])", [heldIds.slice(1)]);
   });
 
   it("leaves a job without an address in the queue and says why", async () => {
@@ -146,6 +125,21 @@ describeWithDatabase("Postgres print store", (t) => {
     expect(skipped).toEqual([[job.id, "print_jobs_need_recipient"]]);
     expect(await read(job.id)).toMatchObject({ status: "queued", attempts: 0 });
     expect(await store.cancelPrintJob({ id: job.id })).toBe(true);
+  });
+
+  it("names every job it skipped when it may skip no more", async () => {
+    const ids: string[] = [];
+    for (const age of [3_000, 2_000, 1_000]) {
+      const { job, hold } = await sale();
+      await store.enqueuePrintJob({ ...job, nextAttemptAt: new Date(Date.now() - age) });
+      await hold();
+      ids.push(job.id);
+    }
+    const skipped: Array<[string, string]> = [];
+    await expectRefused(store.claimNextPrintJob({
+      leaseOwner: "worker", leaseMs: 60_000, maxDeferrals: 0, maxSkips: 1, onSkipped: (...skip) => { skipped.push(skip); },
+    }), "print_jobs_order_ineligible");
+    expect(skipped).toEqual(ids.slice(0, 2).map((id) => [id, "print_jobs_order_ineligible"]));
   });
 
   it("accepts a late vendor acknowledgement after a hold", async () => {

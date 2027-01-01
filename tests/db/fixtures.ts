@@ -96,3 +96,28 @@ export async function lineRow(client: Client, orderId: string, overrides: Row = 
 export const recipientRow = (orderId: string, overrides: Row = {}): Row => ({
   order_id: orderId, recipient_name: "Jamie Example", address_line1: "1 Test St", city: "Testville", postal_code: "00000", country_code: "US", ...overrides,
 });
+
+/** A paid order with its card and address, and a print job for it that is not queued yet. */
+export async function seedPrintable(client: Client) {
+  const orderId = await seedOrder(client, { lines: 1 });
+  const { charge } = await pay(client, orderId);
+  await insert(client, "order_recipients", recipientRow(orderId));
+  const { rows: [item] } = await client.query("select id, edition_id from order_items where order_id = $1", [orderId]);
+  const edition_id = item.edition_id;
+  const [batch, keyId, copyId] = [uid("batch"), uid("key"), uid("copy")];
+  await insert(client, "edition_pointers", {
+    edition_id, design_id: uid("design"), bundle_sha256: sha256(edition_id),
+    bundle_url: "https://cdn.example.test/art", min_shell_version: "1",
+  });
+  await insert(client, "card_batches", { id: batch, edition_id, key_id: keyId, quantity: 1 });
+  await insert(client, "card_entitlements", {
+    order_id: orderId, order_generation: 1, order_item_id: item.id, copy_id: copyId,
+    edition_id, batch_id: batch, key_id: keyId, secret_hmac_hex: sha256(copyId),
+  });
+  const job = {
+    id: uid("print"), orderId, orderGeneration: 1, vendor: "prodigi", idempotencyKey: uid("key"),
+    fulfillmentMode: "ship_to_buyer_blank_envelope", items: [{ orderItemId: item.id, copyId, artworkSha256: sha256(copyId) }],
+  };
+  const hold = () => insert(client, "payment_restrictions", { stripe_charge_id: charge, hold: "refund" });
+  return { job, hold };
+}

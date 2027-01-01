@@ -4,11 +4,12 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { createEnrollmentInvite, createPlaneCAuth } from "../../src/auth/index.js";
 import { runAgentDenialDrill } from "../../src/auth/testing.js";
 import { PlaneCDatabase } from "../../src/db/client.js";
+import { PostgresPrintStore } from "../../src/db/index.js";
 import { createPlaneCHandler, STAFF_ROUTES } from "../../src/server/app.js";
 import { serverConfigFromEnv } from "../../src/server/config.js";
 import { FakeStripeApi, MAX_WEBHOOK_BODY_BYTES, StripeInboxProcessor, StripeWebhookIntake, systemClock } from "../../src/stripe/index.js";
 import { bootstrap, Browser, ORIGIN } from "../auth/support.js";
-import { pay, seedCustomer, seedOrder, uid } from "../db/fixtures.js";
+import { pay, seedCustomer, seedOrder, seedPrintable, uid } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
 import { harness, observe, signatureHeader, stripeEvent, WEBHOOK_CONFIG } from "../stripe/support.js";
 import { environment, openServer, post, shop, signedBounce, signedStripe } from "./support.js";
@@ -163,6 +164,27 @@ describeWithDatabase("Plane C HTTP", (t) => {
     expect(crossOriginClaim.status).toBe(403);
   });
 
+  it("takes a refund in while every connection of the general pool is in use", async () => {
+    const { config, database } = http.deps;
+    const refund = { ...stripeEvent("charge.refunded", {
+      object: "charge", id: uid("ch"), payment_intent: uid("pi"), amount: 900, amount_refunded: 900, refunded: true, currency: "usd",
+    }), id: uid("evt") };
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let taken = 0;
+    const holders = Array.from({ length: config.pool.max }, () => database.withTransaction(async () => { taken += 1; await held; }));
+    try {
+      await expect.poll(() => taken).toBe(config.pool.max);
+      const reply = await http.send("/webhooks/stripe", signedStripe(config, refund));
+      expect(reply.status).toBe(200);
+      expect(await reply.json()).toEqual({ outcome: "stored" });
+      expect((await t.sql.query("select hold from pending_restrictions where event_id = $1", [refund.id])).rows).toEqual([{ hold: "refund" }]);
+    } finally {
+      release();
+      await Promise.all(holders);
+    }
+  });
+
   it.each(STAFF_ROUTES)("drills $method $path including a real human control", async ({ action, path }) => {
     const orderId = await seedOrder(t.sql, { lines: 1 });
     await pay(t.sql, orderId);
@@ -181,4 +203,39 @@ describeWithDatabase("Plane C HTTP", (t) => {
       await direct.close();
     }
   }, 30_000);
+});
+
+describeWithDatabase("Plane C print cancellation", (t) => {
+  let http: Awaited<ReturnType<typeof openServer>>;
+  beforeAll(async () => { http = await openServer(t); });
+  afterAll(async () => { await http?.close(); });
+
+  it("says that the vendor has to cancel too once it may have the print job", async () => {
+    const browser = new Browser(http.browser);
+    expect((await browser.enroll(await bootstrap(t))).status).toBe(200);
+    expect((await browser.signIn()).status).toBe(200);
+    const store = new PostgresPrintStore(http.deps.database);
+    const cancel = async (id: string) => {
+      const { headers } = browser.request("POST", "/session");
+      const reply = await http.send("/api/staff/print-jobs/cancel", { ...post({ id }), headers });
+      expect(reply.status).toBe(200);
+      return reply.json();
+    };
+    for (const previousStatus of ["queued", "submitting", "accepted", "in_production", "shipped"] as const) {
+      const { job } = await seedPrintable(t.sql);
+      const { id } = job;
+      await store.enqueuePrintJob(job);
+      if (previousStatus !== "queued") {
+        const lease = (await store.claimNextPrintJob({ leaseOwner: "worker", leaseMs: 60_000 }))!;
+        expect(lease.id).toBe(id);
+        const vendorOrderId = uid("vendor");
+        if (previousStatus !== "submitting") expect(await store.recordPrintSubmitted({ ...lease, vendorOrderId })).toBe(true);
+        if (previousStatus === "in_production" || previousStatus === "shipped") {
+          expect(await store.recordPrintOutcome({ id, vendorOrderId, status: previousStatus })).toBe(true);
+        }
+      }
+      expect(await cancel(id)).toEqual({ canceled: true, previousStatus, vendorCancellationNeeded: previousStatus !== "queued" });
+      expect(await cancel(id)).toEqual({ canceled: false });
+    }
+  });
 });
