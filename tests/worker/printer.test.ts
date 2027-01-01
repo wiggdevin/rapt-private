@@ -71,7 +71,7 @@ describeWithDatabase("print jobs at the printer", (t) => {
       update orders set status = 'canceled' where status <> 'pending_payment'`);
   });
 
-  const links = () => new MediaLinkSigner({ ...BUCKET, orders: new PostgresDeletionStore(t.database, () => Promise.reject(new Error())), allowedHosts: [mediaLinkScope(BUCKET)] });
+  const links = (now = Date.now) => new MediaLinkSigner({ ...BUCKET, now, orders: new PostgresDeletionStore(t.database, () => Promise.reject(new Error())), allowedHosts: [mediaLinkScope(BUCKET)] });
   const worker = (over: { links?: Pick<MediaLinkSigner, "sign">; timeout?: number } = {}) => {
     const jobs = new Printer(t.database, { vendor: printer, links: over.links ?? links() }, (file) => gate(file), { forMs: 60_000, printerTimeoutMs: over.timeout ?? 2_000 }, describeError).jobs();
     return { submit: (signal = QUIET) => jobs[0]!.run(signal), withdraw: (signal = QUIET) => jobs[1]!.run(signal) };
@@ -188,7 +188,8 @@ describeWithDatabase("print jobs at the printer", (t) => {
     await failed(submit());
     await older(id, "6 minutes");
     printer.submitting = "up";
-    expect(await submit()).toEqual({ submitted: [id], submittedCount: 1 });
+    const later = links(() => Date.now() + 6 * 60_000); // the links are of the first time all the same
+    expect(await worker({ links: later }).submit()).toEqual({ submitted: [id], submittedCount: 1 });
     expect(printer.calls).toEqual([`submit ${id}`, `lookup ${id}`, `submit ${id}`]);
   });
 
@@ -284,6 +285,23 @@ describeWithDatabase("print jobs at the printer", (t) => {
     expect(printer.calls).toEqual([]);
     expect(await waiting()).toEqual([{ orderId, reason: "not_queued" }]);
     expect(await withdraw()).toBeNull();
+  });
+
+  it.each(["printable", "needs_reevaluation"] as const)("leaves a job alone that another worker sent while the gate said %s", async (answer) => {
+    const { id } = await queued();
+    await older(id, "61 minutes");
+    printer.submitting = "lost";
+    gate = async () => {
+      gate = async () => "printable";
+      await failed(submit());
+      await older(id, "6 minutes");
+      return answer;
+    };
+    expect(await submit()).toBeNull();
+    expect(printer.calls).toEqual([`submit ${id}`]);
+    expect(await row(id)).toMatchObject({ status: "submitting", attempts: 1 });
+    expect(await submit()).toEqual({ submitted: [id], submittedCount: 1 }); // found by asking
+    expect(printer.calls).toEqual([`submit ${id}`, `lookup ${id}`]);
   });
 
   it("names a job that is never sent", async () => {
