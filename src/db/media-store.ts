@@ -1,8 +1,12 @@
-import { and, eq, gt, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { ExternalCopyKind } from "../deletion/ports.js";
 import type { PlaneCDatabase } from "./client.js";
-import { DatabaseUsageError } from "./errors.js";
+import { DatabaseUsageError, safeDbError } from "./errors.js";
 import { modeBJobs as jobs, registeredMediaCopies as copies, stagingUploadGrants } from "./schema.js";
+
+const mediaEligibilityRefusals = new Set([
+  "order_not_active", "media_order_ineligible", "media_edition_restricted", "media_card_ineligible",
+]);
 
 type Job = typeof jobs.$inferSelect;
 type NewJob = Pick<typeof jobs.$inferInsert, "id" | "orderId" | "orderGeneration" | "attempt" | "stagingKey" | "priority" | "availableAt">;
@@ -61,20 +65,49 @@ export class PostgresMediaStore {
     });
   }
 
-  async claimNextModeBJob({ leaseOwner, leaseMs }: { leaseOwner: string; leaseMs: number }): Promise<(Job & Lease) | null> {
+  async claimNextModeBJob({
+    leaseOwner,
+    leaseMs,
+    maxSkips = 25,
+    onSkipped,
+  }: {
+    leaseOwner: string;
+    leaseMs: number;
+    maxSkips?: number;
+    onSkipped?: (id: string, constraint: string) => void;
+  }): Promise<(Job & Lease) | null> {
+    if (!Number.isInteger(maxSkips) || maxSkips < 0) throw new DatabaseUsageError("Invalid maxSkips");
     const leaseExpiresAt = expiry(leaseMs);
-    return this.database.withTransaction(async (tx) => {
-      const [next] = await tx.select({ id: jobs.id }).from(jobs).where(or(
-        and(eq(jobs.status, "queued"), lte(jobs.availableAt, due)),
-        and(eq(jobs.status, "running"), lte(jobs.leaseExpiresAt, due)),
-      )).orderBy(jobs.priority, jobs.availableAt, jobs.id).limit(1).for("update", { skipLocked: true });
-      if (!next) return null;
-      const [row] = await tx.update(jobs).set({
-        status: "running", leaseOwner, leaseExpiresAt, runCount: sql`${jobs.runCount} + 1`,
-      }).where(eq(jobs.id, next.id)).returning();
-      if (!row?.leaseOwner) throw new Error("Incomplete media claim");
-      return { ...row, leaseOwner: row.leaseOwner };
-    });
+    const skipped: string[] = [];
+    for (let i = 0; i <= maxSkips; i++) {
+      let candidateId: string | undefined;
+      try {
+        return await this.database.withTransaction(async (tx) => {
+          const [next] = await tx.select({ id: jobs.id }).from(jobs).where(and(
+            skipped.length ? notInArray(jobs.id, skipped) : undefined,
+            or(
+              and(eq(jobs.status, "queued"), lte(jobs.availableAt, due)),
+              and(eq(jobs.status, "running"), lte(jobs.leaseExpiresAt, due)),
+            ),
+          )).orderBy(jobs.priority, jobs.availableAt, jobs.id).limit(1).for("update", { skipLocked: true });
+          if (!next) return null;
+          candidateId = next.id;
+          const [row] = await tx.update(jobs).set({
+            status: "running", leaseOwner, leaseExpiresAt, runCount: sql`${jobs.runCount} + 1`,
+          }).where(eq(jobs.id, next.id)).returning();
+          if (!row?.leaseOwner) throw new Error("Incomplete media claim");
+          return { ...row, leaseOwner: row.leaseOwner };
+        });
+      } catch (error) {
+        const { sqlState, constraint } = safeDbError(error);
+        if (!candidateId || sqlState !== "23514" || !constraint || !mediaEligibilityRefusals.has(constraint) || i === maxSkips) {
+          throw error;
+        }
+        skipped.push(candidateId);
+        onSkipped?.(candidateId, constraint);
+      }
+    }
+    return null;
   }
 
   async renewModeBJobLease(input: Lease & { leaseMs: number }): Promise<boolean> {
@@ -91,7 +124,7 @@ export class PostgresMediaStore {
     const { id, status, lastErrorCode, availableAt } = structuredClone(input);
     const stopping = status === "cancelled" || status === "rejected_stale" || status === "failed";
     const current = input.leaseOwner !== undefined ? holds(input, stopping)
-      : and(eq(jobs.id, id), stopping ? undefined : ne(jobs.status, "running"));
+      : and(eq(jobs.id, id), stopping ? notInArray(jobs.status, ["promoted", "cancelled", "rejected_stale"]) : ne(jobs.status, "running"));
     return this.database.withTransaction(async (tx) => {
       const changed = await tx.update(jobs).set({ status, lastErrorCode: lastErrorCode ?? null, availableAt })
         .where(current).returning({ id: jobs.id });
@@ -99,6 +132,10 @@ export class PostgresMediaStore {
     });
   }
 
+  /**
+   * Write-once while the lease is still live (`0011_media.sql` refuses updates on an expired running
+   * lease without incrementing `run_count`). Callers must reconcile when false is returned.
+   */
   async recordVendorJobId(input: Lease & { aiVendorJobId: string }): Promise<boolean> {
     const current = holds(input);
     const { aiVendorJobId } = input;

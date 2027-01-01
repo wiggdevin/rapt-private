@@ -51,14 +51,30 @@ describeWithDatabase("Postgres print store", (t) => {
     expect(await store.recordPrintSubmitted({ ...lease, vendorOrderId })).toBe(true);
     expect(await store.recordPrintSubmitted({ ...lease, vendorOrderId: uid("other") })).toBe(false);
     expect(await store.recordPrintOutcome({ id, vendorOrderId: uid("other"), status: "shipped" })).toBe(false);
-    for (const status of ["in_production", "shipped", "delivered"] as const) {
-      expect(await store.recordPrintOutcome({ id, vendorOrderId, status })).toBe(true);
-    }
+    const firstShip = new Date(Date.UTC(2026, 0, 2, 3, 4, 5));
+    expect(await store.recordPrintOutcome({ id, vendorOrderId, status: "in_production" })).toBe(true);
+    expect(await store.recordPrintOutcome({ id, vendorOrderId, status: "shipped", occurredAt: firstShip })).toBe(true);
+    // Duplicate shipped and delayed in_production must not regress status or rewrite shipped_at.
+    expect(await store.recordPrintOutcome({ id, vendorOrderId, status: "shipped", occurredAt: new Date(Date.UTC(2026, 0, 3)) })).toBe(false);
+    expect(await store.recordPrintOutcome({ id, vendorOrderId, status: "in_production" })).toBe(false);
+    expect((await read(id)).shipped_at).toEqual(firstShip);
+    expect(await store.recordPrintOutcome({ id, vendorOrderId, status: "delivered" })).toBe(true);
     expect(await read(id)).toEqual({
       status: "delivered", attempts: 1, lease_owner: null, vendor_order_id: vendorOrderId,
-      submitted_at: expect.any(Date), shipped_at: expect.any(Date), delivered_at: expect.any(Date),
+      submitted_at: expect.any(Date), shipped_at: firstShip, delivered_at: expect.any(Date),
     });
     expect(await store.cancelPrintJob({ id })).toBe(false);
+  });
+
+  it("allows a vendor failure report from shipped status", async () => {
+    const { job } = await sale();
+    await store.enqueuePrintJob(job);
+    const lease = (await claim())!;
+    const vendorOrderId = uid("vendor");
+    expect(await store.recordPrintSubmitted({ ...lease, vendorOrderId })).toBe(true);
+    expect(await store.recordPrintOutcome({ id: job.id, vendorOrderId, status: "shipped" })).toBe(true);
+    expect(await store.recordPrintOutcome({ id: job.id, vendorOrderId, status: "failed", lastErrorCode: "carrier_lost" })).toBe(true);
+    expect(await read(job.id)).toMatchObject({ status: "failed", lease_owner: null });
   });
 
   it("skips a locked job, preserves its key across reclaim, and rechecks holds before handoff", async () => {
@@ -84,16 +100,26 @@ describeWithDatabase("Postgres print store", (t) => {
     expect(await read(id)).toMatchObject({ status: "cancelled", lease_owner: null });
   });
 
-  it("rolls back invalid lines and refuses a held job without consuming an attempt", async () => {
+  it("rolls back invalid lines and skips a held head job without consuming an attempt", async () => {
     const { job, hold } = await sale();
+    const other = await sale();
     const { id } = job;
     const wrong = { ...job.items[0]!, copyId: uid("other") };
     await expectRefused(store.enqueuePrintJob({ ...job, items: [wrong] }), "print_jobs_card_ineligible");
-    await store.enqueuePrintJob(job);
+    await store.enqueuePrintJob({ ...job, nextAttemptAt: new Date(Date.now() - 10_000) });
+    await store.enqueuePrintJob({ ...other.job, nextAttemptAt: new Date(Date.now() - 5_000) });
     await hold();
-    await expectRefused(claim(), "print_jobs_order_ineligible");
+    const skipped: Array<[string, string]> = [];
+    expect(await store.claimNextPrintJob({
+      leaseOwner: "worker",
+      leaseMs: 60_000,
+      onSkipped: (skippedId, constraint) => { skipped.push([skippedId, constraint]); },
+    })).toMatchObject({ id: other.job.id, status: "submitting", attempts: 1 });
+    expect(skipped).toEqual([[id, "print_jobs_order_ineligible"]]);
     expect(await read(id)).toMatchObject({ status: "queued", attempts: 0 });
     expect(await store.cancelPrintJob({ id })).toBe(true);
+    expect(await store.cancelPrintJob({ id })).toBe(false);
+    expect(await store.cancelPrintJob({ id: other.job.id })).toBe(true);
   });
 
   it("accepts a late vendor acknowledgement after a hold", async () => {

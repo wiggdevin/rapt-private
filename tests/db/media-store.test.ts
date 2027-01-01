@@ -44,11 +44,22 @@ describeWithDatabase("Postgres media store", (t) => {
     await expectRefused(store.transitionModeBJob({ ...lease, status: "promoted" }), "mode_b_jobs_transition");
     expect(await store.transitionModeBJob({ ...lease, status: "qa_passed" })).toBe(true);
     expect(await store.transitionModeBJob({ id, status: "promoted" })).toBe(true);
+    expect(await store.transitionModeBJob({ id, status: "cancelled" })).toBe(false);
     const result = await t.sql.query(`select status, run_count, lease_owner, completed_at, ai_vendor_job_id
       from mode_b_jobs where id = $1`, [id]);
     expect(result.rows[0]).toEqual({
       status: "promoted", run_count: 1, lease_owner: null, completed_at: expect.any(Date), ai_vendor_job_id: aiVendorJobId,
     });
+  });
+
+  it("returns false when recording a vendor job id after lease expiry so the caller reconciles", async () => {
+    const { grant, job } = await sale();
+    await store.recordUploadGrant(grant);
+    await store.enqueueModeBJob(job);
+    const lease = (await claim(100))!;
+    await t.sql.query("select pg_sleep(0.11)");
+    expect(await store.recordVendorJobId({ ...lease, aiVendorJobId: uid("vendor") })).toBe(false);
+    expect(await store.transitionModeBJob({ id: job.id, status: "cancelled" })).toBe(true);
   });
 
   it("reclaims expired work and allows a stop after a payment hold or deletion", async () => {
@@ -68,10 +79,11 @@ describeWithDatabase("Postgres media store", (t) => {
     expect(await store.transitionModeBJob({ id, status: "rejected_stale" })).toBe(true);
   });
 
-  it("skips a locked job, then refuses to claim it under a hold", async () => {
+  it("skips a locked job and skips a held head job to claim eligible work behind it", async () => {
     const { grant, job, charge } = await sale();
+    const other = await sale();
     await store.recordUploadGrant(grant);
-    await store.enqueueModeBJob(job);
+    await store.enqueueModeBJob({ ...job, availableAt: new Date(Date.now() - 10_000) });
     await t.sql.query("begin");
     try {
       await t.sql.query("select id from mode_b_jobs where id = $1 for update", [job.id]);
@@ -80,8 +92,25 @@ describeWithDatabase("Postgres media store", (t) => {
       await t.sql.query("rollback");
     }
     await insert(t.sql, "payment_restrictions", { stripe_charge_id: charge, hold: "dispute" });
-    await expectRefused(claim(), "media_order_ineligible");
+    const skippedOnly: Array<[string, string]> = [];
+    expect(await store.claimNextModeBJob({
+      leaseOwner: "worker",
+      leaseMs: 60_000,
+      onSkipped: (id, constraint) => { skippedOnly.push([id, constraint]); },
+    })).toBeNull();
+    expect(skippedOnly).toEqual([[job.id, "media_order_ineligible"]]);
+    await store.recordUploadGrant(other.grant);
+    await store.enqueueModeBJob({ ...other.job, availableAt: new Date(Date.now() - 5_000) });
+    const skipped: Array<[string, string]> = [];
+    expect(await store.claimNextModeBJob({
+      leaseOwner: "worker",
+      leaseMs: 60_000,
+      onSkipped: (id, constraint) => { skipped.push([id, constraint]); },
+    })).toMatchObject({ id: other.job.id, status: "running", runCount: 1 });
+    expect(skipped).toEqual([[job.id, "media_order_ineligible"]]);
     expect(await store.transitionModeBJob({ id: job.id, status: "cancelled" })).toBe(true);
+    expect(await store.transitionModeBJob({ id: job.id, status: "cancelled" })).toBe(false);
+    expect(await store.transitionModeBJob({ id: other.job.id, status: "cancelled" })).toBe(true);
   });
 
   it("records internal deletion once and requires the linked external confirmation", async () => {

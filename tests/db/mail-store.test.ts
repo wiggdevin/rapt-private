@@ -52,6 +52,23 @@ describeWithDatabase("Postgres mail stores", (t) => {
     expect(calls).toBe(1);
   });
 
+  it("times out cleanly when an exclusive suppression lock is held without calling start", async () => {
+    const to = address();
+    const digest = emailAddressHmac(to, key);
+    const short = t.open({ lockTimeoutMs: 50 });
+    const bounded = new PostgresMailSuppression(short, key);
+    let started = false;
+    await t.sql.query("begin");
+    try {
+      await t.sql.query("select pg_advisory_xact_lock(5, hashtext($1))", [digest]);
+      await expect(bounded.whileNotSuppressed(to, () => { started = true; })).rejects.toMatchObject({ sqlState: "55P03" });
+    } finally {
+      await t.sql.query("rollback");
+      await short.close(1_000);
+    }
+    expect(started).toBe(false);
+  });
+
   it("waits behind an uncommitted webhook and sees its suppression in a fresh snapshot", async () => {
     const to = address();
     let started = false;
@@ -96,7 +113,7 @@ describeWithDatabase("Postgres mail stores", (t) => {
       const result = await t.sql.query("select reason from email_suppressions where email_hmac_hex = $1", [emailAddressHmac(to, key)]);
       expect(result.rows).toEqual([{ reason }]);
     }
-    const soft = { ...bounce(other), suppress: null };
+    const soft = { ...bounce(other), event: { ...bounce(other).event, permanent: false }, suppress: null };
     expect((await events.record(soft)).event).toMatchObject({ permanent: false });
     expect((await events.record(soft)).event).toMatchObject({ permanent: false });
   });
@@ -116,9 +133,23 @@ describeWithDatabase("Postgres mail stores", (t) => {
     expect(await queue.enqueue(input)).toBe("exists");
     expect(await queue.enqueue({ ...input, id: uid("mail") })).toBe("exists");
     await expectRefused(queue.enqueue({ ...await delivery(), templateRefs: { html: "body" } }), "email_outbox_refs_check");
+    const privateInput = await delivery();
+    let leaked: unknown;
+    try {
+      await queue.enqueue({ ...privateInput, templateRefs: { html: "body" } });
+    } catch (error) {
+      leaked = error;
+    }
+    const err = leaked as { message?: string; detail?: string; cause?: unknown; params?: unknown };
+    expect(err.message ?? "").not.toContain(privateInput.recipientEmail);
+    expect(err.detail ?? "").not.toContain(privateInput.recipientEmail);
+    expect(String(err.cause ?? "")).not.toContain(privateInput.recipientEmail);
+    expect(JSON.stringify(err.params ?? null)).not.toContain(privateInput.recipientEmail);
     await events.record(bounce(input.recipientEmail));
+    expect(await queue.enqueue(input)).toBe("exists");
     expect(await queue.enqueue({ ...await delivery(), recipientEmail: input.recipientEmail })).toBe("suppressed");
     await t.sql.query("insert into erased_email_hashes values ($1)", [emailAddressHmac(input.recipientEmail, key)]);
+    expect(await queue.enqueue(input)).toBe("exists");
     const erased = await delivery();
     await t.sql.query("insert into erased_email_hashes values ($1)", [emailAddressHmac(erased.recipientEmail, key)]);
     expect(await queue.enqueue(erased)).toBe("erased");
@@ -127,6 +158,49 @@ describeWithDatabase("Postgres mail stores", (t) => {
     await t.sql.query("select rapt_erase_customer($1, $2)", [customer.customer_id, emailAddressHmac(`${customer.customer_id}@example.test`, key)]);
     expect(await queue.enqueue(buyer)).toBe("erased");
     expect(await queue.acknowledgeLate({ id: input.id, providerMessageId: uid("msg"), sentAt: new Date() })).toBe(false);
+  });
+
+  it("skips a suppressed head row, uses DB clock for leases, and requires nextAttemptAt on pending settle", async () => {
+    const blocked = await delivery();
+    const eligible = await delivery();
+    await queue.enqueue(blocked);
+    await queue.enqueue(eligible);
+    await t.sql.query("update email_outbox set next_attempt_at = now() - interval '10 minutes' where id = $1", [blocked.id]);
+    await t.sql.query("update email_outbox set next_attempt_at = now() - interval '5 minutes' where id = $1", [eligible.id]);
+    await events.record(bounce(blocked.recipientEmail));
+    const skipped: Array<[string, string]> = [];
+    const claimed = (await queue.claimNext({
+      nowMs: Date.now() - 120_000,
+      leaseMs: 60_000,
+      onSkipped: (id, constraint) => { skipped.push([id, constraint]); },
+    }))!;
+    expect(claimed.row.id).toBe(eligible.id);
+    expect(skipped).toEqual([[blocked.id, "email_outbox_suppressed"]]);
+    expect(claimed.row.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now() + 30_000);
+    await expect(queue.settle({ id: eligible.id, leaseToken: claimed.row.leaseToken, outcome: "pending" }))
+      .rejects.toThrow("nextAttemptAt");
+    expect(await queue.settle({ id: eligible.id, leaseToken: claimed.row.leaseToken, outcome: "failed" })).toBe(true);
+    await t.sql.query("update email_outbox set status = 'canceled' where id = $1", [blocked.id]);
+  });
+
+  it("returns exists on idempotent redelivery after a payment hold", async () => {
+    const input = await delivery();
+    const { charge } = await pay(t.sql, input.orderId);
+    const { rows: [item] } = await t.sql.query("select id, edition_id from order_items where order_id = $1", [input.orderId]);
+    const [batch, keyId, copy] = [uid("batch"), uid("key"), uid("copy")];
+    await insert(t.sql, "edition_pointers", {
+      edition_id: item.edition_id, design_id: uid("design"), bundle_sha256: sha256(item.edition_id),
+      bundle_url: "https://cdn.example.test/art", min_shell_version: "1",
+    });
+    await insert(t.sql, "card_batches", { id: batch, edition_id: item.edition_id, key_id: keyId, quantity: 1 });
+    await insert(t.sql, "card_entitlements", {
+      order_id: input.orderId, order_generation: 1, order_item_id: item.id, copy_id: copy,
+      edition_id: item.edition_id, batch_id: batch, key_id: keyId, secret_hmac_hex: sha256(copy),
+    });
+    const confirmation = { ...input, templateName: "order_confirmation" as const };
+    expect(await queue.enqueue(confirmation)).toBe("created");
+    await insert(t.sql, "payment_restrictions", { stripe_charge_id: charge, hold: "refund" });
+    expect(await queue.enqueue(confirmation)).toBe("exists");
   });
 
   it("clears uncertainty on a known refusal and erases the address on successful settlement", async () => {
