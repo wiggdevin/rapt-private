@@ -1,7 +1,7 @@
 # Cards, editions and publication approvals
 
-Migration `0009_cards` gives `rapt_app` SELECT and INSERT on all six tables through
-`rapt_own_table`. Only the named columns allow UPDATE. No table allows DELETE or
+Migration `0009_cards` gives `rapt_app` SELECT and INSERT on its tables through
+`rapt_own_table`, and `0024_card_withdrawals` on `card_withdrawals`. Only the named columns allow UPDATE. No table allows DELETE or
 TRUNCATE. The owner also encounters `no_delete` or `append_only` on prohibited writes.
 
 | Table | Class | UPDATE columns |
@@ -9,6 +9,7 @@ TRUNCATE. The owner also encounters `no_delete` or `append_only` on prohibited w
 | `edition_pointers` | `keep_rows` | `bundle_sha256`, `bundle_url`, `min_shell_version`, `generic_public`, `status`, `publication_rev`, `rights_rev`, `release_epoch` |
 | `card_batches` | `append_only` | None |
 | `card_entitlements` | `keep_rows` | `status`, `personalized_media_prefix` |
+| `card_withdrawals` | `append_only` | None |
 | `reinstatements` | `append_only` | None |
 | `publication_approvals` | `keep_rows` | `status`, `approver_id`, `envelope_digest`, `signature`, `expires_at`, `revoked_by` |
 | `consumed_approvals` | `append_only` | None |
@@ -56,6 +57,26 @@ withdrawn, or a line does not have a card for each copy. `orders-waiting` names 
 whose cards are on and in no print job yet: `artwork_in_review`, `artwork_refused`, `personalized` or `not_queued`, and orders whose
 [print job needs a person](print.md#at-the-printer). The
 oldest orders of each reason come first. An order under a refund, a dispute or a deletion is left alone without a report.
+
+## Withdrawn cards
+
+A refund, a dispute or a restriction of the card takes it off in this database at once. The ledger has to know too, or a
+database rebuilt from it would bring the card back. Every five seconds the job `cards-withdraw` looks for such cards and calls
+`withdrawals(copyId, round)` for each. That is `WITHDRAW_COPY` in both logs of the ledger. The answer goes to `card_withdrawals`.
+
+- **Which cards.** All cards of an order that may no longer play: its payment has a permanent or a pending restriction, went
+  back in full or lost a dispute, or the order is `canceled` or `refunded`. A pending restriction counts because some stay pending for
+  good. Also cards that are off after having been restricted themselves. Cards that were never on count too, as their grant may have reached the ledger.
+- **Round.** 1, and one more for each reinstatement of the card in `reinstatements`. In the ledger a reinstatement ends the
+  withdrawals before it. Nothing tells the ledger of one yet, so a card that an owner brings back stays off there.
+  Right before each call the job looks whether the card is still off. An owner can still bring it back during the call. What
+  will record reinstatements has to put the two in order.
+- **A run.** At most 50 cards of an order, then the next order. Each card is kept on its own, so the next run goes on from there. A card
+  that the ledger refuses does not hold up the others: it is tried again after them, and the log names it in `failedCards`. It stays off here, and `/health` answers 503 after five minutes.
+- **Until then.** If the database were lost between a refund and this record, the card would be on again. Stripe keeps
+  its events for 30 days. A new database has no cursor, so the sweep starts 29 days back and finds a refund of that time again.
+- **Not recorded.** A withdrawn edition (`WITHDRAW_EDITION`), and cards without an order. Nothing makes such cards yet. Deleted orders are in
+  the ledger as [`DELETE_ORDER`](deletion-store.md#the-ledger).
 
 ## The master key
 

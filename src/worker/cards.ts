@@ -1,10 +1,12 @@
 import type { CardKeys } from "../cards/keys.js";
-import type { CardLedgerPort } from "../cards/ledger.js";
+import type { AppendWithdrawCopy, CardLedgerPort } from "../cards/ledger.js";
 import type { PostgresCardStore } from "../db/card-store.js";
 import type { PlaneCDatabase } from "../db/client.js";
+import { PostgresCardWithdrawals } from "../db/withdrawal-store.js";
 import { callPort } from "../stripe/failures.js";
 import { CardPrinting, type PrintWork } from "./print.js";
 import { Printer } from "./printer.js";
+import { CardWithdrawing } from "./withdraw.js";
 import { eachOrder, Retries } from "./each-order.js";
 import type { Job, JobFacts } from "./runner.js";
 
@@ -19,6 +21,8 @@ export interface CardWork {
   keys: CardKeys;
   /** Without one, cards are made and stay off. */
   ledger?: CardLedgerPort;
+  /** Comes with the ledger: what it knows as on, it must also hear of when it is off. */
+  withdrawals?: AppendWithdrawCopy;
   /** Without it, cards are switched on and never printed. It needs the ledger, because only a card that is on is printed. */
   print?: PrintWork;
 }
@@ -44,12 +48,24 @@ export function cardJobs(
     },
   }];
   if (!work) return jobs;
-  const { keys, ledger, print } = work;
+  const { keys, ledger, withdrawals, print } = work;
   const notMade = new Retries();
   jobs.push({
     name: "cards-make", ...often,
     run: (signal) => eachOrder(notMade, (which) => store.ordersToMake(which), (orderId) => store.make(orderId, keys), signal, forMs, describe, cardCount),
   });
+  if (withdrawals) {
+    const recorder = new CardWithdrawing(new PostgresCardWithdrawals(database), withdrawals, callTimeoutMs, describe);
+    const notRecorded = new Retries();
+    jobs.push({
+      name: "cards-withdraw", ...often,
+      run: (signal) => {
+        const until = performance.now() + forMs;
+        const goOn = () => !signal.aborted && performance.now() < until;
+        return eachOrder(notRecorded, (which) => recorder.store.due(which), (orderId) => recorder.record(orderId, goOn), signal, forMs, describe, cardCount);
+      },
+    });
+  }
   if (!ledger) return jobs;
   const notSwitchedOn = new Retries();
   jobs.push({

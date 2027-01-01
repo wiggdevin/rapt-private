@@ -16,6 +16,7 @@ export { PostgresCardStore, type WaitingReason } from "./card-store.js";
 export { PostgresDeletionRequests, type DeletionAnswer, type DeletionConsequences } from "./deletion-requests.js";
 export { PostgresDeletionWork } from "./deletion-work.js";
 export { PostgresDeletionStore, type AppendDeleteOrder } from "./deletion-store.js";
+export { PostgresCardWithdrawals } from "./withdrawal-store.js";
 export {
   CommitOutcomeUnknownError,
   DatabaseBusyError,

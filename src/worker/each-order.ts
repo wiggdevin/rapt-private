@@ -58,7 +58,7 @@ export async function eachOrder(
         if (done > 0) orders++;
         total += done;
       } catch (error) {
-        failed.push({ ...describe(error), orderId });
+        failed.push({ ...(error instanceof JobFailure ? error.facts : describe(error)), orderId });
         retries.ids.add(orderId);
       }
     }

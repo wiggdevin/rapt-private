@@ -6,7 +6,7 @@ import { DatabaseConfigError, DatabaseUsageError } from "../db/errors.js";
 import { ServerConfigError } from "../server/config.js";
 import { isDirectEntry } from "../server/entry.js";
 import { createCardKeys } from "../cards/keys.js";
-import type { CardLedgerPort } from "../cards/ledger.js";
+import type { AppendWithdrawCopy, CardLedgerPort } from "../cards/ledger.js";
 import type { CardWork } from "./cards.js";
 import type { AppendDeleteOrder } from "../db/deletion-store.js";
 import { knownR2Bucket } from "../deletion/s3-bucket.js";
@@ -34,13 +34,17 @@ const logLine: WorkerLog = (line) => console.log(JSON.stringify({ at: new Date()
 /** What this package cannot build itself. Whoever has it starts the worker with `runWorker`. */
 export interface Connections {
   ledger?: CardLedgerPort;
+  /** WITHDRAW_COPY in both durable logs of the ledger. */
+  withdrawals?: AppendWithdrawCopy;
   /** DELETE_ORDER in both durable logs of the ledger. */
   deletions?: AppendDeleteOrder;
 }
 
 /** Cards stay off without the ledger. There is no source of card fronts yet, so none are printed either. */
-export function cardWorkOf({ cardMasterKey }: Pick<WorkerConfig, "cardMasterKey">, { ledger }: Connections): CardWork | undefined {
-  if (cardMasterKey) return { keys: createCardKeys(cardMasterKey), ledger };
+export function cardWorkOf({ cardMasterKey }: Pick<WorkerConfig, "cardMasterKey">, { ledger, withdrawals }: Connections): CardWork | undefined {
+  // A card that the ledger knows as on would come back with a rebuilt database, whatever happened to its payment.
+  if (!ledger !== !withdrawals) throw new ServerConfigError("The ledger and the withdrawals come together");
+  if (cardMasterKey) return { keys: createCardKeys(cardMasterKey), ledger, withdrawals };
   if (ledger) throw new ServerConfigError("CARD_MASTER_KEY is required with the ledger");
   return undefined;
 }
