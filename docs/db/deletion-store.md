@@ -39,7 +39,8 @@ the order's present generation.
 | `deletion_sweeps` | Every sweep that began. Without a result it is still running, or its process died | insert, set the result |
 | `deletion_incidents` | What was found after a FINAL receipt | insert |
 
-Nothing is ever deleted from them. A table for orders refers to `order_fences.order_id` and does not repeat
+Nothing is ever deleted from them. The rows of the [print quality check](qa.md) are: they go in the same transaction that
+makes an order DELETING, by the trigger `order_fences_forget_qa`. A table for orders refers to `order_fences.order_id` and does not repeat
 the state: a second copy of it could say something else.
 
 ## How a write works

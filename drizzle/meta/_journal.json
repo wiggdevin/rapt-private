@@ -17,6 +17,7 @@
     { "idx": 14, "tag": "0014_hardening" },
     { "idx": 15, "tag": "0015_storefront_orders" },
     { "idx": 16, "tag": "0016_stripe_sweep_cursor" },
-    { "idx": 17, "tag": "0017_cards_never_on" }
+    { "idx": 17, "tag": "0017_cards_never_on" },
+    { "idx": 18, "tag": "0018_qa_stores" }
   ]
 }

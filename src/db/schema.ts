@@ -10,6 +10,7 @@ export * from "./schema/media.js";
 export * from "./schema/orders.js";
 export * from "./schema/payments.js";
 export * from "./schema/print.js";
+export * from "./schema/qa.js";
 export * from "./schema/stripe-events.js";
 export * from "./schema/stripe-commands.js";
 export * from "./schema/stripe-sweep.js";

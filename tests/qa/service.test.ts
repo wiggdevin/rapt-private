@@ -8,99 +8,16 @@ import { QA_DEFAULT_CONFIG, QaConfigSchema, qaConfigVersion, type QaConfig, type
 import { measureQaPixels } from "../../src/qa/measure.js";
 import { qaMeasuredAsConfigured } from "../../src/qa/measured-against.js";
 import { InMemoryExceptionQueue, InMemoryQaDecisionStore, InMemoryQaOrderState } from "../../src/qa/memory.js";
-import type { MediaReadPort, QaLogEvent, QaMediaSource, QaOrderState, QaOrderStatePort, QrVerifier, VisionModelPort } from "../../src/qa/ports.js";
-import { PixelQrVerifier } from "../../src/qa/qr.js";
+import type { QaOrderState, QaOrderStatePort, QrVerifier, VisionModelPort } from "../../src/qa/ports.js";
 import { decideQa } from "../../src/qa/rules.js";
 import { QaGateError, QaGateService, fetchQaSignedUrl, type QaGateServiceDeps } from "../../src/qa/service.js";
 import { FakeVisionModel, goodVisionResult } from "../../src/qa/testing.js";
 import { qaMeasurementProblems, type QaDecisionRecord, type QaEvaluateInput, type QaOutcome } from "../../src/qa/types.js";
 import type { QaRaster } from "../../src/qa/decode.js";
+import { SKU, SMALL, IMPATIENT, CARD_KEY, QR_AT, withCode, good, QR_REGION, TEXT_REGION, FACE, composite, photo, chunks, FakeMedia, qrWith, setup, type Composite } from "./gate.js";
 import { flat, mosaic, overlay, sha256, toJpeg, toPng, withExifOrientation, withQr } from "./images.js";
 import { evidenceFor, testPolicy } from "./records.js";
 
-const SKU = "GLOBAL-GRE-MOH-7X5-BLA";
-/** Same rules at 40 dpi, so most tests decode a 290 x 210 image instead of a 2175 x 1575 one. */
-const SMALL: QaConfig = QaConfigSchema.parse({
-  ...QA_DEFAULT_CONFIG,
-  label: "test-small",
-  products: { [SKU]: { front: { ...QA_DEFAULT_CONFIG.products[SKU]!.front, requiredDpi: 40, rejectBelowDpi: 20, vendorVerified: true } } },
-  thresholds: {
-    print_composite: QA_DEFAULT_CONFIG.thresholds.print_composite,
-    customer_image: { ...QA_DEFAULT_CONFIG.thresholds.customer_image, minShortSidePx: 200, rejectBelowShortSidePx: 100 },
-  },
-});
-/** Only for tests that hang on purpose, so a slow machine cannot time out the others. */
-const IMPATIENT: QaConfig = { ...SMALL, visionTimeoutMs: 40, mediaReadTimeoutMs: 40, persistenceTimeoutMs: 40 };
-/** Made up. A payload is a key to a card, so the privacy tests look for it everywhere. */
-const CARD_KEY = "TEST-CARD-KEY-0001";
-const QR_AT = { x: 200, y: 120, module: 3 };
-const withCode = withQr(mosaic(290, 210), CARD_KEY, QR_AT);
-const good = toPng(withCode.image);
-const QR_REGION = { kind: "qr" as const, box: withCode.box };
-const TEXT_REGION = { kind: "text" as const, box: { x: 0.1, y: 0.7, width: 0.4, height: 0.15 } };
-const FACE = { x: 0.35, y: 0.3, width: 0.25, height: 0.35 };
-
-type Composite = Extract<QaEvaluateInput, { assetKind: "print_composite" }>;
-type Photo = Extract<QaEvaluateInput, { assetKind: "customer_image" }>;
-const composite = (bytes: Uint8Array, over: Partial<Composite> = {}): Composite => ({
-  orderId: "ord-1",
-  orderGeneration: 1,
-  assetSha256: sha256(bytes),
-  assetKind: "print_composite",
-  sku: SKU,
-  printArea: "front",
-  orientation: "landscape",
-  personalized: true,
-  expectedFaces: { min: 1, max: 1 },
-  criticalRegions: [TEXT_REGION, QR_REGION],
-  ...over,
-});
-const photo = (bytes: Uint8Array, over: Partial<Photo> = {}): Photo => ({
-  orderId: "ord-1",
-  orderGeneration: 1,
-  assetSha256: sha256(bytes),
-  assetKind: "customer_image",
-  expectedFaces: { min: 1, max: 1 },
-  ...over,
-});
-
-async function* chunks(bytes: Uint8Array, size = 4096): AsyncGenerator<Uint8Array> {
-  for (let i = 0; i < bytes.length; i += size) yield bytes.subarray(i, i + size);
-}
-class FakeMedia implements MediaReadPort {
-  reads = 0;
-  constructor(private readonly source: (signal: AbortSignal) => QaMediaSource | Promise<QaMediaSource>) {}
-  async open(_ref: unknown, options: { signal: AbortSignal }): Promise<QaMediaSource> {
-    this.reads++;
-    return this.source(options.signal);
-  }
-}
-
-const qrWith = (...payloads: string[]) => ({ payloads: { expectedPayloads: async () => payloads }, verifier: new PixelQrVerifier() });
-
-function setup(bytes: Uint8Array, over: Partial<QaGateServiceDeps> = {}) {
-  const logs: QaLogEvent[] = [];
-  const media = new FakeMedia(() => ({ kind: "stream", stream: chunks(bytes) }));
-  const vision = new FakeVisionModel();
-  const decisions = new InMemoryQaDecisionStore();
-  const exceptions = new InMemoryExceptionQueue();
-  const orderState = new InMemoryQaOrderState();
-  for (let i = 0; i < 10; i++) orderState.set(`ord-${i}`, { state: "ACTIVE", generation: 1 });
-  const deps: QaGateServiceDeps = {
-    media,
-    mediaOrigins: ["https://media.invalid"],
-    vision,
-    qr: qrWith(CARD_KEY),
-    decisions,
-    exceptions,
-    orderState,
-    config: SMALL,
-    approvalPolicy: testPolicy(over.config ?? SMALL),
-    logger: (e) => void logs.push(e),
-    ...over,
-  };
-  return { service: new QaGateService(deps), media, vision, decisions, exceptions, orderState, logs, deps };
-}
 const gateError = (code: string) => expect.objectContaining({ name: "QaGateError", code });
 const never = () => new Promise<never>(() => {});
 
