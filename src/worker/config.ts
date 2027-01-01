@@ -7,10 +7,12 @@ export function workerConfigFromEnv(env: Env = process.env) {
   const livemode = livemodeFromEnv(env);
   const sweepApiKey = stripeKeyFromEnv(env, "STRIPE_SWEEP_API_KEY", livemode);
   if (!sweepApiKey.startsWith("rk_")) throw new ServerConfigError("STRIPE_SWEEP_API_KEY must be a restricted key");
+  const apiKey = stripeKeyFromEnv(env, "STRIPE_API_KEY", livemode);
+  if (sweepApiKey === apiKey) throw new ServerConfigError("STRIPE_SWEEP_API_KEY must be a key of its own");
   return {
     ...databaseConfigFromEnv(env),
     livemode,
-    apiKey: stripeKeyFromEnv(env, "STRIPE_API_KEY", livemode),
+    apiKey,
     sweepApiKey,
     emailHmacKey: emailHmacKeyFromEnv(env),
     sessionIdleMinutes: sessionIdleMinutesFromEnv(env),

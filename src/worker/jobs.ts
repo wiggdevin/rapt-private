@@ -14,6 +14,8 @@ import { JobFailure, type Job, type JobFacts } from "./runner.js";
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
+/** A backlog is worked off in runs of about this long, so that each one counts as a good run and is logged. */
+const DRAIN_FOR_MS = MINUTE;
 /** More ids than this say no more than their number does. */
 const IDS_IN_A_LINE = 50;
 /** Stripe can list an event a little after the time it gives for it. */
@@ -51,6 +53,7 @@ export interface WorkerDeps extends StripeDeps {
   /** Unix seconds on a second clock. The database's, unless a test gives another. */
   databaseNow?: () => Promise<number>;
   sweep?: SweepOptions;
+  drainForMs?: number;
 }
 
 /** A list for the log. Only the fields named here go in, and only so many entries. */
@@ -84,12 +87,12 @@ export function describeError(error: unknown): JobFacts {
 
 const LANES = ["restricting", "accounting", "standard"] as const satisfies readonly InboxLane[];
 
-function drainJob(processor: StripeInboxProcessor, lane: InboxLane): Job {
+function drainJob(processor: StripeInboxProcessor, lane: InboxLane, forMs: number): Job {
   return {
     name: `stripe-${lane}`, everyMs: 5 * SECOND, overdueAfterMs: 2 * MINUTE,
     async run(signal) {
       try {
-        return orNothing(drainFacts(await processor.drainLane(lane, signal)));
+        return orNothing(drainFacts(await processor.drainLane(lane, AbortSignal.any([signal, AbortSignal.timeout(forMs)]))));
       } catch (error) {
         if (error instanceof DrainIncompleteError) throw new JobFailure({ failure: error.failure, ...drainFacts(error.report) });
         throw error;
@@ -148,7 +151,7 @@ function sweepJob({ database, restricting, events, config, clock = systemClock, 
 export function createWorkerJobs(deps: WorkerDeps): Job[] {
   const processor = createStripeProcessor(deps);
   return [
-    ...LANES.map((lane) => drainJob(processor, lane)),
+    ...LANES.map((lane) => drainJob(processor, lane, deps.drainForMs ?? DRAIN_FOR_MS)),
     sweepJob(deps),
     {
       name: "sign-in-cleanup", everyMs: HOUR, overdueAfterMs: 3 * HOUR,

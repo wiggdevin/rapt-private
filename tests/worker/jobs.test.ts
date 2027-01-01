@@ -128,6 +128,16 @@ describeWithDatabase("worker jobs", (t) => {
     expect(results.every((facts) => facts?.["retried"] === undefined && facts?.["leaseLost"] === undefined)).toBe(true);
   });
 
+  it("works off a backlog in runs of a limited time", async () => {
+    for (let i = 0; i < 12; i++) await deliver((await order()).paid);
+    const run = open({ drainForMs: 20, stripe: {
+      getBuyer: (id) => http.deps.stripe.getBuyer(id),
+      getChargeId: async (id) => { await new Promise((resolve) => setTimeout(resolve, 60)); return http.deps.stripe.getChargeId(id); },
+    } });
+    expect(await run("stripe-standard")).toEqual({ processed: 10 });
+    expect(await run("stripe-standard")).toEqual({ processed: 2 });
+  });
+
   it("finishes its batch and claims no other one when told to stop", async () => {
     for (let i = 0; i < 12; i++) await deliver((await order()).paid);
     const stop = new AbortController();

@@ -60,6 +60,8 @@ clock. It never overlaps itself, and one that fails or hangs does not hold up th
 | `stripe-sweep` | 1 h | 3 h | Stores [events whose webhook never arrived](docs/stripe/sweep.md) |
 | `sign-in-cleanup` | 1 h | 3 h | Removes [expired sign-in rows](docs/db/auth.md) |
 
+A long backlog is worked off in runs of about a minute each.
+
 After a failure an hourly job is tried again a minute later, and then after twice as long each time, up to an
 hour. A job that runs every 5 seconds slows down to once a minute.
 

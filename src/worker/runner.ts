@@ -2,7 +2,7 @@ export type JobFacts = Readonly<Record<string, unknown>>;
 
 export interface Job {
   readonly name: string;
-  /** From the start of one run to the start of the next. A run that takes longer is followed at once. */
+  /** From the start of one good run to the start of the next. A run that takes longer is followed at once. */
   readonly everyMs: number;
   /** Without a good run for this long, the job is overdue and the worker is unhealthy. */
   readonly overdueAfterMs: number;
@@ -118,7 +118,9 @@ export class JobRunner {
       state.running = null;
       ended();
       if (this.stopping.signal.aborted) return;
-      const next = startedMs + waitMs(state.job.everyMs, state.failuresInARow);
+      // After a failure from its end, or a run that fails slowly would be followed by the next without a pause.
+      const from = state.failuresInARow === 0 ? startedMs : steadyMs();
+      const next = from + waitMs(state.job.everyMs, state.failuresInARow);
       state.timer = setTimeout(() => this.begin(state), Math.max(0, next - steadyMs()));
     });
   }

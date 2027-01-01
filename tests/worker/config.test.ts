@@ -18,7 +18,7 @@ it("needs only its own settings and listens on this machine unless told otherwis
 
 it.each([
   ["STRIPE_LIVEMODE", "yes"], ["STRIPE_API_KEY", `sk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", `sk_test_${KEY}`],
-  ["STRIPE_SWEEP_API_KEY", `rk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", undefined], ["WORKER_PORT", "0"],
+  ["STRIPE_SWEEP_API_KEY", `rk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", undefined], ["STRIPE_SWEEP_API_KEY", env.STRIPE_API_KEY], ["WORKER_PORT", "0"],
   ["WORKER_HOST", ""], ["EMAIL_HMAC_KEY", undefined], ["EMAIL_HMAC_KEY", Buffer.alloc(31).toString("base64")], ["AUTH_SESSION_IDLE_MINUTES", "90"],
 ])("refuses %s = %s and names it without its value", (name, value) => {
   let message = "";

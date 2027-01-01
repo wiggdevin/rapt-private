@@ -81,6 +81,18 @@ describe("job runner", () => {
     expect(lines[0]).toEqual({ job: "hourly", ok: false, failuresInARow: 1, stopping: false, failure: "stripe_unavailable" });
   });
 
+  it("waits after a failed run that took longer than its rhythm", async () => {
+    const starts: number[] = [];
+    const t0 = Date.now();
+    open(job("slow", async () => {
+      starts.push((Date.now() - t0) / SECOND);
+      await new Promise((resolve) => setTimeout(resolve, 12 * SECOND));
+      throw new Error();
+    }));
+    await vi.advanceTimersByTimeAsync(60 * SECOND);
+    expect(starts).toEqual([0, 17, 39]);
+  });
+
   it("never waits longer than a minute for a job that runs every few seconds", async () => {
     const starts: number[] = [];
     open(job("quick", async () => { starts.push(Date.now()); throw new Error(); }));
