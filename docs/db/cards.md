@@ -72,7 +72,7 @@ database rebuilt from it would bring the card back. Every five seconds the job `
   Right before each call the job looks whether the card is still off. An owner can still bring it back during the call. What
   will record reinstatements has to put the two in order.
 - **A run.** At most 50 cards of an order, then the next order. Each card is kept on its own, so the next run goes on from there. A card
-  that the ledger refuses does not hold up the others: it is tried again after them, and the log names it in `failedCards`. It stays off here, and `/health` answers 503 after five minutes.
+  that the ledger refuses does not hold up the others: it is tried again after them, and the log names it in `failedCards`. It stays off here, and `/health` answers 503 once the job has not succeeded for five minutes.
 - **Until then.** If the database were lost between a refund and this record, the card would be on again. Stripe keeps
   its events for 30 days. A new database has no cursor, so the sweep starts 29 days back and finds a refund of that time again.
 - **Not recorded.** A withdrawn edition (`WITHDRAW_EDITION`), and cards without an order. Nothing makes such cards yet. Deleted orders are in

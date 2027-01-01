@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, expect, it } from "vitest";
+import { beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createCardKeys } from "../../src/cards/keys.js";
 import { sql } from "drizzle-orm";
 import { PostgresCardStore, PostgresCardWithdrawals } from "../../src/db/index.js";
@@ -181,6 +181,17 @@ describeWithDatabase("withdrawn cards in the ledger", (t) => {
     const stop = new AbortController();
     before = () => stop.abort();
     expect(await run("cards-withdraw", stop.signal)).toEqual({ orders: 1, cards: 1 });
+    // Also when it ends between the last look at a card and the call for it.
+    const late = new AbortController();
+    const calledBefore = calls.length;
+    const look = vi.spyOn(PostgresCardWithdrawals.prototype, "isDue").mockImplementationOnce(async () => { late.abort(); return true; });
+    try {
+      await run("cards-withdraw", late.signal);
+      expect(look).toHaveBeenCalledOnce();
+    } finally {
+      look.mockRestore();
+    }
+    expect(calls).toHaveLength(calledBefore);
     before = () => new Promise((resolve) => setTimeout(resolve, 150));
     const [short] = jobs(100).filter(({ name }) => name === "cards-withdraw");
     expect(await short!.run(QUIET)).toEqual({ orders: 1, cards: 1 });

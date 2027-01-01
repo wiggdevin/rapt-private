@@ -26,7 +26,7 @@ The effect and its command row commit together. A duplicate repeats the original
 so a corrected command can still succeed. A failed order is terminal under the [order rules](orders.md).
 A later payment on it gets `order_closed`, so a person can check the money.
 
-Checkout uses SKU descriptions and server prices in line order, with separate shipping and tax when present.
+Checkout uses names made from the SKUs (`snow-globe` is shown as `Snow Globe`) and server prices in line order, with separate shipping and tax when present.
 An order-wide discount or more than 100 lines calls for one inclusive line at the server total. The first request
 survives concurrent retries. Saving the session sets `orders.stripe_checkout_session_id` in the same transaction.
 The unique order index settles races for one session. A conflict rolls both writes back. Keep checkout URLs private
