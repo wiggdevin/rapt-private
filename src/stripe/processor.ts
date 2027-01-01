@@ -148,24 +148,17 @@ export class StripeInboxProcessor {
   }
 
   /**
-   * Drains only the restricting lane and its accounting follow-up, so a dedicated worker schedule
-   * can process newly arriving restrictions even while standard-lane slots are occupied.
+   * Drains only the restricting lane (without waiting on accounting or standard lanes), so a
+   * dedicated worker schedule can process newly arriving restrictions even while accounting or
+   * standard slots are occupied. Accounting follow-up is picked up by the full `drain()` schedule.
    */
   async drainRestricting(options: { signal?: AbortSignal } = {}): Promise<DrainReport> {
     const { signal } = options;
     const report: DrainReport = { processed: 0, needsReview: [], retried: 0, stuck: [], leaseLost: 0 };
-    let books = Promise.resolve();
-    const keepBooks = (): void => {
-      books = books.then(() => this.drainLane("accounting", report, undefined, signal));
-      books.catch(() => undefined);
-    };
-    const withdrawals = this.drainLane("restricting", report, keepBooks, signal);
-    const lanes = await Promise.allSettled([
-      withdrawals,
-      withdrawals.catch(() => undefined).then(() => books),
-    ]);
-    for (const lane of lanes) {
-      if (lane.status === "rejected") throw new DrainIncompleteError(report, failureCodeOf(lane.reason));
+    try {
+      await this.drainLane("restricting", report, undefined, signal);
+    } catch (error) {
+      throw new DrainIncompleteError(report, failureCodeOf(error));
     }
     return report;
   }

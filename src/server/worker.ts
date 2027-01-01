@@ -31,18 +31,15 @@ export async function runDrainLoop({
   onError,
 }: DrainLoopDeps): Promise<void> {
   const active = new Set<Promise<void>>();
-  const safeCall = <T>(fn: ((arg: T) => void) | undefined, arg: T) => {
-    try {
-      fn?.(arg);
-    } catch {
-      // Never let observer hooks produce unhandled rejections inside the worker loop.
-    }
-  };
+  const safeCall = <T>(fn: ((arg: T) => unknown) | undefined, arg: T): Promise<void> =>
+    Promise.resolve().then(() => fn?.(arg)).then(() => undefined, () => {
+      // Never let sync or async observer hooks produce unhandled rejections inside the worker loop.
+    });
   const launch = () => {
     if (signal.aborted || active.size >= maxInFlight) return;
     const run = drain(signal)
-      .then((report) => { safeCall(onReport, report); })
-      .catch((error: unknown) => { safeCall(onError, error); })
+      .then((report) => safeCall(onReport, report))
+      .catch((error: unknown) => safeCall(onError, error))
       .finally(() => { active.delete(run); });
     active.add(run);
   };

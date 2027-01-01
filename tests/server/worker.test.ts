@@ -31,44 +31,73 @@ const deferred = () => {
   return { promise, resolve };
 };
 
-it("keeps polling restricting lane while all full-drain slots are occupied on standard work", async () => {
+it("processes restricting events even while all standard and accounting slots are blocked", async () => {
   const controller = new AbortController();
-  const releaseStandard = deferred();
-  const bothOccupied = deferred();
-  const restrictionSeen = deferred();
+  const releaseBlocked = deferred();
+  const bothStandardOccupied = deferred();
+  const threeProcessed = deferred();
   let standardHeld = 0;
-  let restrictionArrived = false;
-  let restrictionPollsAfterArrival = 0;
+  let remainingRefunds = 3;
+  let moved = 0;
+  let withdrawn = 0;
 
   const inbox = {
     claim: async ({ lane }: { lane: string }) => {
-      if (lane === "restricting" && restrictionArrived) {
-        restrictionPollsAfterArrival++;
-        restrictionSeen.resolve();
-      }
       if (lane === "standard") {
-        if (++standardHeld === 2) bothOccupied.resolve();
-        await releaseStandard.promise;
+        if (++standardHeld === 2) bothStandardOccupied.resolve();
+        await releaseBlocked.promise;
+        return [];
+      }
+      if (lane === "accounting") {
+        await releaseBlocked.promise;
+        return [];
+      }
+      if (lane === "restricting" && standardHeld >= 2 && remainingRefunds > 0) {
+        const n = remainingRefunds--;
+        return [{
+          lane: "restricting",
+          attempt: 1,
+          leaseToken: `tok_${n}`,
+          event: {
+            eventId: `evt_ref_${n}`, type: "refund.created", livemode: false, handled: true, lane: "restricting",
+            facts: { kind: "refund", paymentIntentId: "pi_test", chargeId: "ch_test", details: null },
+          },
+        }];
       }
       return [];
     },
+    moveToAccounting: async () => {
+      moved++;
+      if (moved === 3) threeProcessed.resolve();
+      return true;
+    },
+    release: async () => true,
   } as unknown as WebhookInbox;
-  const processor = new StripeInboxProcessor({ inbox, orders: { apply: async () => ({ outcome: "applied" }) }, stripe: { getChargeId: async () => "ch_test", getBuyer: async () => ({ email: "buyer@example.test", name: "Buyer", shipTo: null }) } });
+  const processor = new StripeInboxProcessor({
+    inbox,
+    orders: {
+      apply: async (cmd) => {
+        if (cmd.kind === "withdraw_playback") withdrawn++;
+        return { outcome: "applied" };
+      },
+    },
+    stripe: { getChargeId: async () => "ch_test", getBuyer: async () => ({ email: "buyer@example.test", name: "Buyer", shipTo: null }) },
+  });
 
   const loop = runWorkerLoops({
-    intervalMs: 15,
+    intervalMs: 10,
     maxInFlight: 2,
     signal: controller.signal,
     drain: (signal) => processor.drain({ signal }),
     drainRestricting: (signal) => processor.drainRestricting({ signal }),
   });
 
-  await bothOccupied.promise;
-  restrictionArrived = true;
-  await restrictionSeen.promise;
-  expect(restrictionPollsAfterArrival).toBeGreaterThanOrEqual(1);
+  await bothStandardOccupied.promise;
+  await threeProcessed.promise;
+  expect(withdrawn).toBe(3);
+  expect(moved).toBe(3);
   controller.abort();
-  releaseStandard.resolve();
+  releaseBlocked.resolve();
   await loop;
 });
 
@@ -103,16 +132,30 @@ it("stops claiming further batches immediately when aborted mid-batch and format
 
   const started = performance.now();
   const sleepAbort = new AbortController();
+  let observerRan = 0;
   const waitLoop = runDrainLoop({
     intervalMs: 60_000,
     signal: sleepAbort.signal,
-    drain: async () => ({ processed: 0, retried: 0, leaseLost: 0, needsReview: [], stuck: [] }),
-    onError: () => { throw new Error("observer failure"); },
+    drain: async () => { throw new Error("boom"); },
+    onError: async () => { observerRan++; throw new Error("async observer failure"); },
   });
   await sleep(15);
   sleepAbort.abort();
   await waitLoop;
+  expect(observerRan).toBe(1);
   expect(performance.now() - started).toBeLessThan(1_000);
+
+  const reportAbort = new AbortController();
+  const reportLoop = runDrainLoop({
+    intervalMs: 60_000,
+    signal: reportAbort.signal,
+    drain: async () => ({ processed: 1, retried: 0, leaseLost: 0, needsReview: [], stuck: [] }),
+    onReport: () => { observerRan++; throw new Error("sync report failure"); },
+  });
+  await sleep(15);
+  reportAbort.abort();
+  await reportLoop;
+  expect(observerRan).toBe(2);
 
   expect(formatDrainError(new DrainIncompleteError(
     { processed: 2, retried: 1, leaseLost: 0, needsReview: [], stuck: [] },
