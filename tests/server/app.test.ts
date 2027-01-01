@@ -59,7 +59,10 @@ it("says which setting is wrong and never what it holds", () => {
     expect(message({ [name]: undefined })).toBe(`Missing or invalid ${name}`);
   }
   expect(message({ MEDIA_R2_ACCESS_KEY_ID: "own-id" })).toBe("Missing or invalid MEDIA_R2_SECRET_ACCESS_KEY");
-  const own = serverConfigFromEnv({ ...env, MEDIA_R2_ACCESS_KEY_ID: "own-id", MEDIA_R2_SECRET_ACCESS_KEY: "own-value" });
+  expect(message({ MEDIA_R2_ACCESS_KEY_ID: "", MEDIA_R2_SECRET_ACCESS_KEY: "" })).toBe("Missing or invalid MEDIA_R2_ACCESS_KEY_ID");
+  const own = serverConfigFromEnv({
+    ...env, MEDIA_R2_ACCESS_KEY_ID: "own-id", MEDIA_R2_SECRET_ACCESS_KEY: "own-value", R2_ACCESS_KEY_ID: undefined, R2_SECRET_ACCESS_KEY: undefined,
+  });
   expect(own.media.credentials).toEqual({ accessKeyId: "own-id", secretAccessKey: "own-value" });
   for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA"]) expect(message({ [name]: "not/valid" })).toBe("Missing or invalid CLOUDFLARE_ACCOUNT_ID or R2_BUCKET_MEDIA");
   for (const value of ["x-made-up", "x-real-ip,x-forwarded-for", ""]) {

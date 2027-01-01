@@ -53,7 +53,10 @@ it("takes the media bucket with all of its settings, none of them, and nothing b
     expect(() => workerConfigFromEnv({ ...env, ...all, [name]: undefined })).toThrow(new RegExp(`^Missing ${name}:`));
   }
   const own = { MEDIA_R2_ACCESS_KEY_ID: "own-id", MEDIA_R2_SECRET_ACCESS_KEY: "own-value" };
-  expect(workerConfigFromEnv({ ...env, ...all, ...own }).media?.credentials).toEqual({ accessKeyId: "own-id", secretAccessKey: "own-value" });
+  for (const shared of [{}, { R2_ACCESS_KEY_ID: undefined, R2_SECRET_ACCESS_KEY: undefined }]) {
+    expect(workerConfigFromEnv({ ...env, ...all, ...shared, ...own }).media?.credentials).toEqual({ accessKeyId: "own-id", secretAccessKey: "own-value" });
+  }
+  expect(() => workerConfigFromEnv({ ...env, ...all, MEDIA_R2_ACCESS_KEY_ID: "", MEDIA_R2_SECRET_ACCESS_KEY: "" })).toThrow(/^Invalid MEDIA_R2_ACCESS_KEY_ID$/);
   for (const name of Object.keys(own)) {
     expect(() => workerConfigFromEnv({ ...env, ...all, ...own, [name]: undefined })).toThrow(new RegExp(`^Missing ${name}:`));
   }

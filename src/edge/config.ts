@@ -28,11 +28,11 @@ const SHARED_KEY = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"] as const;
 const OWN_MEDIA_KEY = ["MEDIA_R2_ACCESS_KEY_ID", "MEDIA_R2_SECRET_ACCESS_KEY"] as const;
 
 /**
- * The settings that the media bucket takes from `env`. Either half of a key of its own rules out the shared key, because
- * half of one and half of the other is no key.
+ * The settings that the media bucket takes from `env`. Either half of a key of its own rules out the shared key, also a
+ * blank one: a secret that did not arrive must stop the start, not quietly bring in the key of the ledger.
  */
 export function mediaBucketNames(env: Env) {
-  const [keyId, secret] = OWN_MEDIA_KEY.some((name) => env[name]?.trim()) ? OWN_MEDIA_KEY : SHARED_KEY;
+  const [keyId, secret] = OWN_MEDIA_KEY.some((name) => env[name] !== undefined) ? OWN_MEDIA_KEY : SHARED_KEY;
   return ["CLOUDFLARE_ACCOUNT_ID", keyId, secret, "R2_BUCKET_MEDIA"] as const;
 }
 

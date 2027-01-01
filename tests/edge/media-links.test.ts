@@ -515,11 +515,15 @@ describe("links to private media", () => {
     const shared = { ...env, R2_ACCESS_KEY_ID: "of-the-ledger", R2_SECRET_ACCESS_KEY: "of-the-ledger" };
     const own = { MEDIA_R2_ACCESS_KEY_ID: CREDENTIALS.accessKeyId, MEDIA_R2_SECRET_ACCESS_KEY: CREDENTIALS.secretAccessKey };
     expect(loadMediaBucket({ ...shared, ...own })).toEqual(LOCATION);
-    expect(loadMediaBucket({ ...env, MEDIA_R2_ACCESS_KEY_ID: " ", MEDIA_R2_SECRET_ACCESS_KEY: "" })).toEqual(LOCATION);
+    expect(loadMediaBucket({ ...env, ...own, R2_ACCESS_KEY_ID: undefined, R2_SECRET_ACCESS_KEY: undefined })).toEqual(LOCATION);
     for (const name of Object.keys(own)) {
-      const error = await thrownBy(() => loadMediaBucket({ ...shared, ...own, [name]: undefined }));
-      expect(error.message).toBe(`Missing environment: ${name}`);
+      for (const value of [undefined, "", " "]) {
+        const error = await thrownBy(() => loadMediaBucket({ ...shared, ...own, [name]: value }));
+        expect(error.message).toBe(`Missing environment: ${name}`);
+      }
     }
+    const blank = await thrownBy(() => loadMediaBucket({ ...shared, MEDIA_R2_ACCESS_KEY_ID: "", MEDIA_R2_SECRET_ACCESS_KEY: " " }));
+    expect(blank.message).toBe("Missing environment: MEDIA_R2_ACCESS_KEY_ID, MEDIA_R2_SECRET_ACCESS_KEY");
     // The same address as the bucket client uses.
     const client = new R2ObjectStore({ ...loadMediaBucket(env), fetch: r2.fetch as typeof fetch, now: clock.now });
     expect(new TextDecoder().decode((await client.get("orders/ord-1/final.mp4"))?.body)).toBe("the film");
