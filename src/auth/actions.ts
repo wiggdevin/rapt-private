@@ -12,6 +12,7 @@ export const ACTION_ROLES = Object.freeze({
   "orders.delete": OWNER,
   "orders.copies": OWNER,
   "orders.copy_confirm": OWNER,
+  "orders.finding_review": OWNER,
   "orders.erase": OWNER,
   "print.claim": CONSOLE_ROLES,
   "print.cancel": CONSOLE_ROLES,

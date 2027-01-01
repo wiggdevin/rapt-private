@@ -23,7 +23,7 @@ import {
 } from "../stripe/index.js";
 import { BuyerMail } from "./buyer-mail.js";
 import { cardJobs, type CardWork } from "./cards.js";
-import { deletionsJob, type DeletionWork } from "./deletions.js";
+import { deletionsJob, deletionsWatchJob, orphansJob, type DeletionWork } from "./deletions.js";
 import { counted, listed, orNothing } from "./facts.js";
 import type { PrintWork } from "./print.js";
 import { mailJob, staleMailJob, type MailWork } from "./mail.js";
@@ -221,6 +221,7 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
   const cards = deps.cards && {
     ...withoutPrint, ...(print && deletions && { print: { ...print, files: identifiedFiles(deletions.bucket, readIdentity) } }),
   } as CardWork;
+  const sweeping = deletions && { media: new IdentifiedMediaBucket(deletions.bucket, readIdentity), append: deletions.append };
   return [
     ...LANES.map((lane) => drainJob(processor, lane, forMs)),
     sweepJob(deps),
@@ -228,7 +229,8 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
     ...(deps.mail ? [mailJob(deps.database, deps.config.emailHmacKey, deps.mail, { forMs })] : []),
     staleMailJob(deps.database, deps.config.emailHmacKey, forMs),
     refundsJob(deps.database, deps.config.emailHmacKey, forMs),
-    ...(deletions ? [deletionsJob(deps.database, deps.config, { media: new IdentifiedMediaBucket(deletions.bucket, readIdentity), append: deletions.append }, forMs, describeError)] : []),
+    ...(sweeping ? [deletionsJob(deps.database, deps.config, sweeping, forMs, describeError), orphansJob(deps.database, sweeping)] : []),
+    deletionsWatchJob(deps.database),
     abandonedJob(deps.database, forMs),
     {
       name: "sign-in-cleanup", everyMs: HOUR, overdueAfterMs: 3 * HOUR,

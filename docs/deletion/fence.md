@@ -118,12 +118,25 @@ answers again. There is no need to wait. Another promotion gets another id and d
   order is `DELETED`. A link from before the deletion could give out the file until the first sweep, or a file that came late
   until the horizon, so an earlier proof may not cover everything. The server has no access to the bucket, so it only
   stores that. After the last one, the worker looks at our storage again and makes the receipt FINAL.
-- **If that look finds media, the receipt stays PROVISIONAL,** and no job asks again: a limit of the horizon did not hold,
-  and a person has to find out why. The worker asks for this after it has its ticket and found nothing, with `mayCheckAgain`, so a finding of
-  another process at that moment counts too.
+- **If that look finds media, the receipt stays PROVISIONAL** until [somebody has found out why](#media-that-turns-up-later). The
+  worker asks for this after it has its ticket and found nothing, with `mayCheckAgain`, so a finding of another process at that moment counts too.
 - **The buyer gets one provisional mail at most.** If another copy was confirmed before it left, the next revision is told
   instead. Corrections of a FINAL receipt are not sent.
-- **Nothing calls `scanForOrphans` yet.** So a file that turns up later is found only after the last copy is confirmed, and never after FINAL.
+- **The job `deletion-orphans` calls `scanForOrphans`,** once a day and at each start of the worker. It logs only numbers.
+
+### What needs a person
+
+The job `deletions-watch` reads the database every hour. It logs these with `"alert": true` until they are settled, so an alert on that word is enough:
+
+| Fact | Meaning |
+|---|---|
+| `standingStill` | A step is over an hour late. `begin`: the first steps since the start. `end`: the second sweep since the horizon. `order-deletions` may not be running |
+| `findings` | Media turned up again. `reviewed` says whether somebody found out why. If it stays true, `order-deletions` does not get on |
+| `copiesOpen` | Copies elsewhere that nobody confirmed for 14 days since the start |
+| `mailFailed` | A mail about a deletion that failed in the last 7 days. The buyer heard nothing |
+| `erasedWithMedia` | The buyer was erased, and the media of the order is still there. The owner has to start that deletion |
+
+`refundedWithMedia` has the refunded orders whose media is still there. It is no alert.
 
 ## Which bucket
 
@@ -207,7 +220,9 @@ it.
 | `unknownOrders` | Folders without an order in the store. Never deleted here |
 
 The receipt is then PROVISIONAL again. Neither the scan nor a later confirmation makes it FINAL. That takes a new
-`finalizeSweepAndIssueReceipt`, called after the cause is known.
+`finalizeSweepAndIssueReceipt`, called after the cause is known. The worker calls it once the owner has sent
+`POST /api/staff/orders/findings/review`. `deletion_reviews` keeps who it was and the reference to the proof. A review counts
+for one finding: if that look or a later scan finds more, somebody has to look again.
 
 ## Receipts
 

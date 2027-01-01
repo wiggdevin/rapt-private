@@ -250,16 +250,21 @@ export class RaceFreeDeletionFence {
   /**
    * The recurring scan behind the two sweeps. It looks at all media in every bucket, and records and removes what belongs
    * to a DELETED order. An order that is ACTIVE or still DELETING is left alone. It never makes a receipt FINAL.
+   * `signal` stops it between two files or orders. What was recorded by then stays.
    */
-  async scanForOrphans(): Promise<FenceOrphanScan> {
+  async scanForOrphans(signal?: AbortSignal): Promise<FenceOrphanScan> {
     const orderIds = new Set<string>();
     for (const bucket of this.allBuckets) {
       for (const root of MEDIA_ROOTS) {
-        for await (const { key } of listUnder(bucket, root)) orderIds.add(key.slice(root.length).split("/")[0] ?? "");
+        for await (const { key } of listUnder(bucket, root)) {
+          signal?.throwIfAborted();
+          orderIds.add(key.slice(root.length).split("/")[0] ?? "");
+        }
       }
     }
     const scan: FenceOrphanScan = { cleaned: [], failed: [], unclear: [], unknownOrders: [] };
     for (const orderId of [...orderIds].sort()) {
+      signal?.throwIfAborted();
       const found = await this.scanOrder(orderId).catch(() => "failed" as const); // The others still get their turn.
       if (found) scan[found].push(orderId);
     }

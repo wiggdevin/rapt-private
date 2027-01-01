@@ -15,6 +15,7 @@ import { describeWithDatabase } from "../db/support.js";
 
 const QUIET = new AbortController().signal;
 const KEY = Buffer.alloc(32, 1);
+const HOUR = 3_600_000;
 const IDENTITY = "a".repeat(64);
 const HORIZON = effectiveHorizonMs(DEFAULT_DELETION_HORIZON_LIMITS, MAX_GRANT_HORIZON_MS);
 const hooks = { authorize: async () => {}, onStart: async () => {} };
@@ -501,6 +502,139 @@ describeWithDatabase("deletions", (t) => {
     expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
   });
 
+  const review = async (orderId: string) => {
+    const requests = new PostgresDeletionRequests(t.database, HORIZON);
+    const { finding } = (await requests.copies(orderId, hooks.authorize))!;
+    return requests.reviewFinding({ orderId, finding: finding!.id, reviewedBy: "owner", evidenceRef: "ticket-1" }, { authorize: hooks.authorize, onReview: async () => {} });
+  };
+  const named = (name: string, extra?: object) => jobs(extra).find((one) => one.name === name)!;
+  const scan = () => named("deletion-orphans").run(QUIET);
+  const watch = (extra?: object) => named("deletions-watch", extra).run(QUIET);
+
+  it("looks again after a person knows why, and once for each finding", async () => {
+    const { orderId, confirm } = await waitingFor({ sheet: "print_vendor" });
+    await media.putObject(`orders/${orderId}/late.jpg`, "x");
+    await pass(1_000);
+    expect(await scan()).toEqual({ alert: true, cleaned: 1 });
+    expect(await filesOf(orderId)).toEqual([]);
+    expect(await run()).toBeNull();
+    expect(await review(orderId)).toEqual({ result: "reviewed" });
+    await media.putObject(`orders/${orderId}/later.jpg`, "x");
+    await pass(1_000);
+    expect(await failureOf(run())).toMatchObject({ failure: "orders_failed", failed: [{ orderId }] });
+    // That was another one, so the first answer does not count for it.
+    expect(await due()).toEqual([]);
+    expect(await review(orderId)).toEqual({ result: "reviewed" });
+    await pass(1_000);
+    // The copy elsewhere is still open.
+    expect(await run()).toEqual({ emptyAgain: 1 });
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: expect.any(String) });
+    expect(await due()).toEqual([]);
+    await confirm("sheet");
+    await pass(1_000);
+    expect(await run()).toEqual({ confirmed: 1, told: 1 });
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "FINAL" });
+  });
+
+  it("scans for media of finished deletions, and leaves every other folder alone", async () => {
+    const [active, deleting] = [await withMedia(), await begun()];
+    expect(await scan()).toBeNull();
+    const orderId = await begun();
+    await run();
+    await pass(HORIZON);
+    await run();
+    await media.putObject(`tmp/${orderId}/late.jpg`, "x");
+    await media.putObject(`orders/${deleting}/late.jpg`, "x");
+    await media.putObject("orders/nobody/file.jpg", "x");
+    await pass(1_000);
+    expect(await scan()).toEqual({ alert: true, cleaned: 2, unknownOrders: 1 });
+    expect(await filesOf(orderId)).toEqual([]);
+    expect(await filesOf(active)).toHaveLength(3);
+    expect(await filesOf("nobody")).toHaveLength(1);
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
+  });
+
+  it("scans again soon when it could not remove what it found, and stops when the worker does", async () => {
+    const { orderId } = await waitingFor({ sheet: "print_vendor" });
+    await media.putObject(`tmp/${orderId}/late.jpg`, "x");
+    await pass(1_000);
+    await expect(named("deletion-orphans").run(AbortSignal.abort())).rejects.toThrow("abort");
+    expect(await filesOf(orderId)).toHaveLength(1);
+    const broken = vi.spyOn(media, "removeMedia").mockRejectedValue(new Error("down"));
+    expect(await failureOf(scan())).toEqual({ failure: "orphans_not_settled", alert: true, failed: 1 });
+    broken.mockRestore();
+    await pass(1_000);
+    expect(await scan()).toEqual({ alert: true, cleaned: 1 });
+  });
+
+  it("names the deletions that stand still, also without the bucket and the ledger", async () => {
+    const without = { deletions: undefined };
+    const orderId = await begun();
+    await pass(HOUR - 1_000);
+    expect(await watch(without)).toBeNull();
+    await pass(2_000);
+    expect(await watch(without)).toEqual({ alert: true, standingStillCount: 1, standingStill: [{ orderId, step: "begin", since: expect.stringMatching(/Z$/) }] });
+    await run();
+    await pass(HORIZON - HOUR - 2_000);
+    expect(await watch(without)).toBeNull();
+    await pass(2 * HOUR + 2_000);
+    expect(await watch(without)).toMatchObject({ alert: true, standingStill: [{ orderId, step: "end" }] });
+    await run();
+    expect(await watch(without)).toBeNull();
+  });
+
+  it("names copies that nobody confirmed for two weeks, and media that turned up again until the receipt goes on", async () => {
+    const { orderId, confirm } = await waitingFor({ sheet: "print_vendor", second: "print_vendor" });
+    expect(await watch()).toBeNull();
+    await pass(14 * 24 * HOUR - HORIZON - 1_000);
+    expect(await watch()).toBeNull();
+    await pass(2_000);
+    expect(await watch()).toEqual({ alert: true, copiesOpen: [{ orderId, copies: 2 }], copiesOpenCount: 1 });
+    await confirm("sheet");
+    await confirm("second");
+    await media.putObject(`orders/${orderId}/late.jpg`, "x");
+    await scan();
+    expect(await watch()).toEqual({ alert: true, findings: [{ orderId, reviewed: false }], findingsCount: 1 });
+    await review(orderId);
+    expect(await watch()).toMatchObject({ findings: [{ orderId, reviewed: true }] });
+    await pass(1_000);
+    await run();
+    expect(await watch()).toBeNull();
+  });
+
+  it("names failed mail of a deletion for a week, and no other mail", async () => {
+    const orderId = await begun();
+    await run();
+    const [{ id }] = await q("select id from email_outbox where order_id = $1", orderId);
+    const mail = (set: string) => asOwner(`update email_outbox set ${set} where id = '${id}'`);
+    expect(await watch()).toBeNull();
+    await mail("status = 'failed', recipient_email = null, recipient_email_hmac = null, updated_at = now() - interval '6 days'");
+    expect(await watch()).toEqual({ alert: true, mailFailed: [{ mailId: id, orderId, template: "deletion_request_received" }], mailFailedCount: 1 });
+    await mail("updated_at = now() - interval '8 days'");
+    expect(await watch()).toBeNull();
+    await mail("template_name = 'order_confirmation', updated_at = now()");
+    expect(await watch()).toBeNull();
+  });
+
+  it("names the media of erased buyers as a fault and that of refunded orders as a fact", async () => {
+    const withGrant = async (orderId: string) => {
+      await insert(t.sql, "staging_grants", { order_id: orderId, order_generation: 1, expires_at: new Date(now), limits: DEFAULT_DELETION_HORIZON_LIMITS });
+      return orderId;
+    };
+    const refunded = await withGrant(await withMedia());
+    const erased = await withGrant(await withMedia({ customer_id: await seedCustomer(t.sql) }));
+    await withGrant(await withMedia());
+    const empty = await withMedia();
+    await asOwner(`update orders set status = 'refunded' where id in ('${refunded}', '${erased}', '${empty}')`);
+    expect(await watch()).toEqual({ refundedWithMedia: [{ orderId: erased }, { orderId: refunded }].sort((a, b) => (a.orderId < b.orderId ? -1 : 1)), refundedWithMediaCount: 2 });
+    await asOwner(`update customers set erased_at = now(), name = null, stripe_customer_id = null, email = 'erased-' || encode(convert_to(id, 'UTF8'), 'hex') || '@erased.invalid' where id = (select customer_id from orders where id = '${erased}')`);
+    expect(await watch()).toEqual({
+      alert: true, erasedWithMedia: [{ orderId: erased }], erasedWithMediaCount: 1, refundedWithMedia: [{ orderId: refunded }], refundedWithMediaCount: 1,
+    });
+    for (const orderId of [refunded, erased]) await startedByOwner(orderId);
+    expect(await watch()).toBeNull();
+  });
+
   it("tells of a later open receipt only if the mail about the one before never left", async () => {
     const { orderId, confirm } = await waitingFor({ sheet: "print_vendor", draft: "ai_vendor" });
     await pass(1_000);
@@ -578,6 +712,7 @@ describeWithDatabase("deletions", (t) => {
     const names = (extra: object) => jobs(extra).map(({ name }) => name);
     expect(names({})).toContain("order-deletions");
     expect(names({ deletions: undefined })).not.toContain("order-deletions");
+    expect(names({ deletions: undefined })).not.toContain("deletion-orphans");
     expect(() => jobs({ deletions: undefined, cards: { print: {} } })).toThrow("Printing needs the deletions");
   });
 });

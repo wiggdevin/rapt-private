@@ -38,6 +38,7 @@ the order's present generation.
 | `delete_orders` | The ledger's answer for `DELETE_ORDER`, per order and generation. It does not refer to `order_fences` | insert |
 | `deletion_sweeps` | Every sweep that began. Without a result it is still running, or its process died | insert, set the result |
 | `deletion_incidents` | What was found after a FINAL receipt | insert |
+| `deletion_reviews` | Who found out why media turned up again, for which sweep | insert |
 | `media_bucket_identity` | [Which bucket](../deletion/fence.md#which-bucket) holds the media of this database. One row at most | read |
 
 Nothing is ever deleted from them. The rows of the [print quality check](qa.md) are: they go in the same transaction that

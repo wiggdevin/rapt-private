@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { DeletionReceiptRecord, ExternalCopyKind, ExternalCopyRecord, OrderDeletionState } from "../deletion/ports.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { confirmCopy, lockOrder, readCopies, readReceipt, sheetMayBeOut, startDeletion } from "./deletion-store.js";
-import { orderFences } from "./schema.js";
+import { deletionReviews, orderFences } from "./schema.js";
 
 /** What the owner has to know before the media of an order is gone for good. Ids, codes and numbers only. */
 export type DeletionConsequences = {
@@ -49,7 +49,12 @@ export interface CopiesOfOrder {
   /** Null before a deletion. */
   receipt: DeletionReceiptRecord["status"] | null;
   copies: CopyElsewhere[];
+  /** Media turned up after the deletion had ended, and the receipt stays open until somebody says why. */
+  finding: { id: number; foundAt: string; reviewed: boolean } | null;
 }
+
+/** `no_finding`: none, or another one than that. Look again. */
+export type FindingReviewed = { result: "reviewed" | "already" | "no_finding" };
 
 /** `deletion_not_finished`: a print link that is out may still work, or a file may still come late. */
 export type CopyConfirmed = { result: "confirmed" | "already"; copy: CopyElsewhere } | { result: "deletion_not_finished" };
@@ -102,10 +107,36 @@ export class PostgresDeletionRequests {
     return this.database.withTransaction(async (tx) => {
       await authorize(tx);
       // So that the receipt and the copies are of one moment. Shared, because links and mails take that lock too.
-      const [fence] = await tx.select({ deletionState: orderFences.deletionState }).from(orderFences).where(eq(orderFences.orderId, orderId)).for("share");
+      const [fence] = await tx.select({ deletionState: orderFences.deletionState, outdatedUpToSeq: orderFences.outdatedUpToSeq }).from(orderFences).where(eq(orderFences.orderId, orderId)).for("share");
       if (!fence) return null;
       const copies = (await readCopies(tx, orderId)).sort((a, b) => a.registeredAtMs - b.registeredAtMs || (a.copyId < b.copyId ? -1 : 1));
-      return { state: fence.deletionState, receipt: (await readReceipt(tx, orderId))?.status ?? null, copies: copies.map(copyElsewhere) };
+      const receipt = await readReceipt(tx, orderId);
+      const isFinding = fence.deletionState === "DELETED" && receipt?.internalPrefixEmptyVerifiedAt === null;
+      const finding = isFinding ? {
+        id: fence.outdatedUpToSeq, foundAt: receipt.issuedAt, reviewed: (await reviewOf(tx, orderId, fence.outdatedUpToSeq)).length > 0,
+      } : null;
+      return { state: fence.deletionState, receipt: receipt?.status ?? null, copies: copies.map(copyElsewhere), finding };
+    });
+  }
+
+  /**
+   * Stores that a person knows why media turned up again. `finding` is the one that they saw. The worker then looks at our
+   * own storage again and goes on with the receipt. Null for an unknown order.
+   */
+  async reviewFinding(
+    { orderId, finding, reviewedBy, evidenceRef }: { orderId: string; finding: number; reviewedBy: string; evidenceRef: string },
+    { authorize, onReview }: Pick<DeletionRequestHooks, "authorize"> & { onReview: (tx: PlaneCTransaction) => Promise<void> },
+  ): Promise<FindingReviewed | null> {
+    return this.database.withTransaction(async (tx) => {
+      await authorize(tx);
+      const { fence } = await lockOrder(tx, orderId);
+      if (!fence) return null;
+      if (fence.deletionState !== "DELETED" || fence.outdatedUpToSeq !== finding
+        || (await readReceipt(tx, orderId))?.internalPrefixEmptyVerifiedAt !== null) return { result: "no_finding" };
+      if ((await reviewOf(tx, orderId, finding)).length > 0) return { result: "already" };
+      await tx.insert(deletionReviews).values({ orderId, sweepSeq: finding, reviewedBy, evidenceRef });
+      await onReview(tx);
+      return { result: "reviewed" };
     });
   }
 
@@ -130,6 +161,9 @@ export class PostgresDeletionRequests {
     });
   }
 }
+
+const reviewOf = (tx: PlaneCTransaction, orderId: string, sweepSeq: number) => tx.select({ by: deletionReviews.reviewedBy })
+  .from(deletionReviews).where(and(eq(deletionReviews.orderId, orderId), eq(deletionReviews.sweepSeq, sweepSeq)));
 
 /** One statement, and every list in a fixed order: the same facts always give the same digest. */
 async function consequencesOf(tx: PlaneCTransaction, orderId: string): Promise<DeletionConsequences> {
