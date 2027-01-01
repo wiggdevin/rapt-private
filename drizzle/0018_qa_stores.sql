@@ -57,7 +57,7 @@ CREATE TABLE "qa_exceptions" (
 	CONSTRAINT "qa_exceptions_reviewer_check" CHECK (claimed_by ~ '^[A-Za-z0-9_-]{1,64}$'),
 	CONSTRAINT "qa_exceptions_claim_check" CHECK (num_nonnulls(claimed_by, claimed_at, claim_expires_at) = case when status = 'open' then 0 else 3 end),
 	CONSTRAINT "qa_exceptions_resolved_check" CHECK (num_nonnulls(resolution, resolved_by, resolved_at) = case when status = 'resolved' then 3 else 0 end),
-	CONSTRAINT "qa_exceptions_order_check" CHECK (created_at <= claimed_at and claimed_at < claim_expires_at and claim_expires_at <= claimed_at + interval '1 day'),
+	CONSTRAINT "qa_exceptions_order_check" CHECK (created_at <= claimed_at and claimed_at < claim_expires_at and claim_expires_at <= claimed_at + interval '24 hours'),
 	CONSTRAINT "qa_exceptions_resolver_check" CHECK (resolved_by = claimed_by and claimed_at <= resolved_at and resolved_at < claim_expires_at),
 	CONSTRAINT "qa_exceptions_times_check" CHECK (least(claimed_at, claim_expires_at, resolved_at, created_at) >= '1970-01-01 00:00:00+00' and greatest(claimed_at, claim_expires_at, resolved_at, created_at) < '10000-01-01 00:00:00+00')
 );
@@ -119,7 +119,8 @@ begin
     if old.claimed_by <> new.claimed_by and old.claim_expires_at > now_ms then
       perform public.rapt_refuse('qa_exceptions_claimed', 'another reviewer has it');
     end if;
-    new.claim_expires_at := now_ms + (new.claim_expires_at - new.claimed_at);
+    -- In seconds: a day has 23 or 25 hours when the clocks change, if the session has such a time zone.
+    new.claim_expires_at := now_ms + make_interval(secs => extract(epoch from new.claim_expires_at - new.claimed_at));
     new.claimed_at := now_ms;
   elsif new.status = 'resolved' then
     if old.status <> 'claimed' or new.resolved_by is distinct from old.claimed_by or old.claim_expires_at <= now_ms

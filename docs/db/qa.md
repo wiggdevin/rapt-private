@@ -16,8 +16,8 @@ The gate prints what these rows allow, so a mistake in the application must not 
 - `qa_decisions_active_order` refuses a decision with `order_not_active` unless its order is ACTIVE. It locks the order's fence.
 - `qa_decisions_fixed` refuses every change of a decision.
 - `qa_exceptions_guard` decides about claims and resolutions while the row is locked, so two reviewers cannot both win. It
-  also sets every time, from `rapt_qa_clock()`. What the application sends as a time only says how long the claim lasts, a
-  day at most.
+  also sets every time, from `rapt_qa_clock()`. What the application sends as a time only says how long the claim lasts,
+  24 hours at most.
 - `qa_exceptions_history` writes one event for each change, in the same transaction.
 
 | Name in the error | When | `QaQueueError` |
@@ -27,6 +27,7 @@ The gate prints what these rows allow, so a mistake in the application must not 
 | `qa_exceptions_not_claimed` | A resolution without a live claim of the same reviewer | `not_claimed_by_reviewer` |
 | `qa_exceptions_resolved` | It is decided already | `already_resolved` |
 | `qa_exceptions_approval` | One of its reasons has `humanMayApprove: false` | `approval_not_allowed` |
+| The foreign key to `qa_decisions` | The order was deleted in the meantime | `not_found` |
 | `qa_exceptions_start_open`, `qa_exceptions_frozen`, `qa_exceptions_no_reopen` | The stores never do this | None |
 
 The reasons that nobody may approve are listed in the trigger as well. A new one in `src/qa/reasons.ts` needs a migration.
@@ -35,16 +36,20 @@ A test goes through all reasons and fails until the two lists agree.
 ## Repeated and cancelled calls
 
 - A second insert of the same file returns the first row, also when both run at once.
-- `enqueue` takes the id of a decision only. What is queued, and its outcome, is the stored row.
+- `enqueue` refuses a record whose `outcome` is not `exception`. Otherwise it uses only its id: what is queued is the stored
+  row, and the trigger checks the stored outcome again.
 - The same resolution by the same reviewer again returns the row. Another one is refused.
-- An aborted signal stops a store before its next statement. One that is running ends at the statement timeout of the
-  database connection. If it did commit, the next try finds the row.
+- An aborted signal stops a store before its next statement, and the transaction is rolled back. A statement that is
+  running ends at the statement timeout of the connection. If the commit was sent already, the next try finds the row.
+- `list({ after })` goes by age, then by id. An exception that is committed later with the same or an earlier time can be
+  before the last row of a page. It is not on the next pages, so start from the beginning again after the last one.
 
 ## Deletion
 
 The SHA-256 of a photo is tied to a person. When an order stops being ACTIVE, `order_fences_forget_qa` deletes its decisions
 in that same transaction, and the exceptions and events go with them. A decision or claim that is being written holds the
-deletion up until it commits, and is then deleted too. The application itself may not delete these rows.
+deletion up until it commits, and is then deleted too. If that takes longer than `lock_timeout` (5 s), the deletion fails with
+`55P03` and has changed nothing: call it again, as after any failure (`docs/deletion/fence.md`). The application itself may not delete these rows.
 
 An order that is refunded, cancelled or shipped keeps them.
 

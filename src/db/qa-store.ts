@@ -21,15 +21,14 @@ const exceptionsIn = (database: PlaneCQueryable) => database.select({ row: getTa
   .from(exceptions).innerJoin(decisions, eq(decisions.decisionId, exceptions.decisionId)).$dynamic();
 
 /**
- * The signal is looked at before each statement. One that runs already is not cut off: the statement timeout ends it,
- * and what it wrote is found by the next try.
+ * The signal is looked at before each statement, and an aborted transaction writes nothing. A statement that runs already
+ * is not cut off: the statement timeout ends it.
  */
 export class PostgresQaDecisionStore implements QaDecisionStorePort {
   constructor(private readonly database: PlaneCDatabase) {}
 
   find(key: QaAssetKey, { signal }: QaStoreOptions = {}): Promise<QaDecisionRecord | null> {
-    signal?.throwIfAborted();
-    return this.read(this.database.db, key);
+    return this.read(this.database.db, key, signal);
   }
 
   /** Refused with `order_not_active` once the deletion of the order has begun. Its earlier rows are gone by then. */
@@ -37,18 +36,19 @@ export class PostgresQaDecisionStore implements QaDecisionStorePort {
     const { decidedAt, ...row } = structuredClone(record);
     signal?.throwIfAborted();
     return this.database.withTransaction(async (tx) => {
-      const before = await this.read(tx, row);
+      const before = await this.read(tx, row, signal);
       if (before) return before;
       signal?.throwIfAborted();
       // Whoever inserts the same file at this moment holds the order's fence, and this waits for it.
       await tx.insert(decisions).values({ ...row, decidedAt: new Date(decidedAt) }).onConflictDoNothing();
-      const stored = await this.read(tx, row);
+      const stored = await this.read(tx, row, signal);
       if (!stored) throw new DatabaseUsageError("The decision id belongs to another file");
       return stored;
     });
   }
 
-  private async read(database: PlaneCQueryable, { orderId, orderGeneration, assetSha256 }: QaAssetKey): Promise<QaDecisionRecord | null> {
+  private async read(database: PlaneCQueryable, { orderId, orderGeneration, assetSha256 }: QaAssetKey, signal?: AbortSignal): Promise<QaDecisionRecord | null> {
+    signal?.throwIfAborted();
     const [row] = await database.select().from(decisions).where(and(
       eq(decisions.orderId, orderId), eq(decisions.orderGeneration, orderGeneration), eq(decisions.assetSha256, assetSha256),
     ));
@@ -68,10 +68,12 @@ export class PostgresQaOrderState implements QaOrderStatePort {
   }
 }
 
-/** What `rapt_qa_exception_guard` refuses, in the words of the queue. */
+/** What the database refuses, in the words of the queue. */
 const refusals = new Map<string, QaQueueErrorCode>([
   ["qa_exceptions_need_exception", "not_an_exception"], ["qa_exceptions_resolved", "already_resolved"], ["qa_exceptions_claimed", "already_claimed"],
   ["qa_exceptions_not_claimed", "not_claimed_by_reviewer"], ["qa_exceptions_approval", "approval_not_allowed"],
+  // Its order was deleted after we had seen the decision.
+  ["qa_exceptions_decision_id_qa_decisions_decision_id_fk", "not_found"],
 ]);
 
 /**
@@ -91,13 +93,14 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
     if (outcome !== "exception") throw new QaQueueError("not_an_exception");
     signal?.throwIfAborted();
     return this.refusing(() => this.database.withTransaction(async (tx) => {
-      const before = await this.one(tx, decisionId);
+      const before = await this.one(tx, decisionId, signal);
       if (before) return before;
+      signal?.throwIfAborted();
       const [known] = await tx.select({ id: decisions.decisionId }).from(decisions).where(eq(decisions.decisionId, decisionId));
       if (!known) throw new QaQueueError("not_found");
       signal?.throwIfAborted();
       await tx.insert(exceptions).values({ exceptionId: `qax_${decisionId}`, decisionId }).onConflictDoNothing();
-      const queued = await this.one(tx, decisionId);
+      const queued = await this.one(tx, decisionId, signal);
       if (!queued) throw new QaQueueError("not_found");
       return queued;
     }));
@@ -130,13 +133,12 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
       // A last row that is gone, because its order was deleted, starts from the beginning.
       after === undefined ? undefined : sql`coalesce((${exceptions.createdAt}, ${exceptions.exceptionId}) >
         (select l.created_at, l.exception_id from public.qa_exceptions l where l.exception_id = ${after}), true)`,
-    )).orderBy(asc(exceptions.createdAt), asc(exceptions.exceptionId)).limit(Math.min(200, Math.max(1, limit)));
+    )).orderBy(asc(exceptions.createdAt), asc(exceptions.exceptionId)).limit(Math.min(200, Math.max(1, Math.trunc(limit))));
     return rows.map(exceptionOf);
   }
 
-  async findByDecision(decisionId: string, { signal }: QaStoreOptions = {}): Promise<QaExceptionRecord | null> {
-    signal?.throwIfAborted();
-    return this.one(this.database.db, decisionId);
+  findByDecision(decisionId: string, { signal }: QaStoreOptions = {}): Promise<QaExceptionRecord | null> {
+    return this.one(this.database.db, decisionId, signal);
   }
 
   async history(exceptionId: string): Promise<QaReviewEvent[]> {
@@ -144,7 +146,8 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
     return rows.map((row) => ({ ...row, at: row.at.toISOString() }));
   }
 
-  private async one(database: PlaneCQueryable, decisionId: string): Promise<QaExceptionRecord | null> {
+  private async one(database: PlaneCQueryable, decisionId: string, signal?: AbortSignal): Promise<QaExceptionRecord | null> {
+    signal?.throwIfAborted();
     const [row] = await exceptionsIn(database).where(eq(exceptions.decisionId, decisionId));
     return row ? exceptionOf(row) : null;
   }
@@ -152,8 +155,9 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
   private change(exceptionId: string, reviewerId: string, set: Parameters<ReturnType<PlaneCQueryable["update"]>["set"]>[0]): Promise<QaExceptionRecord> {
     if (!QaOpaqueIdSchema.safeParse(reviewerId).success) return Promise.reject(new QaQueueError("invalid_reviewer"));
     return this.refusing(() => this.database.withTransaction(async (tx) => {
-      await tx.update(exceptions).set(set).where(eq(exceptions.exceptionId, exceptionId));
-      const [row] = await exceptionsIn(tx).where(eq(exceptions.exceptionId, exceptionId));
+      // A row that was queued only after this changed nothing would be found by the second statement.
+      const changed = await tx.update(exceptions).set(set).where(eq(exceptions.exceptionId, exceptionId)).returning({ id: exceptions.exceptionId });
+      const [row] = changed.length ? await exceptionsIn(tx).where(eq(exceptions.exceptionId, exceptionId)) : [];
       if (!row) throw new QaQueueError("not_found");
       return exceptionOf(row);
     }));
@@ -164,7 +168,7 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
       return await work();
     } catch (error) {
       const { sqlState, constraint } = safeDbError(error);
-      const code = sqlState === "23514" && constraint ? refusals.get(constraint) : undefined;
+      const code = (sqlState === "23514" || sqlState === "23503") && constraint ? refusals.get(constraint) : undefined;
       throw code ? new QaQueueError(code) : error;
     }
   }

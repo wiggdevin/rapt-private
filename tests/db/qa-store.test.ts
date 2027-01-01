@@ -21,6 +21,9 @@ describeWithDatabase("quality check on Postgres", (t) => {
   /** Queued and claimed by rev-1 until a minute from now. */
   const claimed = async (n = 1, over: Partial<QaDecisionRecord> = {}) => queue().claim((await enqueue(waiting(n, over))).exceptionId, "rev-1");
 
+  const oneWaits = () => expect.poll(async () =>
+    (await q("select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")).rows[0].n).toBe(1);
+
   const clockIs = (expression: string) => q(`create or replace function rapt_qa_clock() returns timestamptz language sql volatile
     set search_path = pg_catalog, pg_temp as $$ select ${expression} from public.test_clock $$`);
 
@@ -57,7 +60,7 @@ describeWithDatabase("quality check on Postgres", (t) => {
 
     it("starts from the beginning after a row that is gone", async () => {
       await enqueue(waiting(1));
-      expect(await queue().list({ after: "qax_gone" })).toHaveLength(1);
+      expect(await queue().list({ after: "qax_gone", limit: 1.5 })).toHaveLength(1);
     });
 
     it("refuses a lease that is no time at all, or longer than a day", () => {
@@ -74,6 +77,48 @@ describeWithDatabase("quality check on Postgres", (t) => {
       } finally {
         await clockIs("at");
       }
+    });
+
+    it("gives a day of 24 hours when the clocks change", async () => {
+      await enqueue(waiting(1));
+      await setClock(Date.parse("2027-03-14T04:00:00Z"));
+      await q("set timezone = 'America/Los_Angeles'");
+      try {
+        await q("update qa_exceptions set status = 'claimed', claimed_by = 'rev-0', claimed_at = '2001-01-01', claim_expires_at = '2001-01-02'");
+      } finally {
+        await q("reset timezone");
+      }
+      const [row] = await queue().list();
+      expect(Date.parse(row!.claimExpiresAt!) - Date.parse(row!.claimedAt!)).toBe(86_400_000);
+    });
+
+    it("does not report a claim or a decision that changed nothing", async () => {
+      // Holds the UPDATE right after it has found no row, while the row is queued and committed.
+      await q(`create function test_hold() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock_shared(7618); return null; end $$`);
+      await q("create trigger test_hold after update on qa_exceptions for each statement execute function test_hold()");
+      try {
+        for (const [n, change] of [[1, () => queue().claim("qax_qad_1", "rev-1")], [2, () => queue().resolve("qax_qad_2", "rev-1", "approve")]] as const) {
+          await q("select pg_advisory_lock(7618)");
+          const answer = change().then((row) => row.status, (error) => error.code);
+          await oneWaits();
+          await enqueue(waiting(n));
+          await q("select pg_advisory_unlock(7618)");
+          expect(await answer).toBe("not_found");
+        }
+      } finally {
+        await q("drop function test_hold() cascade");
+      }
+    });
+
+    it("finds nothing to queue when the order is deleted at that moment", async () => {
+      const decision = await decisions().insertIfAbsent(waiting(1));
+      await twoConnections(t, async (deleter) => {
+        await startDeletion(deleter, "ord-1");
+        const answer = queue().enqueue(decision).then((row) => row.status, (error) => error.code);
+        await oneWaits();
+        await deleter.query("commit");
+        expect(await answer).toBe("not_found");
+      });
     });
 
     it("keeps one decision when two reviewers resolve after a claim ran out", async () => {
@@ -124,13 +169,28 @@ describeWithDatabase("quality check on Postgres", (t) => {
       const signal = AbortSignal.abort(new Error("too late"));
       const record = waiting(1);
       await expect(decisions().insertIfAbsent(record, { signal })).rejects.toThrow("too late");
-      await expect((async () => decisions().find(record, { signal }))()).rejects.toThrow("too late");
+      await expect(decisions().find(record, { signal })).rejects.toThrow("too late");
       await expect(new PostgresQaOrderState(t.database).read("ord-1", { signal })).rejects.toThrow("too late");
       await decisions().insertIfAbsent(record);
       await expect(queue().enqueue(record, { signal })).rejects.toThrow("too late");
-      await expect((async () => queue().findByDecision(record.decisionId, { signal }))()).rejects.toThrow("too late");
+      await expect(queue().findByDecision(record.decisionId, { signal })).rejects.toThrow("too late");
       expect(await count("qa_exceptions")).toBe(0);
     });
+  });
+
+  it("writes nothing when the signal is aborted at any statement", async () => {
+    const abortedAt = (nth: number) => ({ throwIfAborted: () => { if (--nth === 0) throw new Error("too late"); } }) as AbortSignal;
+    for (const [table, checks, write] of [
+      ["qa_decisions", 4, (signal: AbortSignal) => decisions().insertIfAbsent(waiting(1), { signal })],
+      ["qa_exceptions", 5, (signal: AbortSignal) => queue().enqueue(waiting(1), { signal })],
+    ] as const) {
+      for (let nth = 1; nth <= checks; nth++) {
+        await expect(write(abortedAt(nth))).rejects.toThrow("too late");
+        expect(await count(table)).toBe(0);
+      }
+      await write(abortedAt(checks + 1));
+      expect(await count(table)).toBe(1);
+    }
   });
 
   it("reads the state and generation of an order from its fence", async () => {

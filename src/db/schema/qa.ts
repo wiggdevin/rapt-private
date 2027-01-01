@@ -88,7 +88,7 @@ export const qaExceptions = pgTable(
     check("qa_exceptions_reviewer_check", sql`claimed_by ~ '^[A-Za-z0-9_-]{1,64}$'`),
     check("qa_exceptions_claim_check", sql`num_nonnulls(claimed_by, claimed_at, claim_expires_at) = case when status = 'open' then 0 else 3 end`),
     check("qa_exceptions_resolved_check", sql`num_nonnulls(resolution, resolved_by, resolved_at) = case when status = 'resolved' then 3 else 0 end`),
-    check("qa_exceptions_order_check", sql`created_at <= claimed_at and claimed_at < claim_expires_at and claim_expires_at <= claimed_at + interval '1 day'`),
+    check("qa_exceptions_order_check", sql`created_at <= claimed_at and claimed_at < claim_expires_at and claim_expires_at <= claimed_at + interval '24 hours'`),
     check("qa_exceptions_resolver_check", sql`resolved_by = claimed_by and claimed_at <= resolved_at and resolved_at < claim_expires_at`),
     check("qa_exceptions_times_check", usableTimes("claimed_at", "claim_expires_at", "resolved_at", "created_at")),
   ],
