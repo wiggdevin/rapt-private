@@ -68,6 +68,7 @@ clock. It never overlaps itself, and one that fails or hangs does not hold up th
 | `print-follow` | 30 s | 15 min | Asks how far [orders at the printer](docs/db/print.md#until-it-left) are, and queues the mail for each parcel. Not connected yet |
 | `mail-send` | 5 s | 15 min | Sends the [queued mail](docs/mailer/mailer.md#the-worker). Only with `RESEND_API_KEY` |
 | `mail-expire` | 1 h | 3 h | Cancels mail that nobody sent for 8 days, also without `RESEND_API_KEY`, because each row holds an address |
+| `orders-refunded` | 1 min | 15 min | Ends [orders whose payment went back](docs/db/payments.md#after-a-refund) and queues a mail for each refund |
 | `orders-abandoned` | 1 h | 3 h | Cancels [shop orders that nobody paid](docs/db/orders.md) for 15 days |
 | `orders-waiting` | 1 h | 3 h | Names the paid orders that stand still for over 15 minutes, and why |
 

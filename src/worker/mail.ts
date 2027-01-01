@@ -2,6 +2,7 @@ import type { PlaneCDatabase } from "../db/client.js";
 import { isRetryableTransactionError } from "../db/errors.js";
 import { MAIL_BUSY, permanentClaimRefusals, PostgresMailOutbox, PostgresMailSuppression, type MailDeliveryClaim } from "../db/mail-store.js";
 import { cardShippedOf, orderConfirmationOf } from "../db/order-mail.js";
+import { refundIssuedOf } from "../db/refund-store.js";
 import { EmailValidationError, renderEmail, SENDING_DOMAIN, type EmailSendConfig, type RenderedEmail } from "../emails/index.js";
 import {
   MailInvalidError, MAX_MAIL_AGE_MS, ResendMailer, validateMail,
@@ -108,7 +109,7 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
       const code = error instanceof NotRendered ? error.code
         : error instanceof EmailValidationError || error instanceof MailInvalidError ? "render_refused" : "render_failed";
       // Nothing was sent by this claim, so what was known about the ones before it stays as it was.
-      const final = code === "wrong_key" || code === "parcel_gone" || claimedAtMs - row.createdAt.getTime() > MAX_MAIL_AGE_MS;
+      const final = ["wrong_key", "parcel_gone", "refund_gone"].includes(code) || claimedAtMs - row.createdAt.getTime() > MAX_MAIL_AGE_MS;
       await this.outbox.settle({
         id: row.id, leaseToken: row.leaseToken, lastErrorCode: code, uncertainSinceAt: previousUncertainSinceAt,
         ...(final ? { outcome: "failed" } : { outcome: "pending", nextAttemptAt: new Date(claimedAtMs + (code === "render_failed" ? MINUTE : HOUR)) }),
@@ -124,6 +125,7 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
 
   private async render({ row }: MailDeliveryClaim): Promise<RenderedEmail> {
     if (row.templateName === "card_shipped") return this.renderShipped(row.orderId, row.idempotencyKey.slice("card_shipped/".length));
+    if (row.templateName === "refund_issued") return this.renderRefund(row.orderId, row.idempotencyKey.split("/")[2] ?? "");
     if (row.templateName !== "order_confirmation" || row.orderId === null) throw new NotRendered("no_template");
     const data = await orderConfirmationOf(this.database, row.orderId);
     if (!data) throw new NotRendered("order_not_paid");
@@ -153,6 +155,18 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
         if (!(again instanceof EmailValidationError)) throw again;
         return write({ orderId: data.orderId, parcelId: data.parcelId, shippedAt: data.shippedAt });
       }
+    }
+  }
+
+  private async renderRefund(orderId: string | null, refundId: string): Promise<RenderedEmail> {
+    const data = orderId === null ? null : await refundIssuedOf(this.database, orderId, refundId);
+    if (!data) throw new NotRendered("refund_gone");
+    try {
+      return renderEmail({ template: "refund_issued", data }, this.config);
+    } catch (error) {
+      if (!(error instanceof EmailValidationError) || data.customerName === undefined) throw error;
+      const { customerName: _name, ...rest } = data;
+      return renderEmail({ template: "refund_issued", data: rest }, this.config);
     }
   }
 
