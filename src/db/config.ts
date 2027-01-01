@@ -9,7 +9,8 @@ export const DEFAULT_POOL_MAX = 5;
 export const MAX_POOL_MAX = 50;
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
-export const isLocalHost = (host: string): boolean => LOCAL_HOSTS.has(host.replace(/^\[|\]$/g, "").toLowerCase());
+/** A path is the folder of a Unix socket, and that never leaves the machine. No URL gives one. */
+export const isLocalHost = (host: string): boolean => host.startsWith("/") || LOCAL_HOSTS.has(host.replace(/^\[|\]$/g, "").toLowerCase());
 
 /**
  * Turns a connection URL into discrete `pg` fields. The URL itself is never passed on, because

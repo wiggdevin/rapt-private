@@ -335,7 +335,7 @@ describeWithDatabase("migration runner", (t) => {
       const all = [...files, extra(files.length, slowCommit)];
       let sent = false;
       const proxy = net.createServer((client) => {
-        const server = net.connect(Number(t.connection().port), String(t.connection().host));
+        const server = t.reach();
         for (const socket of [client, server]) socket.on("error", () => {});
         client.on("data", (chunk) => {
           sent ||= chunk.includes("commit\0");
@@ -403,7 +403,7 @@ describeWithDatabase("migration runner", (t) => {
     const answer = Buffer.concat([part("E", `S${severity}\0V${severity}\0C${code}\0Mchanged on the way\0\0`), part("Z", "I")]);
     let answers = 0;
     const proxy = net.createServer((client) => {
-      const server = net.connect(Number(t.connection().port), String(t.connection().host));
+      const server = t.reach();
       let sent = false;
       for (const socket of [client, server]) socket.on("error", () => {});
       client.on("data", (chunk) => {
@@ -551,8 +551,9 @@ describeWithDatabase("migration runner", (t) => {
     const dir = mkdtempSync(join(tmpdir(), "rapt-migrate-cli-"));
     const pooled = `${t.name}_pooled`;
     const url = (database: string) => {
-      const { host, port, user, password } = t.connection();
-      return `postgres://${encodeURIComponent(String(user))}:${encodeURIComponent(String(password ?? ""))}@${host}:${port}/${database}`;
+      const named = new URL(process.env["DATABASE_URL"]!);
+      named.pathname = `/${database}`;
+      return named.href;
     };
     const other = new pg.Client({ ...t.connection(), database: pooled });
     await t.sql.query(`create database ${pooled} template template0`);

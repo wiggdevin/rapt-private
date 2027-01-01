@@ -21,10 +21,9 @@ const terminate = (t: TestDatabase, applicationName: string) =>
  * reply once the client has sent `muteAfter`, and never closes a connection by itself.
  */
 async function throughProxy(t: TestDatabase, { openAfterMs = 0, muteAfter, ...options }: PlaneCDatabaseOptions & { openAfterMs?: number; muteAfter?: RegExp }) {
-  const { port, host } = t.connection();
   const proxy = net.createServer({ allowHalfOpen: true }, (from) => {
     let muted = false;
-    const to = net.connect(Number(port ?? 5432), String(host)).on("error", () => {});
+    const to = t.reach().on("error", () => {});
     from.on("error", () => {}).on("close", () => to.destroy());
     to.on("data", (reply) => muted || from.write(reply));
     setTimeout(() => {
