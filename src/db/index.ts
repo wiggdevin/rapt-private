@@ -53,4 +53,5 @@ export { PostgresMediaStore } from "./media-store.js";
 export { PostgresPrintStore } from "./print-store.js";
 export { PostgresPrinterStore } from "./printer-store.js";
 export { PostgresPrintFollowStore } from "./print-follow-store.js";
+export { PostgresArtworkReviews, type ArtworkReview } from "./artwork-reviews.js";
 export { PostgresExceptionQueue, PostgresQaDecisionStore, PostgresQaOrderState } from "./qa-store.js";

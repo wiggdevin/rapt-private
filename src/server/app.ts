@@ -6,14 +6,15 @@ import {
 import { json } from "../auth/principal.js";
 import {
   customers, DatabaseBusyError, emailAddressHmac, newId, type PlaneCDatabase, type PlaneCTransaction,
-  PostgresDeletionRequests,
+  PostgresArtworkReviews, PostgresDeletionRequests,
   PostgresMailWebhookStore, PostgresOrderCommands, PostgresPrintStore, PostgresStorefrontOrders, PostgresWebhookInbox, safeDbError, StorefrontOrderError, writeAudit,
 } from "../db/index.js";
 import { addExternalCopy, readFencedOrder } from "../db/deletion-store.js";
 import { HEX64, OPAQUE_ID } from "../db/schema/columns.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS, effectiveHorizonMs } from "../deletion/horizon.js";
-import { MediaLinkRefusedError, MediaLinkSigner } from "../edge/media-links.js";
+import { MediaLinkRefusedError, type MediaLinkRequest, MediaLinkSigner } from "../edge/media-links.js";
 import { MailWebhookError, ResendWebhookHandler } from "../mailer/webhook.js";
+import { QaQueueError } from "../qa/ports.js";
 import {
   CheckoutError, CheckoutService, MAX_WEBHOOK_BODY_BYTES, OrderIdSchema, PortError, StripeApiError,
   StripeSignatureError, StripeWebhookIntake, UnexpectedEventShapeError, WrongStripeModeError,
@@ -29,6 +30,9 @@ export const STAFF_ROUTES = [
   { method: "POST", path: "/api/staff/orders/copies/confirm", action: "orders.copy_confirm" },
   { method: "POST", path: "/api/staff/orders/findings/review", action: "orders.finding_review" },
   { method: "POST", path: "/api/staff/orders/erase", action: "orders.erase" },
+  { method: "POST", path: "/api/staff/artwork/reviews", action: "artwork.reviews" },
+  { method: "POST", path: "/api/staff/artwork/reviews/claim", action: "artwork.review_claim" },
+  { method: "POST", path: "/api/staff/artwork/reviews/resolve", action: "artwork.review_resolve" },
   { method: "POST", path: "/api/staff/print-jobs/next", action: "print.claim" },
   { method: "POST", path: "/api/staff/print-jobs/cancel", action: "print.cancel" },
 ] as const satisfies readonly { method: string; path: string; action: ActionName }[];
@@ -60,6 +64,11 @@ const confirmCopyInput = z.strictObject({ orderId: OrderIdSchema, copyId: id, ev
 /** `finding` is the id that the list of copies gave. */
 const reviewInput = z.strictObject({ orderId: OrderIdSchema, finding: z.number().int().positive().max(2 ** 31 - 1), evidenceRef: id.max(120) });
 const eraseInput = z.strictObject({ customerId: id });
+const reviewId = z.string().regex(/^qax_qad_[0-9a-f]{32}$/);
+/** `after` is the id of the last one on the page before. */
+const reviewsInput = z.strictObject({ orderId: OrderIdSchema.optional(), after: reviewId.optional() });
+const claimReviewInput = z.strictObject({ id: reviewId });
+const resolveReviewInput = z.strictObject({ id: reviewId, resolution: z.enum(["approve", "reject"]) });
 const cancelInput = z.strictObject({ id });
 
 class BadRequest extends Error {}
@@ -130,6 +139,11 @@ function failure(error: unknown, route: string): Response {
     if (error.code === "order_not_found") return notFound();
     return json({ error: error.code }, error.code === "order_not_active" ? 403 : 400);
   }
+  // The other codes cannot come from a request, so they are faults of ours.
+  if (error instanceof QaQueueError) {
+    if (error.code === "not_found") return notFound();
+    if (["already_claimed", "not_claimed_by_reviewer", "already_resolved", "approval_not_allowed"].includes(error.code)) return json({ error: error.code }, 409);
+  }
   const { constraint, sqlState } = safeDbError(error);
   if (["order_not_active", "media_order_ineligible", "media_edition_restricted", "media_card_ineligible"].includes(constraint ?? "")) {
     return json({ error: "media_refused" }, 403);
@@ -140,6 +154,16 @@ function failure(error: unknown, route: string): Response {
     event: "plane_c_error", route, error: error instanceof Error ? error.name : "unknown", sqlState, constraint,
   }));
   return json({ error: "internal" }, 500);
+}
+
+/** A link to a file of an order that may be played or printed. Null if there is no such order. */
+async function signMedia(tx: PlaneCTransaction, media: ServerConfig["media"], link: MediaLinkRequest) {
+  const getOrder = (orderId: string) => readFencedOrder(tx, orderId);
+  const order = await getOrder(link.orderId);
+  if (!order) return null;
+  // Locks the current ACTIVE generation, payment and card dependencies through commit.
+  await tx.execute(sql`select rapt_media_check(${link.orderId}, ${order.orderGeneration}, null)`);
+  return new MediaLinkSigner({ ...media, orders: { getOrder } }).sign(link);
 }
 
 function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STAFF_ROUTES[number]["action"]): Handler {
@@ -157,13 +181,8 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
         const use = action === "media.print" ? "print" : "playback";
         return database.withTransaction(async (tx) => {
           await authorize(tx);
-          const getOrder = (orderId: string) => readFencedOrder(tx, orderId);
-          const order = await getOrder(link.orderId);
-          if (!order) return notFound();
-          // Locks the current ACTIVE generation, payment and card dependencies through commit.
-          await tx.execute(sql`select rapt_media_check(${link.orderId}, ${order.orderGeneration}, null)`);
-          const signer = new MediaLinkSigner({ ...config.media, orders: { getOrder } });
-          const signed = await signer.sign({ ...link, use });
+          const signed = await signMedia(tx, config.media, { ...link, use });
+          if (!signed) return notFound();
           // Whoever has a print link can keep the file, and storage does not say whether they do. So each link counts as a
           // copy that somebody has to confirm, and a deletion says so until then.
           const copyId = use === "print" ? newId("sheet") : undefined;
@@ -216,6 +235,31 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
           }
           return json({ ok: true });
         });
+      }
+      case "artwork.reviews":
+        return json({ reviews: await new PostgresArtworkReviews(database).list(person.userId, await input(request, reviewsInput), authorize) });
+      case "artwork.review_claim": {
+        const review = await input(request, claimReviewInput);
+        const claimed = await new PostgresArtworkReviews(database).claim(review.id, person.userId, {
+          authorize,
+          // First, because a deletion locks the order before its reviews.
+          before: (tx, { orderId, filename }) => signMedia(tx, config.media, { orderId, filename, use: "playback" }),
+          after: (tx, { orderId, copyId }) => writeAudit(tx, {
+            action, actor, outcome: "allowed", target: { type: "order", id: orderId }, details: { copy_id: copyId },
+          }),
+        });
+        return claimed ? json(claimed) : notFound();
+      }
+      case "artwork.review_resolve": {
+        const { id, resolution } = await input(request, resolveReviewInput);
+        const result = await new PostgresArtworkReviews(database).resolve(id, person.userId, resolution, {
+          authorize,
+          // Without the id of the review: it is made from the hash of the file, which goes when the order is deleted.
+          after: (tx, { orderId, copyId }) => writeAudit(tx, {
+            action, actor, outcome: "allowed", target: { type: "order", id: orderId }, details: { copy_id: copyId, decision: resolution },
+          }),
+        });
+        return result ? json({ result }) : notFound();
       }
       case "print.claim": {
         const skipped: { id: string; constraint: string }[] = [];

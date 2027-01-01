@@ -13,7 +13,7 @@ import { bootstrap, Browser, ORIGIN } from "../auth/support.js";
 import { insert, pay, seedCustomer, seedOrder, seedPrintable, uid } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
 import { harness, observe, signatureHeader, stripeEvent, WEBHOOK_CONFIG } from "../stripe/support.js";
-import { environment, openServer, post, shop, signedBounce, signedStripe } from "./support.js";
+import { environment, openServer, post, seedReview, shop, signedBounce, signedStripe } from "./support.js";
 
 it("validates both pools, keys, secrets, Stripe mode and the finished-file scope at startup", () => {
   const env = environment();
@@ -283,7 +283,17 @@ describeWithDatabase("Plane C HTTP", (t) => {
   it.each(STAFF_ROUTES)("drills $method $path including a real human control", async ({ action, path }) => {
     const orderId = await seedOrder(t.sql, { lines: 1 });
     await pay(t.sql, orderId);
-    const body = action === "orders.erase" ? { customerId: await seedCustomer(t.sql) }
+    const review = action.startsWith("artwork.") ? await seedReview(t.sql, http.deps.database) : null;
+    if (review && action === "artwork.review_resolve") {
+      // Whoever the drill signs in has claimed it, because only they can decide.
+      await t.sql.query(`create function drill_claims() returns trigger language plpgsql as $$ begin
+        update public.qa_exceptions set status = 'claimed', claimed_by = new.user_id, claimed_at = now(), claim_expires_at = now() + interval '1 minute'
+          where exception_id = '${review.id}';
+        return null;
+      end $$; create trigger drill_claims after insert on auth_sessions for each row execute function drill_claims()`);
+    }
+    const body = review ? action === "artwork.reviews" ? {} : { id: review.id, ...(action === "artwork.review_resolve" && { resolution: "reject" }) }
+      : action === "orders.erase" ? { customerId: await seedCustomer(t.sql) }
       : action === "print.cancel" ? { id: uid("print") }
         : action === "print.claim" ? {} : action === "orders.delete" || action === "orders.copies" ? { orderId }
           : action === "orders.copy_confirm" ? { orderId, copyId: `sheet-${orderId}`, evidenceRef: "ticket-1" }
@@ -306,6 +316,7 @@ describeWithDatabase("Plane C HTTP", (t) => {
       expect(result.denied).toEqual(expect.arrayContaining(["agent with a session", "no identity", "disabled person"]));
       if (action.startsWith("orders.")) expect(result.denied).toContain("person without the role");
     } finally {
+      await t.sql.query("drop function if exists drill_claims() cascade");
       await direct.close();
     }
   }, 30_000);
