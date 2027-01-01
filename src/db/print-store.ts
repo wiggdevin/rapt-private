@@ -1,5 +1,5 @@
 import { and, eq, gt, inArray, isNull, lte, notInArray, or, sql } from "drizzle-orm";
-import type { PlaneCDatabase } from "./client.js";
+import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { DatabaseUsageError, safeDbError } from "./errors.js";
 import { printJobItems, printJobs as jobs } from "./schema.js";
 
@@ -27,7 +27,18 @@ function attempt({ id, leaseOwner, attempts }: Lease) {
 }
 
 export class PostgresPrintStore {
-  constructor(private readonly database: PlaneCDatabase) {}
+  constructor(
+    private readonly database: PlaneCDatabase,
+    private readonly authorize?: (tx: PlaneCTransaction) => Promise<void>,
+  ) {}
+
+  // Operator requests must recheck access inside every attempt, including deferrals and retries.
+  private unit<T>(work: (tx: PlaneCTransaction) => Promise<T>): Promise<T> {
+    return this.database.withTransaction(async (tx) => {
+      await this.authorize?.(tx);
+      return work(tx);
+    });
+  }
 
   /** Insert the job and all card bindings atomically. The line guard locks parents before the queued job. */
   async enqueuePrintJob(input: NewJob): Promise<void> {
@@ -37,7 +48,7 @@ export class PostgresPrintStore {
     const lines = items.map(({ orderItemId, copyId, artworkSha256 }) => ({
       printJobId: id, orderId, orderItemId, copyId, artworkSha256,
     })).sort((a, b) => compareText(a.orderItemId, b.orderItemId) || compareText(a.copyId, b.copyId));
-    await this.database.withTransaction(async (tx) => {
+    await this.unit(async (tx) => {
       await tx.insert(jobs).values({ id, orderId, orderGeneration, vendor, idempotencyKey, fulfillmentMode, costCents, nextAttemptAt });
       await tx.insert(printJobItems).values(lines);
     });
@@ -73,7 +84,7 @@ export class PostgresPrintStore {
     for (let skipCount = 0, deferCount = 0; ; ) {
       let picked: { id: string; status: Job["status"]; attempts: number } | undefined;
       try {
-        return await this.database.withTransaction(async (tx) => {
+        return await this.unit(async (tx) => {
           picked = undefined;
           // Lock only the job here. With that lock held we must never wait for parents. 0010's
           // rapt_print_check_claim probes order, fence, sorted editions/cards and payment without
@@ -96,7 +107,7 @@ export class PostgresPrintStore {
         if (!picked || sqlState !== "23514" || !constraint || !printEligibilityRefusals.has(constraint)) throw error;
         if (picked.status === "queued" && deferCount < maxDeferrals) {
           deferCount++;
-          await this.database.withTransaction(async (tx) => {
+          await this.unit(async (tx) => {
             await tx.update(jobs).set({ nextAttemptAt: expiry(deferHoldMs) }).where(and(
               eq(jobs.id, picked!.id), eq(jobs.status, "queued"), eq(jobs.attempts, picked!.attempts),
             ));
@@ -117,7 +128,7 @@ export class PostgresPrintStore {
   async markSubmitting(input: Lease & { leaseMs?: number }): Promise<boolean> {
     const live = and(attempt(input), gt(jobs.leaseExpiresAt, clock));
     const leaseExpiresAt = input.leaseMs === undefined ? undefined : sql`greatest(${jobs.leaseExpiresAt}, ${expiry(input.leaseMs)})`;
-    return this.database.withTransaction(async (tx) => {
+    return this.unit(async (tx) => {
       const changed = await tx.update(jobs).set({ status: "submitting", leaseExpiresAt }).where(live).returning({ id: jobs.id });
       return changed.length > 0;
     });
@@ -127,7 +138,7 @@ export class PostgresPrintStore {
   async recordPrintSubmitted(input: Lease & { vendorOrderId: string; submittedAt?: Date | null; costCents?: number | null }): Promise<boolean> {
     const current = attempt(input);
     const { vendorOrderId, submittedAt, costCents } = structuredClone(input);
-    return this.database.withTransaction(async (tx) => {
+    return this.unit(async (tx) => {
       const changed = await tx.update(jobs).set({
         status: "accepted", vendorOrderId, submittedAt: submittedAt ?? clock, costCents: costCents ?? undefined, lastErrorCode: null,
       }).where(and(current, isNull(jobs.vendorOrderId))).returning({ id: jobs.id });
@@ -156,7 +167,7 @@ export class PostgresPrintStore {
     const current = input.leaseOwner !== undefined
       ? and(attempt(input), gt(jobs.leaseExpiresAt, clock))
       : and(eq(jobs.id, input.id), eq(jobs.vendorOrderId, input.vendorOrderId), inArray(jobs.status, allowedFrom[status]));
-    return this.database.withTransaction(async (tx) => {
+    return this.unit(async (tx) => {
       const changed = await tx.update(jobs).set({
         status, lastErrorCode: lastErrorCode ?? null,
         shippedAt: status === "shipped" ? at : undefined, deliveredAt: status === "delivered" ? at : undefined,
@@ -169,7 +180,7 @@ export class PostgresPrintStore {
   async cancelPrintJob(input: Lease | { id: string; attempts?: never; leaseOwner?: never }): Promise<boolean> {
     const current = input.leaseOwner !== undefined ? attempt(input)
       : and(eq(jobs.id, input.id), inArray(jobs.status, ["queued", "submitting", "accepted", "in_production", "shipped"]));
-    return this.database.withTransaction(async (tx) => {
+    return this.unit(async (tx) => {
       const changed = await tx.update(jobs).set({ status: "cancelled" }).where(current).returning({ id: jobs.id });
       return changed.length > 0;
     });

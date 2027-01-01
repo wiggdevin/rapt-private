@@ -96,6 +96,7 @@ const knownReason = (reason: string): ReviewReason =>
  * it again issues the same commands with the same ids. Any number of drains may run at once.
  */
 export class StripeInboxProcessor {
+  private readonly restricting: { inbox: WebhookInbox; orders: Pick<OrderCommands, "apply"> };
   private readonly inbox: WebhookInbox;
   private readonly orders: Pick<OrderCommands, "apply">;
   private readonly stripe: Pick<StripeApi, "getChargeId">;
@@ -105,9 +106,11 @@ export class StripeInboxProcessor {
     inbox: WebhookInbox;
     orders: Pick<OrderCommands, "apply">;
     stripe: Pick<StripeApi, "getChargeId">;
+    restricting?: { inbox: WebhookInbox; orders: Pick<OrderCommands, "apply"> };
     options?: ProcessorOptions;
   }) {
     this.inbox = deps.inbox;
+    this.restricting = deps.restricting ?? { inbox: deps.inbox, orders: deps.orders };
     this.orders = deps.orders;
     this.stripe = deps.stripe;
     this.options = ProcessorOptionsSchema.parse(deps.options ?? {});
@@ -144,8 +147,9 @@ export class StripeInboxProcessor {
 
   private async drainLane(lane: InboxLane, report: DrainReport, afterBatch?: () => void): Promise<void> {
     const { batchSize, leaseMs } = this.options;
+    const inbox = lane === "restricting" ? this.restricting.inbox : this.inbox;
     for (;;) {
-      const batch = await this.call(() => this.inbox.claim({ lane, limit: batchSize, leaseMs }));
+      const batch = await this.call(() => inbox.claim({ lane, limit: batchSize, leaseMs }));
       if (batch.length === 0) return;
       const settled = await Promise.allSettled(batch.map((claimed) => this.process(claimed, report)));
       afterBatch?.();
@@ -164,7 +168,7 @@ export class StripeInboxProcessor {
     } catch (error) {
       const failure = failureCodeOf(error);
       const retry = { delayMs: retryDelayMs(lane, attempt), failure };
-      const held = await this.call(() => this.inbox.release(claimed, retry));
+      const held = await this.call(() => (lane === "restricting" ? this.restricting.inbox : this.inbox).release(claimed, retry));
       if (!held) {
         report.leaseLost += 1;
         return;
@@ -174,7 +178,7 @@ export class StripeInboxProcessor {
       return;
     }
     const taken = await this.call(() =>
-      outcome === "withdrawn" ? this.inbox.moveToAccounting(claimed) : this.inbox.complete(claimed, outcome),
+      outcome === "withdrawn" ? this.restricting.inbox.moveToAccounting(claimed) : this.inbox.complete(claimed, outcome),
     );
     if (!taken) report.leaseLost += 1;
     else if (outcome === "withdrawn") return;
@@ -221,7 +225,8 @@ export class StripeInboxProcessor {
 
   /** An answer that is none of the three does not say that anything was done. */
   private async apply(command: OrderCommand): Promise<CommandResult> {
-    const result = await this.call(() => this.orders.apply(command));
+    const orders = command.kind === "withdraw_playback" ? this.restricting.orders : this.orders;
+    const result = await this.call(() => orders.apply(command));
     if (!["applied", "duplicate", "rejected"].includes(result.outcome)) throw new PortError("port_failed");
     return result;
   }

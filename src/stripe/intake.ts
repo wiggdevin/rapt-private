@@ -57,11 +57,13 @@ export async function storeEvent(
 export class StripeWebhookIntake {
   private readonly config: StripeWebhookConfig;
   private readonly inbox: WebhookInbox;
+  private readonly restrictingInbox: WebhookInbox;
   private readonly clock: Clock;
 
-  constructor(deps: { config: StripeWebhookConfig; inbox: WebhookInbox; clock?: Clock }) {
+  constructor(deps: { config: StripeWebhookConfig; inbox: WebhookInbox; restrictingInbox?: WebhookInbox; clock?: Clock }) {
     this.config = StripeWebhookConfigSchema.parse(deps.config);
     this.inbox = deps.inbox;
+    this.restrictingInbox = deps.restrictingInbox ?? deps.inbox;
     this.clock = deps.clock ?? systemClock;
   }
 
@@ -78,7 +80,9 @@ export class StripeWebhookIntake {
     // A test payment must never mark a real order paid.
     if (event.livemode !== livemode) throw new WrongStripeModeError();
 
-    const stored = await storeEvent(this.inbox, event);
+    // Route only after verification. Keep both writes on the same lane, including on a retry.
+    const inbox = event.handled && event.lane === "restricting" ? this.restrictingInbox : this.inbox;
+    const stored = await storeEvent(inbox, event);
     return {
       eventId: event.eventId,
       eventType: event.type,

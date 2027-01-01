@@ -7,6 +7,11 @@ const OWNER = Object.freeze(["owner"] as const);
  * and the name is what the audit log records. A slice that adds an endpoint adds its action here.
  */
 export const ACTION_ROLES = Object.freeze({
+  "media.playback": CONSOLE_ROLES,
+  "media.print": CONSOLE_ROLES,
+  "orders.erase": OWNER,
+  "print.claim": CONSOLE_ROLES,
+  "print.cancel": CONSOLE_ROLES,
   "auth.session": CONSOLE_ROLES,
   "auth.sign_out": CONSOLE_ROLES,
   "auth.create_user": OWNER,

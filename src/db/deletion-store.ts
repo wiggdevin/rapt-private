@@ -77,14 +77,14 @@ export class PostgresDeletionStore implements DurableDeletionStore {
 
   async getOrder(orderId: string): Promise<FencedOrderRecord | null> {
     assertFencedOrderId(orderId);
-    return readOrder(this.database.db, orderId);
+    return readFencedOrder(this.database.db, orderId);
   }
 
   async createActiveOrder(orderId: string): Promise<FencedOrderRecord> {
     assertFencedOrderId(orderId);
     return this.database.withTransaction(async (tx) => {
       await tx.insert(orderFences).values({ orderId }).onConflictDoNothing();
-      return (await readOrder(tx, orderId))!;
+      return (await readFencedOrder(tx, orderId))!;
     });
   }
 
@@ -451,7 +451,7 @@ async function updateFence(tx: PlaneCTransaction, orderId: string, changes: PgUp
   return row!;
 }
 
-async function readOrder(db: PlaneCQueryable, orderId: string): Promise<FencedOrderRecord | null> {
+export async function readFencedOrder(db: PlaneCQueryable, orderId: string): Promise<FencedOrderRecord | null> {
   const fields = { fence: orderFences, inFlight: inFlightPromotions(orderId) };
   const [row] = await db.select(fields).from(orderFences).where(eq(orderFences.orderId, orderId));
   return row ? orderOf(row.fence, row.inFlight) : null;

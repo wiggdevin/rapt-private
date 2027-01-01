@@ -1,0 +1,253 @@
+import { eq, sql } from "drizzle-orm";
+import { z } from "zod";
+import {
+  ACTION_ROLES, FRESH_SESSION_MINUTES, type ActionName, type Handler, type PlaneCAuth, assertPrincipalCurrent,
+} from "../auth/index.js";
+import { json } from "../auth/principal.js";
+import {
+  customers, emailAddressHmac, orders, type PlaneCDatabase, type PlaneCTransaction,
+  PostgresMailWebhookStore, PostgresOrderCommands, PostgresPrintStore, PostgresWebhookInbox, safeDbError, writeAudit,
+} from "../db/index.js";
+import { readFencedOrder } from "../db/deletion-store.js";
+import { OPAQUE_ID } from "../db/schema/columns.js";
+import { MediaLinkRefusedError, MediaLinkSigner } from "../edge/media-links.js";
+import { MailWebhookError, ResendWebhookHandler } from "../mailer/webhook.js";
+import {
+  CheckoutError, CheckoutService, MAX_WEBHOOK_BODY_BYTES, OrderIdSchema, PortError, StripeApiError,
+  StripeInboxProcessor, StripeSignatureError, StripeWebhookIntake, UnexpectedEventShapeError, WrongStripeModeError,
+  type StripeApi,
+} from "../stripe/index.js";
+import type { ServerConfig } from "./config.js";
+
+export const STAFF_ROUTES = [
+  { method: "POST", path: "/api/staff/media-links/playback", action: "media.playback" },
+  { method: "POST", path: "/api/staff/media-links/print", action: "media.print" },
+  { method: "POST", path: "/api/staff/orders/erase", action: "orders.erase" },
+  { method: "GET", path: "/api/staff/print-jobs/next", action: "print.claim" },
+  { method: "POST", path: "/api/staff/print-jobs/cancel", action: "print.cancel" },
+] as const satisfies readonly { method: string; path: string; action: ActionName }[];
+
+interface StripeDeps {
+  database: PlaneCDatabase;
+  restricting: PlaneCDatabase;
+  stripe: StripeApi;
+  config: ServerConfig;
+}
+
+/** HTTP acknowledges durable storage. The worker drains the same tables independently. */
+export function createStripeProcessor({ database, restricting, stripe, config }: StripeDeps) {
+  if (database === restricting) throw new Error("Stripe restrictions need a dedicated pool");
+  return new StripeInboxProcessor({
+    inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database), stripe,
+    restricting: { inbox: new PostgresWebhookInbox(restricting), orders: new PostgresOrderCommands(restricting) },
+    options: { callTimeoutMs: config.callTimeoutMs },
+  });
+}
+
+export interface PlaneCDeps extends StripeDeps {
+  auth: PlaneCAuth;
+}
+
+const checkoutInput = z.strictObject({ orderId: OrderIdSchema });
+const linkInput = checkoutInput.extend({ filename: z.string(), expiresInSeconds: z.number().int().optional() });
+const id = z.string().regex(OPAQUE_ID);
+const eraseInput = z.strictObject({ customerId: id });
+const cancelInput = z.strictObject({ id });
+
+class BadRequest extends Error {}
+export class BodyTooLarge extends Error {}
+
+export async function readBounded(source: AsyncIterable<Uint8Array>): Promise<Buffer> {
+  let bytes = Buffer.alloc(8192);
+  let size = 0;
+  for await (const chunk of source) {
+    if (chunk.byteLength > MAX_WEBHOOK_BODY_BYTES - size) throw new BodyTooLarge();
+    if (size + chunk.byteLength > bytes.length) {
+      const next = Buffer.alloc(Math.min(MAX_WEBHOOK_BODY_BYTES, Math.max(bytes.length * 2, size + chunk.byteLength)));
+      bytes.copy(next);
+      bytes = next;
+    }
+    bytes.set(chunk, size);
+    size += chunk.byteLength;
+  }
+  return bytes.subarray(0, size);
+}
+
+async function raw(request: Request) {
+  if (!request.body) throw new BadRequest();
+  return readBounded(request.body as unknown as AsyncIterable<Uint8Array>);
+}
+
+function decode(bytes: Uint8Array) {
+  try {
+    // Keep any BOM in the signed bytes. Invalid UTF-8 must never become replacement characters.
+    return new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new BadRequest();
+  }
+}
+
+async function input<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
+  if (request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") throw new BadRequest();
+  const text = decode(await raw(request));
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new BadRequest();
+  }
+  const result = schema.safeParse(value);
+  if (!result.success) throw new BadRequest();
+  return result.data;
+}
+
+const notFound = () => json({ error: "not_found" }, 404);
+const unavailable = () => json({ error: "unavailable" }, 503);
+
+function failure(error: unknown): Response {
+  if (error instanceof BodyTooLarge) return json({ error: "body_too_large" }, 413);
+  if (error instanceof BadRequest || error instanceof StripeSignatureError || error instanceof WrongStripeModeError ||
+      error instanceof UnexpectedEventShapeError || error instanceof MailWebhookError) return json({ error: "bad_request" }, 400);
+  if (error instanceof StripeApiError || error instanceof PortError) return unavailable();
+  if (error instanceof CheckoutError) {
+    if (error.code === "order_not_found") return notFound();
+    if (error.code === "order_not_payable" || error.code === "checkout_window_closed") return json({ error: error.code }, 409);
+  }
+  if (error instanceof MediaLinkRefusedError) {
+    if (error.code === "order_not_found") return notFound();
+    return json({ error: error.code }, error.code === "order_not_active" ? 403 : 400);
+  }
+  const { constraint, sqlState } = safeDbError(error);
+  if (["order_not_active", "media_order_ineligible", "media_edition_restricted", "media_card_ineligible"].includes(constraint ?? "")) {
+    return json({ error: "media_refused" }, 403);
+  }
+  if (sqlState === "40001") return unavailable();
+  // Includes MailWebhookStoreError. Never echo an upstream exception or payload.
+  return json({ error: "internal" }, 500);
+}
+
+function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STAFF_ROUTES[number]["action"]): Handler {
+  const fresh = action !== "print.cancel";
+  return auth.guard.protect(action, async (request, person) => {
+    const authorize = (tx: PlaneCTransaction) => assertPrincipalCurrent(tx, person, ACTION_ROLES[action], {
+      idleMinutes: config.auth.sessionIdleMinutes, maxSessionMinutes: fresh ? FRESH_SESSION_MINUTES : null,
+    });
+    const actor = { id: person.userId, kind: person.kind, role: person.role };
+    switch (action) {
+      case "media.playback":
+      case "media.print": {
+        const link = await input(request, linkInput);
+        const use = action === "media.print" ? "print" : "playback";
+        return database.withTransaction(async (tx) => {
+          await authorize(tx);
+          const getOrder = (orderId: string) => readFencedOrder(tx, orderId);
+          const order = await getOrder(link.orderId);
+          if (!order) return notFound();
+          // Locks the current ACTIVE generation, payment and card dependencies through commit.
+          await tx.execute(sql`select rapt_media_check(${link.orderId}, ${order.orderGeneration}, null)`);
+          const signer = new MediaLinkSigner({ ...config.media, orders: { getOrder } });
+          const signed = await signer.sign({ ...link, use });
+          await writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "order", id: link.orderId } });
+          return json(signed);
+        });
+      }
+      case "orders.erase": {
+        const { customerId } = await input(request, eraseInput);
+        // withTransaction retries 40001, rechecking the principal and hashing the locked address each time.
+        return database.withTransaction(async (tx) => {
+          await authorize(tx);
+          const [buyer] = await tx.select({ email: customers.email, erasedAt: customers.erasedAt })
+            .from(customers).where(eq(customers.id, customerId)).for("update");
+          if (!buyer) return notFound();
+          if (!buyer.erasedAt) {
+            const digest = emailAddressHmac(buyer.email, config.emailHmacKey);
+            await tx.execute(sql`select rapt_erase_customer(${customerId}, ${digest})`);
+            await writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "customer", id: customerId } });
+          }
+          return json({ ok: true });
+        });
+      }
+      case "print.claim": {
+        const skipped: { id: string; constraint: string }[] = [];
+        const store = new PostgresPrintStore(database, authorize);
+        let job;
+        try {
+          job = await store.claimNextPrintJob({
+            leaseOwner: person.userId, leaseMs: 300_000,
+            onSkipped: (id, constraint) => skipped.push({ id, constraint }),
+          });
+        } catch (error) {
+          // At the scan limit the store reports the last skip, then throws that eligibility refusal.
+          const last = skipped.at(-1);
+          if (!last || safeDbError(error).constraint !== last.constraint) throw error;
+          return json({ error: "scan_limit", skipped }, 503);
+        }
+        return json({ skipped, job: job && {
+          id: job.id, orderId: job.orderId, vendor: job.vendor, attempts: job.attempts,
+          leaseOwner: job.leaseOwner, leaseExpiresAt: job.leaseExpiresAt,
+        } });
+      }
+      case "print.cancel": {
+        const job = await input(request, cancelInput);
+        return json({ canceled: await new PostgresPrintStore(database, authorize).cancelPrintJob(job) });
+      }
+    }
+  }, fresh ? { maxSessionAgeSeconds: FRESH_SESSION_MINUTES * 60 } : {});
+}
+
+export function createPlaneCHandler(deps: PlaneCDeps): Handler {
+  const { database, restricting, auth, config, stripe } = deps;
+  if (database === restricting) throw new Error("Stripe restrictions need a dedicated pool");
+  const checkout = new CheckoutService({ config: config.checkout, orders: new PostgresOrderCommands(database), stripe });
+  const intake = new StripeWebhookIntake({
+    config: config.webhook, inbox: new PostgresWebhookInbox(database), restrictingInbox: new PostgresWebhookInbox(restricting),
+  });
+  const resend = new ResendWebhookHandler({
+    secret: config.resendSecret, store: new PostgresMailWebhookStore(database, config.emailHmacKey),
+  });
+  const routes = new Map<string, { method: string; run: Handler }>();
+  const route = (method: string, path: string, run: Handler) => routes.set(path, { method, run });
+  route("GET", "/healthz", async () => {
+    const ok = await database.health().then((result) => result.ok, () => false);
+    return json({ ok }, ok ? 200 : 503);
+  });
+  route("POST", "/webhooks/stripe", async (request) => {
+    const { outcome } = await intake.receive(await raw(request), request.headers.get("stripe-signature"));
+    return json({ outcome });
+  });
+  route("POST", "/webhooks/resend", async (request) => {
+    const id = request.headers.get("svix-id");
+    const timestamp = request.headers.get("svix-timestamp");
+    const signature = request.headers.get("svix-signature");
+    // Web Headers fold repeated fields with ", ". Rotation uses space-separated version,signature pairs.
+    if (id?.includes(",") || timestamp?.includes(",") || !signature ||
+        !signature.split(" ").every((part) => /^v\d+,[A-Za-z0-9+/]+={0,2}$/.test(part))) throw new BadRequest();
+    const { status } = await resend.handle(decode(await raw(request)), { id, timestamp, signature });
+    return json({ status });
+  });
+  route("POST", "/api/checkout-sessions", async (request) => {
+    const { orderId } = await input(request, checkoutInput);
+    return json(await checkout.start(orderId));
+  });
+  route("GET", "/api/order-status", async (request) => {
+    const sessions = new URL(request.url).searchParams.getAll("sessionId");
+    const [session] = sessions;
+    if (sessions.length !== 1 || !session || !/^cs_[A-Za-z0-9_]{1,250}$/.test(session)) throw new BadRequest();
+    const [row] = await database.db.select({ status: orders.status }).from(orders).where(eq(orders.stripeCheckoutSessionId, session));
+    return row ? json(row) : notFound();
+  });
+  for (const { method, path, action } of STAFF_ROUTES) route(method, path, staffHandler(deps, action));
+
+  return async (request) => {
+    try {
+      const { pathname } = new URL(request.url);
+      if (pathname.startsWith("/api/auth/")) return await auth.handler(request);
+      const match = routes.get(pathname);
+      if (!match) return notFound();
+      if (request.method !== match.method) return json({ error: "method_not_allowed" }, 405, { allow: match.method });
+      return await match.run(request);
+    } catch (error) {
+      return failure(error);
+    }
+  };
+}

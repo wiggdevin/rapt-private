@@ -54,7 +54,7 @@ export function verifySvixSignature(rawBody: string, headers: SvixHeaders, secre
   if (matches.length === 0) throw new MailWebhookError("bad_signature");
 }
 
-function decodeSvixSecret(secret: string): Buffer {
+export function decodeSvixSecret(secret: string): Buffer {
   const encoded = secret.startsWith("whsec_") ? secret.slice("whsec_".length) : "";
   const key = /^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ? Buffer.from(encoded, "base64") : Buffer.alloc(0);
   // An empty or truncated secret would make every signature forgeable.
