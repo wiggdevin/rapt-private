@@ -150,9 +150,11 @@ export class PostgresCardStore {
   switchOn(orderId: string, recorded: readonly string[]): Promise<number> {
     return this.database.withTransaction(async (tx) => {
       await tx.select({ id: orders.id }).from(orders).where(eq(orders.id, orderId)).for("no key update");
-      // In a statement of its own, which sees what was committed before the lock. No card can join the order after it. An
-      // erased buyer or a change of stock a moment later is the same as one right after the commit, so neither is locked. A
-      // refund is not, because it has to find the cards that it takes off. `rapt_media_check` below sees to that.
+      // Erasing the buyer waits for no lock, so it either came first and is seen below, or is tried again after the commit.
+      await tx.execute(sql`select 1 from customers where id = (select customer_id from orders where id = ${orderId}) for share`);
+      // In a statement of its own, which sees what was committed before the locks. No card can join the order after it. A
+      // change of stock a moment later is the same as one right after the commit, so it is not locked. A refund is not,
+      // because it has to find the cards that it takes off. `rapt_media_check` below sees to that.
       const due = await tx.execute(sql`select 1 from orders o where o.id = ${orderId} and ${toSwitchOn} and (${obstacle}) is null
         and not exists (select 1 from card_entitlements c where c.order_id = o.id and c.status <> 'active'
           and c.copy_id <> all(${sql.param([...recorded])}::text[]))`);

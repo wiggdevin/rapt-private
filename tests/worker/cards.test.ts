@@ -241,10 +241,11 @@ describeWithDatabase("cards of paid orders", (t) => {
     }
   });
 
-  it("holds a refund back until the cards of a blocked address are on", async () => {
+  it("holds a refund and the erasure of the buyer back until the cards of a blocked address are on", async () => {
     const one = await order();
-    const [{ email }] = await q("select email from customers c join orders o on o.customer_id = c.id where o.id = $1", one.id);
-    await insert(t.sql, "email_suppressions", { email_hmac_hex: emailAddressHmac(email, MAIL_KEY), reason: "complaint" });
+    const [{ customer_id, email }] = await q("select customer_id, email from customers c join orders o on o.customer_id = c.id where o.id = $1", one.id);
+    const hash = emailAddressHmac(email, MAIL_KEY);
+    await insert(t.sql, "email_suppressions", { email_hmac_hex: hash, reason: "complaint" });
     await make();
     const [{ copy_id }] = await cardsOf(one.id);
     let locked: unknown;
@@ -254,6 +255,7 @@ describeWithDatabase("cards of paid orders", (t) => {
           const result = await work(tx as never);
           // Before the commit: another connection cannot take the lock that a restriction needs first.
           [locked] = await q("select pg_try_advisory_xact_lock(3, hashtext($1)) as free", one.payment.intent);
+          await expect(q("select rapt_erase_customer($1, $2)", customer_id, hash)).rejects.toThrow("customer in use");
           return result;
         }),
     });
