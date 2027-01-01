@@ -39,10 +39,18 @@ export function deletionsJob(
       const waiting: { orderId: string; reason: DeletionNotReadyCode }[] = [];
       let started = 0;
       let finished = 0;
+      let confirmed = 0;
       const step = async (orderId: string): Promise<number> => {
         const before = await store.getOrder(orderId);
         // `initiateDeletion` would start one for an ACTIVE order.
-        if (before?.deletionState !== "DELETING") return 0;
+        if (!before || before.deletionState === "ACTIVE") return 0;
+        if (before.deletionState === "DELETED") {
+          // Every copy elsewhere is confirmed now. This looks at our own storage again before it says so.
+          const receipt = await store.getReceipt(orderId);
+          if (receipt?.status !== "PROVISIONAL" || receipt.internalPrefixEmptyVerifiedAt === null) return 0;
+          if ((await fence.finalizeSweepAndIssueReceipt({ orderId })).status === "FINAL") confirmed++;
+          return 1;
+        }
         try {
           const order = await fence.initiateDeletion(orderId);
           if (before.firstSweepDoneAtMs === undefined && order.firstSweepDoneAtMs !== undefined) started++;
@@ -72,7 +80,7 @@ export function deletionsJob(
         failure = error.facts;
       }
       const facts = (): JobFacts => ({
-        ...counted("started", started), ...counted("finished", finished), ...listed("waiting", waiting, (order) => order),
+        ...counted("started", started), ...counted("finished", finished), ...counted("confirmed", confirmed), ...listed("waiting", waiting, (order) => order),
       });
       let told: JobFacts;
       const until = performance.now() + Math.min(forMs, MAILS_FOR_MS);

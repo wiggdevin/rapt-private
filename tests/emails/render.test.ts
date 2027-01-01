@@ -764,7 +764,7 @@ describe("receipts produced by the real deletion fence", () => {
     expect(email.text).toContain("Receipt number: del-ord_fence_1-g2");
     expect(email.text).toContain("Our storage verified empty: January 20, 2027 at 16:06 UTC");
     expect(email.text).toContain("Deletion is not yet confirmed for: Downloaded print file and Print partner.");
-    expect(email.idempotencyKey).toBe("deletion_receipt/del-ord_fence_1-g2/provisional");
+    expect(email.idempotencyKey).toBe("deletion_receipt/del-ord_fence_1-g2/provisional/r4");
 
     expect(stillProvisional.status).toBe("PROVISIONAL");
     const second = renderEmail({ template: "deletion_receipt", data: toDeletionReceiptInput(stillProvisional) });

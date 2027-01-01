@@ -98,8 +98,10 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
   const correctedPreheader = isFinal
     ? "This replaces an earlier final receipt. Every digital copy it lists is accounted for."
     : "This replaces an earlier final receipt. A corrected final receipt will follow.";
-  // One email per status for each correction, and never the key of the receipt it replaces.
-  const correctionKey = isCorrection ? `/corrects-${corrects}` : "";
+  // One email per status for each correction, and never the key of the receipt it replaces. An open receipt that was
+  // overtaken before its email left gives way to a later revision, and the provider must not take the two for one.
+  const revisionKey = !isFinal && data.revision !== undefined ? `/r${data.revision}` : "";
+  const keyEnd = isCorrection ? `/corrects-${corrects}` : revisionKey;
   return {
     subject: `${subjectLead} for order ${data.orderId} (${suffix})`,
     fallbackSubject: `${subjectLead} (${suffix})`,
@@ -107,7 +109,7 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
     blocks,
     reason: `You are receiving this email because the media of your ${ctx.brandName} order ${data.orderId} was deleted.`,
     kind: ORDER_MESSAGE_KIND,
-    idempotencyKey: `deletion_receipt/${data.receiptId}/${data.status.toLowerCase()}${correctionKey}`,
+    idempotencyKey: `deletion_receipt/${data.receiptId}/${data.status.toLowerCase()}${keyEnd}`,
     orderId: data.orderId,
   };
 }

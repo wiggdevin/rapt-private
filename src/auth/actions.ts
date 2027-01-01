@@ -10,6 +10,8 @@ export const ACTION_ROLES = Object.freeze({
   "media.playback": CONSOLE_ROLES,
   "media.print": CONSOLE_ROLES,
   "orders.delete": OWNER,
+  "orders.copies": OWNER,
+  "orders.copy_confirm": OWNER,
   "orders.erase": OWNER,
   "print.claim": CONSOLE_ROLES,
   "print.cancel": CONSOLE_ROLES,

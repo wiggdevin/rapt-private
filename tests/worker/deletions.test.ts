@@ -405,6 +405,60 @@ describeWithDatabase("deletions", (t) => {
     expect(await store().getOrder(job.orderId)).toMatchObject({ deletionState: "ACTIVE" });
   });
 
+  /** A finished deletion whose receipt waits for these copies. */
+  async function waitingFor(kinds: Record<string, string>) {
+    const orderId = await withMedia();
+    for (const [name, kind] of Object.entries(kinds)) {
+      await insert(t.sql, "external_copies", { copy_id: `${name}-${orderId}`, order_id: orderId, kind, registered_at: new Date(now) });
+    }
+    await startedByOwner(orderId);
+    await run();
+    await pass(HORIZON);
+    expect(await run()).toEqual({ finished: 1, told: 1 });
+    const confirm = (name: string) => store().confirmExternalCopy({ orderId, copyId: `${name}-${orderId}`, confirmedBy: "owner", evidenceRef: "ticket-1" });
+    return { orderId, confirm };
+  }
+  const receiptKeys = async (orderId: string) => (await q(
+    "select idempotency_key as key, status from email_outbox where order_id = $1 and template_name = 'deletion_receipt' order by created_at, id", orderId,
+  )).map(({ key, status }) => `${key.split("/").slice(2).join("/")} ${status}`);
+
+  it("finishes the receipt after the last copy elsewhere is confirmed", async () => {
+    const { orderId, confirm } = await waitingFor({ sheet: "print_vendor", second: "print_vendor" });
+    await pass(1_000);
+    await confirm("sheet");
+    expect(await run()).toBeNull();
+    await confirm("second");
+    await pass(1_000);
+    expect(await run()).toEqual({ confirmed: 1, told: 1 });
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "FINAL", externalCopies: { print_vendor: "confirmed" } });
+    expect(await receiptKeys(orderId)).toEqual(["provisional/r2 pending", "final pending"]);
+    expect(await run()).toBeNull();
+  });
+
+  it("does not finish a receipt when media turned up again, and leaves it to a person", async () => {
+    const { orderId, confirm } = await waitingFor({ sheet: "print_vendor" });
+    await media.putObject(`orders/${orderId}/late.jpg`, "x");
+    await pass(1_000);
+    await confirm("sheet");
+    expect(await failureOf(run())).toMatchObject({ failure: "orders_failed", failed: [{ orderId }] });
+    expect(await filesOf(orderId)).toEqual([]);
+    await pass(1_000);
+    expect(await run()).toBeNull();
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
+  });
+
+  it("tells of a later open receipt only if the mail about the one before never left", async () => {
+    const { orderId, confirm } = await waitingFor({ sheet: "print_vendor", draft: "ai_vendor" });
+    await pass(1_000);
+    await confirm("draft");
+    // The first one may still leave, so there is no second one.
+    expect(await run()).toBeNull();
+    await q("update email_outbox set status = 'canceled' where order_id = $1 and status = 'pending'", orderId);
+    expect(await run()).toEqual({ told: 1 });
+    expect(await receiptKeys(orderId)).toEqual(["provisional/r2 canceled", "provisional/r3 pending"]);
+    expect(await run()).toBeNull();
+  });
+
   it("marks the copies in our own storage as deleted once the last sweep found nothing", async () => {
     const orderId = await withMedia();
     await insert(t.sql, "registered_media_copies", {

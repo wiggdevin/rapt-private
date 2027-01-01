@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createEnrollmentInvite, createPlaneCAuth } from "../../src/auth/index.js";
 import { runAgentDenialDrill } from "../../src/auth/testing.js";
 import { PlaneCDatabase } from "../../src/db/client.js";
-import { PostgresPrintStore } from "../../src/db/index.js";
+import { PostgresDeletionStore, PostgresPrintStore } from "../../src/db/index.js";
 import { createPlaneCHandler, STAFF_ROUTES } from "../../src/server/app.js";
 import { ServerConfigError, serverConfigFromEnv } from "../../src/server/config.js";
 import { startupFailure } from "../../src/server/index.js";
@@ -285,15 +285,20 @@ describeWithDatabase("Plane C HTTP", (t) => {
     await pay(t.sql, orderId);
     const body = action === "orders.erase" ? { customerId: await seedCustomer(t.sql) }
       : action === "print.cancel" ? { id: uid("print") }
-        : action === "print.claim" ? {} : action === "orders.delete" ? { orderId } : { orderId, filename: "card.png" };
+        : action === "print.claim" ? {} : action === "orders.delete" || action === "orders.copies" ? { orderId }
+          : action === "orders.copy_confirm" ? { orderId, copyId: `sheet-${orderId}`, evidenceRef: "ticket-1" } : { orderId, filename: "card.png" };
     const direct = t.open({});
     try {
+      if (action === "orders.copy_confirm") {
+        await insert(t.sql, "external_copies", { copy_id: `sheet-${orderId}`, order_id: orderId, kind: "ai_vendor", registered_at: new Date(Date.now() - 1_000) });
+        await new PostgresDeletionStore(direct, async () => { throw new Error("unused"); }).beginDeletion({ orderId, horizonMs: 1_000 });
+      }
       const result = await runAgentDenialDrill({
         database: direct, action, createHandler: http.withGuard,
         createRequest: () => new Request(ORIGIN + path, post(body)),
       });
       expect(result.denied).toEqual(expect.arrayContaining(["agent with a session", "no identity", "disabled person"]));
-      if (action === "orders.erase" || action === "orders.delete") expect(result.denied).toContain("person without the role");
+      if (action.startsWith("orders.")) expect(result.denied).toContain("person without the role");
     } finally {
       await direct.close();
     }
@@ -442,6 +447,39 @@ describeWithDatabase("Plane C deletions", (t) => {
     const { body } = await remove({ orderId: bare });
     expect(body.wouldLose).toEqual({ ...nothing, orderStatus: null, deliveryAddress: false });
     expect((await remove({ orderId: bare, confirm: body.confirm })).body).toMatchObject({ result: "started" });
+  });
+
+  it("lists the copies elsewhere and stores who confirmed one, for good and never before the deletion", async () => {
+    const orderId = await seedOrder(t.sql);
+    const other = await seedOrder(t.sql);
+    const [sheet, second, foreign] = [uid("sheet"), uid("sheet"), uid("sheet")];
+    for (const [copy_id, order_id, minutes] of [[second, orderId, 1], [sheet, orderId, 2], [foreign, other, 1]] as const) {
+      await insert(t.sql, "external_copies", { copy_id, order_id, kind: "print_vendor", registered_at: new Date(Date.now() - minutes * 60_000) });
+    }
+    const list = async () => (await ask("orders/copies", { orderId })).body;
+    const confirm = (copyId: string, evidenceRef = "ticket-1", id = orderId) => ask("orders/copies/confirm", { orderId: id, copyId, evidenceRef });
+    const copy = (copyId: string, confirmedAt: unknown = null) => ({ copyId, kind: "print_vendor", registeredAt: expect.any(String), confirmedAt });
+
+    expect(await list()).toEqual({ state: "ACTIVE", receipt: null, copies: [copy(sheet), copy(second)] });
+    expect(await confirm(sheet)).toEqual({ status: 409, body: { error: "order_active" } });
+    await remove({ orderId, confirm: (await remove({ orderId })).body.confirm });
+
+    const confirmed = await confirm(sheet);
+    expect(confirmed).toEqual({ status: 200, body: { result: "confirmed", copy: copy(sheet, expect.any(String)) } });
+    // A second answer changes neither the proof nor the log.
+    expect(await confirm(sheet, "ticket-2")).toEqual({ status: 200, body: { ...confirmed.body, result: "already" } });
+    const [{ user_id: owner }] = await q("select actor_id as user_id from audit_log where target_id = $1 and action = 'orders.delete'", orderId);
+    expect(await q("select confirmed_by, evidence_ref from external_copies where copy_id = $1", sheet)).toEqual([{ confirmed_by: owner, evidence_ref: "ticket-1" }]);
+    expect(await q("select actor_id, details from audit_log where target_id = $1 and action = 'orders.copy_confirm'", orderId)).toEqual([
+      { actor_id: owner, details: { copy_id: sheet } },
+    ]);
+    expect(await list()).toEqual({ state: "DELETING", receipt: "PROVISIONAL", copies: [confirmed.body.copy, copy(second)] });
+
+    for (const answer of [confirm(foreign), confirm("sheet_unknown"), confirm(sheet, "ticket-1", "ord_unknown"), ask("orders/copies", { orderId: "ord_unknown" })]) {
+      expect((await answer).status).toBe(404);
+    }
+    expect((await confirm(second, "a@example.test")).status).toBe(400);
+    expect(await q("select confirmed_at from external_copies where copy_id = any($1)", [foreign, second])).toEqual([{ confirmed_at: null }, { confirmed_at: null }]);
   });
 
   it("knows no other orders and takes no other input", async () => {

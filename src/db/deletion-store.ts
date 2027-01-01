@@ -212,21 +212,10 @@ export class PostgresDeletionStore implements DurableDeletionStore {
     request: ExternalCopyConfirmation & { orderId: string; copyId: string },
   ): Promise<ExternalCopyRecord> {
     const { orderId, copyId, confirmedBy, evidenceRef } = request;
-    assertReference(confirmedBy, "confirmer");
-    assertReference(evidenceRef, "evidence reference");
     return this.stepOnKnown(orderId, async (order) => {
-      const { tx, nowMs } = order;
-      const copies = await readCopies(tx, orderId);
-      const copy = copies.find((known) => known.copyId === copyId);
-      if (!copy) throw new Error(`Unknown external copy for order ${orderId}`);
-      if (!copy.confirmation) {
-        copy.confirmation = { confirmedBy, evidenceRef, recordedAtMs: nowMs };
-        const confirmed = { confirmedBy, evidenceRef, confirmedAt: new Date(nowMs) };
-        await tx.update(externalCopies).set(confirmed).where(eq(externalCopies.copyId, copyId));
-        const receipt = await readReceipt(tx, orderId);
-        if (receipt) await reviseReceipt(order, receipt, copies);
-      }
-      return copy;
+      const confirmed = await confirmCopy(order, { copyId, confirmedBy, evidenceRef });
+      if (!confirmed) throw new Error(`Unknown external copy for order ${orderId}`);
+      return confirmed.copy;
     });
   }
 
@@ -494,11 +483,11 @@ async function readGrants(db: PlaneCQueryable, orderId: string): Promise<Staging
   return rows.map(grantOf);
 }
 
-async function readCopies(db: PlaneCQueryable, orderId: string): Promise<ExternalCopyRecord[]> {
+export async function readCopies(db: PlaneCQueryable, orderId: string): Promise<ExternalCopyRecord[]> {
   return (await db.select().from(externalCopies).where(eq(externalCopies.orderId, orderId))).map(copyOf);
 }
 
-async function readReceipt(db: PlaneCQueryable, orderId: string): Promise<DeletionReceiptRecord | null> {
+export async function readReceipt(db: PlaneCQueryable, orderId: string): Promise<DeletionReceiptRecord | null> {
   const isOfOrder = eq(deletionReceiptRevisions.orderId, orderId);
   const newest = db.select().from(deletionReceiptRevisions).where(isOfOrder).orderBy(desc(deletionReceiptRevisions.revision));
   const [row] = await newest.limit(1);
@@ -523,6 +512,26 @@ async function insertCopies({ tx, nowMs }: Locked, orderId: string, copies: read
   const rows = sorted.map(({ copyId, kind }) => ({ copyId, kind, orderId, registeredAt: new Date(nowMs) }));
   if (rows.length === 0) return [];
   return (await tx.insert(externalCopies).values(rows).onConflictDoNothing().returning()).map(copyOf);
+}
+
+/**
+ * Inside the transaction of a caller that holds the lock. Null for an id that is no copy of this order. Who confirmed it
+ * first stays. Our own storage is not looked at here, so this never makes a receipt FINAL.
+ */
+export async function confirmCopy(
+  order: LockedOrder, { copyId, confirmedBy, evidenceRef }: ExternalCopyConfirmation & { copyId: string },
+): Promise<{ copy: ExternalCopyRecord; isNew: boolean } | null> {
+  const { tx, fence: { orderId }, nowMs } = order;
+  assertReference(confirmedBy, "confirmer");
+  assertReference(evidenceRef, "evidence reference");
+  const copies = await readCopies(tx, orderId);
+  const copy = copies.find((known) => known.copyId === copyId);
+  if (!copy || copy.confirmation) return copy ? { copy, isNew: false } : null;
+  copy.confirmation = { confirmedBy, evidenceRef, recordedAtMs: nowMs };
+  await tx.update(externalCopies).set({ confirmedBy, evidenceRef, confirmedAt: new Date(nowMs) }).where(eq(externalCopies.copyId, copyId));
+  const receipt = await readReceipt(tx, orderId);
+  if (receipt) await reviseReceipt(order, receipt, copies);
+  return { copy, isNew: true };
 }
 
 /** Adds what is new and revises the receipt, or throws and thereby adds nothing. Returns every copy of the order. */

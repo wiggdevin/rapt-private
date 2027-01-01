@@ -113,8 +113,14 @@ answers again. There is no need to wait. Another promotion gets another id and d
   anybody ever took, also if it was canceled or failed afterwards. One for Prodigi counts only if its order was sent.
 - **The worker does this only after every server runs the version with the deletion lane.** An older one gives out print
   links without adding their copy.
-- **Nothing calls `confirmExternalDeletion` or `scanForOrphans` yet.** So a receipt with a copy elsewhere stays
-  PROVISIONAL, and a file that turns up later is not found.
+- **The owner confirms copies elsewhere,** one by one, with `POST /api/staff/orders/copies/confirm`, and only once the
+  deletion has started. The server has no access to the bucket, so it only stores that. After the last one, the worker
+  looks at our storage again and makes the receipt FINAL.
+- **If that look finds media, the receipt stays PROVISIONAL,** and no job asks again: a limit of the horizon did not hold,
+  and a person has to find out why.
+- **The buyer gets one provisional mail at most.** If another copy was confirmed before it left, the next revision is told
+  instead. Corrections of a FINAL receipt are not sent.
+- **Nothing calls `scanForOrphans` yet.** So a file that turns up later is found only when a copy is confirmed.
 
 ## Which bucket
 

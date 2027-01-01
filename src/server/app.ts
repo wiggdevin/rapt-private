@@ -25,6 +25,8 @@ export const STAFF_ROUTES = [
   { method: "POST", path: "/api/staff/media-links/playback", action: "media.playback" },
   { method: "POST", path: "/api/staff/media-links/print", action: "media.print" },
   { method: "POST", path: "/api/staff/orders/delete", action: "orders.delete" },
+  { method: "POST", path: "/api/staff/orders/copies", action: "orders.copies" },
+  { method: "POST", path: "/api/staff/orders/copies/confirm", action: "orders.copy_confirm" },
   { method: "POST", path: "/api/staff/orders/erase", action: "orders.erase" },
   { method: "POST", path: "/api/staff/print-jobs/next", action: "print.claim" },
   { method: "POST", path: "/api/staff/print-jobs/cancel", action: "print.cancel" },
@@ -51,6 +53,9 @@ const IDEMPOTENCY_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}
 const MAX_STOREFRONT_BODY_BYTES = 16 * 1024;
 /** `confirm` is what the answer without it gave. */
 const deleteInput = z.strictObject({ orderId: OrderIdSchema, confirm: z.string().regex(HEX64).optional() });
+const copiesInput = z.strictObject({ orderId: OrderIdSchema });
+/** A reference to the proof, such as a ticket or a message id. Never the proof itself: that may name people. */
+const confirmCopyInput = z.strictObject({ orderId: OrderIdSchema, copyId: id, evidenceRef: id });
 const eraseInput = z.strictObject({ customerId: id });
 const cancelInput = z.strictObject({ id });
 
@@ -136,6 +141,7 @@ function failure(error: unknown, route: string): Response {
 
 function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STAFF_ROUTES[number]["action"]): Handler {
   const fresh = action !== "print.cancel";
+  const horizonMs = effectiveHorizonMs(DEFAULT_DELETION_HORIZON_LIMITS, config.maxGrantHorizonMs);
   return auth.guard.protect(action, async (request, person) => {
     const authorize = (tx: PlaneCTransaction) => assertPrincipalCurrent(tx, person, ACTION_ROLES[action], {
       idleMinutes: config.auth.sessionIdleMinutes, maxSessionMinutes: fresh ? FRESH_SESSION_MINUTES : null,
@@ -165,12 +171,24 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
       }
       case "orders.delete": {
         const { orderId, confirm } = await input(request, deleteInput);
-        const horizonMs = effectiveHorizonMs(DEFAULT_DELETION_HORIZON_LIMITS, config.maxGrantHorizonMs);
         const answer = await new PostgresDeletionRequests(database, horizonMs).request(orderId, confirm, {
           authorize, onStart: (tx) => writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "order", id: orderId } }),
         });
         if (!answer) return notFound();
         return json(answer, answer.result === "changed" ? 409 : 200);
+      }
+      case "orders.copies": {
+        const { orderId } = await input(request, copiesInput);
+        const copies = await new PostgresDeletionRequests(database, horizonMs).copies(orderId, authorize);
+        return copies ? json(copies) : notFound();
+      }
+      case "orders.copy_confirm": {
+        const copy = await input(request, confirmCopyInput);
+        const answer = await new PostgresDeletionRequests(database, horizonMs).confirmCopy({ ...copy, confirmedBy: person.userId }, {
+          authorize, onConfirm: (tx) => writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "order", id: copy.orderId }, details: { copy_id: copy.copyId } }),
+        });
+        if (!answer) return notFound();
+        return answer.result === "order_active" ? json({ error: answer.result }, 409) : json(answer);
       }
       case "orders.erase": {
         const { customerId } = await input(request, eraseInput);
