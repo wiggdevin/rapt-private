@@ -61,7 +61,7 @@ clock. It never overlaps itself, and one that fails or hangs does not hold up th
 | `stripe-sweep` | 1 h | 3 h | Stores [events whose webhook never arrived](docs/stripe/sweep.md) |
 | `sign-in-cleanup` | 1 h | 3 h | Removes [expired sign-in rows](docs/db/auth.md) |
 | `cards-make` | 5 s | 5 min | Makes the [cards of paid orders](docs/db/cards.md#cards-of-a-paid-order), still off. Only with `CARD_MASTER_KEY` |
-| `cards-switch-on` | 5 s | 5 min | Records those cards in the ledger, switches them on and queues the confirmation mail. Not connected yet |
+| `cards-switch-on` | 5 s | 5 min | Records those cards in the ledger, switches them on and queues the confirmation mail. Only when [started with the ledger](#with-the-ledger) |
 | `cards-print` | 5 s | 5 min | Draws the [artwork of each card](docs/db/print.md#artwork), has it checked and queues the print job. Not connected yet |
 | `print-submit` | 30 s | 15 min | Sends [queued jobs to the printer](docs/db/print.md#at-the-printer), each once. Not connected yet |
 | `print-withdraw` | 30 s | 15 min | Cancels jobs there whose order has ended. Not connected yet |
@@ -87,6 +87,14 @@ hour. A job that runs every 5 seconds slows down to once a minute.
 | `RESEND_API_KEY` | Optional, for sending only. **With it, real buyers get mail**, so the owner decides when to set it. |
 | `MAIL_REPLY_TO` | Required with `RESEND_API_KEY`: a mailbox that somebody reads, for the answers of buyers. Not on `send.raptcards.com`, which receives nothing. |
 | `WORKER_HOST`, `WORKER_PORT` | Where `GET /health` answers. Default `127.0.0.1:3001`. Keep it private. |
+
+### With the ledger
+
+The ledger lives in `rapt-coordinator`, which this package does not know. So that side starts the worker: it imports
+`dist/worker/index.js` and calls `runWorker({ ledger })` with its `CardLedgerPort` (`src/cards/ledger.ts`). The settings are the
+same, and `CARD_MASTER_KEY` is required then. `npm run start:worker` starts it without the ledger, and cards stay off.
+
+### Running it
 
 - **Health.** `GET /health` answers 200, or 503 while a job is overdue, with the state of each job. Point the
   host's check at it and alert on 503.
