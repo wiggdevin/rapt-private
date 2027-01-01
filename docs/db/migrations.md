@@ -45,6 +45,12 @@ refuses to run if one changed.
 every suite creates a database of its own there and drops it afterwards. Without `DATABASE_URL` they
 are reported as skipped; in CI that is an error.
 
+They open thousands of short connections. On a Mac some of those by TCP take seconds or fail while the computer is busy, and then a
+test fails with `port_failed` or a timeout (seen mostly in `tests/db/stripe-inbox-conformance.test.ts`). Measured with 12 at a
+time: 39 of 3,939 took over a second and 23 failed, against none of 33,078 by Unix socket. `DATABASE_TEST_SOCKET` names the folder of
+the server's socket (`unix_socket_directories`), and the tests then use that. The user, the port and the rest still come from
+`DATABASE_URL`.
+
 ## How the runner behaves
 
 - It takes a transaction-level advisory lock, so parallel deploys take turns.

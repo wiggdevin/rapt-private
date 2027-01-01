@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { connectionConfigFromEnv, poolMaxFromEnv } from "../../src/db/config.js";
+import { PlaneCDatabase } from "../../src/db/client.js";
+import { connectionConfigFromEnv, isLocalHost, poolMaxFromEnv } from "../../src/db/config.js";
 
 // Assembled at runtime so no credential-shaped literal is committed.
 const url = (host: string, query = "") => `postgres://user:${"pw".repeat(4)}@${host}/db${query}`;
@@ -11,6 +12,15 @@ describe("connection configuration", () => {
       ssl: { rejectUnauthorized: true },
     });
     expect(connectionConfigFromEnv("DATABASE_URL", { DATABASE_URL: url("127.0.0.1:5432") }).ssl).toBe(false);
+  });
+
+  it("takes the folder of a Unix socket without TLS, but never from a URL", async () => {
+    expect(isLocalHost("/var/run/postgresql")).toBe(true);
+    await new PlaneCDatabase({ host: "/var/run/postgresql" }).close(0);
+    expect(() => new PlaneCDatabase({ host: "var/run/postgresql" })).toThrow(/remote database/);
+    for (const host of ["%2Fvar%2Frun%2Fpostgresql", "%2fvar"]) {
+      expect(connectionConfigFromEnv("DATABASE_URL", { DATABASE_URL: url(host) })).toMatchObject({ ssl: { rejectUnauthorized: true } });
+    }
   });
 
   it.each(["disable", "no-verify", "prefer", "allow"])("refuses sslmode=%s for a remote host", (mode) => {

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import net from "node:net";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect } from "vitest";
 import { PlaneCDatabase, type PlaneCDatabaseOptions } from "../../src/db/client.js";
@@ -15,7 +16,9 @@ if (!configured && process.env["CI"]) {
 function server(): pg.ClientConfig {
   const config = connectionConfigFromEnv("DATABASE_URL");
   if (!isLocalHost(config.host ?? "")) throw new Error("Database tests only run against a local Postgres");
-  return config;
+  const folder = process.env["DATABASE_TEST_SOCKET"];
+  if (folder && !folder.startsWith("/")) throw new Error("DATABASE_TEST_SOCKET has to be the full path of a folder");
+  return folder ? { ...config, host: folder } : config;
 }
 
 async function admin(sql: string): Promise<void> {
@@ -36,6 +39,11 @@ export class TestDatabase {
 
   connection(): pg.ClientConfig {
     return { ...server(), database: this.name };
+  }
+  /** A plain socket to the server, for a proxy in front of it. */
+  reach(): net.Socket {
+    const { host, port } = server();
+    return host!.startsWith("/") ? net.connect(`${host}/.s.PGSQL.${port}`) : net.connect(Number(port), host);
   }
   async create(options: { migrate: boolean }): Promise<void> {
     // A fixed template and locale keeps ordering the same on every machine.
