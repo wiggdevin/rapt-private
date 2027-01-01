@@ -21,12 +21,14 @@ describeWithDatabase("quality check on Postgres", (t) => {
   /** Queued and claimed by rev-1 until a minute from now. */
   const claimed = async (n = 1, over: Partial<QaDecisionRecord> = {}) => queue().claim((await enqueue(waiting(n, over))).exceptionId, "rev-1");
 
+  const clockIs = (expression: string) => q(`create or replace function rapt_qa_clock() returns timestamptz language sql volatile
+    set search_path = pg_catalog, pg_temp as $$ select ${expression} from public.test_clock $$`);
+
   beforeAll(async () => {
     await q("create table test_clock (at timestamptz not null)");
     await q("insert into test_clock values (now())");
     await q("grant select on test_clock to rapt_app");
-    await q(`create or replace function rapt_qa_clock() returns timestamptz language sql volatile
-      set search_path = pg_catalog, pg_temp as $$ select at from public.test_clock $$`);
+    await clockIs("at");
   });
   beforeEach(async () => {
     await setClock(QUEUE_START);
@@ -60,6 +62,18 @@ describeWithDatabase("quality check on Postgres", (t) => {
 
     it("refuses a lease that is no time at all, or longer than a day", () => {
       for (const claimLeaseMs of [0, -1, 1.5, NaN, 86_400_001]) expect(() => new PostgresExceptionQueue(t.database, { claimLeaseMs })).toThrow("Invalid claim lease");
+    });
+
+    it("gives the longest lease in full, also while the clock moves", async () => {
+      const { exceptionId } = await enqueue(waiting(1));
+      await q("create sequence test_ticks; grant usage on sequence test_ticks to rapt_app");
+      await clockIs("at + nextval('public.test_ticks') * interval '1 millisecond'");
+      try {
+        const { claimedAt, claimExpiresAt } = await new PostgresExceptionQueue(t.database, { claimLeaseMs: 86_400_000 }).claim(exceptionId, "rev-1");
+        expect(Date.parse(claimExpiresAt!) - Date.parse(claimedAt!)).toBe(86_400_000);
+      } finally {
+        await clockIs("at");
+      }
     });
 
     it("keeps one decision when two reviewers resolve after a claim ran out", async () => {

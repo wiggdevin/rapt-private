@@ -105,8 +105,9 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
 
   claim(exceptionId: string, reviewerId: string): Promise<QaExceptionRecord> {
     return this.change(exceptionId, reviewerId, {
-      status: "claimed", claimedBy: reviewerId, claimedAt: sql`public.rapt_qa_clock()`,
-      claimExpiresAt: sql`public.rapt_qa_clock() + ${this.claimLeaseMs}::double precision * interval '1 millisecond'`,
+      // The trigger takes only the time between the two, and counts it from its own clock.
+      status: "claimed", claimedBy: reviewerId, claimedAt: sql`now()`,
+      claimExpiresAt: sql`now() + ${this.claimLeaseMs}::double precision * interval '1 millisecond'`,
     });
   }
 
