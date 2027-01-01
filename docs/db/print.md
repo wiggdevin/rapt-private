@@ -103,7 +103,8 @@ An order goes from `generating` to `printing` once each of its cards is in a job
 | `print_unresolved` | Sent over two hours ago, with no answer. Look for the job id at the printer before anything is sent again |
 | `not_sent` | Queued for over two hours |
 
-Not connected yet, like `cards-print`. Before it is, the horizon of a deletion has to be longer than the links last, and its
+Not connected yet, like `cards-print`. It has to be connected in a later release than the one that brings migration 0020, because an
+older server still lets people claim these jobs by hand. Before that, the horizon of a deletion has to be longer than the links last, and its
 sweeps have to run. Shipping and tracking come with the next step.
 
 ## Claims and restrictive writes (BLOCK 5)

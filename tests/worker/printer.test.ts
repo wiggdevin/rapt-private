@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { sql } from "drizzle-orm";
 import { beforeEach, expect, it } from "vitest";
 import { PostgresCardStore, PostgresDeletionStore, PostgresPrinterStore, PostgresPrintStore } from "../../src/db/index.js";
 import { mediaLinkScope, MediaLinkSigner } from "../../src/edge/media-links.js";
@@ -170,6 +171,19 @@ describeWithDatabase("print jobs at the printer", (t) => {
     expect(await submit()).toBeNull();
     expect(printer.calls).toEqual([]);
     await force(`delete from print_job_items where print_job_id = '${id}'`);
+  });
+
+  it.each([
+    ["belongs to another order", (id: string, other: string) => q("insert into external_copies (copy_id, order_id, kind, registered_at) values ($1, $2, 'print_vendor', now())", id, other)],
+    ["was confirmed as gone", (id: string, _other: string, own: string) => q(`insert into external_copies (copy_id, order_id, kind, registered_at, confirmed_at, confirmed_by, evidence_ref)
+      values ($1, $2, 'print_vendor', clock_timestamp(), clock_timestamp(), 'staff', 'mail')`, id, own)],
+  ] as const)("sends nothing when its entry for a deletion %s", async (_what, enter) => {
+    const [own, other] = [await queued(), await queued()];
+    gate = async ({ orderId }) => (orderId === own.orderId ? "printable" : "blocked");
+    await enter(own.id, other.orderId, own.orderId);
+    expect(await failed(submit())).toMatchObject({ failedCount: 1 });
+    expect(printer.calls).toEqual([]);
+    expect(await row(own.id)).toMatchObject({ handed_over_at: null });
   });
 
   it("sends nothing when a deletion begins while the links are signed", async () => {
@@ -531,6 +545,16 @@ describeWithDatabase("print jobs at the printer", (t) => {
     await q(check!);
     await q("update print_jobs set status = 'submitting', attempts = 1, lease_owner = 'w', lease_expires_at = now() + interval '5 minutes'");
     await expect(q(check!)).rejects.toThrow("settle it first");
+
+    // A claim that commits while the migration waits for it.
+    await force("update print_jobs set status = 'queued', attempts = 0, lease_owner = null, lease_expires_at = null");
+    let migrating: Promise<unknown> | undefined;
+    await t.database.withTransaction(async (tx) => {
+      await tx.execute(sql`update print_jobs set status = 'submitting', attempts = 1, lease_owner = 'w', lease_expires_at = now() + interval '5 minutes'`);
+      migrating = q(check!).then(() => "migrated", (error: Error) => error.message);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(await migrating).toContain("settle it first");
   });
 
   it("keeps the facts of a handover in the database", async () => {

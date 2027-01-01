@@ -1,6 +1,8 @@
 -- A job of this printer that somebody claimed by hand may be there already, and nothing below would know of it. No release ever
 -- sent one, so there should be none. If there is, find out what became of it and close it before this runs.
 do $$ begin
+  -- First, so that a claim which is not committed yet counts as well.
+  lock table public.print_jobs in access exclusive mode;
   if exists (select 1 from public.print_jobs where vendor = 'prodigi' and attempts > 0) then
     raise exception 'a prodigi print job was claimed before 0020: settle it first';
   end if;
