@@ -84,7 +84,8 @@ says `inquiry` until the next event for it arrives.
   `StripeApi.getBuyer`, and hands them to `OrderCommands.apply` beside the command. They are never in an
   event, a command, the inbox or a log. A buyer we cannot use does not stop the payment: the order is paid,
   and a person gets `buyer_email_unusable` or `shipping_address_unusable`. An order that already has a
-  customer keeps its own.
+  customer keeps its own. If Stripe gives no answer about the buyer, the payment waits for one, but not for good: from
+  the attempt at which an event counts as stuck (the 8th), the order is paid without the buyer.
 - **Partly readable.** If only the payment or charge can be read, for example in another API version,
   the card still goes off and a person looks at the rest. The same goes for a refund or dispute whose
   `object` says that it is something else. A payment event has to be readable in full and be a checkout

@@ -58,4 +58,76 @@ begin
   return null;
 end $$;
 --> statement-breakpoint
+-- 0013 took the customer of an order as fixed. Now one can arrive while mail or an interaction for the order is being
+-- written, and be erased before that commits. So a writer that sees no customer keeps the order from getting one.
+-- False if there is no such order.
+create function public.rapt_crm_order_live(target text, digest text) returns boolean
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+declare
+  buyer text;
+begin
+  select customer_id into buyer from public.orders where id = target;
+  if found and buyer is null then
+    select customer_id into buyer from public.orders where id = target for share nowait;
+  end if;
+  if not found then return false; end if;
+  perform public.rapt_crm_live(buyer, digest);
+  return true;
+exception when lock_not_available then
+  raise serialization_failure using message = 'the order is changing';
+end $$;
+--> statement-breakpoint
+-- As in 0013, except for the order.
+create or replace function public.rapt_crm_child_guard() returns trigger
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+begin
+  perform public.rapt_require_read_committed();
+  if tg_table_name = 'crm_interactions' then
+    if tg_op = 'UPDATE' and old.summary = '[erased]' and new.summary <> '[erased]' then
+      perform public.rapt_refuse('crm_interactions_erased', 'redacted text cannot be restored');
+    end if;
+    if tg_op = 'UPDATE' and new.summary = '[erased]' and new.order_id is not distinct from old.order_id then return new; end if;
+    if new.order_id is not null then
+      if not public.rapt_crm_order_live(new.order_id, null) then
+        perform public.rapt_refuse('crm_interactions_order', 'the order must already exist');
+      end if;
+    end if;
+  end if;
+  perform 1 from public.crm_contacts where id = new.contact_id and erased_at is null for share nowait;
+  if not found then
+    perform public.rapt_refuse('crm_contact_erased', 'a live contact is required');
+  end if;
+  return new;
+exception when lock_not_available then
+  raise serialization_failure using message = 'contact is changing';
+end $$;
+--> statement-breakpoint
+create or replace function public.rapt_email_privacy() returns trigger
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+begin
+  if not public.rapt_crm_order_live(new.order_id, new.recipient_email_hmac) then
+    perform public.rapt_refuse('email_outbox_generation_check', 'mail needs an existing order');
+  end if;
+  return new;
+end $$;
+--> statement-breakpoint
+-- An order can be paid without an address, and an erasure can take it away. Nothing goes to the printer without one.
+-- The lock holds off an erasure until the claim has committed.
+create function public.rapt_print_need_recipient() returns trigger
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+begin
+  perform 1 from public.order_recipients where order_id = new.order_id for share nowait;
+  if not found then
+    perform public.rapt_refuse('print_jobs_need_recipient', 'a print job needs the address of its order');
+  end if;
+  return new;
+exception when lock_not_available then
+  raise serialization_failure using message = 'the address is changing';
+end $$;
+--> statement-breakpoint
+-- After print_jobs_guard, which comes first by name.
+create trigger print_jobs_need_recipient before update on public.print_jobs
+  for each row when (old.status = 'queued' and new.status = 'submitting')
+  execute function public.rapt_print_need_recipient();
+--> statement-breakpoint
 grant update (customer_id) on public.orders to rapt_app;

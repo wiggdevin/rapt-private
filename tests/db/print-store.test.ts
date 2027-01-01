@@ -1,6 +1,6 @@
 import { beforeEach, expect, it } from "vitest";
 import { PostgresPrintStore } from "../../src/db/index.js";
-import { insert, pay, seedOrder, sha256, uid } from "./fixtures.js";
+import { insert, pay, recipientRow, seedOrder, sha256, uid } from "./fixtures.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
 
 describeWithDatabase("Postgres print store", (t) => {
@@ -10,6 +10,7 @@ describeWithDatabase("Postgres print store", (t) => {
   const sale = async () => {
     const orderId = await seedOrder(t.sql, { lines: 1 });
     const { charge } = await pay(t.sql, orderId);
+    await insert(t.sql, "order_recipients", recipientRow(orderId));
     const { rows: [item] } = await t.sql.query("select id, edition_id from order_items where order_id = $1", [orderId]);
     const edition_id = item.edition_id;
     const [batch, keyId, copyId] = [uid("batch"), uid("key"), uid("copy")];
@@ -132,6 +133,19 @@ describeWithDatabase("Postgres print store", (t) => {
     expect(await store.cancelPrintJob({ id: heldIds[0]! })).toBe(false);
     expect(await store.cancelPrintJob({ id: other.job.id })).toBe(true);
     await t.sql.query("update print_jobs set status = 'cancelled' where id = any($1::text[])", [heldIds.slice(1)]);
+  });
+
+  it("leaves a job without an address in the queue and says why", async () => {
+    const { job } = await sale();
+    await t.sql.query("set session_replication_role = replica");
+    await t.sql.query("delete from order_recipients where order_id = $1", [job.orderId]);
+    await t.sql.query("set session_replication_role = origin");
+    await store.enqueuePrintJob(job);
+    const skipped: string[][] = [];
+    expect(await store.claimNextPrintJob({ leaseOwner: "worker", leaseMs: 60_000, onSkipped: (...skip) => { skipped.push(skip); } })).toBeNull();
+    expect(skipped).toEqual([[job.id, "print_jobs_need_recipient"]]);
+    expect(await read(job.id)).toMatchObject({ status: "queued", attempts: 0 });
+    expect(await store.cancelPrintJob({ id: job.id })).toBe(true);
   });
 
   it("accepts a late vendor acknowledgement after a hold", async () => {

@@ -80,13 +80,9 @@ The mail code does none of these steps. It checks the stored form and refuses an
 - **The browser's own check is not enough.** `<input type="email">` takes `buyer@localhost` and
   `a..b@example.org`. The server has to check.
 
-## What the mail code has to change
+## The mail code
 
-| Place | Today | Change |
-|---|---|---|
-| `mailbox` in `src/emails/render.ts` | `z.string().max(254).email()` refuses `/`, `&` and `=` before the `@`, and a Punycode last label. It takes 65 characters before the `@`, and `buyer@example-.org` | Use the rule above for the recipient |
-| `normalizeMailAddress` in `src/mailer/types.ts` | Takes non-ASCII before the `@`, stray dots, an IP address and a last label of one character. Removes white space and lower-cases first, which turns the Kelvin sign into a plain `k` | Use the rule above for the recipient, on the text as it is |
-
+The templates and `normalizeMailAddress` in `src/mailer/types.ts` use this rule for the recipient, on the text as it is.
 Our own sender and reply addresses are configuration. They may keep their own rules.
 
 ## Around Stripe

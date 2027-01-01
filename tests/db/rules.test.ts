@@ -192,14 +192,14 @@ describeWithDatabase("shared rules", (t) => {
     const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_approver_is_current",
       "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit",
       "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_content_approval_guard", "rapt_content_post_guard",
-      "rapt_crm_child_guard", "rapt_crm_contact_guard", "rapt_crm_contact_sweep", "rapt_crm_customer_guard", "rapt_crm_customer_sweep", "rapt_crm_hash_guard", "rapt_crm_hash_sweep", "rapt_crm_live",
+      "rapt_crm_child_guard", "rapt_crm_contact_guard", "rapt_crm_contact_sweep", "rapt_crm_customer_guard", "rapt_crm_customer_sweep", "rapt_crm_hash_guard", "rapt_crm_hash_sweep", "rapt_crm_live", "rapt_crm_order_live",
       "rapt_edition_pointer_guard",
       "rapt_email_check", "rapt_email_eligibility", "rapt_email_fence_sweep", "rapt_email_outbox_guard", "rapt_email_privacy", "rapt_email_suppression_guard", "rapt_erase_customer",
       "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp",
       "rapt_media_check", "rapt_media_copy_guard", "rapt_media_eligibility", "rapt_media_job_guard",
       "rapt_orders_audit", "rapt_orders_customer_guard", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_may_play_or_print", "rapt_orders_need_active", "rapt_orders_recipient_customer", "rapt_orders_recipient_guard", "rapt_outdate_sweeps",
       "rapt_payments_audit", "rapt_payments_created", "rapt_payments_guard", "rapt_payments_handover", "rapt_payments_lock", "rapt_payments_order_paid", "rapt_payments_pay_order", "rapt_payments_report",
-      "rapt_print_check_claim", "rapt_print_commit_claim", "rapt_print_job_items_guard", "rapt_print_jobs_guard", "rapt_print_lock_order", "rapt_print_mark_restriction",
+      "rapt_print_check_claim", "rapt_print_commit_claim", "rapt_print_job_items_guard", "rapt_print_jobs_guard", "rapt_print_lock_order", "rapt_print_mark_restriction", "rapt_print_need_recipient",
       "rapt_publication_approval_guard", "rapt_reinstatement_guard", "rapt_restricted_again", "rapt_restriction_guard", "rapt_stripe_checkout_guard", "rapt_stripe_events_guard", "rapt_stripe_events_restricted"];
     expect(rows).toEqual(names.map((name) => ({ name, settings: ["search_path=pg_catalog, pg_temp"] })));
     // It fits the call in rapt_generated_id better than the real one, which takes a regclass.

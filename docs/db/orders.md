@@ -31,9 +31,11 @@ address, and the order gets both together with its payment.
    in USD, without a price or out of stock. This reserves no stock.
 3. It inserts fence, order and lines in one transaction, and `CheckoutService.start` opens the page. Shipping and tax are 0.
 4. `mark_paid` stores the payment, finds or adds the customer by email, and adds the recipient, in one transaction. A
-   customer we have keeps their name, because anybody can type an address.
+   customer we have keeps their name, because anybody can type an address. Nobody has proved that the address is theirs,
+   so two people who type the same one are one customer, and erasing it takes the address off the open orders of both.
 5. If Stripe has no email or address that we can use, or the database refuses them, the order is `paid` all the same and
-   the event goes to a person: `buyer_email_unusable` or `shipping_address_unusable`. Without a customer the order cannot
+   the event goes to a person: `buyer_email_unusable` or `shipping_address_unusable`. The same happens with an address
+   that was erased, before or after the order was made: it does not come back. Without a customer the order cannot
    get a recipient or go further than `paid`.
 
 `cancelAbandoned()` cancels shop orders that nobody has paid for 15 days after they were made. Nothing calls it yet. A

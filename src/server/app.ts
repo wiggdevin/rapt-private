@@ -38,8 +38,10 @@ interface StripeDeps {
 export function createStripeProcessor({ database, restricting, stripe, config }: StripeDeps) {
   if (database === restricting) throw new Error("Stripe restrictions need a dedicated pool");
   return new StripeInboxProcessor({
-    inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database), stripe,
-    restricting: { inbox: new PostgresWebhookInbox(restricting), orders: new PostgresOrderCommands(restricting) },
+    inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database, config.emailHmacKey), stripe,
+    restricting: {
+      inbox: new PostgresWebhookInbox(restricting), orders: new PostgresOrderCommands(restricting, config.emailHmacKey),
+    },
     options: { callTimeoutMs: config.callTimeoutMs },
   });
 }
@@ -246,7 +248,7 @@ async function fromStorefront(request: Request, route: string, run: Handler, ori
 export function createPlaneCHandler(deps: PlaneCDeps): Handler {
   const { database, restricting, auth, config, stripe } = deps;
   if (database === restricting) throw new Error("Stripe restrictions need a dedicated pool");
-  const checkout = new CheckoutService({ config: config.checkout, orders: new PostgresOrderCommands(database), stripe });
+  const checkout = new CheckoutService({ config: config.checkout, orders: new PostgresOrderCommands(database, config.emailHmacKey), stripe });
   const intake = new StripeWebhookIntake({
     config: config.webhook, inbox: new PostgresWebhookInbox(database), restrictingInbox: new PostgresWebhookInbox(restricting),
   });
@@ -282,8 +284,16 @@ export function createPlaneCHandler(deps: PlaneCDeps): Handler {
       const { items } = await input(request, cartInput, MAX_STOREFRONT_BODY_BYTES);
       const { orderId, paidOn } = await shop.place(key, items);
       if (paidOn) return json(paidOn);
-      const { sessionId, url } = await checkout.start(orderId);
-      return json({ id: sessionId, url });
+      try {
+        const { sessionId, url } = await checkout.start(orderId);
+        return json({ id: sessionId, url });
+      } catch (error) {
+        // Paid since the line above, perhaps. Then the buyer gets the page of their paid order.
+        if (!(error instanceof CheckoutError) || error.code !== "order_not_payable") throw error;
+        const now = await shop.place(key, items);
+        if (!now.paidOn) throw error;
+        return json(now.paidOn);
+      }
     }],
     ["/order-status", async (request) => {
       const { sessionId } = await input(request, statusInput, MAX_STOREFRONT_BODY_BYTES);
