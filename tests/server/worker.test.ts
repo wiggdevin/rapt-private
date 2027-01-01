@@ -38,6 +38,7 @@ it("processes restricting events even while all standard and accounting slots ar
   const threeProcessed = deferred();
   let standardHeld = 0;
   let remainingRefunds = 3;
+  let emptyBetweenRefunds = false;
   let moved = 0;
   let withdrawn = 0;
 
@@ -53,6 +54,11 @@ it("processes restricting events even while all standard and accounting slots ar
         return [];
       }
       if (lane === "restricting" && standardHeld >= 2 && remainingRefunds > 0) {
+        if (emptyBetweenRefunds) {
+          emptyBetweenRefunds = false;
+          return [];
+        }
+        emptyBetweenRefunds = true;
         const n = remainingRefunds--;
         return [{
           lane: "restricting",

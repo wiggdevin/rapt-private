@@ -38,8 +38,8 @@ export async function runDrainLoop({
   const launch = () => {
     if (signal.aborted || active.size >= maxInFlight) return;
     const run = drain(signal)
-      .then((report) => safeCall(onReport, report))
-      .catch((error: unknown) => safeCall(onError, error))
+      .then((report) => { void safeCall(onReport, report); })
+      .catch((error: unknown) => { void safeCall(onError, error); })
       .finally(() => { active.delete(run); });
     active.add(run);
   };
