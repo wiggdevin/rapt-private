@@ -26,6 +26,16 @@ export { newId } from "./ids.js";
 export { PostgresWebhookInbox } from "./stripe-inbox.js";
 export { PostgresOrderCommands } from "./stripe-orders.js";
 export {
+  ABANDONED_AFTER_DAYS,
+  PostgresStorefrontOrders,
+  StorefrontOrderError,
+  storefrontOrderId,
+  type CartLine,
+  type OrderStage,
+  type PlacedOrder,
+  type StorefrontRefusal,
+} from "./storefront-orders.js";
+export {
   emailAddressHmac,
   PostgresMailOutbox,
   PostgresMailSuppression,

@@ -12,7 +12,9 @@ proxy). Terminate HTTPS at a trusted proxy and keep cookies, URL query strings (
 |---|---|
 | `DATABASE_URL`, optional `DATABASE_POOL_MAX` and `STRIPE_RESTRICTING_POOL_MAX` | Application role on the primary. Separate pools default to 5 and 2 connections. |
 | `STRIPE_POOL_WAIT_MS`, `STRIPE_STATEMENT_MS` | Both pools default to 2,000 ms admission and 6,000 ms statements. Admission plus statements must not exceed the 10,000 ms call timeout, and statements must stay at or below 6,000 ms. |
-| `STRIPE_API_KEY`, `STRIPE_LIVEMODE`, `STRIPE_WEBHOOK_SECRET`, optional `STRIPE_PREVIOUS_WEBHOOK_SECRET`, `STRIPE_SUCCESS_URL`, `STRIPE_CANCEL_URL` | Set mode explicitly to `true` or `false` to match the key. Use `STRIPE_PREVIOUS_WEBHOOK_SECRET` during webhook secret rotation. Use HTTPS return URLs on raptcards.com. |
+| `STRIPE_API_KEY`, `STRIPE_LIVEMODE`, `STRIPE_WEBHOOK_SECRET`, optional `STRIPE_PREVIOUS_WEBHOOK_SECRET` | Set mode explicitly to `true` or `false` to match the key. Use `STRIPE_PREVIOUS_WEBHOOK_SECRET` during webhook secret rotation. The return URLs are fixed in `src/stripe/config.ts`, because the shop has those pages. |
+| `STRIPE_SHIPPING_COUNTRIES` | Comma-separated two-letter codes of the countries we send to. Stripe's page offers the buyer only these. |
+| `STOREFRONT_ORIGINS` | Comma-separated origins of the shop's pages, such as `https://raptcards.com`. Only these may call the two shop routes from a browser. `http://localhost` and `http://127.0.0.1`, with any port, are allowed in test mode only. |
 | `EMAIL_HMAC_KEY`, `RESEND_WEBHOOK_SECRET` | Standard base64 encoding of at least 32 random bytes shared with the mail and CRM workers, and the separate Svix secret. |
 | `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET`, `PASSKEY_RP_ID`, `PASSKEY_RP_NAME` | [Console sign-in and idle limits](docs/db/auth.md). Note: `createPlaneCAuth` mounts without `clientAddress` by default, so unauthenticated sign-in shares one 120/min bucket until a trusted-proxy extractor is explicitly configured. |
 | `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_MEDIA`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `PRINT_ASSET_ALLOWED_HOSTS` | Private media signing. Include the exact [finished-file scope](docs/edge/signed-urls.md) in the comma-separated host list. |
@@ -20,7 +22,18 @@ proxy). Terminate HTTPS at a trusted proxy and keep cookies, URL query strings (
 Stripe delivery acknowledges durable intake only. A separate worker running
 `createStripeProcessor(deps).drain()` is a release prerequisite to process the
 [inbox](docs/db/stripe-inbox.md). Restricting deliveries, claims, withdrawals and settlements use
-the dedicated pool. Checkout accepts only `{ "orderId": "…" }`. Order status returns only `status`.
+the dedicated pool.
+
+The shop's pages call two open routes. Both take JSON of at most 16 KiB and send CORS headers for
+`STOREFRONT_ORIGINS`. Neither has a rate limit of its own yet, so set one at the proxy.
+
+| Route | Request | Reply |
+|---|---|---|
+| `POST /checkout-sessions` | `Idempotency-Key`: a lower-case version 4 UUID. `{ "items": [{ "productId", "quantity" }] }`, 1 to 20 different products, 1 to 99 of each | 200 `{ "id", "url" }` of the Stripe page. 409 `product_unavailable`, `order_not_payable` or `checkout_window_closed`. 422 `idempotency_key_reused` if the key had another cart |
+| `POST /order-status` | `{ "sessionId" }` | 200 `{ "stage", "items" }`, or 404. Stages: `pending`, `paid`, `printing`, `shipped`, `delivered`, `cancelled`, `refunded` |
+
+The price comes from the catalog, never from the request. A repeat with the same key and cart gives the
+same order and page. [How a shop order is made](docs/db/orders.md#an-order-of-the-shop).
 
 The staff media routes take `orderId`, `filename` and optional `expiresInSeconds`. Print links last
 136,800 to 172,800 seconds, allowing 24 hours for the vendor and at least 14 for queueing and retries.

@@ -34,7 +34,7 @@ export const isRecipientAddress = (value: string): boolean =>
 
 ## From what the buyer types to the stored form
 
-Checkout does this once, before it saves the address. In this order:
+`normalizeRecipientAddress` in `src/emails/normalize-recipient.ts` does this once, where an address comes in. In this order:
 
 1. Remove white space at both ends.
 2. Split at the last `@`. Refuse it if there is none.
@@ -43,7 +43,9 @@ Checkout does this once, before it saves the address. In this order:
 4. If the domain has non-ASCII characters, turn it into Punycode with `domainToASCII` from `node:url`.
    Refuse it first if it also has any ASCII character other than letters, digits, `-` and `.`.
 5. Make everything lower case.
-6. Check it with the rule above. If it fails, ask the buyer to correct it. Never repair it.
+6. Check it with the rule above, and refuse the domain `erased.invalid`, which the database keeps for erased
+   customers. If it fails, never repair it. Ask the buyer to correct it where we can. After Stripe's page we
+   cannot, so a person does.
 
 The mail code does none of these steps. It checks the stored form and refuses anything else.
 
@@ -78,19 +80,17 @@ The mail code does none of these steps. It checks the stored form and refuses an
 - **The browser's own check is not enough.** `<input type="email">` takes `buyer@localhost` and
   `a..b@example.org`. The server has to check.
 
-## What the mail code has to change
+## The mail code
 
-| Place | Today | Change |
-|---|---|---|
-| `mailbox` in `src/emails/render.ts` | `z.string().max(254).email()` refuses `/`, `&` and `=` before the `@`, and a Punycode last label. It takes 65 characters before the `@`, and `buyer@example-.org` | Use the rule above for the recipient |
-| `normalizeMailAddress` in `src/mailer/types.ts` | Takes non-ASCII before the `@`, stray dots, an IP address and a last label of one character. Removes white space and lower-cases first, which turns the Kelvin sign into a plain `k` | Use the rule above for the recipient, on the text as it is |
-
+The templates and `normalizeMailAddress` in `src/mailer/types.ts` use this rule for the recipient, on the text as it is.
 Our own sender and reply addresses are configuration. They may keep their own rules.
 
 ## Around Stripe
 
-We send Stripe no address, so its page asks the buyer for one. That is for Stripe's own use. It can differ
-from the order's, and the webhook drops it. Never send order mail to it.
+We send Stripe no address, so its page asks the buyer for one. For a shop order this is the address we have.
+The webhook drops it, and the processor reads it from the session when the payment is stored. Stripe's own
+check is looser than this rule, so a buyer can pay with an address we refuse. Then the order has no customer,
+and a person gets `buyer_email_unusable`.
 
 Not checked: whether Resend takes every sign in the list. Send one test mail to an address with `/`, `&`
 and `=` before launch, and one to an address such as `=?utf-8?q?a=40b?=@` with a domain of ours, which old

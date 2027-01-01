@@ -5,8 +5,8 @@ import {
 } from "../auth/index.js";
 import { json } from "../auth/principal.js";
 import {
-  customers, DatabaseBusyError, emailAddressHmac, orders, type PlaneCDatabase, type PlaneCTransaction,
-  PostgresMailWebhookStore, PostgresOrderCommands, PostgresPrintStore, PostgresWebhookInbox, safeDbError, writeAudit,
+  customers, DatabaseBusyError, emailAddressHmac, type PlaneCDatabase, type PlaneCTransaction,
+  PostgresMailWebhookStore, PostgresOrderCommands, PostgresPrintStore, PostgresStorefrontOrders, PostgresWebhookInbox, safeDbError, StorefrontOrderError, writeAudit,
 } from "../db/index.js";
 import { readFencedOrder } from "../db/deletion-store.js";
 import { OPAQUE_ID } from "../db/schema/columns.js";
@@ -38,8 +38,10 @@ interface StripeDeps {
 export function createStripeProcessor({ database, restricting, stripe, config }: StripeDeps) {
   if (database === restricting) throw new Error("Stripe restrictions need a dedicated pool");
   return new StripeInboxProcessor({
-    inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database), stripe,
-    restricting: { inbox: new PostgresWebhookInbox(restricting), orders: new PostgresOrderCommands(restricting) },
+    inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database, config.emailHmacKey), stripe,
+    restricting: {
+      inbox: new PostgresWebhookInbox(restricting), orders: new PostgresOrderCommands(restricting, config.emailHmacKey),
+    },
     options: { callTimeoutMs: config.callTimeoutMs },
   });
 }
@@ -48,22 +50,30 @@ export interface PlaneCDeps extends StripeDeps {
   auth: PlaneCAuth;
 }
 
-const checkoutInput = z.strictObject({ orderId: OrderIdSchema });
-const linkInput = checkoutInput.extend({ filename: z.string(), expiresInSeconds: z.number().int().optional() });
+const linkInput = z.strictObject({ orderId: OrderIdSchema, filename: z.string(), expiresInSeconds: z.number().int().optional() });
 const id = z.string().regex(OPAQUE_ID);
+/** The shop's cart takes up to 99 of a product and has each product once. */
+const cartInput = z.strictObject({
+  items: z.array(z.strictObject({ productId: id, quantity: z.number().int().min(1).max(99) })).min(1).max(20)
+    .refine((items) => new Set(items.map(({ productId }) => productId)).size === items.length),
+});
+const statusInput = z.strictObject({ sessionId: z.string().regex(/^cs_[A-Za-z0-9_]{1,250}$/) });
+/** What `crypto.randomUUID()` gives. Nothing shorter: who knows the key can open the checkout page. */
+const IDEMPOTENCY_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const MAX_STOREFRONT_BODY_BYTES = 16 * 1024;
 const eraseInput = z.strictObject({ customerId: id });
 const cancelInput = z.strictObject({ id });
 
 class BadRequest extends Error {}
 export class BodyTooLarge extends Error {}
 
-export async function readBounded(source: AsyncIterable<Uint8Array>): Promise<Buffer> {
+export async function readBounded(source: AsyncIterable<Uint8Array>, maxBytes = MAX_WEBHOOK_BODY_BYTES): Promise<Buffer> {
   let bytes = Buffer.alloc(8192);
   let size = 0;
   for await (const chunk of source) {
-    if (chunk.byteLength > MAX_WEBHOOK_BODY_BYTES - size) throw new BodyTooLarge();
+    if (chunk.byteLength > maxBytes - size) throw new BodyTooLarge();
     if (size + chunk.byteLength > bytes.length) {
-      const next = Buffer.alloc(Math.min(MAX_WEBHOOK_BODY_BYTES, Math.max(bytes.length * 2, size + chunk.byteLength)));
+      const next = Buffer.alloc(Math.min(maxBytes, Math.max(bytes.length * 2, size + chunk.byteLength)));
       bytes.copy(next);
       bytes = next;
     }
@@ -73,9 +83,9 @@ export async function readBounded(source: AsyncIterable<Uint8Array>): Promise<Bu
   return bytes.subarray(0, size);
 }
 
-async function raw(request: Request) {
+async function raw(request: Request, maxBytes?: number) {
   if (!request.body) throw new BadRequest();
-  return readBounded(request.body as unknown as AsyncIterable<Uint8Array>);
+  return readBounded(request.body as unknown as AsyncIterable<Uint8Array>, maxBytes);
 }
 
 function decode(bytes: Uint8Array) {
@@ -87,9 +97,9 @@ function decode(bytes: Uint8Array) {
   }
 }
 
-async function input<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
+async function input<T>(request: Request, schema: z.ZodType<T>, maxBytes?: number): Promise<T> {
   if (request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") throw new BadRequest();
-  const text = decode(await raw(request));
+  const text = decode(await raw(request, maxBytes));
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -113,6 +123,7 @@ function failure(error: unknown, route: string): Response {
     return json({ error: "unexpected_event_shape" }, 500);
   }
   if (error instanceof StripeApiError || error instanceof PortError || error instanceof DatabaseBusyError) return unavailable();
+  if (error instanceof StorefrontOrderError) return json({ error: error.code }, error.code === "idempotency_key_reused" ? 422 : 409);
   if (error instanceof CheckoutError) {
     if (error.code === "order_not_found") return notFound();
     if (error.code === "order_not_payable" || error.code === "checkout_window_closed") return json({ error: error.code }, 409);
@@ -215,10 +226,29 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
   }, fresh ? { maxSessionAgeSeconds: FRESH_SESSION_MINUTES * 60 } : {});
 }
 
+/** Answers the shop's pages, which are on another origin. Errors carry the headers too, or the page could not read them. */
+async function fromStorefront(request: Request, route: string, run: Handler, origins: readonly string[]): Promise<Response> {
+  const origin = request.headers.get("origin");
+  let response: Response;
+  if (!origin || !origins.includes(origin)) response = json({ error: "origin_not_allowed" }, 403);
+  else {
+    if (request.method === "OPTIONS") {
+      response = new Response(null, { status: 204, headers: {
+        "access-control-allow-methods": "POST", "access-control-allow-headers": "content-type, idempotency-key",
+        "access-control-max-age": "600",
+      } });
+    } else if (request.method !== "POST") response = json({ error: "method_not_allowed" }, 405, { allow: "POST, OPTIONS" });
+    else response = await run(request).catch((error: unknown) => failure(error, route));
+    response.headers.set("access-control-allow-origin", origin);
+  }
+  response.headers.append("vary", "Origin");
+  return response;
+}
+
 export function createPlaneCHandler(deps: PlaneCDeps): Handler {
   const { database, restricting, auth, config, stripe } = deps;
   if (database === restricting) throw new Error("Stripe restrictions need a dedicated pool");
-  const checkout = new CheckoutService({ config: config.checkout, orders: new PostgresOrderCommands(database), stripe });
+  const checkout = new CheckoutService({ config: config.checkout, orders: new PostgresOrderCommands(database, config.emailHmacKey), stripe });
   const intake = new StripeWebhookIntake({
     config: config.webhook, inbox: new PostgresWebhookInbox(database), restrictingInbox: new PostgresWebhookInbox(restricting),
   });
@@ -245,17 +275,32 @@ export function createPlaneCHandler(deps: PlaneCDeps): Handler {
     const { status } = await resend.handle(decode(await raw(request)), { id, timestamp, signature });
     return json({ status });
   });
-  route("POST", "/api/checkout-sessions", async (request) => {
-    const { orderId } = await input(request, checkoutInput);
-    return json(await checkout.start(orderId));
-  });
-  route("GET", "/api/order-status", async (request) => {
-    const sessions = new URL(request.url).searchParams.getAll("sessionId");
-    const [session] = sessions;
-    if (sessions.length !== 1 || !session || !/^cs_[A-Za-z0-9_]{1,250}$/.test(session)) throw new BadRequest();
-    const [row] = await database.db.select({ status: orders.status }).from(orders).where(eq(orders.stripeCheckoutSessionId, session));
-    return row ? json(row) : notFound();
-  });
+  const shop = new PostgresStorefrontOrders(database);
+  // Open to everybody, and the only two that a page of another origin may call.
+  const storefront = new Map<string, Handler>([
+    ["/checkout-sessions", async (request) => {
+      const key = request.headers.get("idempotency-key");
+      if (!key || !IDEMPOTENCY_KEY.test(key)) throw new BadRequest();
+      const { items } = await input(request, cartInput, MAX_STOREFRONT_BODY_BYTES);
+      const { orderId, paidOn } = await shop.place(key, items);
+      if (paidOn) return json(paidOn);
+      try {
+        const { sessionId, url } = await checkout.start(orderId);
+        return json({ id: sessionId, url });
+      } catch (error) {
+        // Paid since the line above, perhaps. Then the buyer gets the page of their paid order.
+        if (!(error instanceof CheckoutError) || error.code !== "order_not_payable") throw error;
+        const now = await shop.place(key, items);
+        if (!now.paidOn) throw error;
+        return json(now.paidOn);
+      }
+    }],
+    ["/order-status", async (request) => {
+      const { sessionId } = await input(request, statusInput, MAX_STOREFRONT_BODY_BYTES);
+      const status = await shop.status(sessionId);
+      return status ? json(status) : notFound();
+    }],
+  ]);
   for (const { method, path, action } of STAFF_ROUTES) route(method, path, staffHandler(deps, action));
 
   return async (request) => {
@@ -264,6 +309,8 @@ export function createPlaneCHandler(deps: PlaneCDeps): Handler {
       const { pathname } = new URL(request.url);
       routePath = pathname;
       if (pathname.startsWith("/api/auth/")) return await auth.handler(request);
+      const open = storefront.get(pathname);
+      if (open) return await fromStorefront(request, pathname, open, config.storefrontOrigins);
       const match = routes.get(pathname);
       if (!match) return notFound();
       if (request.method !== match.method) return json({ error: "method_not_allowed" }, 405, { allow: match.method });

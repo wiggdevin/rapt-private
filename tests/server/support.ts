@@ -8,7 +8,9 @@ import { FakeStripeApi, systemClock } from "../../src/stripe/index.js";
 import { ORIGIN, RP_ID } from "../auth/support.js";
 import { openAsApp } from "../db/stripe-store.js";
 import type { TestDatabase } from "../db/support.js";
-import { CHECKOUT_CONFIG, signatureHeader } from "../stripe/support.js";
+import { signatureHeader } from "../stripe/support.js";
+
+export const SHOP = "https://raptcards.com";
 
 export const environment = () => ({
   DATABASE_URL: "postgres://postgres@127.0.0.1:5432/postgres",
@@ -17,7 +19,7 @@ export const environment = () => ({
   PASSKEY_RP_ID: RP_ID, PASSKEY_RP_NAME: "Test console",
   STRIPE_API_KEY: `sk_test_${randomBytes(16).toString("hex")}`, STRIPE_LIVEMODE: "false",
   STRIPE_WEBHOOK_SECRET: `whsec_${randomBytes(32).toString("hex")}`,
-  STRIPE_SUCCESS_URL: CHECKOUT_CONFIG.successUrl, STRIPE_CANCEL_URL: CHECKOUT_CONFIG.cancelUrl,
+  STRIPE_SHIPPING_COUNTRIES: "US", STOREFRONT_ORIGINS: SHOP,
   RESEND_WEBHOOK_SECRET: `whsec_${randomBytes(32).toString("base64")}`,
   CLOUDFLARE_ACCOUNT_ID: "local", R2_BUCKET_MEDIA: "test-media",
   R2_ACCESS_KEY_ID: randomBytes(16).toString("hex"), R2_SECRET_ACCESS_KEY: randomBytes(32).toString("hex"),
@@ -45,6 +47,12 @@ export function signedBounce(config: ServerConfig, to: string, providerId: strin
 
 export const post = (body: unknown) => ({
   method: "POST", body: JSON.stringify(body), headers: { origin: ORIGIN, "content-type": "application/json" },
+});
+
+/** A request as the shop's page sends it. */
+export const shop = (body: unknown, key?: string, origin: string = SHOP) => ({
+  method: "POST", body: JSON.stringify(body),
+  headers: { origin, "content-type": "application/json", ...(key ? { "idempotency-key": key } : {}) },
 });
 
 export async function openServer(t: TestDatabase) {

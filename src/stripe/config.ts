@@ -51,11 +51,20 @@ function isReturnUrl(value: string): boolean {
 
 const returnUrl = z.string().max(2000).refine(isReturnUrl, `must be an https URL on ${CHECKOUT_RETURN_HOST}`);
 
+/** The pages of the shop that Stripe sends the buyer back to. `checkout-client.js` of the shop has the same two. */
+export const STOREFRONT_RETURN_URLS = {
+  successUrl: `https://${CHECKOUT_RETURN_HOST}/order-status/?session_id={CHECKOUT_SESSION_ID}`,
+  cancelUrl: `https://${CHECKOUT_RETURN_HOST}/cart/`,
+} as const;
+
 export const CheckoutConfigSchema = z
   .object({
     /** May contain Stripe's `{CHECKOUT_SESSION_ID}` placeholder in the query string. */
     successUrl: returnUrl,
     cancelUrl: returnUrl,
+    /** Where we send cards. Stripe's page offers these countries and no other. */
+    shippingCountries: z.array(z.string().regex(/^[A-Z]{2}$/, "must be a two-letter country code")).min(1).max(250)
+      .refine((codes) => new Set(codes).size === codes.length, "names a country twice"),
     /** True in production. A session created in the other mode is refused. */
     livemode: z.boolean(),
   })

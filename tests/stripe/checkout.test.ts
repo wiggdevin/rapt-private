@@ -56,6 +56,7 @@ const paramsFor = (orderId: string): CreateCheckoutSessionParams => ({
   lines: [{ description: "Card", unitAmountMinor: TOTAL.amountMinor, quantity: 1 }],
   successUrl: CONFIG.successUrl,
   cancelUrl: CONFIG.cancelUrl,
+  shippingCountries: CONFIG.shippingCountries,
   expiresAt: START_SECONDS + CHECKOUT_WINDOW_SECONDS,
 });
 
@@ -108,6 +109,7 @@ describe("starting checkout", () => {
           ],
           successUrl: CONFIG.successUrl,
           cancelUrl: CONFIG.cancelUrl,
+          shippingCountries: ["US"],
           expiresAt: START_SECONDS + CHECKOUT_WINDOW_SECONDS,
         },
       },
@@ -445,6 +447,7 @@ describe("the request to Stripe", () => {
       mode: "payment",
       success_url: CONFIG.successUrl,
       cancel_url: CONFIG.cancelUrl,
+      "shipping_address_collection[allowed_countries][0]": "US",
       expires_at: String(START_SECONDS + CHECKOUT_WINDOW_SECONDS),
       "adaptive_pricing[enabled]": "false",
       "metadata[order_id]": ORDER_ID,

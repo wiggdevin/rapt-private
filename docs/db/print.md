@@ -52,6 +52,7 @@ immediately before handoff. The lease grants no callback access.
 | `read_committed_required`, `order_not_active`, `print_jobs_order_ineligible` | Wrong isolation, stale or deleting generation, unpaid, canceled, refunded or restricted payment |
 | `print_jobs_card_ineligible`, `print_jobs_edition_restricted` | Wrong or inactive copy, or inactive edition |
 | `print_job_items_binding`, `print_item_single_open_job`, `print_job_items_quantity` | Wrong line, competing job or excess quantity |
+| `print_jobs_need_recipient` | The order has no address: it was paid without one, or its buyer was erased |
 | `print_jobs_need_items`, `print_jobs_need_artwork`, `print_job_items_artwork_bound` | Empty job, missing digest or digest linked to a different copy |
 | `print_jobs_start_queued`, `print_jobs_frozen`, `print_job_items_frozen`, `print_jobs_no_requeue`, `print_jobs_transition`, `print_jobs_terminal` | Invalid initial state, immutable field or invalid transition |
 | `print_jobs_attempts`, `print_jobs_lease_held`, `print_jobs_lease_check`, `print_jobs_vendor_order_check` | Invalid attempt count, lease conflict, invalid lease or missing vendor ID |

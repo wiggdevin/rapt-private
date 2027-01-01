@@ -220,6 +220,7 @@ describe("payments", () => {
     let down = true;
     const h = harness({
       wrapStripe: (stripe) => ({
+        getBuyer: (id) => stripe.getBuyer(id),
         getChargeId: async (id) => (down ? Promise.reject(new StripeApiError("unavailable")) : stripe.getChargeId(id)),
       }),
     });
@@ -234,8 +235,37 @@ describe("payments", () => {
     expect(await h.playable()).toBe(true);
   });
 
+  it("marks an order paid without its buyer once the event is stuck", async () => {
+    const h = harness({
+      processor: { stuckAfterAttempts: 3 },
+      wrapStripe: (stripe) => ({
+        getBuyer: () => Promise.reject(new StripeApiError("rejected")), getChargeId: (id) => stripe.getChargeId(id),
+      }),
+    });
+    const event = completed();
+    await h.deliver(event);
+    for (let attempt = 1; attempt < 3; attempt++) {
+      expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1, stuck: [] });
+      expect(await h.playable()).toBe(false);
+      h.clock.advance(60 * 60_000);
+    }
+    // These orders have a customer, so nobody has to look. tests/server/storefront.test.ts has one without.
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, retried: 0, stuck: [] });
+    expect(await h.playable()).toBe(true);
+  });
+
+  it("never marks an order paid without its charge, however often the event was tried", async () => {
+    const h = harness({
+      processor: { stuckAfterAttempts: 1 },
+      wrapStripe: (stripe) => ({ getBuyer: (id) => stripe.getBuyer(id), getChargeId: () => Promise.reject(new StripeApiError("rejected")) }),
+    });
+    await h.deliver(completed());
+    expect(await h.processor.drain()).toMatchObject({ retried: 1, stuck: [{ attempt: 1, failure: "stripe_rejected" }] });
+    expect(await h.playable()).toBe(false);
+  });
+
   it.each([null, undefined, "", { id: CHARGE_ID }])("does not take %j for the name of a charge", async (answer) => {
-    const h = harness({ wrapStripe: () => ({ getChargeId: async () => answer as string }) });
+    const h = harness({ wrapStripe: (stripe) => ({ getBuyer: (id) => stripe.getBuyer(id), getChargeId: async () => answer as string }) });
     const event = completed();
     await h.deliver(event);
     expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1 });
@@ -501,6 +531,7 @@ describe("a payment that comes back with other facts", () => {
       let lookups = 0;
       const h = harness({
         wrapStripe: (stripe) => ({
+          getBuyer: (id) => stripe.getBuyer(id),
           getChargeId: async (id) => {
             const usual = await stripe.getChargeId(id);
             lookups += 1;
@@ -827,9 +858,10 @@ describe("crashes and retries", () => {
         release: (claimed, retry) => step(() => inbox.release(claimed, retry)),
       }),
       wrapOrders: (orders: OrderCommands): Pick<OrderCommands, "apply"> => ({
-        apply: (command) => step(() => orders.apply(command)),
+        apply: (command, buyer) => step(() => orders.apply(command, buyer)),
       }),
-      wrapStripe: (stripe: StripeApi): Pick<StripeApi, "getChargeId"> => ({
+      wrapStripe: (stripe: StripeApi): Pick<StripeApi, "getChargeId" | "getBuyer"> => ({
+        getBuyer: (checkoutSessionId) => step(() => stripe.getBuyer(checkoutSessionId)),
         getChargeId: (paymentIntentId) => step(() => stripe.getChargeId(paymentIntentId)),
       }),
     };
@@ -880,9 +912,9 @@ describe("crashes and retries", () => {
         crashes += 1;
       }
     }
-    // 3 inserts, 3 checks of the restriction, 7 claims, 1 lookup, 5 commands, 2 moves and 3
+    // 3 inserts, 3 checks of the restriction, 7 claims, 2 lookups, 5 commands, 2 moves and 3
     // completions, before and after each.
-    expect(crashes).toBe(48);
+    expect(crashes).toBe(50);
   });
 
   it("gives a dead worker's event to another once the lease runs out, and ignores the dead one", async () => {

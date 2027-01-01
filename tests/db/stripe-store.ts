@@ -10,6 +10,9 @@ import type { TestDatabase } from "./support.js";
 export const openAsApp = (t: TestDatabase, options: ConstructorParameters<typeof PlaneCDatabase>[1] = {}) =>
   new PlaneCDatabase({ ...t.connection(), options: "-c role=rapt_app" }, { max: 3, ...options });
 
+/** What addresses are hashed with in these suites. */
+export const MAIL_KEY = Buffer.alloc(32, 7);
+
 const TABLES = [
   "stripe_commands", "kept_stripe_commands", "order_checkouts", "refunds", "disputes", "refund_totals",
   "stripe_events", "pending_restrictions", "payment_restrictions", "payments", "order_items", "orders", "customers",
@@ -25,7 +28,7 @@ export async function openInboxStore(t: TestDatabase): Promise<StripeStore> {
     worker: async (atStep) => {
       const database = openAsApp(t, { atStep });
       workers.push(database);
-      return { inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database) };
+      return { inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database, MAIL_KEY) };
     },
     addOrder: async ({ orderId, total }) => {
       const price = { retail_price_cents: total.amountMinor, currency: total.currency };

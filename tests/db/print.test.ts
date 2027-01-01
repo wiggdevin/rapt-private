@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { PostgresDeletionStore } from "../../src/db/deletion-store.js";
 import { openHarness } from "./deletion-fixture.js";
-import { insert, pay, seedOrder, sha256, startDeletion, uid, type Client, type Row } from "./fixtures.js";
+import { insert, pay, recipientRow, seedOrder, sha256, startDeletion, uid, type Client, type Row } from "./fixtures.js";
 import { describeWithDatabase, expectRefused, twoConnections } from "./support.js";
 
 describeWithDatabase("card-bound printing", (t) => {
@@ -44,6 +44,7 @@ describeWithDatabase("card-bound printing", (t) => {
   const seed = async (withLine = true, lines = 1) => {
     const order = await seedOrder(t.sql, { lines });
     const { intent, charge } = await pay(t.sql, order);
+    await insert(t.sql, "order_recipients", recipientRow(order));
     const id = await job(order);
     const first = await cardFor(order, id, 1);
     if (withLine) await insert(t.sql, "print_job_items", first.line());
@@ -103,6 +104,33 @@ describeWithDatabase("card-bound printing", (t) => {
     await expectRefused(add(replacement, { artwork_sha256: sha256(copy) }), "print_job_items_artwork_bound");
     await add(replacement);
     await claim(other);
+  });
+
+  it("holds off an erasure while a claim is open, and the claim while an erasure is", async () => {
+    const [claimed, erased] = [await seed(), await seed()];
+    const left = await seed();
+    const buyer = async (order: string) => (await q("select customer_id as id from orders where id = $1", [order])).rows[0].id as string;
+    const erase = (client: Client, id: string) => client.query("select rapt_erase_customer($1, $2)", [id, sha256(id)]);
+    const buyers = [await buyer(claimed.order), await buyer(erased.order)] as const;
+    await twoConnections(t, async (worker, eraser) => {
+      await claim(claimed.id, worker);
+      await expect(erase(eraser, buyers[0])).rejects.toMatchObject({ code: "40001" });
+      await worker.query("commit");
+    });
+    await twoConnections(t, async (worker, eraser) => {
+      await erase(eraser, buyers[1]);
+      await expect(claim(erased.id, worker)).rejects.toMatchObject({ code: "40001" });
+      await eraser.query("commit");
+    });
+    await expectRefused(claim(erased.id), "print_jobs_need_recipient");
+
+    // After a claim as well: no longer lease, and no second attempt. What the vendor took still counts.
+    await claim(left.id, t.sql, "300 milliseconds");
+    await erase(t.sql, await buyer(left.order));
+    await expectRefused(change(left.id, "lease_expires_at = lease_expires_at + interval '1 minute'"), "print_jobs_need_recipient");
+    await q("select pg_sleep(0.31)");
+    await expectRefused(claim(left.id), "print_jobs_need_recipient");
+    await change(left.id, "status = 'accepted', vendor_order_id = 'vendor_left'");
   });
 
   it("requires an active edition at insert and on every attempt", async () => {

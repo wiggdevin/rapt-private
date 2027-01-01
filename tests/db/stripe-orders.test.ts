@@ -4,7 +4,7 @@ import { PostgresOrderCommands } from "../../src/db/index.js";
 import type { CreateCheckoutSessionParams, StripeCheckoutSession } from "../../src/stripe/checkout.js";
 import type { MarkPaidCommand, RecordRefundCommand } from "../../src/stripe/commands.js";
 import { insert, pay, seedOrder, uid } from "./fixtures.js";
-import { openAsApp } from "./stripe-store.js";
+import { MAIL_KEY, openAsApp } from "./stripe-store.js";
 import { describeWithDatabase, expectRefused, twoConnections } from "./support.js";
 
 const total = { amountMinor: 900, currency: "USD" };
@@ -18,7 +18,7 @@ const request = (orderId: string): CreateCheckoutSessionParams => ({
 });
 
 describeWithDatabase("Stripe order commands", (t) => {
-  const orders = () => new PostgresOrderCommands(t.database);
+  const orders = () => new PostgresOrderCommands(t.database, MAIL_KEY);
   const order = () => seedOrder(t.sql, { lines: 1 });
   async function purchase(): Promise<MarkPaidCommand> {
     const orderId = await order();
@@ -175,7 +175,7 @@ describeWithDatabase("Stripe order commands", (t) => {
     const p = await purchase();
     const db = openAsApp(t, { lockTimeoutMs: 100 });
     try {
-      const worker = new PostgresOrderCommands(db);
+      const worker = new PostgresOrderCommands(db, MAIL_KEY);
       await twoConnections(t, async (holder) => {
         await holder.query("select rapt_payments_lock($1, $2)", [p.chargeId, p.paymentIntentId]);
         await holder.query("select from orders where id = $1 for update", [p.orderId]);
@@ -208,7 +208,7 @@ describeWithDatabase("Stripe order commands", (t) => {
       const db = openAsApp(t, { statementTimeoutMs: pool });
       try {
         await t.sql.query(`create trigger test_limit before insert on stripe_commands for each row execute function test_timeout('${expected} seconds')`);
-        expect(await new PostgresOrderCommands(db).apply(await purchase())).toEqual({ outcome: "applied" });
+        expect(await new PostgresOrderCommands(db, MAIL_KEY).apply(await purchase())).toEqual({ outcome: "applied" });
       } finally {
         await db.close();
         await t.sql.query("drop trigger test_limit on stripe_commands");

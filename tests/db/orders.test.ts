@@ -577,7 +577,7 @@ describeWithDatabase("orders", (t) => {
       { name: "customers", columns: ["email", "name", "stripe_customer_id"] },
       { name: "order_items", columns: ["personalized", "quantity", "unit_price_cents"] },
       { name: "order_recipients", columns: ["address_line1", "address_line2", "city", "country_code", "gift_from_name", "gift_message", "postal_code", "recipient_email", "recipient_name", "recipient_phone", "state"] },
-      { name: "orders", columns: ["discount_cents", "fulfillment_mode", "photo_expires_at", "shipping_cents", "status", "stripe_checkout_session_id", "tax_cents"] },
+      { name: "orders", columns: ["customer_id", "discount_cents", "fulfillment_mode", "photo_expires_at", "shipping_cents", "status", "stripe_checkout_session_id", "tax_cents"] },
     ]);
   });
 });
