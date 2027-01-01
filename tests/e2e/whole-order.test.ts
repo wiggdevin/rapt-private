@@ -261,11 +261,11 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     await until("paid, with its artwork drawn", async () => await isAt("paid") && (await waiting()).length === CARDS);
 
     // The ledger knows every card, and its batch before it. `cards` is worked out here, from the catalog and the key.
-    const cards = (await rows(`select c.copy_id, c.batch_id, i.sku, b.quantity from card_entitlements c join order_items i on i.id = c.order_item_id
-      join card_batches b on b.id = c.batch_id where c.order_id = $1 order by c.batch_id, c.copy_id`, orderId)).map((row) => {
+    const cards = (await rows(`select c.copy_id, c.batch_id, i.sku from card_entitlements c join order_items i on i.id = c.order_item_id
+      where c.order_id = $1 order by c.batch_id, c.copy_id`, orderId)).map((row) => {
       const [copyId, sku, editionId] = [row.copy_id as string, row.sku as string, editions.get(row.sku)!];
       const secret = keys.secretOf(copyId);
-      return { copyId, sku, batchId: row.batch_id as string, size: row.quantity as number, editionId, hash: keys.hashOf(secret),
+      return { copyId, sku, batchId: row.batch_id as string, size: CART.find(({ productId }) => productId === sku)!.quantity, editionId, hash: keys.hashOf(secret),
         link: sha256Hex(`${LINK_BASE}/${sku}/${editionId}#v1.${keys.keyId}.${secret}`) };
     });
     expect(cards.map(({ sku }) => sku).sort()).toEqual(["snow-globe", "snow-globe", "teddy-bear"]);

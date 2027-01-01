@@ -22,7 +22,7 @@ sweep removed the file. No application migration is needed for the drill table.
 |---|---|
 | `RAPT_ENVIRONMENT` | `staging`. Nothing else is accepted |
 | `RAPT_STORE_PREFIX` | The run folder starts with `drills/`, has at least one more folder, ends with `/` |
-| `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_MEDIA` | The media bucket |
+| `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_MEDIA` | The media bucket. `MEDIA_R2_ACCESS_KEY_ID` and `MEDIA_R2_SECRET_ACCESS_KEY` replace the two key settings if they are set |
 | `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER` | `127.0.0.1`, the job port (1–65535), `drills` and `postgres`. Unused by `cleanup` |
 
 It needs no credentials of the print vendor and sends the vendor nothing.
