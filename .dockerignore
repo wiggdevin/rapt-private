@@ -2,6 +2,8 @@
 .github
 .env
 .env.*
+**/.env
+**/.env.*
 .vercel
 .next
 build
@@ -11,8 +13,8 @@ tests
 docs
 *.md
 *.log
-*.pem
-*.key
-*.age
-*.p12
-.DS_Store
+**/*.pem
+**/*.key
+**/*.age
+**/*.p12
+**/.DS_Store
