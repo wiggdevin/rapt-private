@@ -8,6 +8,11 @@ export interface MailClaim {
   attempt: number;
   enqueuedAtMs: number;
   /**
+   * When this claim was made, by the clock that gave the other times here. A worker's own clock can be wrong, so the
+   * mailer compares none of them with that.
+   */
+  claimedAtMs: number;
+  /**
    * When the first attempt whose outcome is still unknown began, before this claim; null if there is none. A claim
    * that was never settled counts, because the process may have died after the provider accepted the email.
    */
@@ -18,10 +23,11 @@ export type MailOutcome =
   | { state: "sent"; providerId: string }
   /** The uncertainty stays: an earlier attempt may have reached the old address. */
   | { state: "suppressed"; uncertainSinceMs: number | null }
-  | { state: "failed"; code: string }
+  /** An earlier attempt, or this one, may still have got through. */
+  | { state: "failed"; code: string; uncertainSinceMs: number | null }
   | { state: "pending"; code: string; retryAtMs: number; uncertainSinceMs: number | null };
 
-export type MailOutboxState = Exclude<MailOutcome, { state: "pending" }> | {
+export type MailOutboxState = Extract<MailOutcome, { state: "sent" | "suppressed" }> | { state: "failed"; code: string } | {
   state: "pending";
   code: string | null;
   retryAtMs: number;
@@ -93,6 +99,7 @@ export class InMemoryMailOutbox implements MailOutboxPort {
       leaseToken: row.lease.token,
       attempt: row.attempts,
       enqueuedAtMs: row.enqueuedAtMs,
+      claimedAtMs: nowMs,
       uncertainSinceMs,
     };
   }
@@ -117,6 +124,7 @@ export class InMemoryMailOutbox implements MailOutboxPort {
   async state(key: string, nowMs: number): Promise<MailOutboxState | null> {
     const row = this.rows.get(key);
     if (!row) return null;
+    if (row.outcome.state === "failed") return { state: "failed", code: row.outcome.code };
     if (row.outcome.state !== "pending") return row.outcome;
     const { code, retryAtMs } = row.outcome;
     return { state: "pending", code, retryAtMs, leased: (row.lease?.expiresAtMs ?? 0) > nowMs };

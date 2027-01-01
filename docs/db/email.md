@@ -62,7 +62,8 @@ from the prior generation still fails the generation check. At `DELETED`, only
 cancels every live match by buyer, order or address digest, including receipts.
 Enqueue, claim and retry lock the buyer and the class 6 address key through
 commit. Before dispatch, recheck the live lease and erasure under those locks
-as well as taking the suppression lock below.
+as well as taking the suppression lock below. `PostgresMailSuppression.whileClaimed`
+does so, and also rechecks eligibility and that the buyer still has this address.
 
 ## Suppression
 

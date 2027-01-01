@@ -68,8 +68,9 @@ throws, or whose promise is rejected, is ignored: it changes no result.
 
 ## When the limits are checked
 
-The 23 hours and the 7 days are checked once for each claim, against the moment before the claim was asked for. They are
-**not** checked again before each try of that claim. No request starts more than 100 s after that moment, so an uncertain
+The 23 hours and the 7 days are checked once for each claim, against the time of the claim on the outbox's clock
+(`claimedAtMs`), because the worker's own may be wrong. They are **not** checked again before each try of that claim. No
+request starts more than 100 s after the claim was asked for, so an uncertain
 send can be repeated until 23 h and 100 s after the claim that left it uncertain. Resend keeps the key for 24 h.
 
 ## Error classes
@@ -163,7 +164,7 @@ The returned event has no address: match it by `providerId`.
      Send its deletion receipt after that.
    - Never put a row's content or an address in an error message. The webhook handler drops the error of its store, so log
      the cause in the store, without the detail of the database error.
-2. Call `dispatchDue()` about once a minute.
+2. Call `dispatchDue()` at least once a minute. Our [worker](#the-worker) does so every 5 seconds.
 3. Webhook route:
    - Pass the body exactly as received, before any JSON parsing.
    - Refuse a request with 400 when it carries `svix-id`, `svix-timestamp` or `svix-signature` more than once. The handler
@@ -197,3 +198,36 @@ Compared with the versions in the earlier, unmerged pull request:
 ## Not tested against the real service
 
 No email has been sent and no real webhook received. The signature check passes the example that Svix publishes.
+
+## The worker
+
+[`mail-send`](../../src/worker/mail.ts) sends the order mail of the [outbox in Postgres](../db/email.md). That outbox holds
+references only, so each mail is written from the order as it is when it is sent.
+
+- **What may not go out now**, for example during a dispute, is passed over, up to 500 in one claim, and looked at again
+  after 15 minutes. The log names it as `held`, with the reason. What never may go out is `canceled`.
+- **Changed after the claim.** Right before each request, in the transaction that reads the suppressions, the worker
+  locks the claimed row, the buyer, the address and the order, and checks again what the claim checked. After an erasure,
+  a refund or a dispute, or if the buyer has another address by now, the row is canceled and nothing is sent. An erasure
+  at that very moment is refused as busy and tries again. If one comes after the request began and the mail was accepted,
+  the row ends as `sent`, without the address.
+- **A claim that ran out** before the request sends nothing. The mail goes back into the outbox.
+- **A locked order or buyer** holds up its own mail only. The run goes on with the next one and looks at
+  this one again a minute later. If the lock comes after the claim, the result cannot be stored: `notStored` names the
+  mail, and once its lease is over it is tried again under the same key.
+- **One confirmation for each order.** A row whose key is not the one that the template gives ends as `failed`, with
+  `wrong_key`: the provider tells two mails apart by their keys only.
+- **Clocks.** The database's clock says how old a mail and its uncertainty are, and when its next try is
+  due. A `Retry-After` that is a date counts from the `Date` of the same response.
+- **The buyer's own text.** If a template refuses the name or the address, for example a name with a web address in it,
+  the confirmation goes out without both.
+- **A mail that cannot be written** stays `pending` for another try, with `render_refused` or a similar code, and fails
+  after 7 days.
+- **An outage.** The run ends at the first mail that has to wait. The next run begins with the mail after it. A run that
+  finds nothing to send while such mail waits fails too, as `mail_outage`, until a mail was sent or none of it is left.
+  Mail that was put on hold meanwhile no longer counts. After 15 minutes without a good run the worker is unhealthy.
+- **A second try with other words.** Resend refuses another text under the same key with `invalid_idempotent_request`.
+  That can only happen if the order's address or our template changed between two tries, and it means that Resend has the
+  first one. The row ends as `failed`, although the buyer probably has the mail.
+- **The log** never holds an address. It names mail and orders by id, with the provider's HTTP status in `notSent`.
+  `leaseLost` names mail whose claim another worker took over. That worker reports the result.

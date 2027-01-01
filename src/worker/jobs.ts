@@ -3,6 +3,7 @@ import { pruneExpiredAuthRows } from "../auth/maintenance.js";
 import { PlaneCDatabaseError, CommitOutcomeUnknownError, DatabaseBusyError, safeDbError } from "../db/errors.js";
 import { PostgresCardStore } from "../db/card-store.js";
 import type { PlaneCDatabase } from "../db/client.js";
+import { PostgresStorefrontOrders } from "../db/storefront-orders.js";
 import { PostgresWebhookInbox } from "../db/stripe-inbox.js";
 import { PostgresOrderCommands } from "../db/stripe-orders.js";
 import { PostgresSweepCursor } from "../db/stripe-sweep-cursor.js";
@@ -11,6 +12,7 @@ import {
   type Clock, type DrainReport, type InboxLane, type StripeApi, type StripeEventsApi, type SweepOptions, type SweepReport,
 } from "../stripe/index.js";
 import { cardJobs, type CardWork } from "./cards.js";
+import { mailJob, staleMailJob, type MailWork } from "./mail.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
 
 const SECOND = 1_000;
@@ -52,6 +54,8 @@ export interface WorkerDeps extends StripeDeps {
   events: StripeEventsApi;
   /** Without it, no cards are made, and the paid orders are only reported. */
   cards?: CardWork;
+  /** Without it, mail stays in the outbox. */
+  mail?: MailWork;
   config: StripeDeps["config"] & { livemode: boolean; sessionIdleMinutes: number };
   clock?: Clock;
   /** Unix seconds on a second clock. The database's, unless a test gives another. */
@@ -151,6 +155,23 @@ function sweepJob({ database, restricting, events, config, clock = systemClock, 
   };
 }
 
+const ABANDONED_AT_ONCE = 500;
+
+function abandonedJob(database: PlaneCDatabase, forMs: number): Job {
+  const orders = new PostgresStorefrontOrders(database);
+  return {
+    name: "orders-abandoned", everyMs: HOUR, overdueAfterMs: 3 * HOUR,
+    async run(signal) {
+      const until = performance.now() + forMs;
+      let canceled = 0;
+      for (let found = ABANDONED_AT_ONCE; found === ABANDONED_AT_ONCE && !signal.aborted && performance.now() < until;) {
+        canceled += found = await orders.cancelAbandoned(ABANDONED_AT_ONCE);
+      }
+      return orNothing(counted("canceled", canceled));
+    },
+  };
+}
+
 /** What the worker does, each on its own clock. */
 export function createWorkerJobs(deps: WorkerDeps): Job[] {
   const processor = createStripeProcessor(deps);
@@ -159,6 +180,9 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
     ...LANES.map((lane) => drainJob(processor, lane, forMs)),
     sweepJob(deps),
     ...cardJobs(new PostgresCardStore(deps.database, deps.config.emailHmacKey), deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
+    ...(deps.mail ? [mailJob(deps.database, deps.config.emailHmacKey, deps.mail, { forMs })] : []),
+    staleMailJob(deps.database, deps.config.emailHmacKey, forMs),
+    abandonedJob(deps.database, forMs),
     {
       name: "sign-in-cleanup", everyMs: HOUR, overdueAfterMs: 3 * HOUR,
       async run() {

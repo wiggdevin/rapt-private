@@ -231,6 +231,11 @@ function parse<S extends z.ZodTypeAny>(schema: S, value: unknown, what: string):
   return result.data as z.output<S>;
 }
 
+/** Throws for a send configuration that no mail could be rendered with. */
+export function assertSendConfig(sendConfig: EmailSendConfig): void {
+  parse(configSchema, sendConfig, "send config");
+}
+
 function correctionsAreOff(): EmailValidationError {
   const issue: z.ZodIssue = {
     code: z.ZodIssueCode.custom,
