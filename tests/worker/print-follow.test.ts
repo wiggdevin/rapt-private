@@ -192,7 +192,7 @@ describeWithDatabase("orders that the printer took", (t) => {
     answer = () => at("in_production", [PARCEL]);
     expect(await follow()).toEqual({ told: 2 });
     await startDeletion(t.sql, one.orderId);
-    await q("select rapt_erase_customer($1, $2)", two.customerId, "b".repeat(64));
+    await q("select rapt_erase_customer($1, $2)", two.customerId, (await mails(two.orderId))[0].recipient_email_hmac);
     expect(await parcels(two.orderId)).toEqual([]);
     answer = () => at("shipped", [PARCEL, { ...PARCEL, id: "shp_2", trackingNumber: "TEST0002" }]);
     await due(one.id);
@@ -200,7 +200,8 @@ describeWithDatabase("orders that the printer took", (t) => {
     expect(await follow()).toMatchObject({ shippedCount: 2 });
     expect(await parcels(one.orderId)).toHaveLength(1); // from before, and it goes when the deletion ends
     expect(await parcels(two.orderId)).toEqual([]);
-    for (const { orderId } of [one, two]) expect((await mails(orderId)).filter(({ status }) => status === "pending").length).toBeLessThanOrEqual(1);
+    expect(await mails(one.orderId)).toHaveLength(1);
+    expect(await mails(two.orderId)).toMatchObject([{ status: "canceled" }]);
   });
 
   it("does not ask about the next order while the printer is down, and comes back to this one soon", async () => {

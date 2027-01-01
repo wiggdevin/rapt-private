@@ -1547,6 +1547,7 @@ describe("HTML and text say the same things", () => {
         template: "card_shipped",
         data: {
           orderId: "ord_min",
+          parcelId: "parcel_min",
           shippedAt: "2027-01-12T00:00:00Z",
           trackingUrl: "https://tracking.example.com/t?a=1&b=2",
         },
