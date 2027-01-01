@@ -332,6 +332,27 @@ describeWithDatabase("deletions", (t) => {
     expect(await mailOf(orderId)).toEqual([{ key: `deletion_request_received/${orderId}`, status: "canceled" }]);
   });
 
+  it("does not call a mail canceled that another worker has now", async () => {
+    const orderId = await begun();
+    expect(await run()).toMatchObject({ started: 1, told: 1 });
+    const { claimNext } = PostgresMailOutbox.prototype;
+    const claim = vi.spyOn(PostgresMailOutbox.prototype, "claimNext").mockImplementationOnce(async function (this: PostgresMailOutbox, options) {
+      const claimed = await claimNext.call(this, options);
+      await asOwner("delete from order_fences; update email_outbox set lease_token = 'another_worker'");
+      return claimed;
+    });
+    try {
+      const facts = await failureOf(mailJob(t.database, KEY, { apiKey: `re_${"a".repeat(24)}`, replyTo: "help@example.test" }, {
+        forMs: 5_000, sleep: async () => {}, rateLimiter: { take: () => 0 }, fetch: async () => { throw new Error("Nothing may be sent"); },
+      }).run(QUIET));
+      expect(facts).toMatchObject({ notSent: [{ orderId, failure: "deletion_gone" }] });
+      expect(facts).not.toHaveProperty("canceled");
+    } finally {
+      claim.mockRestore();
+    }
+    expect((await mailOf(orderId))[0]).toMatchObject({ status: "sending" });
+  });
+
   it("goes on through a dispute and with a job at the printer, whose copy stays open", async () => {
     const print = { ...(await seedPrintable(t.sql)).job, vendor: "cardly" };
     const { orderId } = print;
