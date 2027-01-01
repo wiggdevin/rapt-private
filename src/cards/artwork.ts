@@ -41,7 +41,9 @@ export class ArtworkError extends Error {
       /** The deletion fence did not let the file in. */
       | "artwork_not_stored"
       /** The gate does not accept what it has just checked itself. */
-      | "artwork_not_settled",
+      | "artwork_not_settled"
+      /** The card has had as many revisions as it can have. */
+      | "artwork_exhausted",
   ) {
     super(`Artwork: ${code}`);
   }
@@ -58,7 +60,7 @@ export interface LinkedCard {
 /** `https://raptcards.com/c`, for example. The part after `#` never reaches a server. */
 export function createCardLinks(base: string, keys: CardKeys): (card: LinkedCard) => string {
   const url = URL.canParse(base) ? new URL(base) : null;
-  if (!url || url.protocol !== "https:" || url.href !== base || base.endsWith("/") || url.search || url.hash || url.username) {
+  if (!url || url.protocol !== "https:" || url.href !== base || base.endsWith("/") || /[?#]/.test(base) || url.username || url.password) {
     throw new Error("The base of the card links must be an https address without a slash at the end");
   }
   return ({ copyId, keyId, secretHash, editionId, designId }) => {
@@ -81,7 +83,7 @@ export function drawArtwork(front: CardFront, link: string, revision: number): {
   const grid = encodeQR(link, "raw", { ecc: "medium", border: 1 }).slice(1, -1).map((row) => row.slice(1, -1));
   const module = Math.floor(side / (grid.length + 2 * QUIET_MODULES));
   const fits = [x, y, side].every((n) => Number.isSafeInteger(n) && n >= 0) && x + side <= widthPx && y + side <= heightPx;
-  if (!fits || module < 1 || rgba.length !== widthPx * heightPx * 4) throw new ArtworkError("card_front_invalid");
+  if (!fits || module < 1 || ![widthPx, heightPx].every((n) => Number.isSafeInteger(n) && n > 0) || rgba.length !== widthPx * heightPx * 4) throw new ArtworkError("card_front_invalid");
 
   const size = grid.length * module;
   const margin = Math.floor((side - size) / 2);

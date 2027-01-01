@@ -1,7 +1,7 @@
 import { beforeAll, expect, it } from "vitest";
 import { PostgresArtworkStore } from "../../src/db/index.js";
 import { insert, seedOrder, seedPrintable, sha256, startDeletion, uid, type Row } from "./fixtures.js";
-import { describeWithDatabase, expectRefused } from "./support.js";
+import { describeWithDatabase, expectRefused, twoConnections } from "./support.js";
 
 describeWithDatabase("print_artworks", (t) => {
   let store: PostgresArtworkStore;
@@ -25,6 +25,26 @@ describeWithDatabase("print_artworks", (t) => {
     for (const status of ["pending_durable", "withdrawn"]) await expectRefused(add(row(await card(status))), "print_artworks_card_ineligible");
     await expectRefused(add(row({ ...one, orderId: await seedOrder(t.sql) }, { revision: 2 })), "print_artworks_card_ineligible");
     await expectRefused(add(row(one, { revision: 2, order_generation: 2 })), "order_not_active");
+  });
+
+  it("takes none for an edition that is withdrawn, and waits for a withdrawal that is not committed", async () => {
+    const edition = "(select edition_id from card_entitlements where copy_id = $1)";
+    const one = await card();
+    await t.sql.query(`update edition_pointers set status = 'withdrawn' where edition_id = ${edition}`, [one.copyId]);
+    await expectRefused(add(row(one)), "print_artworks_edition_restricted");
+    for (const [text, refusal] of [
+      [`update edition_pointers set status = 'withdrawn' where edition_id = ${edition}`, "print_artworks_edition_restricted"],
+      ["update card_entitlements set status = 'withdrawn' where copy_id = $1", "print_artworks_card_ineligible"],
+    ] as const) {
+      const next = await card();
+      await twoConnections(t, async (withdrawing, drawing, waits) => {
+        await withdrawing.query(text, [next.copyId]);
+        const refused = expectRefused(insert(drawing, "print_artworks", row(next)), refusal);
+        await waits(drawing);
+        await withdrawing.query("commit");
+        await refused;
+      });
+    }
   });
 
   it("takes none once the deletion of the order began, and keeps what is there unchanged", async () => {

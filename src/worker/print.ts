@@ -1,18 +1,18 @@
 import { createHash } from "node:crypto";
 import { ARTWORK_RENDERER, ArtworkError, createCardLinks, drawArtwork, type CardArtworkPort, type CardFront } from "../cards/artwork.js";
 import type { CardKeys } from "../cards/keys.js";
-import { PostgresArtworkStore, type Artwork, type CardToPrint } from "../db/artwork-store.js";
+import { MAX_REVISIONS, PostgresArtworkStore, type Artwork, type CardToPrint } from "../db/artwork-store.js";
 import type { PlaneCDatabase } from "../db/client.js";
 import { PostgresDeletionStore } from "../db/deletion-store.js";
-import { violatesConstraint } from "../db/errors.js";
 import type { WhichOrders } from "../db/order-steps.js";
-import { PostgresPrintStore } from "../db/print-store.js";
 import { PostgresExceptionQueue, PostgresQaDecisionStore, PostgresQaOrderState } from "../db/qa-store.js";
 import { finalPrefixFor, writeFinalFile } from "../deletion/fence.js";
 import type { EdgeObjectStore } from "../edge/r2.js";
-import { QA_DEFAULT_CONFIG, qaConfigVersion } from "../qa/config.js";
+import { QA_DEFAULT_CONFIG, qaConfigVersion, type QaConfig } from "../qa/config.js";
+import { qaPrintAreaOf } from "../qa/measured-against.js";
 import { PixelQrVerifier } from "../qa/qr.js";
-import { QaGateService, type QaGateServiceDeps } from "../qa/service.js";
+import { QaGateError, QaGateService, type QaGateServiceDeps } from "../qa/service.js";
+import { QaEvaluateInputSchema, type QaEvaluateInput } from "../qa/types.js";
 import { callPort } from "../stripe/failures.js";
 
 export interface PrintWork {
@@ -34,19 +34,18 @@ const keyOf = (orderId: string, contentSha256: string) => `${finalPrefixFor(orde
 export class CardPrinting {
   private readonly store: PostgresArtworkStore;
   private readonly promotions: PostgresDeletionStore;
-  private readonly jobs: PostgresPrintStore;
   private readonly gate: QaGateService;
+  private readonly config: QaConfig;
   private readonly linkOf: ReturnType<typeof createCardLinks>;
-  /** Refused artwork is drawn again once this is another one. */
+  /** Refused artwork is drawn again once this is one that the card has not had. */
   private readonly recipe: string;
 
   constructor(database: PlaneCDatabase, private readonly work: PrintWork, keys: CardKeys, private readonly callTimeoutMs: number) {
     const { artwork, files, linkBase, qa } = work;
     this.store = new PostgresArtworkStore(database);
     this.promotions = new PostgresDeletionStore(database, () => Promise.reject(new Error("This lane deletes nothing")));
-    this.jobs = new PostgresPrintStore(database);
     this.linkOf = createCardLinks(linkBase, keys);
-    const config = qa?.config ?? QA_DEFAULT_CONFIG;
+    const config = this.config = qa?.config ?? QA_DEFAULT_CONFIG;
     this.recipe = createHash("sha256").update(JSON.stringify([ARTWORK_RENDERER, artwork.version, linkBase, qaConfigVersion(config)])).digest("hex");
     this.gate = new QaGateService({
       vision: null, ...qa, config,
@@ -95,11 +94,12 @@ export class CardPrinting {
       if (answer === "needs_reevaluation") stale.push(card);
       else if (answer !== "printable") return 0;
     }
-    return stale.length > 0 ? this.draw(orderId, stale, signal) : this.queue(orderId, cards);
+    return stale.length > 0 ? this.draw(orderId, stale, signal) : this.store.queue(orderId, cards);
   }
 
-  private needsNew({ state, recipe }: CardToPrint): boolean {
-    return state === "none" || (state === "refused" && recipe !== this.recipe);
+  /** A recipe that the card has had does not count, or two versions of the worker would draw over each other during a deployment. */
+  private needsNew({ state, recipes, artwork }: CardToPrint): boolean {
+    return state === "none" || (state === "refused" && artwork.revision < MAX_REVISIONS && !recipes.includes(this.recipe));
   }
 
   private async draw(orderId: string, cards: readonly CardToPrint[], signal: AbortSignal): Promise<number> {
@@ -107,8 +107,11 @@ export class CardPrinting {
     let done = 0;
     for (const card of cards.slice(0, CARDS_AT_ONCE)) {
       if (signal.aborted) break;
+      // With another master key the gate could not read the code, and would ask a person instead of saying so.
+      this.linkOf(card);
       const checked = card.state === "unchecked" && await this.accepts(orderId, card, card.artwork);
       if (!checked) {
+        if (card.artwork && card.artwork.revision >= MAX_REVISIONS) throw new ArtworkError("artwork_exhausted");
         if (last?.sku !== card.sku) last = { sku: card.sku, front: await this.front(card, signal) };
         if (!await this.accepts(orderId, card, await this.storeNew(orderId, card, last.front))) throw new ArtworkError("artwork_not_settled");
       }
@@ -117,12 +120,20 @@ export class CardPrinting {
     return done;
   }
 
-  /** Has a file checked. False if the gate has an answer for it that no longer counts, so that only another file helps. */
+  /** Has a file checked. False if only another file helps: the gate has an answer that no longer counts, or cannot take its placement. */
   private async accepts(orderId: string, card: CardToPrint, artwork: Artwork): Promise<boolean> {
-    const { outcome } = await this.gate.evaluate({
-      ...this.fileOf(orderId, card, artwork), assetKind: "print_composite", sku: card.sku, personalized: false, ...artwork.placement,
-    });
-    return outcome !== "needs_reevaluation";
+    try {
+      const { outcome } = await this.gate.evaluate(this.inputOf(orderId, card, artwork));
+      return outcome !== "needs_reevaluation";
+    } catch (error) {
+      const misplaced = error instanceof QaGateError && (error.code === "invalid_input" || error.code === "unknown_print_area");
+      if (misplaced && card.artwork === artwork && !card.recipes.includes(this.recipe)) return false;
+      throw error;
+    }
+  }
+
+  private inputOf(orderId: string, card: CardToPrint, artwork: Omit<Artwork, "revision">): QaEvaluateInput {
+    return { ...this.fileOf(orderId, card, artwork), assetKind: "print_composite", sku: card.sku, personalized: false, ...artwork.placement };
   }
 
   private front({ sku, editionId }: CardToPrint, signal: AbortSignal): Promise<CardFront> {
@@ -132,6 +143,9 @@ export class CardPrinting {
   private async storeNew(orderId: string, card: CardToPrint, front: CardFront): Promise<Artwork> {
     const revision = (card.artwork?.revision ?? 0) + 1;
     const { png, sha256: contentSha256, placement } = drawArtwork(front, this.linkOf(card), revision);
+    // Before anything is stored, because a file is always checked with the placement it was stored with.
+    if (!QaEvaluateInputSchema.safeParse(this.inputOf(orderId, card, { contentSha256, placement })).success) throw new ArtworkError("card_front_invalid");
+    if (!qaPrintAreaOf(this.config, card.sku, placement.printArea)) throw new QaGateError("unknown_print_area");
     const finalKey = keyOf(orderId, contentSha256);
     const written = await writeFinalFile(this.promotions, { orderId, generation: card.orderGeneration, finalKey }, async () => {
       // The name is the hash of the contents, so a file that is there already is this one.
@@ -142,26 +156,7 @@ export class CardPrinting {
     return this.store.record({ copyId: card.copyId, orderId, orderGeneration: card.orderGeneration, recipe: this.recipe, revision, contentSha256, placement });
   }
 
-  private fileOf(orderId: string, { orderGeneration }: CardToPrint, { contentSha256: assetSha256 }: Artwork) {
+  private fileOf(orderId: string, { orderGeneration }: CardToPrint, { contentSha256: assetSha256 }: Pick<Artwork, "contentSha256">) {
     return { orderId, orderGeneration, assetSha256 };
-  }
-
-  /** One job for each printer. Zero if another worker was first. */
-  private async queue(orderId: string, cards: readonly CardToPrint[]): Promise<number> {
-    let queued = 0;
-    for (const vendor of new Set(cards.map((card) => card.vendor))) {
-      const own = cards.filter((card) => card.vendor === vendor);
-      const { orderGeneration, fulfillmentMode } = own[0]!;
-      try {
-        await this.jobs.enqueuePrintJob({
-          id: `print_${orderId}_${vendor}`, idempotencyKey: `print.${orderId}.${vendor}.1`, orderId, orderGeneration, vendor, fulfillmentMode,
-          items: own.map(({ orderItemId, copyId, artwork }) => ({ orderItemId, copyId, artworkSha256: artwork!.contentSha256 })),
-        });
-        queued += own.length;
-      } catch (error) {
-        if (!violatesConstraint(error, "print_jobs_pkey")) throw error;
-      }
-    }
-    return queued;
   }
 }

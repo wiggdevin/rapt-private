@@ -141,9 +141,9 @@ export class PostgresCardStore {
 
   /**
    * Paid orders whose cards are not all on and in a print job after `minutes`, and how many there are. The oldest of each
-   * reason come first, so that many orders with one reason do not hide the others.
+   * reason come first, so that many orders with one reason do not hide the others. `offset` is for the ones after those.
    */
-  async waiting(minutes: number, limit: number): Promise<{ count: number; orders: { orderId: string; reason: WaitingReason }[] }> {
+  async waiting(minutes: number, limit: number, offset = 0): Promise<{ count: number; orders: { orderId: string; reason: WaitingReason }[] }> {
     const { rows } = await this.database.db.execute<{ id: string; reason: WaitingReason; count: number }>(sql`
       with waiting as (
         select o.id, o.paid_at, coalesce(${obstacle}, case
@@ -155,7 +155,7 @@ export class PostgresCardStore {
           and (not (${allOn}) or ${linesShort} or exists (select 1 from ${unqueued} u))
           and ${paymentStands})
       select id, reason, (count(*) over ())::int as count from waiting
-      order by row_number() over (partition by reason order by paid_at, id), paid_at, id limit ${limit}`);
+      order by row_number() over (partition by reason order by paid_at, id), paid_at, id limit ${limit} offset ${offset}`);
     return { count: rows[0]?.count ?? 0, orders: rows.map(({ id, reason }) => ({ orderId: id, reason })) };
   }
 }

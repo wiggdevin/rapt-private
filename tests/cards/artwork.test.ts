@@ -36,7 +36,7 @@ describe("the link of a card", () => {
   });
 
   it("takes only a plain https address as its base", () => {
-    for (const base of ["", "raptcards.com/c", "http://raptcards.com/c", "https://raptcards.com/", "https://raptcards.com/c/", "https://raptcards.com/c?a=1", "https://raptcards.com/c#a", "https://a@raptcards.com/c"]) {
+    for (const base of ["", "raptcards.com/c", "http://raptcards.com/c", "https://raptcards.com/", "https://raptcards.com/c/", "https://raptcards.com/c?a=1", "https://raptcards.com/c#a", "https://raptcards.com/c?", "https://raptcards.com/c#", "https://a@raptcards.com/c", "https://:b@raptcards.com/c"]) {
       expect(() => createCardLinks(base, keys)).toThrow("The base of the card links");
     }
   });

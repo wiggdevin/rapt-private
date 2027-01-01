@@ -85,10 +85,16 @@ export function cardJobs(
 ): Job[] {
   const { forMs, callTimeoutMs } = options;
   const often = { everyMs: 5 * SECOND, overdueAfterMs: 5 * MINUTE };
+  let named = 0; // how many of a long list were in the last lines, so that each run names the next ones
   const jobs: Job[] = [{
     name: "orders-waiting", everyMs: HOUR, overdueAfterMs: 3 * HOUR,
     async run() {
-      const { count, orders } = await store.waiting(WAITING_MINUTES, IDS_IN_A_LINE);
+      let { count, orders } = await store.waiting(WAITING_MINUTES, IDS_IN_A_LINE, named);
+      if (count === 0 && named > 0) {
+        named = 0; // the list became shorter
+        ({ count, orders } = await store.waiting(WAITING_MINUTES, IDS_IN_A_LINE));
+      }
+      named = named + orders.length < count ? named + orders.length : 0;
       return count === 0 ? null : { waiting: orders, waitingCount: count };
     },
   }];

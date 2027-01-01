@@ -1,9 +1,13 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import type { ArtworkPlacement } from "../cards/artwork.js";
-import type { PlaneCDatabase } from "./client.js";
+import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { DatabaseUsageError } from "./errors.js";
-import { allOn, nextOrders, personalized, unqueued, type WhichOrders } from "./order-steps.js";
+import { allOn, nextOrders, obstacle, paymentStands, personalized, unqueued, type WhichOrders } from "./order-steps.js";
+import { PostgresPrintStore } from "./print-store.js";
 import { cardEntitlements as cards, editionPointers as editions, printArtworks as artworks, type printJobs } from "./schema.js";
+
+/** The same number as in `print_artworks_revision_check`. */
+export const MAX_REVISIONS = 100;
 
 export interface Artwork {
   revision: number;
@@ -29,7 +33,13 @@ export type CardToPrint = {
   sku: string;
   vendor: (typeof printJobs.$inferSelect)["vendor"];
   fulfillmentMode: string;
-} & ({ state: "none"; artwork: null; recipe: null } | { state: ArtworkState; artwork: Artwork; recipe: string });
+  /** Of every revision so far. */
+  recipes: string[];
+} & ({ state: "none"; artwork: null } | { state: ArtworkState; artwork: Artwork });
+
+/** What the decision to queue a card was based on. */
+const basis = (cards: readonly CardToPrint[]) =>
+  JSON.stringify(cards.map((c) => [c.copyId, c.orderGeneration, c.vendor, c.fulfillmentMode, c.state, c.artwork?.contentSha256]));
 
 /** The artwork of the cards of paid orders, until they are in a print job. */
 export class PostgresArtworkStore {
@@ -39,15 +49,15 @@ export class PostgresArtworkStore {
   ordersToPrepare(recipe: string, which: WhichOrders = {}): Promise<string[]> {
     return nextOrders(this.database, sql`o.status = 'generating' and ${allOn} and not ${personalized} and exists (
       select 1 from ${unqueued} u having bool_and(u.state = 'approved')
-        or bool_or(u.state in ('none', 'unchecked') or (u.state = 'refused' and u.recipe <> ${recipe})))`, which);
+        or bool_or(u.state in ('none', 'unchecked') or (u.state = 'refused' and u.revision < ${MAX_REVISIONS} and ${recipe} <> all(u.recipes))))`, which);
   }
 
   /** In the order of the lines, so that cards of one design follow each other. */
-  async cardsToPrint(orderId: string): Promise<CardToPrint[]> {
-    const { rows } = await this.database.db.execute<Record<string, unknown>>(sql`
+  async cardsToPrint(orderId: string, db: PlaneCDatabase["db"] | PlaneCTransaction = this.database.db): Promise<CardToPrint[]> {
+    const { rows } = await db.execute<Record<string, unknown>>(sql`
       select u.copy_id as "copyId", u.key_id as "keyId", u.secret_hmac_hex as "secretHash", u.edition_id as "editionId",
         e.design_id as "designId", u.order_item_id as "orderItemId", u.order_generation as "orderGeneration", u.sku,
-        p.vendor, o.fulfillment_mode as "fulfillmentMode", u.state, u.recipe, case when u.revision is not null then
+        p.vendor, o.fulfillment_mode as "fulfillmentMode", u.state, u.recipes, case when u.revision is not null then
           jsonb_build_object('revision', u.revision, 'contentSha256', u.content_sha256, 'placement', u.placement) end as artwork
       from orders o cross join lateral ${unqueued} u
         join edition_pointers e on e.edition_id = u.edition_id join print_inventory p on p.sku = u.sku
@@ -68,6 +78,35 @@ export class PostgresArtworkStore {
         .from(artworks).where(eq(artworks.copyId, copyId)).orderBy(desc(artworks.revision)).limit(1);
       if (!last) throw new DatabaseUsageError("The artwork was not stored");
       return last;
+    });
+  }
+
+  /**
+   * Queues all cards of an order that are in no job yet, one job for each printer, all of them or none. `checked` is what the
+   * gate called printable. Zero if anything about it has changed since, and then nothing is queued.
+   */
+  queue(orderId: string, checked: readonly CardToPrint[]): Promise<number> {
+    return this.database.withTransaction(async (tx) => {
+      // The same locks as a new revision and another worker that queues. What follows sees what those committed.
+      await tx.execute(sql`select 1 from orders where id = ${orderId} for no key update`);
+      await tx.execute(sql`select 1 from order_fences where order_id = ${orderId} for update`);
+      const due = await tx.execute(sql`select 1 from orders o where o.id = ${orderId} and o.status = 'generating' and ${allOn}
+        and (${obstacle}) is null and ${paymentStands}`);
+      const cards = due.rows.length > 0 ? await this.cardsToPrint(orderId, tx) : [];
+      const [first] = cards;
+      if (!first || cards.some(({ state }) => state !== "approved") || basis(cards) !== basis(checked)) return 0;
+      const jobs = new PostgresPrintStore(this.database);
+      for (const vendor of new Set(cards.map((card) => card.vendor))) {
+        const { orderGeneration, fulfillmentMode } = first;
+        await jobs.enqueuePrintJob({
+          id: `print_${orderId}_${vendor}`, idempotencyKey: `print-${orderId}-${vendor}-1`, orderId, orderGeneration, vendor, fulfillmentMode,
+          items: cards.filter((card) => card.vendor === vendor)
+            .map(({ orderItemId, copyId, artwork }) => ({ orderItemId, copyId, artworkSha256: artwork!.contentSha256 })),
+        }, tx);
+      }
+      // Its locks keep a refund out until the commit.
+      await tx.execute(sql`select rapt_media_check(${orderId}, ${first.orderGeneration}, null)`);
+      return cards.length;
     });
   }
 

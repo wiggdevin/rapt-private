@@ -380,6 +380,26 @@ describeWithDatabase("cards of paid orders", (t) => {
     expect(await cardsOf(id)).toHaveLength(297);
   });
 
+  it("names the next orders of a long list in each run, and begins again at its end", async () => {
+    let list = Array.from({ length: 120 }, (_, n) => ({ orderId: `ord_${n}`, reason: "not_queued" as const }));
+    const long = { waiting: async (_: number, limit: number, from = 0) => {
+      const orders = list.slice(from, from + limit);
+      return { count: orders.length > 0 ? list.length : 0, orders };
+    } } as unknown as PostgresCardStore;
+    const [waitingJob] = cardJobs({ database: app, store: long }, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError);
+    const names = async () => {
+      const facts = await waitingJob!.run(new AbortController().signal);
+      return facts && [facts["waitingCount"], ...(facts["waiting"] as { orderId: string }[]).map(({ orderId }) => orderId)].filter((_, n) => n < 2);
+    };
+    const runs = [];
+    for (let run = 0; run < 5; run++) runs.push(await names());
+    expect(runs).toEqual([[120, "ord_0"], [120, "ord_50"], [120, "ord_100"], [120, "ord_0"], [120, "ord_50"]]);
+    list = list.slice(0, 30);
+    expect(await names()).toEqual([30, "ord_0"]);
+    list = [];
+    expect(await names()).toBeNull();
+  });
+
   it("makes cards without a ledger and keeps them off, and only reports without a key", async () => {
     expect(jobs({ keys }).map(({ name }) => name)).toEqual(["orders-waiting", "cards-make"]);
     expect(cardJobs({ database: app, store }, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError).map(({ name }) => name)).toEqual(["orders-waiting"]);

@@ -3,10 +3,11 @@ import { decodeQR } from "qr/decode.js";
 import { beforeAll, beforeEach, expect, it } from "vitest";
 import type { CardArtworkPort, CardFront } from "../../src/cards/artwork.js";
 import { createCardKeys } from "../../src/cards/keys.js";
-import { PostgresArtworkStore, PostgresCardStore, PostgresDeletionStore, PostgresExceptionQueue, PostgresPrintStore } from "../../src/db/index.js";
+import { PostgresArtworkStore, PostgresCardStore, PostgresDeletionStore, PostgresExceptionQueue } from "../../src/db/index.js";
 import { EdgeStoreError, type EdgeObjectStore, type EdgePutOptions } from "../../src/edge/r2.js";
 import { QA_DEFAULT_CONFIG, type QaConfig } from "../../src/qa/config.js";
 import type { QaResolution } from "../../src/qa/ports.js";
+import { QaGateService } from "../../src/qa/service.js";
 import { cardJobs } from "../../src/worker/cards.js";
 import { describeError } from "../../src/worker/jobs.js";
 import type { PrintWork } from "../../src/worker/print.js";
@@ -146,8 +147,9 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     const front: CardFront = { ...FRONT, image: mosaic(2175, 1575), codeArea: { x: 1400, y: 900, side: 500 } };
     const shipped = { qa: undefined, artwork: source("fronts-1", async () => front) } as unknown as Partial<PrintWork>;
     expect(await print(shipped)).toEqual({ orders: 1, cards: 1 });
-    const [decision] = await q("select outcome, config_version, reason_codes from qa_decisions where order_id = $1", id);
+    const [decision] = await q("select outcome, config_version, reason_codes, measurements->'qr' as qr from qa_decisions where order_id = $1", id);
     expect(decision).toMatchObject({ outcome: "exception", config_version: expect.stringContaining(QA_DEFAULT_CONFIG.label) });
+    expect(decision.qr).toMatchObject({ outcomes: ["verified"] });
     await decide(id, "approve");
     expect(await print(shipped)).toEqual({ orders: 1, cards: 1 });
     expect(await jobsOf(id)).toHaveLength(1);
@@ -322,6 +324,121 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     expect([(await jobsOf(id)).length, (await itemsOf(id)).length]).toEqual([1, 3]);
   });
 
+  it("queues nothing when something changed after the gate was asked", async () => {
+    const store = new PostgresArtworkStore(t.database);
+    const ready = async (lines?: Record<string, number>) => {
+      const { id, intent } = await order(lines);
+      await print();
+      await decide(id, "approve");
+      return { id, intent, cards: await store.cardsToPrint(id) };
+    };
+    // The printer of a product changes, and another worker queues the card there. What becomes of that job does not matter.
+    for (const end of ["cancelled", "shipped"]) {
+      const { id, cards } = await ready();
+      await q("update print_inventory set vendor = 'truesense' where sku = $1", SKU);
+      try {
+        expect(await print()).toEqual({ orders: 1, cards: 1 });
+      } finally {
+        await q("update print_inventory set vendor = 'prodigi' where sku = $1", SKU);
+      }
+      if (end === "shipped") {
+        await q("update print_jobs set status = 'submitting', attempts = 1, lease_owner = 'w', lease_expires_at = now() + interval '1 minute' where order_id = $1", id);
+        await q("update print_jobs set status = 'shipped', vendor_order_id = $2 where order_id = $1", id, uid("vendor"));
+      } else await q("update print_jobs set status = 'cancelled' where order_id = $1", id);
+      expect(await store.queue(id, cards)).toBe(0);
+      expect(await jobsOf(id)).toMatchObject([{ vendor: "truesense", status: end }]);
+    }
+    // A refund, a withdrawn card.
+    const refunded = await ready();
+    await insert(t.sql, "payment_restrictions", { event_id: uid("evt"), hold: "refund", stripe_payment_intent_id: refunded.intent });
+    expect(await store.queue(refunded.id, refunded.cards)).toBe(0);
+    const withdrawn = await ready({ [SKU]: 2 });
+    await q("update card_entitlements set status = 'withdrawn' where copy_id = $1", withdrawn.cards[0]!.copyId);
+    expect(await store.queue(withdrawn.id, withdrawn.cards)).toBe(0);
+    // A newer worker drew another file.
+    const redrawn = await ready();
+    const old = redrawn.cards[0]!;
+    await store.record({ ...old, orderId: redrawn.id, recipe: sha256("newer"), revision: 2, contentSha256: sha256(uid("file")), placement: old.artwork!.placement });
+    expect(await store.queue(redrawn.id, redrawn.cards)).toBe(0);
+    // Even when that file is approved, because nobody asked the gate about it.
+    await q(`insert into qa_decisions select (jsonb_populate_record(d, jsonb_build_object('decision_id', $2::text, 'asset_sha256', a.content_sha256,
+      'outcome', 'auto_approve', 'reason_codes', '[]'::jsonb))).* from qa_decisions d, print_artworks a where d.order_id = $1 and a.order_id = $1 and a.revision = 2`, redrawn.id, uid("qad"));
+    expect(await store.cardsToPrint(redrawn.id)).toMatchObject([{ state: "approved", artwork: { revision: 2 } }]);
+    expect(await store.queue(redrawn.id, redrawn.cards)).toBe(0);
+    for (const { id } of [redrawn, refunded, withdrawn]) expect(await jobsOf(id)).toEqual([]);
+  });
+
+  it("queues the jobs of all printers or none, so a crash between two leaves no card behind", async () => {
+    const { id } = await order({ [SKU]: 1, [OTHER_SKU]: 1 });
+    await print();
+    await decide(id, "approve");
+    await q("create function test_crash() returns trigger language plpgsql as $$ begin if new.vendor = 'cardly' then raise exception 'crash'; end if; return new; end $$");
+    await q("create trigger test_crash before insert on print_jobs for each row execute function test_crash()");
+    try {
+      expect(await failure(print())).toMatchObject({ orderId: id });
+    } finally {
+      await q("drop function test_crash() cascade");
+    }
+    expect(await jobsOf(id)).toEqual([]);
+    await q("update print_inventory set vendor = 'prodigi' where sku = $1", OTHER_SKU);
+    try {
+      expect(await print()).toEqual({ orders: 1, cards: 2 });
+    } finally {
+      await q("update print_inventory set vendor = 'cardly' where sku = $1", OTHER_SKU);
+    }
+    expect([(await jobsOf(id)).length, (await itemsOf(id)).length]).toEqual([1, 2]);
+  });
+
+  it("does not let two versions of the worker draw over each other", async () => {
+    const { id } = await order();
+    await print();
+    await decide(id, "reject");
+    const next = { artwork: source("fronts-2") };
+    expect(await print(next)).toEqual({ orders: 1, cards: 1 });
+    await decide(id, "reject");
+    for (const version of [{}, next, {}]) expect(await print(version)).toBeNull();
+    const store = new PostgresArtworkStore(t.database);
+    for (const { recipe } of await artworksOf(id)) expect(await store.ordersToPrepare(recipe)).toEqual([]);
+    expect(await store.ordersToPrepare(sha256("a new one"))).toEqual([id]);
+    expect(await artworksOf(id)).toHaveLength(2);
+  });
+
+  it("stops at the last revision before it stores a file, and says so", async () => {
+    const { id } = await order();
+    await print();
+    await decide(id, "approve");
+    await q(`insert into print_artworks (copy_id, revision, order_id, order_generation, content_sha256, placement, recipe)
+      select copy_id, n, order_id, order_generation, encode(sha256(convert_to(copy_id || n, 'UTF8')), 'hex'), '{"printArea":"gone"}', recipe
+      from print_artworks, generate_series(2, 100) n where order_id = $1 order by n`, id);
+    const stored = files.stored.size;
+    expect(await failure(print({ artwork: source("fronts-2") }))).toEqual({ orderId: id, failure: "artwork_exhausted" });
+    expect(files.stored.size).toBe(stored);
+  });
+
+  it("stores no front that the gate could not check, and replaces a file whose print area is gone", async () => {
+    const { id } = await order();
+    const region = { kind: "text" as const, box: { x: 0, y: 0, width: 0.1, height: 0.1 } };
+    const full = source("fronts-1", async () => ({ ...FRONT, regions: Array.from({ length: 100 }, () => region) }));
+    expect(await failure(print({ artwork: full }))).toEqual({ orderId: id, failure: "card_front_invalid" });
+    expect([files.stored.size, await artworksOf(id)]).toEqual([0, []]);
+    const lost = source("fronts-2", async () => ({ ...FRONT, printArea: "inside" }));
+    expect(await failure(print({ artwork: lost }))).toEqual({ orderId: id, failure: "qa_unknown_print_area" });
+    expect([files.stored.size, await artworksOf(id)]).toEqual([0, []]);
+
+    // Stored before the area was renamed, and not checked yet.
+    await q("create function test_crash() returns trigger language plpgsql as $$ begin raise exception 'crash'; end $$");
+    await q("create trigger test_crash before insert on qa_decisions for each row execute function test_crash()");
+    try {
+      await failure(print());
+    } finally {
+      await q("drop function test_crash() cascade");
+    }
+    const renamed = { ...CONFIG, products: { ...CONFIG.products, [SKU]: { outside: CONFIG.products[SKU]!.front! } } };
+    expect(await print({ qa: { config: renamed }, artwork: source("fronts-3", async () => ({ ...FRONT, printArea: "outside" })) })).toEqual({ orders: 1, cards: 1 });
+    expect(await artworksOf(id)).toHaveLength(2);
+    expect(await decide(id, "approve")).toBe(1);
+  });
+
   it("does not queue a card again whose print job was cancelled", async () => {
     const { id } = await order();
     await print();
@@ -338,9 +455,22 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     expect(await failure(job("cards-print", work(), wrong).run(QUIET))).toEqual({ orderId: strange.id, failure: "card_key_unknown" });
     expect(files.stored.size).toBe(0);
     expect(await print()).toEqual({ orders: 1, cards: 1 });
+
+    // Nor does it ask a person about a file that it cannot check.
+    const cut = await order();
+    await q("create function test_crash() returns trigger language plpgsql as $$ begin raise exception 'crash'; end $$");
+    await q("create trigger test_crash before insert on qa_decisions for each row execute function test_crash()");
+    try {
+      await failure(print());
+    } finally {
+      await q("drop function test_crash() cascade");
+    }
+    expect(await artworksOf(cut.id)).toHaveLength(1);
+    expect(await failure(job("cards-print", work(), wrong).run(QUIET))).toEqual({ orderId: cut.id, failure: "card_key_unknown" });
+    expect(await q("select 1 from qa_decisions where order_id = $1", cut.id)).toEqual([]);
   });
 
-  it("names a front that does not fit, one that never comes, and an unknown product", async () => {
+  it("names a front that does not fit, and one that never comes", async () => {
     const { id } = await order();
     const tiny = source("fronts-1", async () => ({ ...FRONT, codeArea: { x: 0, y: 0, side: 20 } }));
     expect(await failure(print({ artwork: tiny }))).toEqual({ orderId: id, failure: "card_front_invalid" });
@@ -366,7 +496,10 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     expect(await waiting()).toEqual([{ orderId: id, reason: "personalized" }]);
   });
 
-  it("queues the largest cart in one statement after the other, well within the limit of 10 seconds", async () => {
+  it("queues the largest cart in one transaction, well within the limit of 10 seconds", async () => {
+    // Drawing and checking them all takes too long for a test, so the rows are copied from one real card.
+    const model = await order();
+    await print();
     const id = await seedOrder(t.sql);
     for (let line = 1; line <= 20; line++) {
       const { sku, editionId } = await seedSku(t.sql);
@@ -379,14 +512,29 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     await pay(t.sql, id);
     expect(await job("cards-make").run(QUIET)).toEqual({ orders: 1, cards: 1980 });
     expect(await job("cards-switch-on").run(QUIET)).toEqual({ orders: 1, cards: 1980 });
-    const store = new PostgresArtworkStore(t.database);
-    const started = performance.now();
-    const cards = await store.cardsToPrint(id);
-    await new PostgresPrintStore(t.database).enqueuePrintJob({
-      id: uid("print"), idempotencyKey: uid("key"), orderId: id, orderGeneration: 1, vendor: "prodigi", fulfillmentMode: "ship_to_buyer_blank_envelope",
-      items: cards.map(({ orderItemId, copyId }) => ({ orderItemId, copyId, artworkSha256: sha256(copyId) })),
-    });
-    expect(performance.now() - started).toBeLessThan(5_000);
+    await q(`insert into print_artworks (copy_id, revision, order_id, order_generation, content_sha256, placement, recipe)
+      select c.copy_id, 1, c.order_id, 1, encode(sha256(convert_to(c.copy_id, 'UTF8')), 'hex'), a.placement, a.recipe
+      from card_entitlements c, print_artworks a where c.order_id = $1 and a.order_id = $2`, id, model.id);
+    await q(`insert into qa_decisions select (jsonb_populate_record(d, jsonb_build_object('decision_id', 'qad_' || a.content_sha256,
+        'order_id', a.order_id, 'asset_sha256', a.content_sha256, 'outcome', 'auto_approve', 'reason_codes', '[]'::jsonb))).*
+      from qa_decisions d, print_artworks a where d.order_id = $2 and a.order_id = $1`, id, model.id);
+    const disposition = QaGateService.prototype.disposition;
+    QaGateService.prototype.disposition = async () => "printable";
+    const queue = PostgresArtworkStore.prototype.queue;
+    let took = Infinity;
+    PostgresArtworkStore.prototype.queue = async function (...args) {
+      const started = performance.now();
+      const queued = await queue.apply(this, args);
+      took = performance.now() - started;
+      return queued;
+    };
+    try {
+      expect(await print()).toEqual({ orders: 1, cards: 1980 });
+    } finally {
+      QaGateService.prototype.disposition = disposition;
+      PostgresArtworkStore.prototype.queue = queue;
+    }
+    expect(took).toBeLessThan(5_000);
     expect(await itemsOf(id)).toHaveLength(1980);
   }, 30_000);
 

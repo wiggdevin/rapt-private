@@ -26,9 +26,18 @@ create trigger print_artworks_active_order before insert on public.print_artwork
 --> statement-breakpoint
 create function public.rapt_print_artworks_guard() returns trigger
 language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+declare
+  edition text;
 begin
-  if not exists (select 1 from public.card_entitlements where copy_id = new.copy_id and order_id = new.order_id
-      and order_generation = new.order_generation and status = 'active') then
+  -- The edition of a card never changes, so it is read first and the locks are taken in the usual order.
+  select edition_id into edition from public.card_entitlements where copy_id = new.copy_id;
+  perform 1 from public.edition_pointers where edition_id = edition and status = 'active' for share;
+  if edition is not null and not found then
+    perform public.rapt_refuse('print_artworks_edition_restricted', 'artwork needs an active edition');
+  end if;
+  perform 1 from public.card_entitlements where copy_id = new.copy_id and order_id = new.order_id
+    and order_generation = new.order_generation and status = 'active' for share;
+  if not found then
     perform public.rapt_refuse('print_artworks_card_ineligible', 'artwork needs an active card of this order');
   end if;
   -- One that is there already is left to the primary key, so a second worker can pass over it.

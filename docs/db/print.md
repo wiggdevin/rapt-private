@@ -1,7 +1,7 @@
 # Card-bound print jobs
 
-[Migration 0010](../../drizzle/0010_print.sql) adds two `keep_rows` tables, and 0019 adds [`print_artworks`](#artwork). The two have
-row security and grant `rapt_app` SELECT and INSERT. Neither grants DELETE or table-wide UPDATE.
+[Migration 0010](../../drizzle/0010_print.sql) adds two `keep_rows` tables, and 0019 adds [`print_artworks`](#artwork). All three
+have row security and grant `rapt_app` SELECT and INSERT. None grants DELETE or table-wide UPDATE, and `print_artworks` no UPDATE at all.
 
 | Table | Contents | Columns the application can update |
 |---|---|---|
@@ -34,13 +34,16 @@ stored before the next one begins, so a crash repeats at most one step of one ca
    `print_artworks`. That table is `append_only`. It holds the hash and what the check needs to know, never the link.
 3. **Check.** The [quality gate](../qa/README.md) reads the stored file back and compares its code with the link of that card.
    Automatic approval is off, so a person looks at every file that passes.
-4. **Queue.** Once every card of the order is approved, it makes one job for each printer. Ids are derived from the order, so a second
-   worker cannot make them twice. A card that was ever in a job is not queued again on its own, also not after that job was
+4. **Queue.** Once every card of the order is approved, it makes one job for each printer. Ids are derived from the order, and it
+   makes them in one transaction that locks the order and reads everything again. If a file, a printer or the payment has changed
+   since the gate was asked, it queues nothing and the next run begins again. A card that was ever in a job is not queued again on its own, also not after that job was
    cancelled or its product changed printer.
 
 Artwork that was refused stays refused until something changes that could give another file: the renderer, the fronts, the base of
-the links or the settings of the gate. Then only the refused cards are drawn again, as the next revision. An approval that the gate no longer
-accepts, for example after a new print size, is drawn and reviewed again too. A card has 100 revisions at most.
+the links or the settings of the gate. Then only the refused cards are drawn again, as the next revision. Going back to
+an earlier state does not count, so that two versions of the worker cannot draw over each other during a deployment. An approval that the gate no longer
+accepts, for example after a new print size, is drawn and reviewed again too. A card has 100 revisions at most. After that the worker reports
+`artwork_exhausted`, or the order stays listed as `artwork_refused`.
 
 `approved` in the rows is not enough to print. Ask `disposition()` of the gate again right before the file goes to the printer.
 
@@ -50,6 +53,7 @@ Not there yet: a source of fronts, the coordinator, and artwork for personalized
 | Refusal | Meaning |
 |---|---|
 | `print_artworks_card_ineligible` | The card is not active, or belongs to another order or generation |
+| `print_artworks_edition_restricted` | The edition is not active |
 | `print_artworks_revision_order` | A revision was left out |
 | `print_artworks_content_key` | The file belongs to another card |
 
