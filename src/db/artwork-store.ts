@@ -35,8 +35,6 @@ export type CardToPrint = {
   fulfillmentMode: string;
   /** Of every revision so far. */
   recipes: string[];
-  /** Of the last revision. */
-  recipe: string | null;
   /** The last revision is less than an hour old, which is longer than two versions of the worker run side by side. */
   fresh: boolean;
 } & ({ state: "none"; artwork: null } | { state: ArtworkState; artwork: Artwork });
@@ -61,7 +59,7 @@ export class PostgresArtworkStore {
     const { rows } = await db.execute<Record<string, unknown>>(sql`
       select u.copy_id as "copyId", u.key_id as "keyId", u.secret_hmac_hex as "secretHash", u.edition_id as "editionId",
         e.design_id as "designId", u.order_item_id as "orderItemId", u.order_generation as "orderGeneration", u.sku,
-        p.vendor, o.fulfillment_mode as "fulfillmentMode", u.state, u.recipes, u.recipe,
+        p.vendor, o.fulfillment_mode as "fulfillmentMode", u.state, u.recipes,
         coalesce(u.created_at > now() - interval '1 hour', false) as fresh, case when u.revision is not null then
           jsonb_build_object('revision', u.revision, 'contentSha256', u.content_sha256, 'placement', u.placement) end as artwork
       from orders o cross join lateral ${unqueued} u

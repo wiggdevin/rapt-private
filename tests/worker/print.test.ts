@@ -411,7 +411,7 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     const product = CONFIG.products[SKU]!.front!;
     const other = { qa: { config: { ...CONFIG, products: { ...CONFIG.products, [SKU]: { front: { ...product, requiredDpi: 39 } } } } } };
     // Whichever of the two draws first, and whichever is left.
-    for (const [first, second, left] of [[{}, other, other], [other, {}, other], [{}, other, {}]]) {
+    for (const [first, second, left] of [[{}, other, other], [other, {}, other], [{}, other, {}], [other, {}, {}]]) {
       const { id } = await order({ [SKU]: 2 });
       const stop = new AbortController();
       files.after = () => stop.abort();
@@ -428,6 +428,22 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
       expect(await print(left)).toEqual({ orders: 1, cards: 2 });
       expect([(await artworksOf(id)).length, (await itemsOf(id)).length]).toEqual([3, 2]);
     }
+
+    // Also when one of them drew the card and the other had it checked.
+    const { id } = await order();
+    await q("create function test_crash() returns trigger language plpgsql as $$ begin raise exception 'crash'; end $$");
+    await q("create trigger test_crash before insert on qa_decisions for each row execute function test_crash()");
+    try {
+      await failure(print());
+    } finally {
+      await q("drop function test_crash() cascade");
+    }
+    expect(await print(other)).toEqual({ orders: 1, cards: 1 });
+    await decide(id, "approve");
+    expect(await print()).toBeNull();
+    expect(await artworksOf(id)).toHaveLength(1);
+    expect(await print(other)).toEqual({ orders: 1, cards: 1 });
+    expect(await jobsOf(id)).toHaveLength(1);
   });
 
   it("stops at the last revision before it stores a file, and says so", async () => {

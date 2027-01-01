@@ -8,7 +8,8 @@ import type { WhichOrders } from "../db/order-steps.js";
 import { PostgresExceptionQueue, PostgresQaDecisionStore, PostgresQaOrderState } from "../db/qa-store.js";
 import { finalPrefixFor, writeFinalFile } from "../deletion/fence.js";
 import type { EdgeObjectStore } from "../edge/r2.js";
-import { QA_DEFAULT_CONFIG, qaConfigVersion, type QaConfig } from "../qa/config.js";
+import { QA_DEFAULT_APPROVAL_POLICY } from "../qa/approval.js";
+import { QA_DEFAULT_CONFIG, qaConfigVersion, qaContentHash, type QaConfig } from "../qa/config.js";
 import { qaPrintAreaOf } from "../qa/measured-against.js";
 import { PixelQrVerifier } from "../qa/qr.js";
 import { QaGateError, QaGateService, type QaGateServiceDeps } from "../qa/service.js";
@@ -48,7 +49,7 @@ export class CardPrinting {
     const config = this.config = qa?.config ?? QA_DEFAULT_CONFIG;
     this.recipe = createHash("sha256").update(JSON.stringify([
       ARTWORK_RENDERER, artwork.version, linkBase, qaConfigVersion(config), QA_DECISION_VERSION,
-      qa?.vision?.adapterId, qa?.vision?.adapterVersion, qa?.approvalPolicy,
+      qa?.vision?.adapterId, qa?.vision?.adapterVersion, qaContentHash(qa?.approvalPolicy ?? QA_DEFAULT_APPROVAL_POLICY),
     ])).digest("hex");
     this.gate = new QaGateService({
       vision: null, ...qa, config,
@@ -98,8 +99,8 @@ export class CardPrinting {
       else if (answer !== "printable") return 0;
     }
     if (stale.length === 0) return this.store.queue(orderId, cards);
-    // Another version of the worker may have made them and still be running. The two would draw over each other.
-    return this.draw(orderId, stale.filter(({ recipe, fresh }) => !fresh || recipe === this.recipe), signal);
+    // Another version of the worker may have had them checked and still be running. The two would draw over each other.
+    return this.draw(orderId, stale.filter(({ fresh }) => !fresh), signal);
   }
 
   /** A recipe that the card has had does not count, or two versions of the worker would draw over each other during a deployment. */

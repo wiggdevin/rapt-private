@@ -43,7 +43,7 @@ Artwork that was refused stays refused until something changes that could give a
 the links or the settings of the gate. Then only the refused cards are drawn again, as the next revision. Going back to
 an earlier state does not count, so that two versions of the worker cannot draw over each other during a deployment. An approval that the gate no longer
 accepts, for example after a new print size, is drawn and reviewed again too, once the file is an hour old. Until then another
-version of the worker may still be running that made it and accepts it. A card has 100 revisions at most. After that the worker reports
+version of the worker may still be running that accepts it. A card has 100 revisions at most. After that the worker reports
 `artwork_exhausted`, or the order stays listed as `artwork_refused`.
 
 `approved` in the rows is not enough to print. Ask `disposition()` of the gate again right before the file goes to the printer.
