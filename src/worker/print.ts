@@ -37,7 +37,7 @@ export class CardPrinting {
   private readonly gate: QaGateService;
   private readonly config: QaConfig;
   private readonly linkOf: ReturnType<typeof createCardLinks>;
-  /** All that decides on a file and on the answer about it. Only the newest one of an order may draw its cards again. */
+  /** All that decides on a file and on the answer about it. */
   private readonly recipe: string;
 
   constructor(database: PlaneCDatabase, private readonly work: PrintWork, keys: CardKeys, private readonly callTimeoutMs: number) {
@@ -97,7 +97,9 @@ export class CardPrinting {
       if (answer === "needs_reevaluation") stale.push(card);
       else if (answer !== "printable") return 0;
     }
-    return stale.length > 0 ? this.draw(orderId, stale, signal) : this.store.queue(orderId, cards);
+    if (stale.length === 0) return this.store.queue(orderId, cards);
+    // Another version of the worker may have made them and still be running. The two would draw over each other.
+    return this.draw(orderId, stale.filter(({ recipe, fresh }) => !fresh || recipe === this.recipe), signal);
   }
 
   /** A recipe that the card has had does not count, or two versions of the worker would draw over each other during a deployment. */
@@ -114,8 +116,6 @@ export class CardPrinting {
       this.linkOf(card);
       const checked = card.state === "unchecked" && await this.accepts(orderId, card, card.artwork);
       if (!checked) {
-        // Two versions of the worker would otherwise draw over each other, or each finish only a part of the order.
-        if (card.artwork && await this.store.outdated(orderId, this.recipe)) throw new ArtworkError("artwork_outdated");
         if (card.artwork && card.artwork.revision >= MAX_REVISIONS) throw new ArtworkError("artwork_exhausted");
         if (last?.sku !== card.sku) last = { sku: card.sku, front: await this.front(card, signal) };
         if (!await this.accepts(orderId, card, await this.storeNew(orderId, card, last.front))) throw new ArtworkError("artwork_not_settled");

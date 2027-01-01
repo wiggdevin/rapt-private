@@ -93,6 +93,9 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     return { id, ...payment };
   }
   const artworksOf = (id: string) => q("select * from print_artworks where order_id = $1 order by copy_id, revision", id);
+  const anHourLater = (id: string) => q(`set session_replication_role = replica;
+    update print_artworks set created_at = created_at - interval '61 minutes' where order_id = '${id}';
+    set session_replication_role = origin`);
   const cardsOf = (id: string) => q("select * from card_entitlements where order_id = $1 order by copy_id", id);
   const jobsOf = (id: string) => q("select * from print_jobs where order_id = $1 order by vendor", id);
   const itemsOf = (id: string) => q("select copy_id, artwork_sha256 from print_job_items where order_id = $1 order by copy_id", id);
@@ -254,6 +257,7 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     const approved = await order();
     await print();
     await decide(approved.id, "approve");
+    await anHourLater(approved.id);
     expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
     expect(await jobsOf(approved.id)).toEqual([]);
     expect((await artworksOf(approved.id)).map(({ revision }) => revision)).toEqual([1, 2]);
@@ -403,46 +407,27 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     expect(await artworksOf(id)).toHaveLength(2);
   });
 
-  it("draws once for each of two settings that do not accept each other's approvals, and lets one of them print", async () => {
-    const { id } = await order();
-    await print();
-    await decide(id, "approve");
+  it("leaves approvals of another version of the worker alone for an hour, and then the one that is left finishes the order", async () => {
     const product = CONFIG.products[SKU]!.front!;
-    const changed = { qa: { config: { ...CONFIG, products: { ...CONFIG.products, [SKU]: { front: { ...product, requiredDpi: 39 } } } } } };
-    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
-    await decide(id, "approve");
-    for (let again = 0; again < 2; again++) expect(await failure(print())).toEqual({ orderId: id, failure: "artwork_outdated" });
-    expect([(await artworksOf(id)).length, files.stored.size]).toEqual([2, 2]);
-    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
-    expect(await itemsOf(id)).toMatchObject([{ artwork_sha256: (await artworksOf(id))[1].content_sha256 }]);
-  });
+    const other = { qa: { config: { ...CONFIG, products: { ...CONFIG.products, [SKU]: { front: { ...product, requiredDpi: 39 } } } } } };
+    // Whichever of the two draws first, and whichever is left.
+    for (const [first, second, left] of [[{}, other, other], [other, {}, other], [{}, other, {}]]) {
+      const { id } = await order({ [SKU]: 2 });
+      const stop = new AbortController();
+      files.after = () => stop.abort();
+      await print(first, stop.signal);
+      files.after = () => undefined;
+      expect(await print(second)).toEqual({ orders: 1, cards: 1 });
+      expect(await decide(id, "approve")).toBe(2);
+      for (const version of [first, second, first, second]) expect(await print(version)).toBeNull();
+      expect([(await artworksOf(id)).length, await jobsOf(id)]).toEqual([2, []]);
 
-  it("finishes an order of two versions of the worker with the newer one, whichever card each of them drew", async () => {
-    const product = CONFIG.products[SKU]!.front!;
-    const changed = { qa: { config: { ...CONFIG, products: { ...CONFIG.products, [SKU]: { front: { ...product, requiredDpi: 39 } } } } } };
-    const { id } = await order({ [SKU]: 2 });
-    const stop = new AbortController();
-    files.after = () => stop.abort();
-    await print({}, stop.signal);
-    files.after = () => undefined;
-    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
-    expect(await decide(id, "approve")).toBe(2);
-    expect(await failure(print())).toEqual({ orderId: id, failure: "artwork_outdated" });
-
-    // The older one had looked just before the first file of the newer one was recorded.
-    const { outdated } = PostgresArtworkStore.prototype;
-    PostgresArtworkStore.prototype.outdated = async () => false;
-    try {
-      expect(await print()).toEqual({ orders: 1, cards: 1 });
-    } finally {
-      PostgresArtworkStore.prototype.outdated = outdated;
+      await anHourLater(id);
+      expect(await print(left)).toEqual({ orders: 1, cards: 1 });
+      expect(await decide(id, "approve")).toBe(1);
+      expect(await print(left)).toEqual({ orders: 1, cards: 2 });
+      expect([(await artworksOf(id)).length, (await itemsOf(id)).length]).toEqual([3, 2]);
     }
-    await decide(id, "approve");
-    expect(await print(changed)).toEqual({ orders: 1, cards: 2 });
-    expect(await decide(id, "approve")).toBe(2);
-    expect(await failure(print())).toEqual({ orderId: id, failure: "artwork_outdated" });
-    expect(await print(changed)).toEqual({ orders: 1, cards: 2 });
-    expect([(await itemsOf(id)).length, (await artworksOf(id)).length]).toEqual([2, 5]);
   });
 
   it("stops at the last revision before it stores a file, and says so", async () => {

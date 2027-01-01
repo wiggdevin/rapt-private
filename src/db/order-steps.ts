@@ -40,7 +40,7 @@ export const personalized: SQL = sql`exists (select 1 from order_items i where i
  * A card whose job was cancelled does not come back: what happens to it is for a person to decide.
  */
 export const unqueued: SQL = sql`(select c.copy_id, c.key_id, c.secret_hmac_hex, c.edition_id, c.order_generation,
-    i.id as order_item_id, i.line_number, i.sku, a.revision, a.content_sha256, a.placement,
+    i.id as order_item_id, i.line_number, i.sku, a.revision, a.content_sha256, a.placement, a.recipe, a.created_at,
     array(select p.recipe from print_artworks p where p.copy_id = c.copy_id) as recipes,
     case
       when a.copy_id is null then 'none'
