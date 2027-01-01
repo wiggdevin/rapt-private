@@ -474,7 +474,8 @@ describeWithDatabase("deletions", (t) => {
       return real.call(this, request);
     });
     try {
-      await run();
+      // Nothing of this run was recorded, so it does not say that the storage was empty.
+      expect(await run() ?? {}).not.toHaveProperty("emptyAgain");
     } finally {
       late.mockRestore();
     }
