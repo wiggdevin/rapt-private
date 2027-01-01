@@ -59,7 +59,11 @@ it("says which setting is wrong and never what it holds", () => {
     expect(message({ [name]: undefined })).toBe(`Missing or invalid ${name}`);
   }
   for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA"]) expect(message({ [name]: "not/valid" })).toBe("Missing or invalid CLOUDFLARE_ACCOUNT_ID or R2_BUCKET_MEDIA");
-  for (const value of ["forwarded", "x-real-ip,x-forwarded-for", ""]) expect(message({ TRUSTED_PROXY_HEADER: value })).toContain("TRUSTED_PROXY_HEADER");
+  for (const value of ["x-made-up", "x-real-ip,x-forwarded-for", ""]) {
+    const refused = message({ TRUSTED_PROXY_HEADER: value });
+    expect(refused).toContain("TRUSTED_PROXY_HEADER");
+    if (value) expect(refused).not.toContain(value);
+  }
 });
 
 it("logs the name of a broken setting when it cannot start, and nothing of other errors", () => {
@@ -169,6 +173,29 @@ describeWithDatabase("Plane C HTTP", (t) => {
       await (await http.send(options, { headers: { "x-real-ip": "192.0.2.4" } })).body?.cancel();
       const { rows } = await t.sql.query("select split_part(key, ':', 2) as kind, count from auth_rate_limits where key like 'sign-in-options:%' order by kind, count");
       expect(rows).toEqual([{ kind: "backstop", count: 3 }, { kind: "client", count: 1 }, { kind: "client", count: 2 }, { kind: "shared", count: 2 }]);
+    } finally {
+      await proxied.close();
+    }
+  });
+
+  it.each([
+    // The proxy added its line after the caller's own.
+    ["x-forwarded-for", [{ kind: "backstop", count: 2 }, { kind: "client", count: 2 }]],
+    // It should have replaced the caller's line. Nobody can tell which one is true.
+    ["x-real-ip", [{ kind: "backstop", count: 1 }, { kind: "client", count: 1 }, { kind: "shared", count: 1 }]],
+  ])("reads %s from several header lines", async (name, counted) => {
+    const proxied = await openServer(t, { TRUSTED_PROXY_HEADER: name });
+    try {
+      await t.sql.query("delete from auth_rate_limits");
+      for (const lines of [["192.0.2.5"], ["198.51.100.9", "192.0.2.5"]]) {
+        await new Promise<void>((resolve, reject) => {
+          request(`${proxied.base}/api/auth/passkey/generate-authenticate-options`, { headers: { [name]: lines } }, (res) => {
+            res.resume().on("end", resolve);
+          }).on("error", reject).end();
+        });
+      }
+      const { rows } = await t.sql.query("select split_part(key, ':', 2) as kind, count from auth_rate_limits where key like 'sign-in-options:%' order by kind, count");
+      expect(rows).toEqual(counted);
     } finally {
       await proxied.close();
     }
