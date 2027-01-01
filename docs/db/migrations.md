@@ -49,7 +49,7 @@ They open thousands of short connections. On a Mac some of those by TCP take sec
 test fails with `port_failed` or a timeout (seen mostly in `tests/db/stripe-inbox-conformance.test.ts`). Measured with 12 at a
 time: 39 of 3,939 took over a second and 23 failed, against none of 33,078 by Unix socket. `DATABASE_TEST_SOCKET` names the folder of
 the server's socket (`unix_socket_directories`), and the tests then use that. The user, the port and the rest still come from
-`DATABASE_URL`.
+`DATABASE_URL`. It has to reach the same server by TCP, because the test of the command line uses it as it is.
 
 ## How the runner behaves
 
