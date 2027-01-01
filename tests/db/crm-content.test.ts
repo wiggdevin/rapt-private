@@ -97,6 +97,51 @@ describeWithDatabase("CRM, erasure and content", (t) => {
     },
   );
 
+  it.each(["mail", "interaction"])("keeps an order without a customer that way until %s for it has committed", async (kind) => {
+    const make = async () => {
+      const order = uid("ord");
+      await insert(t.sql, "order_fences", { order_id: order });
+      await insert(t.sql, "orders", { id: order });
+      return { order, buyer: await seedCustomer(t.sql) };
+    };
+    const person = contact();
+    await insert(t.sql, "crm_contacts", person);
+    const write = (client: Client, order: string) => kind === "mail"
+      ? insert(client, "email_outbox", mail(order, address())) : insert(client, "crm_interactions", interaction(person.id, order));
+    const link = (client: Client, { order, buyer }: { order: string; buyer: string }) =>
+      client.query("update orders set customer_id = $2 where id = $1", [order, buyer]);
+
+    const first = await make();
+    await q("reset role"); // rapt_app does not see what another connection waits for.
+    try {
+      await twoConnections(t, async (writer, payer, waits) => {
+        await write(writer, first.order);
+        const linked = link(payer, first);
+        await waits(payer);
+        await writer.query("commit");
+        await linked;
+        await payer.query("commit");
+      });
+    } finally {
+      await q("set role rapt_app");
+    }
+    // So the erasure finds what was written.
+    await erase(t.sql, first.buyer, address().email_hmac_hex);
+    const left = kind === "mail" ? "select 1 from email_outbox where order_id = $1 and status <> 'canceled'"
+      : "select 1 from crm_interactions where order_id = $1 and summary <> '[erased]'";
+    expect((await q(left, [first.order])).rows).toEqual([]);
+
+    const second = await make();
+    await twoConnections(t, async (payer, writer) => {
+      await link(payer, second);
+      await expect(write(writer, second.order)).rejects.toMatchObject({ code: "40001" });
+      await payer.query("commit");
+    });
+    await erase(t.sql, second.buyer, address().email_hmac_hex);
+    await expectRefused(write(t.sql, second.order), "customer_erased");
+    await expectRefused(write(t.sql, uid("none")), kind === "mail" ? "email_outbox_generation_check" : "crm_interactions_order");
+  });
+
   it("erases the customer, linked and address contacts, their private text and all matching deliveries", async () => {
     const to = address();
     const buyer = await seedCustomer(t.sql, { email: to.email, name: "Example", stripe_customer_id: uid("cus") });

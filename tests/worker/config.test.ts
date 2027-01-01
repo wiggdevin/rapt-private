@@ -5,6 +5,7 @@ const KEY = "a".repeat(24);
 const env = {
   DATABASE_URL: "postgres://postgres@127.0.0.1:5432/postgres", STRIPE_LIVEMODE: "false",
   STRIPE_API_KEY: `rk_test_${KEY}`, STRIPE_SWEEP_API_KEY: `rk_test_${KEY}b`,
+  EMAIL_HMAC_KEY: Buffer.alloc(32, 1).toString("base64"),
 };
 
 it("needs only its own settings and listens on this machine unless told otherwise", () => {
@@ -18,7 +19,7 @@ it("needs only its own settings and listens on this machine unless told otherwis
 it.each([
   ["STRIPE_LIVEMODE", "yes"], ["STRIPE_API_KEY", `sk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", `sk_test_${KEY}`],
   ["STRIPE_SWEEP_API_KEY", `rk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", undefined], ["WORKER_PORT", "0"],
-  ["WORKER_HOST", ""], ["AUTH_SESSION_IDLE_MINUTES", "90"],
+  ["WORKER_HOST", ""], ["EMAIL_HMAC_KEY", undefined], ["EMAIL_HMAC_KEY", Buffer.alloc(31).toString("base64")], ["AUTH_SESSION_IDLE_MINUTES", "90"],
 ])("refuses %s = %s and names it without its value", (name, value) => {
   let message = "";
   try {

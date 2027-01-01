@@ -5,6 +5,7 @@ import { printJobItems, printJobs as jobs } from "./schema.js";
 
 const printEligibilityRefusals = new Set([
   "order_not_active", "print_jobs_order_ineligible", "print_jobs_edition_restricted", "print_jobs_card_ineligible",
+  "print_jobs_need_recipient",
 ]);
 
 type Job = typeof jobs.$inferSelect;

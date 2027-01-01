@@ -5,7 +5,7 @@ import {
 } from "../../src/db/index.js";
 import { createStripeProcessor } from "../../src/worker/jobs.js";
 import { FAKE_BUYER, type Buyer } from "../../src/stripe/index.js";
-import { insert, pay, recipientRow, seedCustomer, seedOrder, seedSku, uid, type Row } from "../db/fixtures.js";
+import { insert, pay, recipientRow, seedCustomer, seedOrder, seedSku, startDeletion, uid, type Row } from "../db/fixtures.js";
 import { describeWithDatabase, expectRefused } from "../db/support.js";
 import { stripeEvent } from "../stripe/support.js";
 import { openServer, shop, SHOP, signedStripe } from "./support.js";
@@ -126,6 +126,23 @@ describeWithDatabase("the shop", (t) => {
       await t.sql.query("update orders set status = 'canceled' where id = $1", [stopped.orderId]);
       const response = await buy(stopped.items, stopped.key);
       expect([response.status, await response.json()]).toEqual([409, { error: "order_not_payable" }]);
+      const deleting = await open();
+      await startDeletion(t.sql, deleting.orderId);
+      const gone = await buy(deleting.items, deleting.key);
+      expect([gone.status, await gone.json()]).toEqual([409, { error: "order_not_payable" }]);
+    });
+
+    it("gives the page of an order that is paid between our two looks at it", async () => {
+      const opened = await open();
+      await deliver(opened);
+      const place = PostgresStorefrontOrders.prototype.place;
+      vi.spyOn(PostgresStorefrontOrders.prototype, "place").mockImplementationOnce(async function (this: PostgresStorefrontOrders, ...args) {
+        const placed = await place.apply(this, args);
+        expect(await createStripeProcessor(http.deps).drain()).toMatchObject({ processed: 1 });
+        return placed;
+      });
+      const response = await buy(opened.items, opened.key);
+      expect([response.status, await response.json()]).toEqual([200, opened.page]);
     });
   });
 
@@ -242,6 +259,51 @@ describeWithDatabase("the shop", (t) => {
       await again();
       expect(await createStripeProcessor(http.deps).drain()).toMatchObject({ processed: 1, needsReview: [] });
       expect(await orderOf(opened.orderId)).toMatchObject({ status: "paid", customer_id: customer });
+    });
+
+    it("is taken without the buyer when Stripe has not named them for eight attempts", async () => {
+      const opened = await open();
+      await deliver(opened);
+      vi.spyOn(http.deps.stripe, "getBuyer").mockRejectedValue(new Error("offline"));
+      for (let attempt = 1; attempt < 8; attempt++) {
+        expect(await createStripeProcessor(http.deps).drain()).toMatchObject({ processed: 0, retried: 1 });
+        await t.sql.query("update stripe_events set due_at = now() - interval '1 second' where status = 'waiting'");
+      }
+      expect((await createStripeProcessor(http.deps).drain()).needsReview).toMatchObject([{ reason: "buyer_email_unusable" }]);
+      expect(await orderOf(opened.orderId)).toMatchObject({ status: "paid", customer_id: null });
+    });
+
+    it("does not bring back a buyer who was erased before their payment arrived, also the second time", async () => {
+      const email = `${uid("gone")}@example.test`;
+      const digest = emailAddressHmac(email, http.deps.config.emailHmacKey);
+      for (let time = 1; time <= 2; time++) {
+        const customer = await seedCustomer(t.sql, { email });
+        const opened = await open();
+        http.deps.stripe.setBuyer(opened.page.id, buyerWith({ email }));
+        await deliver(opened);
+        await http.deps.database.withTransaction((tx) => tx.execute(`select rapt_erase_customer('${customer}', '${digest}')`));
+        expect((await createStripeProcessor(http.deps).drain()).needsReview).toMatchObject([{ reason: "buyer_email_unusable" }]);
+        expect(await orderOf(opened.orderId)).toMatchObject({ status: "paid", customer_id: null });
+        expect(await rows("select 1 from customers where email = $1", email)).toEqual([]);
+        expect(await rows("select 1 from order_recipients where order_id = $1", opened.orderId)).toEqual([]);
+      }
+    });
+
+    it("waits for an erasure of the address that has not committed", async () => {
+      const email = `${uid("going")}@example.test`;
+      const opened = await open();
+      http.deps.stripe.setBuyer(opened.page.id, buyerWith({ email }));
+      await deliver(opened);
+      await t.sql.query("begin");
+      try {
+        await insert(t.sql, "erased_email_hashes", { email_hmac_hex: emailAddressHmac(email, http.deps.config.emailHmacKey) });
+        expect(await createStripeProcessor(http.deps).drain()).toMatchObject({ processed: 0, retried: 1 });
+      } finally {
+        await t.sql.query("commit");
+      }
+      await t.sql.query("update stripe_events set due_at = now() - interval '1 second' where status = 'waiting'");
+      expect((await createStripeProcessor(http.deps).drain()).needsReview).toMatchObject([{ reason: "buyer_email_unusable" }]);
+      expect((await orderOf(opened.orderId)).customer_id).toBeNull();
     });
 
     it("leaves personal data in the customer and the recipient only, and erases it from both", async () => {

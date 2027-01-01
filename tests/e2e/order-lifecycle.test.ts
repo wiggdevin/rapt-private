@@ -86,7 +86,7 @@ describeWithDatabase("one order through Plane C", (t) => {
     // The customer who was there before, and the address from Stripe's page.
     expect(await rows("select customer_id from orders where id=$1", orderId)).toEqual([{ customer_id: customerId }]);
     expect(await rows("select 1 from order_recipients where order_id=$1", orderId)).toHaveLength(1);
-    const commands = new PostgresOrderCommands(database);
+    const commands = new PostgresOrderCommands(database, config.emailHmacKey);
     expect(await commands.mayPlayOrPrint(orderId)).toBe(true);
     // Mint through the real entitlement guard after payment has committed.
     await database.db.insert(cardEntitlements).values({

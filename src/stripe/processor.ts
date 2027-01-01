@@ -227,7 +227,7 @@ export class StripeInboxProcessor {
     const { settle, review } = planEvent(event);
     let reason: ReviewReason | null = review;
     if (settle) {
-      const result = settle.kind === "mark_paid" ? await this.pay(settle) : await this.apply(settle);
+      const result = settle.kind === "mark_paid" ? await this.pay(settle, claimed.attempt) : await this.apply(settle);
       if (result.outcome === "rejected") reason = knownReason(result.reason);
       else if (result.review !== undefined) reason = knownReason(result.review);
     }
@@ -235,10 +235,17 @@ export class StripeInboxProcessor {
     return { status: "needs_review", reason, hold: restrictionOf(event)?.hold ?? null };
   }
 
-  private async pay(payment: PaymentToConfirm): Promise<CommandResult> {
+  /**
+   * The payment does not wait for the buyer for good. If Stripe still does not say who paid when the event counts as
+   * stuck, the order is paid without them, and a person looks at it.
+   */
+  private async pay(payment: PaymentToConfirm, attempt: number): Promise<CommandResult> {
     const [chargeId, buyer] = await Promise.all([
       this.chargeOf(payment.paymentIntentId),
-      this.call(async () => AnsweredBuyer.parse(await this.stripe.getBuyer(payment.checkoutSessionId))),
+      this.call(async () => AnsweredBuyer.parse(await this.stripe.getBuyer(payment.checkoutSessionId))).catch((error: unknown) => {
+        if (attempt < this.options.stuckAfterAttempts) throw error;
+        return undefined;
+      }),
     ]);
     return this.apply({ ...payment, chargeId }, buyer);
   }

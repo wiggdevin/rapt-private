@@ -26,21 +26,23 @@ interface StripeDeps {
   /** A pool of its own, so that refunds and disputes get through when the other one is busy. */
   restricting: PlaneCDatabase;
   stripe: Pick<StripeApi, "getChargeId" | "getBuyer">;
-  config: { callTimeoutMs: number };
+  config: { callTimeoutMs: number; emailHmacKey: Buffer };
 }
 
 export function createStripeProcessor({ database, restricting, stripe, config }: StripeDeps): StripeInboxProcessor {
   if (database === restricting) throw new Error("Stripe restrictions need a dedicated pool");
   return new StripeInboxProcessor({
-    inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database), stripe,
-    restricting: { inbox: new PostgresWebhookInbox(restricting), orders: new PostgresOrderCommands(restricting) },
+    inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database, config.emailHmacKey), stripe,
+    restricting: {
+      inbox: new PostgresWebhookInbox(restricting), orders: new PostgresOrderCommands(restricting, config.emailHmacKey),
+    },
     options: { callTimeoutMs: config.callTimeoutMs },
   });
 }
 
 export interface WorkerDeps extends StripeDeps {
   events: StripeEventsApi;
-  config: { callTimeoutMs: number; livemode: boolean; sessionIdleMinutes: number };
+  config: StripeDeps["config"] & { livemode: boolean; sessionIdleMinutes: number };
   clock?: Clock;
   sweep?: SweepOptions;
 }

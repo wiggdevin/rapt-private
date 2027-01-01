@@ -44,7 +44,7 @@ describeWithDatabase("worker jobs", (t) => {
     const { database, restricting, stripe, config } = http.deps;
     const jobs = createWorkerJobs({
       database, restricting, stripe, events, clock: { now: () => new Date(now * 1000) },
-      config: { callTimeoutMs: config.callTimeoutMs, livemode: false, sessionIdleMinutes: 30 }, ...changes,
+      config: { callTimeoutMs: config.callTimeoutMs, emailHmacKey: config.emailHmacKey, livemode: false, sessionIdleMinutes: 30 }, ...changes,
     });
     return (name: string, signal: AbortSignal = QUIET) => (jobs.find((job) => job.name === name) as Job).run(signal);
   }
@@ -57,7 +57,7 @@ describeWithDatabase("worker jobs", (t) => {
   const rows = async (text: string, ...values: unknown[]) => (await t.sql.query(text, values)).rows;
   const statusOf = async (orderId: string) => (await rows("select status from orders where id = $1", orderId))[0].status;
 
-  const mayPlay = (orderId: string) => new PostgresOrderCommands(http.deps.database).mayPlayOrPrint(orderId);
+  const mayPlay = (orderId: string) => new PostgresOrderCommands(http.deps.database, http.deps.config.emailHmacKey).mayPlayOrPrint(orderId);
   const booked = (event: { id: string }) => rows("select fully_refunded from refund_totals where event_id = $1", event.id);
 
   async function order() {

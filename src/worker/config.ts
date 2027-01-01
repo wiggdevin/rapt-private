@@ -1,6 +1,6 @@
 import { sessionIdleMinutesFromEnv } from "../auth/config.js";
 import type { Env } from "../db/config.js";
-import { databaseConfigFromEnv, integer, livemodeFromEnv, optional, ServerConfigError, stripeKeyFromEnv } from "../server/config.js";
+import { databaseConfigFromEnv, emailHmacKeyFromEnv, integer, livemodeFromEnv, optional, ServerConfigError, stripeKeyFromEnv } from "../server/config.js";
 
 /** Only what the worker uses, so its host needs none of the web server's other secrets. */
 export function workerConfigFromEnv(env: Env = process.env) {
@@ -12,6 +12,7 @@ export function workerConfigFromEnv(env: Env = process.env) {
     livemode,
     apiKey: stripeKeyFromEnv(env, "STRIPE_API_KEY", livemode),
     sweepApiKey,
+    emailHmacKey: emailHmacKeyFromEnv(env),
     sessionIdleMinutes: sessionIdleMinutesFromEnv(env),
     host: optional(env, "WORKER_HOST") ?? "127.0.0.1",
     port: integer(env.WORKER_PORT ?? "3001", "WORKER_PORT", 65535),

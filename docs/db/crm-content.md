@@ -28,7 +28,9 @@ Writers lock the buyer, when present, before taking the shared transaction lock
 recording the digest. Both use nonblocking acquisition. The writer checks the
 registry after locking and holds its locks through commit. A writer that commits
 first is covered by the retried sweep. When erasure commits first, a retry sees
-the erased buyer or digest. Child writes also lock the contact.
+the erased buyer or digest. Child writes also lock the contact. An order can be
+without a buyer until it is paid. Mail and interactions for such an order lock the
+order itself, so that it gets no buyer before they have committed.
 
 Erasure cancels live deliveries by digest, customer or customer order, including
 receipts, and removes the buyer's order recipients (even on a paid, unshipped order,

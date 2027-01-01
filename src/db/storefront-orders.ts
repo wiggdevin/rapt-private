@@ -76,9 +76,9 @@ export class PostgresStorefrontOrders {
     const orderId = storefrontOrderId(idempotencyKey);
     return this.database.withTransaction(async (tx) => {
       // A second request with this key waits here until the first has committed.
-      await tx.insert(orderFences).values({ orderId }).onConflictDoNothing();
-      const made = await tx.insert(orders).values({ id: orderId }).onConflictDoNothing().returning({ id: orders.id });
+      const made = await tx.insert(orderFences).values({ orderId }).onConflictDoNothing().returning({ id: orderFences.orderId });
       if (made.length === 0) return this.find(tx, orderId, cart);
+      await tx.insert(orders).values({ id: orderId });
 
       const products = await tx.select().from(printInventory).where(inArray(printInventory.sku, cart.map((l) => l.productId)));
       const bySku = new Map(products.map((product) => [product.sku, product]));

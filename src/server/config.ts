@@ -70,13 +70,19 @@ export function stripeKeyFromEnv(env: Env, name: string, livemode: boolean): str
   return value;
 }
 
-export function serverConfigFromEnv(env: Env = process.env) {
-  const database = databaseConfigFromEnv(env);
+/** One key for the server, the worker and the mail: it decides which addresses count as the same. */
+export function emailHmacKeyFromEnv(env: Env): Buffer {
   const encoded = required(env, "EMAIL_HMAC_KEY");
   const emailHmacKey = Buffer.from(encoded, "base64");
   if (emailHmacKey.length < 32 || emailHmacKey.toString("base64") !== encoded) {
     throw new ServerConfigError("EMAIL_HMAC_KEY must encode at least 32 bytes in base64");
   }
+  return emailHmacKey;
+}
+
+export function serverConfigFromEnv(env: Env = process.env) {
+  const database = databaseConfigFromEnv(env);
+  const emailHmacKey = emailHmacKeyFromEnv(env);
   const resendSecret = required(env, "RESEND_WEBHOOK_SECRET");
   decodeSvixSecret(resendSecret);
   const livemode = livemodeFromEnv(env);

@@ -235,6 +235,35 @@ describe("payments", () => {
     expect(await h.playable()).toBe(true);
   });
 
+  it("marks an order paid without its buyer once the event is stuck", async () => {
+    const h = harness({
+      processor: { stuckAfterAttempts: 3 },
+      wrapStripe: (stripe) => ({
+        getBuyer: () => Promise.reject(new StripeApiError("rejected")), getChargeId: (id) => stripe.getChargeId(id),
+      }),
+    });
+    const event = completed();
+    await h.deliver(event);
+    for (let attempt = 1; attempt < 3; attempt++) {
+      expect(await h.processor.drain()).toMatchObject({ processed: 0, retried: 1, stuck: [] });
+      expect(await h.playable()).toBe(false);
+      h.clock.advance(60 * 60_000);
+    }
+    // These orders have a customer, so nobody has to look. tests/server/storefront.test.ts has one without.
+    expect(await h.processor.drain()).toMatchObject({ processed: 1, retried: 0, stuck: [] });
+    expect(await h.playable()).toBe(true);
+  });
+
+  it("never marks an order paid without its charge, however often the event was tried", async () => {
+    const h = harness({
+      processor: { stuckAfterAttempts: 1 },
+      wrapStripe: (stripe) => ({ getBuyer: (id) => stripe.getBuyer(id), getChargeId: () => Promise.reject(new StripeApiError("rejected")) }),
+    });
+    await h.deliver(completed());
+    expect(await h.processor.drain()).toMatchObject({ retried: 1, stuck: [{ attempt: 1, failure: "stripe_rejected" }] });
+    expect(await h.playable()).toBe(false);
+  });
+
   it.each([null, undefined, "", { id: CHARGE_ID }])("does not take %j for the name of a charge", async (answer) => {
     const h = harness({ wrapStripe: (stripe) => ({ getBuyer: (id) => stripe.getBuyer(id), getChargeId: async () => answer as string }) });
     const event = completed();
