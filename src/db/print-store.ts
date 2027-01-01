@@ -67,6 +67,7 @@ export class PostgresPrintStore {
     deferHoldMs = 300_000,
     excludeIds,
     onSkipped,
+    onClaimed,
   }: {
     leaseOwner: string;
     leaseMs: number;
@@ -75,6 +76,7 @@ export class PostgresPrintStore {
     deferHoldMs?: number;
     excludeIds?: readonly string[];
     onSkipped?: (id: string, constraint: string) => void;
+    onClaimed?: (tx: PlaneCTransaction, job: Job & Lease) => Promise<void>;
   }): Promise<(Job & Lease) | null> {
     if (!Number.isInteger(maxSkips) || maxSkips < 0) throw new DatabaseUsageError("Invalid maxSkips");
     if (!Number.isInteger(maxDeferrals) || maxDeferrals < 0) throw new DatabaseUsageError("Invalid maxDeferrals");
@@ -100,7 +102,9 @@ export class PostgresPrintStore {
             status: "submitting", leaseOwner, leaseExpiresAt, attempts: sql`${jobs.attempts} + 1`,
           }).where(eq(jobs.id, next.id)).returning();
           if (!row?.leaseOwner) throw new Error("Incomplete print claim");
-          return { ...row, leaseOwner: row.leaseOwner };
+          const claimed = { ...row, leaseOwner: row.leaseOwner };
+          await onClaimed?.(tx, claimed);
+          return claimed;
         });
       } catch (error) {
         const { sqlState, constraint } = safeDbError(error);
@@ -177,11 +181,22 @@ export class PostgresPrintStore {
   }
 
   /** An order-level stop remains possible after a hold. Workers supply their attempt as well. */
-  async cancelPrintJob(input: Lease | { id: string; attempts?: never; leaseOwner?: never }): Promise<boolean> {
+  async cancelPrintJob(
+    input: (Lease | { id: string; attempts?: never; leaseOwner?: never }) & {
+      onCanceled?: (tx: PlaneCTransaction, id: string, previousStatus: Job["status"]) => Promise<void>;
+    },
+  ): Promise<boolean> {
     const current = input.leaseOwner !== undefined ? attempt(input)
       : and(eq(jobs.id, input.id), inArray(jobs.status, ["queued", "submitting", "accepted", "in_production", "shipped"]));
     return this.unit(async (tx) => {
+      let previousStatus: Job["status"] | undefined;
+      if (input.onCanceled) {
+        const [before] = await tx.select({ status: jobs.status }).from(jobs).where(current).for("update");
+        if (!before) return false;
+        previousStatus = before.status;
+      }
       const changed = await tx.update(jobs).set({ status: "cancelled" }).where(current).returning({ id: jobs.id });
+      if (changed.length > 0 && previousStatus !== undefined) await input.onCanceled?.(tx, input.id, previousStatus);
       return changed.length > 0;
     });
   }

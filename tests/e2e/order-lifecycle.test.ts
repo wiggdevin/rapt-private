@@ -161,7 +161,7 @@ describeWithDatabase("one order through Plane C", (t) => {
     });
     const job = makeJob();
     await print.enqueuePrintJob(job);
-    const next = async () => (await staff("print-jobs/next")).json();
+    const next = async () => (await staff("print-jobs/next", {})).json();
     const { job: lease } = await next();
     expect(lease).toMatchObject({ id: job.id, attempts: 1, vendor: "prodigi" });
     const link = (use: string, expiresInSeconds?: number) => staff("media-links/" + use, { orderId, filename, expiresInSeconds });
@@ -206,7 +206,16 @@ describeWithDatabase("one order through Plane C", (t) => {
     await expectRefused(queue.enqueue(mail("order_confirmation")), "media_order_ineligible");
     await expectRefused(queue.claim({ id: waiting.id, nowMs: Date.now() + 1000, leaseMs: 60_000 }), "media_order_ineligible");
     expect(await next()).toEqual({ job: null, skipped: [{ id: reprint.id, constraint: "print_jobs_order_ineligible" }] });
-    expect(await (await staff("print-jobs/cancel", { id: reprint.id })).json()).toEqual({ canceled: true });
+    expect(await (await staff("print-jobs/cancel", { id: reprint.id })).json()).toEqual({
+      canceled: true, previousStatus: "queued", vendorCancellationNeeded: false,
+    });
+    const printAudit = await rows(
+      "select action, outcome, target_id from audit_log where target_type = 'print_job' and action in ('print.claim', 'print.cancel') order by id",
+    );
+    expect(printAudit).toEqual([
+      { action: "print.claim", outcome: "allowed", target_id: job.id },
+      { action: "print.cancel", outcome: "allowed", target_id: reprint.id },
+    ]);
 
     const bounce = signedBounce(config, gift, message);
     for (const expected of ["handled", "duplicate"]) {

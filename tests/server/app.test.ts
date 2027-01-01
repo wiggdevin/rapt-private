@@ -21,10 +21,14 @@ it("validates both pools, keys, secrets, Stripe mode and the finished-file scope
   }
   for (const name of Object.keys(env)) expect(() => serverConfigFromEnv({ ...env, [name]: "" })).toThrow();
   for (const change of [
-    { STRIPE_POOL_WAIT_MS: "10000" }, { STRIPE_STATEMENT_MS: "6001" }, { STRIPE_RESTRICTING_POOL_MAX: "0" },
+    { STRIPE_POOL_WAIT_MS: "10000" }, { STRIPE_POOL_WAIT_MS: "5000", STRIPE_STATEMENT_MS: "6000" },
+    { STRIPE_STATEMENT_MS: "6001" }, { STRIPE_RESTRICTING_POOL_MAX: "0" },
+    { STRIPE_PREVIOUS_WEBHOOK_SECRET: "invalid" },
     { EMAIL_HMAC_KEY: Buffer.alloc(31).toString("base64") }, { STRIPE_LIVEMODE: "true" },
     { PRINT_ASSET_ALLOWED_HOSTS: "local.r2.cloudflarestorage.com" }, { RESEND_WEBHOOK_SECRET: "invalid" },
   ]) expect(() => serverConfigFromEnv({ ...env, ...change })).toThrow();
+  expect(serverConfigFromEnv({ ...env, STRIPE_PREVIOUS_WEBHOOK_SECRET: env.STRIPE_WEBHOOK_SECRET }).webhook.previousSigningSecret)
+    .toBe(env.STRIPE_WEBHOOK_SECRET);
 });
 
 it("keeps refund intake, withdrawal and handover on the restricting lane, then accounts on main", async () => {
@@ -56,9 +60,11 @@ it("bounds Web streams and fails closed without exposing database failures", asy
   expect(health.status).toBe(503);
   expect(await health.json()).toEqual({ ok: false });
   const status = await send("/api/order-status?sessionId=cs_unknown");
-  expect(status.status).toBe(500);
-  expect(await status.json()).toEqual({ error: "internal" });
-  expect((await send("/webhooks/stripe", signedStripe(config, {}))).status).toBe(400);
+  expect(status.status).toBe(503);
+  expect(await status.json()).toEqual({ error: "unavailable" });
+  const badShape = await send("/webhooks/stripe", signedStripe(config, {}));
+  expect(badShape.status).toBe(500);
+  expect(await badShape.json()).toEqual({ error: "unexpected_event_shape" });
   expect((await send("/webhooks/stripe", signedStripe(config, stripeEvent("charge.refunded", { id: "ch_test", payment_intent: "pi_test" })))).status).toBe(503);
   expect((await send("/webhooks/resend", signedBounce(config, "bounce@example.test"))).status).toBe(500);
   expect((await send("/api/checkout-sessions", post({ orderId: "ord", price: 1 }))).status).toBe(400);
@@ -77,6 +83,7 @@ describeWithDatabase("Plane C HTTP", (t) => {
     for (const [path, method, status] of [
       ["/unknown", "GET", 404], ["/api/auth/not-mounted", "GET", 404], ["/healthz", "POST", 405],
       ["/webhooks/stripe", "GET", 405], ["/webhooks/stripe", "POST", 400], ["/webhooks/resend", "POST", 400],
+      ["/api/staff/print-jobs/next", "GET", 405],
       ["/api/order-status?sessionId=cs_a&sessionId=cs_b", "GET", 400], ["/api/order-status?sessionId=cs_missing", "GET", 404],
     ] as const) {
       const response = await http.send(path, method === "POST" ? post({}) : {});
@@ -140,18 +147,24 @@ describeWithDatabase("Plane C HTTP", (t) => {
     await t.sql.query("update auth_sessions set created_at = now() - interval '16 minutes' where id=$1", [principal.sessionId]);
     expect((await erase()).status).toBe(401);
     expect((await t.sql.query("select 1 from customers where id=$1 and erased_at is null", [customerId])).rowCount).toBe(1);
+    // State-mutating print claim requires POST with matching Origin.
+    const crossOriginClaim = await http.send("/api/staff/print-jobs/next", {
+      ...post({}), headers: { ...browser.request("POST", "/session").headers, origin: "https://other.example.test" },
+    });
+    expect(crossOriginClaim.status).toBe(403);
   });
 
-  it.each(STAFF_ROUTES)("drills $method $path including a real human control", async ({ method, path, action }) => {
+  it.each(STAFF_ROUTES)("drills $method $path including a real human control", async ({ action, path }) => {
     const orderId = await seedOrder(t.sql, { lines: 1 });
     await pay(t.sql, orderId);
     const body = action === "orders.erase" ? { customerId: await seedCustomer(t.sql) }
-      : action === "print.cancel" ? { id: uid("print") } : { orderId, filename: "card.png" };
+      : action === "print.cancel" ? { id: uid("print") }
+        : action === "print.claim" ? {} : { orderId, filename: "card.png" };
     const direct = t.open({});
     try {
       const result = await runAgentDenialDrill({
         database: direct, action, createHandler: http.withGuard,
-        createRequest: () => new Request(ORIGIN + path, method === "GET" ? {} : post(body)),
+        createRequest: () => new Request(ORIGIN + path, post(body)),
       });
       expect(result.denied).toEqual(expect.arrayContaining(["agent with a session", "no identity", "disabled person"]));
       if (action === "orders.erase") expect(result.denied).toContain("person without the role");

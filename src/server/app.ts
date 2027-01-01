@@ -5,7 +5,7 @@ import {
 } from "../auth/index.js";
 import { json } from "../auth/principal.js";
 import {
-  customers, emailAddressHmac, orders, type PlaneCDatabase, type PlaneCTransaction,
+  customers, DatabaseBusyError, emailAddressHmac, orders, type PlaneCDatabase, type PlaneCTransaction,
   PostgresMailWebhookStore, PostgresOrderCommands, PostgresPrintStore, PostgresWebhookInbox, safeDbError, writeAudit,
 } from "../db/index.js";
 import { readFencedOrder } from "../db/deletion-store.js";
@@ -23,7 +23,7 @@ export const STAFF_ROUTES = [
   { method: "POST", path: "/api/staff/media-links/playback", action: "media.playback" },
   { method: "POST", path: "/api/staff/media-links/print", action: "media.print" },
   { method: "POST", path: "/api/staff/orders/erase", action: "orders.erase" },
-  { method: "GET", path: "/api/staff/print-jobs/next", action: "print.claim" },
+  { method: "POST", path: "/api/staff/print-jobs/next", action: "print.claim" },
   { method: "POST", path: "/api/staff/print-jobs/cancel", action: "print.cancel" },
 ] as const satisfies readonly { method: string; path: string; action: ActionName }[];
 
@@ -104,11 +104,15 @@ async function input<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
 const notFound = () => json({ error: "not_found" }, 404);
 const unavailable = () => json({ error: "unavailable" }, 503);
 
-function failure(error: unknown): Response {
+function failure(error: unknown, route: string): Response {
   if (error instanceof BodyTooLarge) return json({ error: "body_too_large" }, 413);
   if (error instanceof BadRequest || error instanceof StripeSignatureError || error instanceof WrongStripeModeError ||
-      error instanceof UnexpectedEventShapeError || error instanceof MailWebhookError) return json({ error: "bad_request" }, 400);
-  if (error instanceof StripeApiError || error instanceof PortError) return unavailable();
+      error instanceof MailWebhookError) return json({ error: "bad_request" }, 400);
+  if (error instanceof UnexpectedEventShapeError) {
+    console.error(JSON.stringify({ event: "plane_c_error", route, code: "unexpected_event_shape" }));
+    return json({ error: "unexpected_event_shape" }, 500);
+  }
+  if (error instanceof StripeApiError || error instanceof PortError || error instanceof DatabaseBusyError) return unavailable();
   if (error instanceof CheckoutError) {
     if (error.code === "order_not_found") return notFound();
     if (error.code === "order_not_payable" || error.code === "checkout_window_closed") return json({ error: error.code }, 409);
@@ -121,8 +125,11 @@ function failure(error: unknown): Response {
   if (["order_not_active", "media_order_ineligible", "media_edition_restricted", "media_card_ineligible"].includes(constraint ?? "")) {
     return json({ error: "media_refused" }, 403);
   }
-  if (sqlState === "40001") return unavailable();
-  // Includes MailWebhookStoreError. Never echo an upstream exception or payload.
+  if (sqlState === "40001" || sqlState === "55P03") return unavailable();
+  // Includes MailWebhookStoreError. Log only safe metadata, never payloads, headers, or messages.
+  console.error(JSON.stringify({
+    event: "plane_c_error", route, error: error instanceof Error ? error.name : "unknown", sqlState, constraint,
+  }));
   return json({ error: "internal" }, 500);
 }
 
@@ -175,6 +182,7 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
           job = await store.claimNextPrintJob({
             leaseOwner: person.userId, leaseMs: 300_000,
             onSkipped: (id, constraint) => skipped.push({ id, constraint }),
+            onClaimed: (tx, row) => writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "print_job", id: row.id } }),
           });
         } catch (error) {
           // At the scan limit the store reports the last skip, then throws that eligibility refusal.
@@ -189,7 +197,19 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
       }
       case "print.cancel": {
         const job = await input(request, cancelInput);
-        return json({ canceled: await new PostgresPrintStore(database, authorize).cancelPrintJob(job) });
+        let previousStatus: string | undefined;
+        const canceled = await new PostgresPrintStore(database, authorize).cancelPrintJob({
+          ...job,
+          onCanceled: (tx, jobId, status) => {
+            previousStatus = status;
+            return writeAudit(tx, {
+              action, actor, outcome: "allowed", target: { type: "print_job", id: jobId },
+            });
+          },
+        });
+        const vendorCancellationNeeded = canceled && previousStatus !== undefined &&
+          ["submitting", "accepted", "in_production", "shipped"].includes(previousStatus);
+        return json({ canceled, ...(canceled && previousStatus ? { previousStatus, vendorCancellationNeeded } : {}) });
       }
     }
   }, fresh ? { maxSessionAgeSeconds: FRESH_SESSION_MINUTES * 60 } : {});
@@ -239,15 +259,17 @@ export function createPlaneCHandler(deps: PlaneCDeps): Handler {
   for (const { method, path, action } of STAFF_ROUTES) route(method, path, staffHandler(deps, action));
 
   return async (request) => {
+    let routePath = "/";
     try {
       const { pathname } = new URL(request.url);
+      routePath = pathname;
       if (pathname.startsWith("/api/auth/")) return await auth.handler(request);
       const match = routes.get(pathname);
       if (!match) return notFound();
       if (request.method !== match.method) return json({ error: "method_not_allowed" }, 405, { allow: match.method });
       return await match.run(request);
     } catch (error) {
-      return failure(error);
+      return failure(error, routePath);
     }
   };
 }

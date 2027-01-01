@@ -1,12 +1,15 @@
+import { realpathSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { pipeline } from "node:stream/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { AuthConfigError } from "../auth/config.js";
 import { createPlaneCAuth, type Handler } from "../auth/index.js";
 import { json } from "../auth/principal.js";
 import { PlaneCDatabase } from "../db/client.js";
+import { DatabaseUsageError } from "../db/errors.js";
 import { createStripeApi, MAX_WEBHOOK_BODY_BYTES } from "../stripe/index.js";
 import { BodyTooLarge, createPlaneCHandler, readBounded } from "./app.js";
-import { serverConfigFromEnv } from "./config.js";
+import { ServerConfigError, serverConfigFromEnv } from "./config.js";
 
 async function adapt(message: IncomingMessage, origin: string): Promise<Request> {
   const { method, url } = message;
@@ -66,10 +69,12 @@ async function start() {
     const server = createPlaneCServer(handler, config.auth.origin);
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(config.port, () => {
+      const onListening = () => {
         server.off("error", reject);
         resolve();
-      });
+      };
+      if (config.host) server.listen(config.port, config.host, onListening);
+      else server.listen(config.port, onListening);
     });
     const shutdown = () => {
       process.off("SIGTERM", shutdown);
@@ -77,22 +82,39 @@ async function start() {
       const deadline = setTimeout(() => server.closeAllConnections(), 30_000);
       server.close(() => {
         clearTimeout(deadline);
-        void closePools().then((results) => {
-          if (results.some(({ drained }) => !drained)) process.exitCode = 1;
-        });
+        void closePools().then(
+          (results) => {
+            if (results.some(({ drained }) => !drained)) process.exitCode = 1;
+          },
+          () => { process.exitCode = 1; },
+        );
       });
     };
     process.on("SIGTERM", shutdown);
     process.on("SIGINT", shutdown);
   } catch (error) {
-    await closePools();
+    await closePools().catch(() => {});
     throw error;
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  void start().catch(() => {
-    console.error("Plane C could not start");
+function isDirectEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entry);
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+}
+
+if (isDirectEntry()) {
+  void start().catch((error: unknown) => {
+    if (error instanceof ServerConfigError || error instanceof AuthConfigError || error instanceof DatabaseUsageError) {
+      console.error(`Plane C could not start: ${error.name}: ${error.message}`);
+    } else {
+      console.error("Plane C could not start");
+    }
     process.exitCode = 1;
   });
 }

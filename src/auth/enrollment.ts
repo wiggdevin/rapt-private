@@ -65,7 +65,10 @@ export async function isInviteReplaced(db: PlaneCQueryable, token: string, userI
   return !!cancelled;
 }
 
-/** Spends an invite. One UPDATE, so exactly one of several concurrent attempts gets true. */
+/**
+ * Spends an invite. One UPDATE, so exactly one of several concurrent attempts gets true.
+ * Assumes a standalone queryable (`database.db`), not an outer transaction without a savepoint.
+ */
 export async function consumeInvite(db: PlaneCQueryable, token: string, userId: string, credentialID: string): Promise<boolean> {
   const rows = await db
     .update(authEnrollmentInvites)

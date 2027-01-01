@@ -177,8 +177,9 @@ export class StripeInboxProcessor {
       if (attempt >= this.options.stuckAfterAttempts) report.stuck.push({ eventId: event.eventId, attempt, failure });
       return;
     }
+    const laneInbox = lane === "restricting" ? this.restricting.inbox : this.inbox;
     const taken = await this.call(() =>
-      outcome === "withdrawn" ? this.restricting.inbox.moveToAccounting(claimed) : this.inbox.complete(claimed, outcome),
+      outcome === "withdrawn" ? this.restricting.inbox.moveToAccounting(claimed) : laneInbox.complete(claimed, outcome),
     );
     if (!taken) report.leaseLost += 1;
     else if (outcome === "withdrawn") return;
