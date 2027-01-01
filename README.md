@@ -62,6 +62,7 @@ clock. It never overlaps itself, and one that fails or hangs does not hold up th
 | `sign-in-cleanup` | 1 h | 3 h | Removes [expired sign-in rows](docs/db/auth.md) |
 | `cards-make` | 5 s | 5 min | Makes the [cards of paid orders](docs/db/cards.md#cards-of-a-paid-order), still off. Only with `CARD_MASTER_KEY` |
 | `cards-switch-on` | 5 s | 5 min | Records those cards in the ledger, switches them on and queues the confirmation mail. Not connected yet |
+| `cards-print` | 5 s | 5 min | Draws the [artwork of each card](docs/db/print.md#artwork), has it checked and queues the print job. Not connected yet |
 | `mail-send` | 5 s | 15 min | Sends the [queued mail](docs/mailer/mailer.md#the-worker). Only with `RESEND_API_KEY` |
 | `mail-expire` | 1 h | 3 h | Cancels mail that nobody sent for 8 days, also without `RESEND_API_KEY`, because each row holds an address |
 | `orders-abandoned` | 1 h | 3 h | Cancels [shop orders that nobody paid](docs/db/orders.md) for 15 days |

@@ -19,8 +19,9 @@ are out of scope.
 3. **It does not rely on cancelling jobs.** It asks for that and does not wait. A job that keeps running is stopped by
    the fence.
 4. **Uploads are fenced.** A grant is for one key, `staging/<order>/<generation>/<attempt>`, with an expiry that storage
-   enforces. Only a promotion moves a file to `orders/<order>/`. It needs an ACTIVE order at the current generation and
-   the ETag of the object that was checked. If that object was replaced, storage refuses the copy.
+   enforces. Only a registered promotion puts a file under `orders/<order>/`, and it needs an ACTIVE order at the current
+   generation. `promoteStagingToFinal` copies an upload, and needs the ETag of the object that was checked: if that object
+   was replaced, storage refuses the copy. `writeFinalFile` is for files that we make ourselves, such as print artwork.
 5. **It sweeps twice,** at the start and after the horizon. The second sweep also waits for every registered promotion.
 6. **Only a complete, empty listing is proof.** The answer to a delete is not.
 7. **FINAL means everything is gone:** our own storage was listed empty after the horizon, and every external copy is

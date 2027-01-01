@@ -1,3 +1,4 @@
+export * from "./schema/artwork.js";
 export * from "./schema/audit.js";
 export * from "./schema/auth.js";
 export * from "./schema/cards.js";

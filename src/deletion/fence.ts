@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { MediaBucket, StoredMedia, SweepableBucket } from "./bucket.js";
 import { effectiveHorizonMs, resolveHorizonLimits, type DeletionHorizonLimits } from "./horizon.js";
 import {
@@ -23,6 +22,7 @@ import type {
   SweepResultRefusal,
   SweepTicket,
 } from "./ports.js";
+import { pauseLonger, writeFinalFile, type PauseAfter } from "./promotion.js";
 
 export * from "./bucket.js";
 export * from "./horizon.js";
@@ -30,6 +30,7 @@ export { finalPrefixFor, mediaPrefixesFor, stagingKeyFor, stagingPrefixFor, temp
 export * from "./memory.js";
 export * from "./memory-bucket.js";
 export * from "./ports.js";
+export { PromotionReleaseError, writeFinalFile } from "./promotion.js";
 export { isSendableDeletionReceipt, type SendableDeletionReceipt } from "./receipts.js";
 
 export interface FenceBuckets {
@@ -53,10 +54,8 @@ export interface DeletionFenceOptions {
   /** Told about a failed cancellation. The deletion goes on without it, also if this throws. */
   onCancelFailure?: (error: unknown) => void;
   /** Waits before the release of a promotion is tried again. `failures` counts from 1. For tests. */
-  pauseAfter?: (failures: number) => Promise<void>;
+  pauseAfter?: PauseAfter;
 }
-
-const RELEASE_TRIES = 3;
 
 export type PromotionRefusal =
   | FenceRefusal
@@ -80,26 +79,6 @@ export class DeletionNotReadyError extends Error {
   ) {
     super(`The deletion of order ${orderId} cannot go on yet: ${code}`, options);
     this.name = "DeletionNotReadyError";
-  }
-}
-
-/**
- * The store did not confirm the release of a promotion, so it may still hold the second sweep back. Another promotion does
- * not release it: call `store.releasePromotion(orderId, promotionId)` once the store answers again.
- */
-export class PromotionReleaseError extends Error {
-  constructor(
-    readonly orderId: string,
-    readonly promotionId: string,
-    /** Whether the file was copied. Null if storage gave no answer. */
-    readonly copied: boolean | null,
-    /** What failed before the release: the registration or the copy. Undefined if neither did. */
-    readonly operationError: unknown,
-    options: ErrorOptions,
-  ) {
-    const copy = copied === null ? "may have been copied" : copied ? "was copied" : "was not copied";
-    super(`The release of promotion ${promotionId} of order ${orderId} failed. The file ${copy}.`, options);
-    this.name = "PromotionReleaseError";
   }
 }
 
@@ -141,7 +120,7 @@ export class RaceFreeDeletionFence {
   private readonly media: MediaBucket;
   private readonly allBuckets: readonly SweepableBucket[];
   private readonly cancellation: Readonly<Pick<DeletionFenceOptions, "jobs" | "onCancelFailure">>;
-  private readonly pauseAfter: (failures: number) => Promise<void>;
+  private readonly pauseAfter: PauseAfter;
 
   constructor(
     { media, others }: FenceBuckets,
@@ -153,7 +132,7 @@ export class RaceFreeDeletionFence {
     this.media = media;
     this.allBuckets = Object.freeze([media, ...others]);
     this.cancellation = Object.freeze(cancellation);
-    this.pauseAfter = pauseAfter ?? ((failures) => new Promise((resolve) => setTimeout(resolve, failures * 200)));
+    this.pauseAfter = pauseAfter ?? pauseLonger;
   }
 
   async registerActiveOrder(orderId: string): Promise<FencedOrderRecord> {
@@ -193,37 +172,12 @@ export class RaceFreeDeletionFence {
     if (!isExactEtag(verifiedEtag)) return { promoted: false, reason: "unverified_source" };
 
     const finalKey = `${finalPrefixFor(orderId)}${finalFilename}`;
-    const promotionId = randomUUID();
-    let copied: boolean | null = false;
-    let operationError: unknown;
-    // Inside the `try`: if the answer to the registration is lost, it may still have been stored.
-    try {
-      const registered = await this.store.registerPromotion({ orderId, generation, promotionId, finalKey });
-      if (!registered.ok) return { promoted: false, reason: registered.reason };
-      copied = null;
-      const copy = await this.media.copyObject(stagingKey, finalKey, { sourceEtag: verifiedEtag });
-      copied = copy.copied;
-      return copy.copied ? { promoted: true } : { promoted: false, reason: copy.reason };
-    } catch (error) {
-      operationError = error;
-      throw error;
-    } finally {
-      await this.release(orderId, promotionId, copied, operationError);
-    }
-  }
-
-  /** The same id each time, so it does not matter whether a try that failed was stored. */
-  private async release(orderId: string, promotionId: string, copied: boolean | null, operationError: unknown): Promise<void> {
-    for (let failures = 1; ; failures++) {
-      try {
-        return await this.store.releasePromotion(orderId, promotionId);
-      } catch (cause) {
-        if (failures === RELEASE_TRIES) {
-          throw new PromotionReleaseError(orderId, promotionId, copied, operationError, { cause });
-        }
-      }
-      await this.pauseAfter(failures);
-    }
+    const written = await writeFinalFile(
+      this.store, { orderId, generation, finalKey },
+      () => this.media.copyObject(stagingKey, finalKey, { sourceEtag: verifiedEtag }), this.pauseAfter,
+    );
+    if (!written.ok) return { promoted: false, reason: written.reason };
+    return written.result.copied ? { promoted: true } : { promoted: false, reason: written.result.reason };
   }
 
   /**

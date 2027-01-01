@@ -18,6 +18,7 @@
     { "idx": 15, "tag": "0015_storefront_orders" },
     { "idx": 16, "tag": "0016_stripe_sweep_cursor" },
     { "idx": 17, "tag": "0017_cards_never_on" },
-    { "idx": 18, "tag": "0018_qa_stores" }
+    { "idx": 18, "tag": "0018_qa_stores" },
+    { "idx": 19, "tag": "0019_print_artworks" }
   ]
 }

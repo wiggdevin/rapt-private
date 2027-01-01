@@ -41,18 +41,20 @@ export class PostgresPrintStore {
     });
   }
 
-  /** Insert the job and all card bindings atomically. The line guard locks parents before the queued job. */
-  async enqueuePrintJob(input: NewJob): Promise<void> {
+  /** Insert the job and all card bindings atomically. The line guard locks parents before the queued job.
+   * `within` is for a caller that has other rows to write with it, and that checks access itself. */
+  async enqueuePrintJob(input: NewJob, within?: PlaneCTransaction): Promise<void> {
     const { id, orderId, orderGeneration, vendor, idempotencyKey, fulfillmentMode, costCents, nextAttemptAt, items } = structuredClone(input);
     if (!items.length) throw new DatabaseUsageError("A print job needs at least one card");
     const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
     const lines = items.map(({ orderItemId, copyId, artworkSha256 }) => ({
       printJobId: id, orderId, orderItemId, copyId, artworkSha256,
     })).sort((a, b) => compareText(a.orderItemId, b.orderItemId) || compareText(a.copyId, b.copyId));
-    await this.unit(async (tx) => {
+    const add = async (tx: PlaneCTransaction) => {
       await tx.insert(jobs).values({ id, orderId, orderGeneration, vendor, idempotencyKey, fulfillmentMode, costCents, nextAttemptAt });
       await tx.insert(printJobItems).values(lines);
-    });
+    };
+    await (within ? add(within) : this.unit(add));
   }
 
   /**
