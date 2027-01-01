@@ -18,6 +18,8 @@ const HOUR = 60 * MINUTE;
 const IDS_IN_A_LINE = 50;
 /** Stripe can list an event a little after the time it gives for it. */
 const LISTED_LATE_SECONDS = 60 * 60;
+/** Further apart than this, one of the two clocks is wrong, and the cursor could move past what was never looked at. */
+const CLOCKS_APART_SECONDS = 5 * 60;
 /** Stripe keeps its events for 30 days. */
 const STRIPE_KEEPS_SECONDS = 30 * 24 * 60 * 60;
 
@@ -44,6 +46,8 @@ export interface WorkerDeps extends StripeDeps {
   events: StripeEventsApi;
   config: StripeDeps["config"] & { livemode: boolean; sessionIdleMinutes: number };
   clock?: Clock;
+  /** Unix seconds on a second clock. The database's, unless a test gives another. */
+  databaseNow?: () => Promise<number>;
   sweep?: SweepOptions;
 }
 
@@ -92,29 +96,42 @@ function drainJob(processor: StripeInboxProcessor, lane: InboxLane): Job {
   };
 }
 
-function sweepJob({ database, events, config, clock = systemClock, sweep: options }: WorkerDeps): Job {
-  const cursor = new PostgresSweepCursor(database);
+function sweepJob({ database, restricting, events, config, clock = systemClock, databaseNow, sweep: options }: WorkerDeps): Job {
+  // On the refunds' pool, as all that a missed refund has to pass. Only missed payments go over the other one.
+  const cursor = new PostgresSweepCursor(restricting);
+  const secondClock = databaseNow ?? (() => cursor.now());
   const sweep = new StripeEventSweep({
-    livemode: config.livemode, inbox: new PostgresWebhookInbox(database), stripe: events, clock,
+    livemode: config.livemode, stripe: events, clock,
+    inbox: new PostgresWebhookInbox(database), restrictingInbox: new PostgresWebhookInbox(restricting),
     options: { callTimeoutMs: config.callTimeoutMs, ...options },
   });
   return {
     name: "stripe-sweep", everyMs: HOUR, overdueAfterMs: 3 * HOUR,
     async run(signal) {
-      const start = Math.floor(clock.now().getTime() / 1000);
-      const read = await cursor.read();
-      // Stripe no longer has some of what was missed. It has to be looked up by hand, so say it also if the rest is fine.
-      const gap = read !== null && start - read > STRIPE_KEEPS_SECONDS ? { lostBefore: start - STRIPE_KEEPS_SECONDS, lostFrom: read } : {};
+      const other = await secondClock();
+      const own = Math.floor(clock.now().getTime() / 1000);
+      if (!(Math.abs(own - other) <= CLOCKS_APART_SECONDS)) throw new JobFailure({ failure: "clocks_differ", aheadBySeconds: own - other });
+      const start = Math.min(own, other);
+      const oldest = start - STRIPE_KEEPS_SECONDS;
+      const place = await cursor.read();
+      const read = place?.nextFrom ?? null;
+      // Stripe no longer has some of what was missed. It has to be looked up by hand, so every run says it until that is done.
+      const gap = read !== null && read < oldest ? { lostFrom: read, lostBefore: oldest } : null;
+      const lost = gap && place?.lost
+        ? { lostFrom: Math.min(gap.lostFrom, place.lost.lostFrom), lostBefore: Math.max(gap.lostBefore, place.lost.lostBefore) }
+        : gap ?? place?.lost;
       try {
-        // A clock that was set back must not make the sweep refuse its own cursor.
-        const report = await sweep.run({ from: read === null ? null : Math.min(read, start), signal });
-        await cursor.advance(read, start - LISTED_LATE_SECONDS);
-        return orNothing({ ...gap, ...(report.replayed.length > 0 ? sweepFacts(report) : {}) });
+        // Without a cursor nobody knows what was looked at, so it is all that Stripe has. A clock that was set back
+        // must not make the sweep refuse its own cursor.
+        const report = await sweep.run({ from: Math.min(read ?? oldest, start), signal });
+        await cursor.advance(read, start - LISTED_LATE_SECONDS, gap);
+        return { ...lost, ...sweepFacts(report) };
       } catch (error) {
         if (!(error instanceof SweepIncompleteError)) throw error;
-        const facts = { failure: error.failures[0], failures: error.failures, ...gap, ...sweepFacts(error.report) };
+        const facts = { failure: error.failures[0], failures: error.failures, ...lost, ...sweepFacts(error.report) };
         try {
-          await cursor.holdAt(error.nextFrom);
+          // No cursor already means everything that Stripe has.
+          if (read !== null) await cursor.holdAt(error.nextFrom);
         } catch (cause) {
           throw new JobFailure({ ...facts, cursor: describeError(cause) });
         }

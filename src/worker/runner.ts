@@ -44,9 +44,14 @@ interface State {
   job: Job;
   timer: NodeJS.Timeout | undefined;
   running: Promise<void> | null;
+  /** On the steady clock. */
   lastSuccessMs: number | null;
+  lastSuccessAt: string | null;
   failuresInARow: number;
 }
+
+/** Milliseconds on a clock that nobody can set. The other one is only for what people read. */
+const steadyMs = (): number => performance.now();
 
 /**
  * Runs each job on its own clock. A job never overlaps itself, and one that fails or hangs does not
@@ -64,13 +69,14 @@ export class JobRunner {
     private readonly describeError: (error: unknown) => JobFacts,
   ) {
     if (new Set(jobs.map(({ name }) => name)).size !== jobs.length) throw new Error("Two jobs have the same name");
-    this.states = jobs.map((job) => ({ job, timer: undefined, running: null, lastSuccessMs: null, failuresInARow: 0 }));
+    this.states = jobs.map((job) => ({ job, timer: undefined, running: null, lastSuccessMs: null, lastSuccessAt: null, failuresInARow: 0 }));
   }
 
   /** Every job runs at once, then in its own rhythm. */
   start(): void {
     if (this.startedMs !== null) throw new Error("The worker was already started");
-    this.startedMs = Date.now();
+    if (this.stopping.signal.aborted) throw new Error("The worker was already stopped");
+    this.startedMs = steadyMs();
     for (const state of this.states) this.begin(state);
   }
 
@@ -91,11 +97,11 @@ export class JobRunner {
   }
 
   health(): { ok: boolean; jobs: Record<string, JobHealth> } {
-    const now = Date.now();
-    const jobs = this.states.map(({ job, running, lastSuccessMs, failuresInARow }): [string, JobHealth] => [job.name, {
+    const now = steadyMs();
+    const jobs = this.states.map(({ job, running, lastSuccessMs, lastSuccessAt, failuresInARow }): [string, JobHealth] => [job.name, {
       overdue: now - (lastSuccessMs ?? this.startedMs ?? now) > job.overdueAfterMs,
       running: running !== null,
-      lastSuccessAt: lastSuccessMs === null ? null : new Date(lastSuccessMs).toISOString(),
+      lastSuccessAt,
       failuresInARow,
     }]);
     const ok = this.startedMs !== null && !this.stopping.signal.aborted && jobs.every(([, { overdue }]) => !overdue);
@@ -103,12 +109,17 @@ export class JobRunner {
   }
 
   private begin(state: State): void {
-    const startedMs = Date.now();
-    state.running = this.runOnce(state).finally(() => {
+    if (this.stopping.signal.aborted) return;
+    const startedMs = steadyMs();
+    // Before the job begins, because it may stop the worker itself, and that has to wait for it.
+    let ended = (): void => undefined;
+    state.running = new Promise((resolve) => (ended = resolve));
+    void this.runOnce(state).then(() => {
       state.running = null;
+      ended();
       if (this.stopping.signal.aborted) return;
       const next = startedMs + waitMs(state.job.everyMs, state.failuresInARow);
-      state.timer = setTimeout(() => this.begin(state), Math.max(0, next - Date.now()));
+      state.timer = setTimeout(() => this.begin(state), Math.max(0, next - steadyMs()));
     });
   }
 
@@ -119,7 +130,8 @@ export class JobRunner {
     try {
       const facts = await job.run(signal);
       state.failuresInARow = 0;
-      state.lastSuccessMs = Date.now();
+      state.lastSuccessMs = steadyMs();
+      state.lastSuccessAt = new Date().toISOString();
       if (facts) this.write({ job: job.name, ok: true, ...facts });
     } catch (error) {
       state.failuresInARow += 1;

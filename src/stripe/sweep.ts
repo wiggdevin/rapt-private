@@ -135,6 +135,8 @@ function newPageCheck(types: readonly HandledEventType[]): (page: StripeEventPag
   };
 }
 
+type SweepInbox = Pick<WebhookInbox, "insertIfNew" | "ensurePending">;
+
 /** One run on its way. */
 interface Run {
   createdFrom: number;
@@ -155,7 +157,8 @@ interface Run {
  */
 export class StripeEventSweep {
   private readonly livemode: boolean;
-  private readonly inbox: Pick<WebhookInbox, "insertIfNew" | "ensurePending">;
+  private readonly inbox: SweepInbox;
+  private readonly restrictingInbox: SweepInbox;
   private readonly stripe: StripeEventsApi;
   private readonly clock: Clock;
   private readonly options: z.output<typeof SweepOptionsSchema>;
@@ -163,13 +166,16 @@ export class StripeEventSweep {
   constructor(deps: {
     /** True in production. Nothing from the other mode is stored. */
     livemode: boolean;
-    inbox: Pick<WebhookInbox, "insertIfNew" | "ensurePending">;
+    inbox: SweepInbox;
+    /** For refunds and disputes, with a pool of its own, so that they do not wait behind payments. */
+    restrictingInbox?: SweepInbox;
     stripe: StripeEventsApi;
     clock?: Clock;
     options?: SweepOptions;
   }) {
     this.livemode = deps.livemode;
     this.inbox = deps.inbox;
+    this.restrictingInbox = deps.restrictingInbox ?? deps.inbox;
     this.stripe = deps.stripe;
     this.clock = deps.clock ?? systemClock;
     this.options = SweepOptionsSchema.parse(deps.options ?? {});
@@ -264,7 +270,9 @@ export class StripeEventSweep {
 
     const { eventId, type: eventType, createdAt } = event;
     try {
-      const stored = await this.call(() => storeEvent(this.inbox, event));
+      // The whole first pass, or an accounting event that cannot be stored would hold up the refunds after it.
+      const inbox = event.facts.kind === "checkout_session" ? this.inbox : this.restrictingInbox;
+      const stored = await this.call(() => storeEvent(inbox, event));
       if (stored === "inserted") report.replayed.push({ eventId, eventType, createdAt });
       return true;
     } catch (error) {

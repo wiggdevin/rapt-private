@@ -99,6 +99,39 @@ describe("job runner", () => {
     expect(runs).toBe(2);
   });
 
+  it("goes by a clock that nobody can set", async () => {
+    let good = 0;
+    let fine = true;
+    const { runner } = open(job("a", async () => { if (!fine) throw new Error(); good += 1; return null; }));
+    await vi.advanceTimersByTimeAsync(SECOND);
+    vi.setSystemTime(new Date("2027-01-19T12:00:00Z"));
+    await vi.advanceTimersByTimeAsync(5 * SECOND);
+    expect(good).toBe(2);
+    fine = false;
+    vi.setSystemTime(new Date("2027-01-18T12:00:00Z"));
+    await vi.advanceTimersByTimeAsync(2 * MINUTE + 10 * SECOND);
+    expect(runner.health()).toMatchObject({ ok: false, jobs: { a: { overdue: true, lastSuccessAt: "2027-01-19T12:00:04.000Z" } } });
+    fine = true;
+    vi.setSystemTime(new Date("2027-02-20T12:00:00Z"));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(runner.health().ok).toBe(true);
+  });
+
+  it("starts nothing after it was told to stop, and waits for a job that stops it itself", async () => {
+    let runs = 0;
+    const early = new JobRunner([job("a", async () => { runs += 1; return null; })], () => undefined, describeError);
+    expect(await early.stop(SECOND)).toBe(true);
+    expect(() => early.start()).toThrow("already stopped");
+    let stopped: Promise<boolean> | undefined;
+    const own: JobRunner = new JobRunner([
+      job("stops", () => { stopped = own.stop(SECOND); return never(); }), job("after", async () => { runs += 1; return null; }),
+    ], () => undefined, describeError);
+    own.start();
+    await vi.advanceTimersByTimeAsync(SECOND);
+    expect(await stopped).toBe(false);
+    expect(runs).toBe(0);
+  });
+
   it("tells running jobs to stop, waits for them, and gives up after the grace period", async () => {
     const { runner } = open(job("polite", (signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(null)))));
     expect(await runner.stop(SECOND)).toBe(true);
