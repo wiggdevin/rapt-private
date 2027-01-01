@@ -13,6 +13,7 @@
     { "idx": 10, "tag": "0010_print" },
     { "idx": 11, "tag": "0011_media" },
     { "idx": 12, "tag": "0012_email_outbox" },
-    { "idx": 13, "tag": "0013_crm_content" }
+    { "idx": 13, "tag": "0013_crm_content" },
+    { "idx": 14, "tag": "0014_hardening" }
   ]
 }

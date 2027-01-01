@@ -520,7 +520,8 @@ describeWithDatabase("the guards of a deletion against a faulty application", (t
       // Each read is 1 ms earlier than the one before.
       await t.sql.query("create temporary sequence reads");
       await t.sql.query(`create or replace function rapt_deletion_clock() returns timestamptz language sql volatile
-        as $$ select now - nextval('pg_temp.reads') * interval '1 ms' + interval '1 ms' from test_clock $$`);
+        set search_path = pg_catalog, pg_temp
+        as $$ select now - nextval('pg_temp.reads') * interval '1 ms' + interval '1 ms' from public.test_clock $$`);
       const { rows } = await t.sql.query(
         `update order_fences set deletion_state = 'DELETING', order_generation = 2, deletion_started_at = $1, horizon_expires_at = $1
           where order_id = 'one-read' returning deletion_started_at, horizon_expires_at`,
