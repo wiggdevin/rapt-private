@@ -6,8 +6,10 @@ import { DatabaseConfigError, DatabaseUsageError } from "../db/errors.js";
 import { ServerConfigError } from "../server/config.js";
 import { isDirectEntry } from "../server/entry.js";
 import { createCardKeys } from "../cards/keys.js";
+import type { CardLedgerPort } from "../cards/ledger.js";
+import type { CardWork } from "./cards.js";
 import { createStripeApi, createStripeEventsApi } from "../stripe/index.js";
-import { workerConfigFromEnv } from "./config.js";
+import { workerConfigFromEnv, type WorkerConfig } from "./config.js";
 import { createWorkerJobs, describeError } from "./jobs.js";
 import { JobRunner, type WorkerLog } from "./runner.js";
 
@@ -26,8 +28,21 @@ export function createHealthServer(runner: Pick<JobRunner, "health">): Server {
 
 const logLine: WorkerLog = (line) => console.log(JSON.stringify({ at: new Date().toISOString(), ...line }));
 
-async function start(): Promise<void> {
+/** What this package cannot build itself. Whoever has it starts the worker with `runWorker`. */
+export interface Connections {
+  ledger?: CardLedgerPort;
+}
+
+/** Cards stay off without the ledger. There is no source of card fronts yet, so none are printed either. */
+export function cardWorkOf({ cardMasterKey }: Pick<WorkerConfig, "cardMasterKey">, { ledger }: Connections): CardWork | undefined {
+  if (cardMasterKey) return { keys: createCardKeys(cardMasterKey), ledger };
+  if (ledger) throw new ServerConfigError("CARD_MASTER_KEY is required with the ledger");
+  return undefined;
+}
+
+async function start(connections: Connections): Promise<void> {
   const config = workerConfigFromEnv();
+  const cards = cardWorkOf(config, connections);
   const { livemode } = config;
   const database = new PlaneCDatabase(config.connection, { ...config.pool, applicationName: "rapt-worker" });
   const restricting = new PlaneCDatabase(config.connection, { ...config.restrictingPool, applicationName: "rapt-worker-restricting" });
@@ -37,8 +52,7 @@ async function start(): Promise<void> {
       database, restricting, config,
       stripe: createStripeApi({ apiKey: config.apiKey, livemode }),
       events: createStripeEventsApi({ apiKey: config.sweepApiKey, livemode }),
-      // The coordinator is not connected yet, so cards stay off. There is no source of card fronts either, so none are printed.
-      ...(config.cardMasterKey && { cards: { keys: createCardKeys(config.cardMasterKey) } }),
+      ...(cards && { cards }),
       ...(config.mail && { mail: config.mail }),
     });
     const runner = new JobRunner(jobs, logLine, describeError);
@@ -68,10 +82,15 @@ async function start(): Promise<void> {
   }
 }
 
-if (isDirectEntry(import.meta.url)) {
-  void start().catch((error: unknown) => {
+/** Runs until a signal to stop. A failure to start is printed without details that could hold a secret, and sets the exit code. */
+export async function runWorker(connections: Connections = {}): Promise<void> {
+  try {
+    await start(connections);
+  } catch (error) {
     const named = [ServerConfigError, AuthConfigError, DatabaseConfigError, DatabaseUsageError].some((known) => error instanceof known);
     console.error(named ? `The worker could not start: ${(error as Error).name}: ${(error as Error).message}` : "The worker could not start");
     process.exitCode = 1;
-  });
+  }
 }
+
+if (isDirectEntry(import.meta.url)) void runWorker();

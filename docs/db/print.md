@@ -117,7 +117,7 @@ day after three weeks. It never stops by itself, and the printer does not call u
 day late after three weeks, and the date in the mail is when we heard.
 
 - `status` only goes forward. If the printer stopped the order on its own, the job ends as `cancelled` and `orders-waiting` names the order.
-- An order that left without a parcel to tell of is not `shipped` yet. We go on asking, and `attention` is `unknown_status`.
+- An order that left without a parcel to tell of is not `shipped` yet. We go on asking, and `attention` is `unknown_status` unless the printer names a problem.
 - `attention` is one of a fixed list. It outlives the address, so it never holds the printer's own text.
 - Each parcel has an id made from the job and the printer's own id for it. The same parcel gives the same id
   at every look, so the buyer gets one `card_shipped` mail for it. What the carrier adds later is stored and sends no second mail.

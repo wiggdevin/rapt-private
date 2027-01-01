@@ -1,0 +1,33 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cardWorkOf, runWorker } from "../../src/worker/index.js";
+
+const ledger = { record: async () => {} };
+const cardMasterKey = Buffer.alloc(32, 2);
+let printed: unknown[][];
+
+beforeEach(() => {
+  printed = [];
+  vi.spyOn(console, "error").mockImplementation((...line) => void printed.push(line));
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  process.exitCode = undefined;
+});
+
+it("makes cards with a key, and switches them on only with the ledger", () => {
+  expect(cardWorkOf({ cardMasterKey: null }, {})).toBeUndefined();
+  expect(cardWorkOf({ cardMasterKey }, {})).toMatchObject({ keys: {}, ledger: undefined });
+  expect(cardWorkOf({ cardMasterKey }, { ledger })?.ledger).toBe(ledger);
+  // Orders would wait for cards that nobody makes.
+  expect(() => cardWorkOf({ cardMasterKey: null }, { ledger })).toThrow("CARD_MASTER_KEY");
+});
+
+it("says by name what is missing, and never a value", async () => {
+  vi.stubEnv("STRIPE_LIVEMODE", "secret-value");
+  await expect(runWorker({ ledger })).resolves.toBeUndefined();
+  expect(process.exitCode).toBe(1);
+  expect(printed).toHaveLength(1);
+  expect(String(printed[0])).toMatch(/^The worker could not start: ServerConfigError: .*STRIPE_LIVEMODE/);
+  expect(String(printed[0])).not.toContain("secret-value");
+});
