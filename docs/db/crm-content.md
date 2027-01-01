@@ -31,11 +31,19 @@ first is covered by the retried sweep. When erasure commits first, a retry sees
 the erased buyer or digest. Child writes also lock the contact.
 
 Erasure cancels live deliveries by digest, customer or customer order, including
-receipts, and removes the buyer's order recipients. Affected contacts lose their
-personal fields, notes and tag assignments. Their interactions and interactions
-on the buyer's orders retain only `[erased]` as summary. Customer links and
-standalone addresses stay fixed once assigned. Use a new contact for a new
-address. Use tags only for shared categories.
+receipts, and removes the buyer's order recipients (even on a paid, unshipped order,
+leaving it unfulfillable). Callers must treat `email_erased` and `customer_erased`
+as "skip mail" rather than retryable errors (never rolling back payment commits on
+them). Affected contacts lose their personal fields, notes and tag assignments.
+Their interactions and interactions on the buyer's orders retain only `[erased]`
+as summary; notes on unrelated contacts may still contain text entered by staff.
+Customer links and standalone addresses stay fixed once assigned. Erasing a
+standalone contact whose address belongs to a live customer is refused; erase the
+customer record instead. Use a new contact for a new address. Use tags only for
+shared categories.
+
+All erasure sweeps use nonblocking `FOR UPDATE NOWAIT` locks and convert contention
+to SQLSTATE `40001`.
 
 ## Application grants
 
@@ -54,6 +62,7 @@ Only the two deletable tables grant DELETE. No table grants TRUNCATE.
 
 The editable item title is internal. Publish only the immutable revision's body
 and optional HTTPS asset. A revision has one decision. Composite foreign keys
-bind the author to that revision and the reviewer to a human principal. The
-reviewer must differ from the author. Scheduling, publishing and publication
-require approval of that exact revision. After rejection, submit a new revision.
+bind the author to that revision and the reviewer to an enabled human principal.
+The reviewer must differ from the author. Scheduling, publishing and publication
+require approval of that exact revision. Once `published`, a post row is terminal.
+After rejection, submit a new revision.

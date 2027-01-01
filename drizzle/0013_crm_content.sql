@@ -44,7 +44,7 @@ CREATE TABLE "content_posts" (
 	CONSTRAINT "content_posts_status_check" CHECK ("status" in ('draft', 'scheduled', 'publishing', 'published', 'failed', 'canceled')),
 	CONSTRAINT "content_posts_publication_check" CHECK ((status <> 'scheduled' or scheduled_at is not null)
       and (status = 'published') = (published_at is not null) and (post_url is null or status = 'published')),
-	CONSTRAINT "content_posts_url_check" CHECK (length(post_url) <= 512 and post_url ~ '^https://[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+(/[A-Za-z0-9._~/-]*)?$'),
+	CONSTRAINT "content_posts_url_check" CHECK (length(post_url) <= 512 and post_url ~ '^https://[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+(/[A-Za-z0-9._~@:/?=&%+-]*)?$'),
 	CONSTRAINT "content_posts_times_check" CHECK (least(scheduled_at, published_at, created_at, updated_at) >= '1970-01-01 00:00:00+00' and greatest(scheduled_at, published_at, created_at, updated_at) < '10000-01-01 00:00:00+00')
 );
 --> statement-breakpoint
@@ -229,13 +229,14 @@ create function public.rapt_crm_hash_sweep() returns trigger
 language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
 begin
   update public.crm_contacts set erased_at = new.erased_at
-    where email_hmac_hex = new.email_hmac_hex and erased_at is null;
+    where id in (select id from public.crm_contacts where email_hmac_hex = new.email_hmac_hex
+      and erased_at is null for update nowait);
   update public.email_outbox set status = 'canceled'
     where id in (select id from public.email_outbox where recipient_email_hmac = new.email_hmac_hex
       and status in ('pending', 'sending') for update nowait);
   return null;
 exception when lock_not_available then
-  raise serialization_failure using message = 'delivery is changing';
+  raise serialization_failure using message = 'delivery or contact is changing';
 end $$;
 --> statement-breakpoint
 create trigger erased_email_hashes_sweep after insert on public.erased_email_hashes
@@ -256,14 +257,15 @@ begin
     end if;
     return new;
   end if;
-  if new.erased_at is distinct from old.erased_at or old.erased_at is not null and new is distinct from old then
+  if new.erased_at is distinct from old.erased_at or old.erased_at is not null then
     perform public.rapt_refuse('customers_erased_check', 'customer erasure is final');
   end if;
   digest := substring(new.email from '^!erase-customer:([0-9a-f]{64})$');
   if digest is not null then
     insert into public.erased_email_hashes (email_hmac_hex) values (digest) on conflict do nothing;
-    if exists (select 1 from public.crm_contacts where email = old.email and email_hmac_hex <> digest) then
-      perform public.rapt_refuse('customer_erasure_digest', 'the contact and customer address digests disagree');
+    if exists (select 1 from public.crm_contacts where email = old.email and email_hmac_hex <> digest)
+       or exists (select 1 from public.email_outbox where recipient_email = old.email and recipient_email_hmac <> digest) then
+      perform public.rapt_refuse('customer_erasure_digest', 'the contact or delivery and customer address digests disagree');
     end if;
     new.email := 'erased-' || encode(convert_to(old.id, 'UTF8'), 'hex') || '@erased.invalid';
     new.name := null;
@@ -299,7 +301,8 @@ create function public.rapt_crm_customer_sweep() returns trigger
 language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
 begin
   update public.crm_contacts set erased_at = new.erased_at
-    where customer_id = new.id and erased_at is null;
+    where id in (select id from public.crm_contacts where customer_id = new.id
+      and erased_at is null for update nowait);
   -- Gifts and support cases can involve two different buyers. Do not wait
   -- on the other buyer's sweep while holding locks from the address sweep.
   update public.crm_interactions set summary = '[erased]'
@@ -308,7 +311,9 @@ begin
   update public.email_outbox set status = 'canceled'
     where id in (select id from public.email_outbox where status in ('pending', 'sending') and
       (customer_id = new.id or order_id in (select id from public.orders where customer_id = new.id)) for update nowait);
-  delete from public.order_recipients where order_id in (select id from public.orders where customer_id = new.id);
+  delete from public.order_recipients
+    where order_id in (select r.order_id from public.order_recipients r
+      join public.orders o on o.id = r.order_id where o.customer_id = new.id for update of r nowait);
   return null;
 exception when lock_not_available then
   raise serialization_failure using message = 'customer records are changing';
@@ -329,6 +334,11 @@ begin
     if new.erased_at is not null then
       if new.customer_id is distinct from old.customer_id then
         perform public.rapt_refuse('write_once', 'the customer cannot change during erasure');
+      end if;
+      if old.customer_id is null and old.email is not null
+         and not exists (select 1 from public.erased_email_hashes where email_hmac_hex = old.email_hmac_hex)
+         and exists (select 1 from public.customers where email = old.email and erased_at is null) then
+        perform public.rapt_refuse('crm_contacts_use_customer_erasure', 'erase the customer record with this address instead');
       end if;
       new.erased_at := clock_timestamp();
       new.display_name := null;
@@ -359,10 +369,15 @@ begin
   if old.email_hmac_hex is not null then
     insert into public.erased_email_hashes (email_hmac_hex) values (old.email_hmac_hex) on conflict do nothing;
   end if;
-  delete from public.crm_notes where contact_id = new.id;
+  delete from public.crm_notes
+    where id in (select id from public.crm_notes where contact_id = new.id for update nowait);
+  -- Join table grants no UPDATE privilege; child inserts lock crm_contacts FOR SHARE NOWAIT first.
   delete from public.crm_contact_tags where contact_id = new.id;
-  update public.crm_interactions set summary = '[erased]' where contact_id = new.id and summary <> '[erased]';
+  update public.crm_interactions set summary = '[erased]'
+    where id in (select id from public.crm_interactions where contact_id = new.id and summary <> '[erased]' for update nowait);
   return null;
+exception when lock_not_available then
+  raise serialization_failure using message = 'contact records are changing';
 end $$;
 --> statement-breakpoint
 create trigger crm_contacts_sweep after update on public.crm_contacts
@@ -378,7 +393,7 @@ begin
     if tg_op = 'UPDATE' and old.summary = '[erased]' and new.summary <> '[erased]' then
       perform public.rapt_refuse('crm_interactions_erased', 'redacted text cannot be restored');
     end if;
-    if new.summary = '[erased]' then return new; end if;
+    if tg_op = 'UPDATE' and new.summary = '[erased]' and new.order_id is not distinct from old.order_id then return new; end if;
     if new.order_id is not null then
       perform public.rapt_crm_live(o.customer_id, null) from public.orders o where o.id = new.order_id;
       if not found then
@@ -478,11 +493,28 @@ begin
   return new;
 end $$;
 --> statement-breakpoint
+create function public.rapt_content_approval_guard() returns trigger
+language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
+begin
+  perform public.rapt_require_read_committed();
+  perform 1 from public.auth_users where id = new.reviewer_id and disabled_at is null for share;
+  if not found then
+    perform public.rapt_refuse('content_approvals_enabled_reviewer', 'approval requires an enabled human reviewer');
+  end if;
+  return new;
+end $$;
+--> statement-breakpoint
+create trigger content_approvals_guard before insert on public.content_approvals
+  for each row execute function public.rapt_content_approval_guard();
+--> statement-breakpoint
 -- The decision and the revision are immutable. The two composite foreign
 -- keys prove who wrote that revision and who can review it.
 create function public.rapt_content_post_guard() returns trigger
 language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
 begin
+  if tg_op = 'UPDATE' and old.status = 'published' then
+    perform public.rapt_refuse('content_posts_terminal', 'a published post cannot move back or change');
+  end if;
   if new.status in ('scheduled', 'publishing', 'published') and not exists (
     select 1 from public.content_approvals where revision_id = new.revision_id and decision = 'approved'
   ) then

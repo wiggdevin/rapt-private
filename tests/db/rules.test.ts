@@ -191,7 +191,7 @@ describeWithDatabase("shared rules", (t) => {
     const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders|payments|email|crm|erase|content|media|print|stripe|approver|card|consume|edition|publication|reinstatement|restricted|restriction)_') and pronamespace = 'public'::regnamespace order by 1");
     const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_approver_is_current",
       "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit",
-      "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_content_post_guard",
+      "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_content_approval_guard", "rapt_content_post_guard",
       "rapt_crm_child_guard", "rapt_crm_contact_guard", "rapt_crm_contact_sweep", "rapt_crm_customer_guard", "rapt_crm_customer_sweep", "rapt_crm_hash_guard", "rapt_crm_hash_sweep", "rapt_crm_live",
       "rapt_edition_pointer_guard",
       "rapt_email_check", "rapt_email_eligibility", "rapt_email_fence_sweep", "rapt_email_outbox_guard", "rapt_email_privacy", "rapt_email_suppression_guard", "rapt_erase_customer",

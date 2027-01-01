@@ -91,7 +91,7 @@ export const contentPosts = pgTable(
     check("content_posts_status_check", oneOf("status", states)),
     check("content_posts_publication_check", sql`(status <> 'scheduled' or scheduled_at is not null)
       and (status = 'published') = (published_at is not null) and (post_url is null or status = 'published')`),
-    check("content_posts_url_check", sql`length(post_url) <= 512 and post_url ~ '^https://[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+(/[A-Za-z0-9._~/-]*)?$'`),
+    check("content_posts_url_check", sql`length(post_url) <= 512 and post_url ~ '^https://[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+(/[A-Za-z0-9._~@:/?=&%+-]*)?$'`),
     check("content_posts_times_check", usableTimes("scheduled_at", "published_at", "created_at", "updated_at")),
   ],
 );

@@ -192,6 +192,24 @@ describeWithDatabase("CRM, erasure and content", (t) => {
     await insert(t.sql, "crm_contacts", blank);
     await expectRefused(q("update crm_contacts set email = $2, email_hmac_hex = $3 where id = $1", [blank.id, to.email, to.email_hmac_hex]), "email_erased");
     await expectRefused(insert(t.sql, "crm_contacts", contact({ email: to.email })), "crm_contacts_address_check");
+    // Changing a non-null standalone contact address is refused.
+    const liveAddr = address();
+    const standalone = contact(liveAddr);
+    await insert(t.sql, "crm_contacts", standalone);
+    const otherAddr = address();
+    await expectRefused(q("update crm_contacts set email = $2, email_hmac_hex = $3 where id = $1", [standalone.id, otherAddr.email, otherAddr.email_hmac_hex]), "crm_contacts_address_frozen");
+    // Live customer with matching address blocks standalone contact erasure.
+    const matched = await seedCustomer(t.sql, { email: liveAddr.email });
+    await expectRefused(q("update crm_contacts set erased_at = now() where id = $1", [standalone.id]), "crm_contacts_use_customer_erasure");
+    // Live email_outbox row with different digest blocks customer erasure.
+    const liveOrder = await seedOrder(t.sql, { customer_id: matched });
+    await insert(t.sql, "email_outbox", mail(liveOrder, { email: liveAddr.email, email_hmac_hex: otherAddr.email_hmac_hex }));
+    await expectRefused(erase(t.sql, matched, liveAddr.email_hmac_hex), "customer_erasure_digest");
+    // INSERT with erasure markers and malformed direct UPDATE markers are refused.
+    await expectRefused(insert(t.sql, "customers", { id: uid("bad"), email: `!erase-customer:${"0".repeat(64)}` }), "customers_erased_check");
+    await expectRefused(q("update customers set email = '!erase-customer:bad' where id = $1", [matched]), "erased_email_hashes_hmac_check");
+    // Inserting an [erased] interaction on an already-erased contact is refused.
+    await expectRefused(insert(t.sql, "crm_interactions", { ...interaction(row.id), summary: "[erased]" }), "crm_contact_erased");
     const id = await seedCustomer(t.sql);
     for (const digest of [null, "bad", "A".repeat(64)]) await expectRefused(erase(t.sql, id, digest), "erased_email_hashes_hmac_check");
     await q("begin isolation level repeatable read");
@@ -200,6 +218,51 @@ describeWithDatabase("CRM, erasure and content", (t) => {
     } finally {
       await q("rollback");
     }
+  });
+
+  it("uses NOWAIT on crm_notes, crm_contact_tags, crm_interactions and order_recipients during erasure", async () => {
+    const to = address();
+    const buyer = await seedCustomer(t.sql, { email: to.email });
+    const order = await seedOrder(t.sql, { customer_id: buyer });
+    const author = await seedUser(t.sql, "operator");
+    const person = contact({ customer_id: buyer });
+    await insert(t.sql, "crm_contacts", person);
+    const noteId = uid("note");
+    await insert(t.sql, "crm_notes", { id: noteId, contact_id: person.id, author_id: author, body: "note" });
+    await insert(t.sql, "order_recipients", recipientRow(order));
+    const tagId = uid("tag");
+    await insert(t.sql, "crm_tags", { id: tagId, name: uid("tag") });
+    await insert(t.sql, "crm_contact_tags", { contact_id: person.id, tag_id: tagId });
+    const inter = interaction(person.id, order);
+    await insert(t.sql, "crm_interactions", inter);
+
+    // Each held child/recipient lock makes erasure fail immediately with 40001 instead of blocking/deadlocking.
+    for (const lockSql of [
+      () => ["select 1 from crm_contacts where id = $1 for share", [person.id]] as const,
+      () => ["select 1 from crm_notes where id = $1 for update", [noteId]] as const,
+      () => ["select 1 from crm_interactions where id = $1 for update", [inter.id]] as const,
+      () => ["select 1 from order_recipients where order_id = $1 for update", [order]] as const,
+    ]) {
+      const [sql, params] = lockSql();
+      await twoConnections(t, async (writer, eraser) => {
+        await writer.query(sql, [...params]);
+        await expect(erase(eraser, buyer, to.email_hmac_hex)).rejects.toMatchObject({ code: "40001" });
+        await writer.query("rollback");
+      });
+    }
+    // Erasure itself then succeeds cleanly and clears everything.
+    await erase(t.sql, buyer, to.email_hmac_hex);
+    expect((await q("select 1 from crm_notes where id = $1", [noteId])).rowCount).toBe(0);
+    expect((await q("select 1 from crm_contact_tags where contact_id = $1", [person.id])).rowCount).toBe(0);
+    expect((await q("select summary from crm_interactions where id = $1", [inter.id])).rows).toEqual([{ summary: "[erased]" }]);
+    expect((await q("select 1 from order_recipients where order_id = $1", [order])).rowCount).toBe(0);
+  });
+
+  it("no-op update on erased customer refuses instead of bumping updated_at", async () => {
+    const to = address();
+    const buyer = await seedCustomer(t.sql, { email: to.email });
+    await erase(t.sql, buyer, to.email_hmac_hex);
+    await expectRefused(q("update customers set email = email where id = $1", [buyer]), "customers_erased_check");
   });
 
   it("keeps only deletion notices through the two sweeps and cancels even receipts on erasure", async () => {
@@ -264,6 +327,11 @@ describeWithDatabase("CRM, erasure and content", (t) => {
     await expectRefused(review({ reviewer_id: author, author_id: human }), "content_approvals_author_fk");
     await expectRefused(review({ reviewer_id: agent }), "content_approvals_reviewer_fk");
     await expectRefused(review({ reviewer_id: agent, reviewer_kind: "agent" }), "content_approvals_human_check");
+    const disabled = await seedUser(t.sql, "operator");
+    await q("reset role");
+    await q("update auth_users set disabled_at = now() where id = $1", [disabled]);
+    await q("set role rapt_app");
+    await expectRefused(review({ reviewer_id: disabled }), "content_approvals_enabled_reviewer");
     const post = (revision_id: string, status: string) => ({
       id: uid("post"), revision_id, status, channel: "social",
       scheduled_at: status === "scheduled" ? new Date() : null, published_at: status === "published" ? new Date() : null,
@@ -279,6 +347,10 @@ describeWithDatabase("CRM, erasure and content", (t) => {
       await expectRefused(insert(t.sql, "content_posts", post(second, status)), "content_posts_approved");
       await insert(t.sql, "content_posts", post(first, status));
     }
+    const published = post(first, "published");
+    await insert(t.sql, "content_posts", { ...published, post_url: "https://www.youtube.com/watch?v=abc123&t=5" });
+    await insert(t.sql, "content_posts", { ...post(first, "published"), post_url: "https://www.tiktok.com/@raptcards/video/1" });
+    await expectRefused(q("update content_posts set status = 'draft', published_at = null where id = $1", [published.id]), "content_posts_terminal");
     await expectRefused(insert(t.sql, "content_posts", { ...post(first, "published"), post_url: "http://example.test" }), "content_posts_url_check");
     await q("reset role");
     await expectRefused(q("update content_posts set revision_id = $1 where id = $2", [second, draft.id]), "content_posts_approved");
