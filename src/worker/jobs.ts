@@ -1,6 +1,7 @@
 import { failureCodeOf } from "../stripe/failures.js";
 import { pruneExpiredAuthRows } from "../auth/maintenance.js";
 import { PlaneCDatabaseError, CommitOutcomeUnknownError, DatabaseBusyError, safeDbError } from "../db/errors.js";
+import { PostgresCardStore } from "../db/card-store.js";
 import type { PlaneCDatabase } from "../db/client.js";
 import { PostgresWebhookInbox } from "../db/stripe-inbox.js";
 import { PostgresOrderCommands } from "../db/stripe-orders.js";
@@ -9,6 +10,7 @@ import {
   DrainIncompleteError, StripeEventSweep, StripeInboxProcessor, SweepIncompleteError, systemClock, WrongStripeModeError,
   type Clock, type DrainReport, type InboxLane, type StripeApi, type StripeEventsApi, type SweepOptions, type SweepReport,
 } from "../stripe/index.js";
+import { cardJobs, type CardWork } from "./cards.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
 
 const SECOND = 1_000;
@@ -48,6 +50,8 @@ export function createStripeProcessor({ database, restricting, stripe, config }:
 
 export interface WorkerDeps extends StripeDeps {
   events: StripeEventsApi;
+  /** Without it, no cards are made, and the paid orders are only reported. */
+  cards?: CardWork;
   config: StripeDeps["config"] & { livemode: boolean; sessionIdleMinutes: number };
   clock?: Clock;
   /** Unix seconds on a second clock. The database's, unless a test gives another. */
@@ -150,9 +154,11 @@ function sweepJob({ database, restricting, events, config, clock = systemClock, 
 /** What the worker does, each on its own clock. */
 export function createWorkerJobs(deps: WorkerDeps): Job[] {
   const processor = createStripeProcessor(deps);
+  const forMs = deps.drainForMs ?? DRAIN_FOR_MS;
   return [
-    ...LANES.map((lane) => drainJob(processor, lane, deps.drainForMs ?? DRAIN_FOR_MS)),
+    ...LANES.map((lane) => drainJob(processor, lane, forMs)),
     sweepJob(deps),
+    ...cardJobs(new PostgresCardStore(deps.database, deps.config.emailHmacKey), deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
     {
       name: "sign-in-cleanup", everyMs: HOUR, overdueAfterMs: 3 * HOUR,
       async run() {

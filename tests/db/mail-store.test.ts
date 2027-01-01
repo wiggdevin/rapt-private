@@ -1,8 +1,10 @@
 import { createHmac, randomBytes } from "node:crypto";
+import { sql } from "drizzle-orm";
 import { beforeEach, expect, it } from "vitest";
 import {
   emailAddressHmac, PostgresMailOutbox, PostgresMailSuppression, PostgresMailWebhookStore, type MailEnqueue,
 } from "../../src/db/index.js";
+import { safeDbError } from "../../src/db/errors.js";
 import type { MailWebhookRecord } from "../../src/mailer/webhook.js";
 import { insert, pay, seedOrder, sha256, uid } from "./fixtures.js";
 import { describeWithDatabase, expectRefused } from "./support.js";
@@ -177,6 +179,39 @@ describeWithDatabase("Postgres mail stores", (t) => {
     await t.sql.query("select rapt_erase_customer($1, $2)", [customer.customer_id, emailAddressHmac(`${customer.customer_id}@example.test`, key)]);
     expect(await queue.enqueue(buyer)).toBe("erased");
     expect(await queue.acknowledgeLate({ id: input.id, providerMessageId: uid("msg"), sentAt: new Date() })).toBe(false);
+  });
+
+  it("joins a transaction: a known refusal leaves the rest of it alone, and any other error ends it unchanged", async () => {
+    const blocked = await delivery();
+    await events.record(bounce(blocked.recipientEmail));
+    const fine = await delivery();
+    const note = uid("batch");
+    const results = await t.database.withTransaction(async (tx) => {
+      const before = await queue.enqueue(blocked, tx);
+      await tx.execute(sql`insert into erased_email_hashes values (${sha256(note)})`);
+      return [before, await queue.enqueue(fine, tx), await queue.enqueue(fine, tx), await queue.enqueue(blocked, tx)];
+    });
+    expect(results).toEqual(["suppressed", "created", "exists", "suppressed"]);
+    const stored = (hash: string) => t.sql.query("select 1 from erased_email_hashes where email_hmac_hex = $1", [hash]).then(({ rowCount }) => rowCount);
+    expect(await stored(sha256(note))).toBe(1);
+
+    // The caller cannot go on after an error that it does not know, even if it catches it.
+    const wrong = { ...await delivery(), templateRefs: { html: "body" } };
+    const other = sha256(uid("batch"));
+    await expect(t.database.withTransaction(async (tx) => {
+      await tx.execute(sql`insert into erased_email_hashes values (${other})`);
+      await expectRefused(queue.enqueue(wrong, tx), "email_outbox_refs_check");
+      await tx.execute(sql`select 1`);
+    })).rejects.toThrow();
+    expect(await stored(other)).toBe(0);
+    // In a transaction that has already failed, the reason stays the one Postgres gives for that.
+    const failed = await t.database.withTransaction(async (tx) => {
+      await tx.execute(sql`select 1 / 0`).catch(() => undefined);
+      await queue.enqueue(fine, tx);
+    }).then(() => null, (error: unknown) => safeDbError(error).sqlState);
+    expect(failed).toBe("25P02");
+    // Or the next test that asks for work gets this mail.
+    await t.sql.query("update email_outbox set status = 'canceled' where id = $1", [fine.id]);
   });
 
   it("cancels a suppressed head row, drains >maxSkips suppressed rows, uses DB clock, and validates pending settle", async () => {

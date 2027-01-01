@@ -72,14 +72,16 @@ export function stripeKeyFromEnv(env: Env, name: string, livemode: boolean): str
 }
 
 /** One key for the server, the worker and the mail: it decides which addresses count as the same. */
-export function emailHmacKeyFromEnv(env: Env): Buffer {
-  const encoded = required(env, "EMAIL_HMAC_KEY");
-  const emailHmacKey = Buffer.from(encoded, "base64");
-  if (emailHmacKey.length < 32 || emailHmacKey.toString("base64") !== encoded) {
-    throw new ServerConfigError("EMAIL_HMAC_KEY must encode at least 32 bytes in base64");
+export function keyFromEnv(env: Env, name: string): Buffer {
+  const encoded = required(env, name);
+  const key = Buffer.from(encoded, "base64");
+  if (key.length < 32 || key.toString("base64") !== encoded) {
+    throw new ServerConfigError(`${name} must encode at least 32 bytes in base64`);
   }
-  return emailHmacKey;
+  return key;
 }
+
+export const emailHmacKeyFromEnv = (env: Env): Buffer => keyFromEnv(env, "EMAIL_HMAC_KEY");
 
 const PROXY_HEADERS = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] as const;
 
