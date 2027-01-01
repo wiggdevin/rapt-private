@@ -1,0 +1,31 @@
+import { expect, it } from "vitest";
+import { workerConfigFromEnv } from "../../src/worker/config.js";
+
+const KEY = "a".repeat(24);
+const env = {
+  DATABASE_URL: "postgres://postgres@127.0.0.1:5432/postgres", STRIPE_LIVEMODE: "false",
+  STRIPE_API_KEY: `rk_test_${KEY}`, STRIPE_SWEEP_API_KEY: `rk_test_${KEY}b`,
+};
+
+it("needs only its own settings and listens on this machine unless told otherwise", () => {
+  expect(workerConfigFromEnv(env)).toMatchObject({
+    livemode: false, host: "127.0.0.1", port: 3001, sessionIdleMinutes: 30, pool: { max: 5 }, restrictingPool: { max: 2 },
+  });
+  expect(workerConfigFromEnv({ ...env, WORKER_HOST: "10.0.0.5", WORKER_PORT: "8080", AUTH_SESSION_IDLE_MINUTES: "15" }))
+    .toMatchObject({ host: "10.0.0.5", port: 8080, sessionIdleMinutes: 15 });
+});
+
+it.each([
+  ["STRIPE_LIVEMODE", "yes"], ["STRIPE_API_KEY", `sk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", `sk_test_${KEY}`],
+  ["STRIPE_SWEEP_API_KEY", `rk_live_${KEY}`], ["STRIPE_SWEEP_API_KEY", undefined], ["WORKER_PORT", "0"],
+  ["WORKER_HOST", ""], ["AUTH_SESSION_IDLE_MINUTES", "90"],
+])("refuses %s = %s and names it without its value", (name, value) => {
+  let message = "";
+  try {
+    workerConfigFromEnv({ ...env, [name]: value });
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  expect(message).toContain(name);
+  if (value && value.length > 10) expect(message).not.toContain(value);
+});

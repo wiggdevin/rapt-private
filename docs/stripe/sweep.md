@@ -42,6 +42,19 @@ try {
 }
 ```
 
+The [worker](../../README.md#worker) does this. Its `from` is in the table `stripe_sweep_cursor`, one row with
+`next_from` in Unix seconds: every event that Stripe created before it is in the inbox.
+
+| Run | Cursor |
+|---|---|
+| Finished | An hour before the run began, because Stripe can list an event a little late. Only if the cursor is still what the run read. Otherwise another run found a gap in the meantime |
+| `SweepIncompleteError` | `nextFrom`, or the cursor if that is earlier |
+| Any other error | Stays |
+
+So a run after an outage of more than 3 days looks back to the last good one by itself. If that was more than
+30 days ago, the worker logs `lostFrom` and `lostBefore`: look up the refunds and disputes between them in
+the Dashboard.
+
 `run` returns only if every event Stripe listed for the period is in the inbox. Every run starts over from
 the newest event.
 
@@ -54,8 +67,8 @@ A run looks back 3 days, as long as Stripe retries in live mode. It reads at mos
 After 10 minutes it starts on no further page or event, and only finishes the one it is at. If anything is
 left to look at, the run fails with `limit_reached`. The limits are in `SweepOptions`.
 
-After an outage of more than 3 days, run it once with `lookbackDays: 30` and higher limits. Stripe keeps
-events no longer than that. Older refunds and disputes have to be looked up in the Dashboard. The same goes
+Without the cursor, run it once with `lookbackDays: 30` and higher limits after an outage of more than 3 days.
+Stripe keeps events no longer than that. Older refunds and disputes have to be looked up in the Dashboard. The same goes
 if `from` is more than 30 days ago.
 
 ## What to alert on

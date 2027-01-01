@@ -1,7 +1,5 @@
-import { realpathSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { pipeline } from "node:stream/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { AuthConfigError } from "../auth/config.js";
 import { createPlaneCAuth, type Handler } from "../auth/index.js";
 import { json } from "../auth/principal.js";
@@ -10,6 +8,7 @@ import { DatabaseUsageError } from "../db/errors.js";
 import { createStripeApi, MAX_WEBHOOK_BODY_BYTES } from "../stripe/index.js";
 import { BodyTooLarge, createPlaneCHandler, readBounded } from "./app.js";
 import { ServerConfigError, serverConfigFromEnv } from "./config.js";
+import { isDirectEntry } from "./entry.js";
 
 async function adapt(message: IncomingMessage, origin: string): Promise<Request> {
   const { method, url } = message;
@@ -98,17 +97,7 @@ async function start() {
   }
 }
 
-function isDirectEntry(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(entry);
-  } catch {
-    return import.meta.url === pathToFileURL(entry).href;
-  }
-}
-
-if (isDirectEntry()) {
+if (isDirectEntry(import.meta.url)) {
   void start().catch((error: unknown) => {
     if (error instanceof ServerConfigError || error instanceof AuthConfigError || error instanceof DatabaseUsageError) {
       console.error(`Plane C could not start: ${error.name}: ${error.message}`);

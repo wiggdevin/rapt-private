@@ -14,7 +14,7 @@ import { MediaLinkRefusedError, MediaLinkSigner } from "../edge/media-links.js";
 import { MailWebhookError, ResendWebhookHandler } from "../mailer/webhook.js";
 import {
   CheckoutError, CheckoutService, MAX_WEBHOOK_BODY_BYTES, OrderIdSchema, PortError, StripeApiError,
-  StripeInboxProcessor, StripeSignatureError, StripeWebhookIntake, UnexpectedEventShapeError, WrongStripeModeError,
+  StripeSignatureError, StripeWebhookIntake, UnexpectedEventShapeError, WrongStripeModeError,
   type StripeApi,
 } from "../stripe/index.js";
 import type { ServerConfig } from "./config.js";
@@ -27,24 +27,11 @@ export const STAFF_ROUTES = [
   { method: "POST", path: "/api/staff/print-jobs/cancel", action: "print.cancel" },
 ] as const satisfies readonly { method: string; path: string; action: ActionName }[];
 
-interface StripeDeps {
+export interface PlaneCDeps {
   database: PlaneCDatabase;
   restricting: PlaneCDatabase;
   stripe: StripeApi;
   config: ServerConfig;
-}
-
-/** HTTP acknowledges durable storage. The worker drains the same tables independently. */
-export function createStripeProcessor({ database, restricting, stripe, config }: StripeDeps) {
-  if (database === restricting) throw new Error("Stripe restrictions need a dedicated pool");
-  return new StripeInboxProcessor({
-    inbox: new PostgresWebhookInbox(database), orders: new PostgresOrderCommands(database), stripe,
-    restricting: { inbox: new PostgresWebhookInbox(restricting), orders: new PostgresOrderCommands(restricting) },
-    options: { callTimeoutMs: config.callTimeoutMs },
-  });
-}
-
-export interface PlaneCDeps extends StripeDeps {
   auth: PlaneCAuth;
 }
 
