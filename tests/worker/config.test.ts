@@ -52,6 +52,11 @@ it("takes the media bucket with all of its settings, none of them, and nothing b
   for (const name of Object.keys(all)) {
     expect(() => workerConfigFromEnv({ ...env, ...all, [name]: undefined })).toThrow(new RegExp(`^Missing ${name}:`));
   }
+  const own = { MEDIA_R2_ACCESS_KEY_ID: "own-id", MEDIA_R2_SECRET_ACCESS_KEY: "own-value" };
+  expect(workerConfigFromEnv({ ...env, ...all, ...own }).media?.credentials).toEqual({ accessKeyId: "own-id", secretAccessKey: "own-value" });
+  for (const name of Object.keys(own)) {
+    expect(() => workerConfigFromEnv({ ...env, ...all, ...own, [name]: undefined })).toThrow(new RegExp(`^Missing ${name}:`));
+  }
   for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA"]) {
     expect(() => workerConfigFromEnv({ ...env, ...all, [name]: "not/valid" })).toThrow(/^The media bucket cannot be used: (?!.*not\/valid)/);
   }

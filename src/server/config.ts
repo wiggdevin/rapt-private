@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import { authConfigFromEnv } from "../auth/config.js";
 import { connectionConfigFromEnv, MAX_POOL_MAX, poolMaxFromEnv, type Env } from "../db/config.js";
-import { loadMediaBucket } from "../edge/config.js";
+import { loadMediaBucket, mediaBucketNames } from "../edge/config.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS } from "../deletion/horizon.js";
 import { MEDIA_LINK_MAX_SECONDS, mediaLinkScope } from "../edge/media-links.js";
 import { decodeSvixSecret } from "../mailer/webhook.js";
@@ -102,8 +102,6 @@ function clientAddressFromEnv(env: Env): ((request: Request) => string | null) |
   };
 }
 
-export const MEDIA_BUCKET_NAMES = ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"] as const;
-
 const { clockSkewSeconds, transactionDelaySeconds } = DEFAULT_DELETION_HORIZON_LIMITS;
 /**
  * The first sweep removes artwork immediately. The second must outwait even the longest print GET. The server starts
@@ -141,7 +139,7 @@ export function serverConfigFromEnv(env: Env = process.env) {
   const storefrontOrigins = list(env, "STOREFRONT_ORIGINS");
   if (!storefrontOrigins.every((value) => isStorefrontOrigin(value, livemode))) throw new ServerConfigError("Invalid STOREFRONT_ORIGINS");
 
-  for (const name of MEDIA_BUCKET_NAMES) required(env, name);
+  for (const name of mediaBucketNames(env)) required(env, name);
   const media = loadMediaBucket(env);
   const mediaScope = readable("CLOUDFLARE_ACCOUNT_ID or R2_BUCKET_MEDIA", () => mediaLinkScope(media));
   const allowedHosts = required(env, "PRINT_ASSET_ALLOWED_HOSTS").split(",").map((s) => s.trim());

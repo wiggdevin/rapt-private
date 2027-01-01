@@ -24,10 +24,24 @@ export function loadEdgeBucket(env: Env): R2Location {
   return r2Location(e, e.R2_BUCKET_EDGE);
 }
 
+const SHARED_KEY = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"] as const;
+const OWN_MEDIA_KEY = ["MEDIA_R2_ACCESS_KEY_ID", "MEDIA_R2_SECRET_ACCESS_KEY"] as const;
+
+/**
+ * The settings that the media bucket takes from `env`. Either half of a key of its own rules out the shared key, because
+ * half of one and half of the other is no key.
+ */
+export function mediaBucketNames(env: Env) {
+  const [keyId, secret] = OWN_MEDIA_KEY.some((name) => env[name]?.trim()) ? OWN_MEDIA_KEY : SHARED_KEY;
+  return ["CLOUDFLARE_ACCOUNT_ID", keyId, secret, "R2_BUCKET_MEDIA"] as const;
+}
+
 /** Private: finished files, uploads and temporary files of orders. Never give it a public hostname. */
 export function loadMediaBucket(env: Env): R2Location {
-  const e = requireEnv(env, [...R2_NAMES, "R2_BUCKET_MEDIA"]);
-  return r2Location(e, e.R2_BUCKET_MEDIA);
+  const names = mediaBucketNames(env);
+  const [account, keyId, secret, bucket] = names;
+  const e = requireEnv(env, names);
+  return { accountId: e[account], bucket: e[bucket], credentials: { accessKeyId: e[keyId], secretAccessKey: e[secret] } };
 }
 
 /** Where players read the manifest. The publisher never does: a cached head must not decide what is published. */

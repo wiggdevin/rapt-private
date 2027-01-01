@@ -111,7 +111,8 @@ no key prefix, and it throws unless `location` has a `keyPrefix` such as `drills
 
 ## Settings
 
-`CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET_MEDIA`. The bucket needs a CORS rule for
+`CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_MEDIA`, and `MEDIA_R2_ACCESS_KEY_ID` with `MEDIA_R2_SECRET_ACCESS_KEY`, or else the shared
+`R2_ACCESS_KEY_ID` with `R2_SECRET_ACCESS_KEY`. The bucket needs a CORS rule for
 `GET` from the player's origins. The bucket must not have a public hostname, or no link would be needed to read it.
 
 ## Not tested against the real service

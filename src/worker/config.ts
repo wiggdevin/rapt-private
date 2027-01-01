@@ -1,10 +1,10 @@
 import { sessionIdleMinutesFromEnv } from "../auth/config.js";
 import type { Env } from "../db/config.js";
 import { r2MediaBucket } from "../deletion/s3-bucket.js";
-import { loadMediaBucket } from "../edge/config.js";
+import { loadMediaBucket, mediaBucketNames } from "../edge/config.js";
 import type { R2Location } from "../edge/r2.js";
 import { assertSendConfig } from "../emails/index.js";
-import { databaseConfigFromEnv, emailHmacKeyFromEnv, integer, keyFromEnv, livemodeFromEnv, MEDIA_BUCKET_NAMES, optional, ServerConfigError, stripeKeyFromEnv } from "../server/config.js";
+import { databaseConfigFromEnv, emailHmacKeyFromEnv, integer, keyFromEnv, livemodeFromEnv, optional, ServerConfigError, stripeKeyFromEnv } from "../server/config.js";
 import { sendConfigOf, type MailWork } from "./mail.js";
 
 /** Null without a key: mail then stays in the outbox. */
@@ -23,8 +23,9 @@ function mailFromEnv(env: Env): MailWork | null {
 
 /** Null without any of the four settings. Some of them alone are a mistake, and media would stay without a word. */
 function mediaFromEnv(env: Env): R2Location | null {
-  const missing = MEDIA_BUCKET_NAMES.filter((name) => optional(env, name) === undefined);
-  if (missing.length === MEDIA_BUCKET_NAMES.length) return null;
+  const names = mediaBucketNames(env);
+  const missing = names.filter((name) => optional(env, name) === undefined);
+  if (missing.length === names.length) return null;
   if (missing.length > 0) throw new ServerConfigError(`Missing ${missing.join(", ")}: the media bucket needs all of its settings`);
   const media = loadMediaBucket(env);
   try {
