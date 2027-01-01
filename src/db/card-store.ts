@@ -34,7 +34,11 @@ export type WaitingReason =
   /** It was sent, and nobody knows whether the printer has it. Look there before anything is sent again. */
   | "print_unresolved"
   /** Queued for over two hours. */
-  | "not_sent";
+  | "not_sent"
+  /** The printer has it and reports a problem. */
+  | "print_attention"
+  /** The printer has had it for a week. */
+  | "not_shipped";
 
 /** Made for an order but never on. A card that was restricted is not among them, and only an owner can bring it back. */
 const neverOn = and(eq(cards.status, "pending_durable"), isNull(cards.restrictedAt));

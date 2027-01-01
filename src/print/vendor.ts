@@ -31,6 +31,28 @@ export interface VendorOrder {
 }
 
 /**
+ * What a person should look at there: the printer cannot fetch a file, it names another problem, or its answer does not say
+ * how far the order is. A fixed list, because this is kept after the address is gone, and the printer's own text could lead to it.
+ */
+export const PRINT_ATTENTION = ["asset_download", "vendor_issues", "unknown_status"] as const;
+
+/** How far an order is at the printer. */
+export interface PrintProgress {
+  /** `shipped` only once everything left. `accepted` also if the printer's answer does not say. */
+  stage: "accepted" | "in_production" | "shipped" | "cancelled";
+  /** Null if nothing is wrong. */
+  attention: (typeof PRINT_ATTENTION)[number] | null;
+  /** Those that left. One that the printer has no id for yet is left out, and the order is not `shipped` until it has one. */
+  parcels: {
+    /** The printer's own, the same at every look, or the buyer would hear of the parcel again. */
+    id: string;
+    carrier: string | null;
+    trackingNumber: string | null;
+    trackingUrl: string | null;
+  }[];
+}
+
+/**
  * The printer will never take this order as it is, and has not taken it: an address that it cannot send to, for example.
  * Not for a wrong key or setting, a full queue or a limit, which say nothing about the order.
  */
@@ -51,4 +73,6 @@ export interface PrintVendorPort {
   lookup(reference: string): Promise<VendorOrder | null>;
   /** `cancelled` once the printer confirms it, also when it was before. `refused` if it can no longer be stopped. */
   cancel(order: { reference: string; vendorOrderId: string }): Promise<"cancelled" | "refused">;
+  /** How far an order is that the printer took. */
+  follow(order: { reference: string; vendorOrderId: string }): Promise<PrintProgress>;
 }

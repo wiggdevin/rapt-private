@@ -3,11 +3,12 @@ import { z } from "zod";
 import { ArtworkError } from "../cards/artwork.js";
 import type { PlaneCDatabase } from "../db/client.js";
 import { newId } from "../db/ids.js";
+import { PostgresPrintFollowStore } from "../db/print-follow-store.js";
 import { PostgresPrinterStore, type DueJob } from "../db/printer-store.js";
 import { finalPrefixFor } from "../deletion/fence.js";
 import { MediaLinkRefusedError, type MediaLinkSigner } from "../edge/media-links.js";
 import type { EdgeObjectStore } from "../edge/r2.js";
-import type { PrintOrder, PrintVendorPort } from "../print/vendor.js";
+import { PRINT_ATTENTION, type PrintOrder, type PrintVendorPort } from "../print/vendor.js";
 import type { QaDispositionAnswer } from "../qa/service.js";
 import { callPort, PortError } from "../stripe/failures.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
@@ -18,6 +19,22 @@ const IDS_IN_A_LINE = 50;
 const FILES_AT_ONCE = 4;
 
 const VendorOrderSchema = z.object({ vendorOrderId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/), canceled: z.boolean() });
+/** Text of a carrier, for people. What does not fit is left out: it must not keep the order from going on. */
+const shown = z.string().nullable().transform((value) => {
+  const text = value?.trim() ?? "";
+  return text.length > 0 && text.length <= 80 && !/\p{Cc}/u.test(text) ? text : null;
+});
+const link = z.string().nullable().transform((value) => {
+  const url = value === null ? null : URL.parse(value);
+  return url?.protocol === "https:" && !url.username && !url.password && url.href.length <= 2048 ? url.href : null;
+});
+const ProgressSchema = z.object({
+  stage: z.enum(["accepted", "in_production", "shipped", "cancelled"]),
+  attention: z.enum(PRINT_ATTENTION).nullable().catch("unknown_status"),
+  parcels: z.array(z.object({ id: z.string().min(1).max(255), carrier: shown, trackingNumber: shown, trackingUrl: link })).max(200),
+  // Nobody asks about an order any more once it is shipped, so it is not while there is no parcel to tell the buyer about.
+}).transform((progress) => progress.stage === "shipped" && progress.parcels.length === 0
+  ? { ...progress, stage: "in_production" as const, attention: progress.attention ?? "unknown_status" } : progress);
 const WithdrawalSchema = z.enum(["cancelled", "refused"]);
 
 export interface PrinterWork {
@@ -38,13 +55,15 @@ class PrinterError extends Error {
 /** Sends queued print jobs to the printer, and stops the ones whose order has ended. */
 export class Printer {
   private readonly store: PostgresPrinterStore;
+  private readonly following: PostgresPrintFollowStore;
   private readonly owner = newId("worker");
 
   constructor(
-    database: PlaneCDatabase, private readonly work: PrinterWork & { files: Pick<EdgeObjectStore, "get"> }, private readonly gate: Gate,
+    database: PlaneCDatabase, emailHmacKey: Buffer, private readonly work: PrinterWork & { files: Pick<EdgeObjectStore, "get"> }, private readonly gate: Gate,
     private readonly options: { forMs: number; printerTimeoutMs?: number }, private readonly describe: (error: unknown) => JobFacts,
   ) {
     this.store = new PostgresPrinterStore(database);
+    this.following = new PostgresPrintFollowStore(database, emailHmacKey);
   }
 
   jobs(): Job[] {
@@ -53,6 +72,7 @@ export class Printer {
     return [
       { name: "print-submit", ...often, run: (signal) => this.submitDue(signal) },
       { name: "print-withdraw", ...often, run: (signal) => this.withdrawEnded(signal) },
+      { name: "print-follow", ...often, run: (signal) => this.followAccepted(signal) },
     ];
   }
 
@@ -72,6 +92,22 @@ export class Printer {
       stoppedHere.delete(job.id);
       return this.withdraw(job.id);
     });
+  }
+
+  private async followAccepted(signal: AbortSignal): Promise<JobFacts | null> {
+    // What the last run stored counts first, so that a printer that is down does not hold up an order that is done.
+    const facts = { shippedOrders: await this.following.finishPrinting(), told: 0, notTold: 0 };
+    return this.eachJob(signal, (seen) => this.following.takeNext(seen), async ({ id, vendorOrderId }) => {
+      const answer = await this.ask(() => this.work.vendor.follow({ reference: id, vendorOrderId }));
+      // One that cannot be read says nothing about the other orders, so it does not end the run.
+      const progress = ProgressSchema.parse(answer);
+      const recorded = await this.following.record(id, progress);
+      if (!recorded) return null;
+      facts.told += recorded.told;
+      facts.notTold += recorded.notTold;
+      if (recorded.status === "cancelled") return "canceledByPrinter";
+      return recorded.status === "shipped" ? "shipped" : progress.attention === null ? null : "needAttention";
+    }, facts);
   }
 
   /** One after the other. A job that fails for a reason of its own does not hold up the others. */

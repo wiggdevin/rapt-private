@@ -26,7 +26,7 @@ exports[`transactional email snapshots > card-shipped renders stable HTML and te
 {
   "from": "Rapt Cards <orders@send.raptcards.com>",
   "html": undefined,
-  "idempotencyKey": "card_shipped/ord_test_1001",
+  "idempotencyKey": "card_shipped/parcel_test_0001",
   "replyTo": "help@example.com",
   "subject": "Your card has shipped (order ord_test_1001)",
   "tags": [

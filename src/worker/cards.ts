@@ -81,7 +81,7 @@ async function eachOrder(
 }
 
 export function cardJobs(
-  { database, store }: { database: PlaneCDatabase; store: PostgresCardStore }, work: CardWork | undefined, options: { forMs: number; callTimeoutMs: number },
+  { database, store, emailHmacKey }: { database: PlaneCDatabase; store: PostgresCardStore; emailHmacKey: Buffer }, work: CardWork | undefined, options: { forMs: number; callTimeoutMs: number },
   describe: (error: unknown) => JobFacts,
 ): Job[] {
   const { forMs, callTimeoutMs } = options;
@@ -128,6 +128,6 @@ export function cardJobs(
     name: "cards-print", ...often,
     run: (signal) => eachOrder(notQueued, (which) => printing.due(which), (orderId) => printing.prepare(orderId, signal), signal, forMs, describe),
   });
-  if (print.printer) jobs.push(...new Printer(database, { ...print.printer, files: print.files }, (file) => printing.mayPrint(file), { forMs }, describe).jobs());
+  if (print.printer) jobs.push(...new Printer(database, emailHmacKey, { ...print.printer, files: print.files }, (file) => printing.mayPrint(file), { forMs }, describe).jobs());
   return jobs;
 }

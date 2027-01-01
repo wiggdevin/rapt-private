@@ -53,7 +53,7 @@ export function cardShipped(data: CardShippedData, _ctx: TemplateContext): Templ
     preheader,
     blocks,
     reason: `You are receiving this email because order ${data.orderId} shipped.`,
-    idempotencyKey: `card_shipped/${data.orderId}`,
+    idempotencyKey: `card_shipped/${data.parcelId}`,
     orderId: data.orderId,
   };
 }

@@ -71,7 +71,7 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     ({ version, front: async (product, options) => { asked.push(product.sku); return front(product, options); } });
   const work = (over: Partial<PrintWork> = {}): PrintWork => ({ artwork: source(), files, linkBase: BASE, qa: { config: CONFIG }, ...over });
   const jobs = (print?: PrintWork, withKeys = keys) => cardJobs(
-    { database: t.database, store: new PostgresCardStore(t.database, Buffer.alloc(32, 1)) },
+    { database: t.database, store: new PostgresCardStore(t.database, Buffer.alloc(32, 1)), emailHmacKey: Buffer.alloc(32, 1) },
     { keys: withKeys, ledger: { record: async () => {} }, ...(print && { print }) }, { forMs: 60_000, callTimeoutMs: 200 }, describeError,
   );
   const job = (name: string, print = work(), withKeys = keys) => jobs(print, withKeys).find((one) => one.name === name) as Job;
@@ -214,7 +214,7 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
   it("sends the order to the printer, and draws the cards again if the settings change before that", async () => {
     const sent: PrintOrder[] = [];
     const vendor: PrintVendorPort = {
-      version: "printer-1", lookup: async () => null, cancel: async () => "cancelled",
+      version: "printer-1", lookup: async () => null, cancel: async () => "cancelled", follow: () => Promise.reject(new Error("not in this test")),
       submit: async (one) => { sent.push(one); return { vendorOrderId: uid("vendor"), canceled: false }; },
     };
     const printer = { vendor, links: { sign: async ({ filename }: { filename: string }) => ({ method: "GET" as const, url: `https://files.example.test/${filename}`, expiresAtMs: 0 }) } };

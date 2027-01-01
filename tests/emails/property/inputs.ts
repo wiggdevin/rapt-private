@@ -164,6 +164,7 @@ export function cardShipped(s: Source): CardShippedInput {
   const shipped = instant(s);
   return {
     orderId: opaqueId(s),
+    parcelId: opaqueId(s),
     customerName: s.optional(() => text(s, 120)),
     shippedAt: when(s, shipped),
     carrier: s.optional(() => text(s, 80)),

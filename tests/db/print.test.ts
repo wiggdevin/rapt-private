@@ -209,7 +209,7 @@ describeWithDatabase("card-bound printing", (t) => {
     const writable = async (table: string) => (await q(`select column_name from information_schema.column_privileges
       where table_schema = 'public' and table_name = $1 and grantee = 'rapt_app' and privilege_type = 'UPDATE'
       order by column_name`, [table])).rows.map((r) => r.column_name);
-    expect(await writable("print_jobs")).toEqual(["attempts", "cost_cents", "delivered_at", "fulfillment_mode",
+    expect(await writable("print_jobs")).toEqual(["attempts", "attention", "cost_cents", "delivered_at", "follow_after", "fulfillment_mode",
       "handed_over_at", "handover_sha256", "last_error_code", "lease_expires_at", "lease_owner", "next_attempt_at", "shipped_at",
       "status", "submitted_at", "vendor_order_id", "withdraw_after", "withdrawal"]);
     expect(await writable("print_job_items")).toEqual(["artwork_sha256"]);

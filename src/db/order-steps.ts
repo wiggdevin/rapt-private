@@ -62,6 +62,8 @@ export const unqueued: SQL = sql`(select c.copy_id, c.key_id, c.secret_hmac_hex,
 const jobsOf = (condition: SQL): SQL => sql`exists (select 1 from print_jobs j where j.order_id = o.id and ${condition})`;
 /** Longer than the worker needs while nothing is wrong, and than it waits before it takes a job back. */
 const OVERDUE = sql`now() - interval '2 hours'`;
+/** The printer promises to send within two days. */
+const LATE = sql`now() - interval '7 days'`;
 /** A card has a job that ended as `status` without being printed, and no other one that may still print it. */
 const endedAs = (status: "failed" | "cancelled"): SQL => jobsOf(sql`j.status = ${status} and j.last_error_code is distinct from 'cards_returned'
   and exists (select 1 from print_job_items i where i.print_job_id = j.id and not exists (
@@ -71,6 +73,8 @@ const endedAs = (status: "failed" | "cancelled"): SQL => jobsOf(sql`j.status = $
 export const printProblem: SQL = sql`case
   when ${endedAs("failed")} then 'print_failed'
   when ${endedAs("cancelled")} then 'print_cancelled'
+  when ${jobsOf(sql`j.status in ('accepted', 'in_production') and j.attention is not null`)} then 'print_attention'
+  when ${jobsOf(sql`j.status in ('accepted', 'in_production') and j.submitted_at < ${LATE}`)} then 'not_shipped'
   when ${jobsOf(sql`j.status = 'submitting' and j.handed_over_at < ${OVERDUE}`)} then 'print_unresolved'
   when ${jobsOf(sql`j.status in ('queued', 'submitting') and j.handed_over_at is null and j.created_at < ${OVERDUE}`)} then 'not_sent'
 end`;

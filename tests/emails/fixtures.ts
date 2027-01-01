@@ -41,6 +41,7 @@ export const orderConfirmationFixture: OrderConfirmationInput = {
 
 export const cardShippedFixture: CardShippedInput = {
   orderId: "ord_test_1001",
+  parcelId: "parcel_test_0001",
   customerName: "Sample Buyer",
   shippedAt: "2027-01-12T09:30:00.000Z",
   carrier: "Example Post",

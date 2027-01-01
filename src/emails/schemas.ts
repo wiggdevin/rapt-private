@@ -294,6 +294,8 @@ export const orderConfirmationSchema = z
 export const cardShippedSchema = z
   .object({
     orderId,
+    /** One mail for each parcel. An order can leave in several. */
+    parcelId: opaqueId,
     customerName: text(120).optional(),
     shippedAt: isoTimestamp,
     carrier: text(80).optional(),

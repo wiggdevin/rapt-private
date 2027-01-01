@@ -5,11 +5,12 @@ have row security and grant `rapt_app` SELECT and INSERT. None grants DELETE or 
 
 | Table | Contents | Columns the application can update |
 |---|---|---|
-| `print_jobs` | One vendor submission for one order generation, with a unique idempotency key | `vendor_order_id`, `fulfillment_mode`, `status`, `cost_cents`, `attempts`, `next_attempt_at`, `lease_owner`, `lease_expires_at`, `last_error_code`, `submitted_at`, `shipped_at`, `delivered_at`, and once each `handed_over_at` with `handover_sha256`, `withdrawal`; `withdraw_after` |
+| `print_jobs` | One vendor submission for one order generation, with a unique idempotency key | `vendor_order_id`, `fulfillment_mode`, `status`, `cost_cents`, `attempts`, `next_attempt_at`, `lease_owner`, `lease_expires_at`, `last_error_code`, `submitted_at`, `shipped_at`, `delivered_at`, and once each `handed_over_at` with `handover_sha256`, `withdrawal`; `withdraw_after`, `follow_after`, `attention` |
+| `print_parcels` | One parcel that left the printer. It is deleted with the address of the order | `carrier`, `tracking_number`, `tracking_url` |
 | `print_job_items` | One physical card per row, keyed by job and copy | `artwork_sha256` once while queued |
 
 Use machine IDs and error codes only. Recipient data stays in `order_recipients` until
-`DELETED`. Neither table stores addresses, tracking links, vendor payloads or printed codes.
+`DELETED`. Tracking is in `print_parcels` only. No table here stores addresses, vendor payloads or printed codes.
 
 ## Card and artwork eligibility (BLOCK 3)
 
@@ -102,10 +103,31 @@ An order goes from `generating` to `printing` once each of its cards is in a job
 | `print_cancelled` | Decide whether the cards should still be printed |
 | `print_unresolved` | Sent over two hours ago, with no answer. Look for the job id at the printer before anything is sent again |
 | `not_sent` | Queued for over two hours |
+| `print_attention` | The printer reports a problem, named in `attention`. Look at the order there |
+| `not_shipped` | The printer has had it for over a week |
 
 Not connected yet, like `cards-print`. It has to be connected in a later release than the one that brings migration 0020, because an
 older server still lets people claim these jobs by hand. Before that, the horizon of a deletion has to be longer than the links last, and its
-sweeps have to run. Shipping and tracking come with the next step.
+sweeps have to run.
+
+### Until it left
+
+**`print-follow`** asks the printer about each order that it took: an hour after that, 4 hours later, then every 12 hours, and once a
+day after three weeks. It never stops by itself, and the printer does not call us. So we may hear of a parcel 12 hours late, or a
+day late after three weeks, and the date in the mail is when we heard.
+
+- `status` only goes forward. If the printer stopped the order on its own, the job ends as `cancelled` and `orders-waiting` names the order.
+- An order that left without a parcel to tell of is not `shipped` yet. We go on asking, and `attention` is `unknown_status`.
+- `attention` is one of a fixed list. It outlives the address, so it never holds the printer's own text.
+- Each parcel has an id made from the job and the printer's own id for it. The same parcel gives the same id
+  at every look, so the buyer gets one `card_shipped` mail for it. What the carrier adds later is stored and sends no second mail.
+- Carrier text that is too long and links that are not `https` are left out. They do not hold up the order.
+- If the buyer may not be told at that moment, for example during a dispute, the parcel is still stored and the run counts it as `notTold`.
+  Nobody sends that mail later. Any other error in queueing the mail fails the job, and it is asked about again.
+- Connect this only once every worker knows `card_shipped`. An older one puts such mail off by an hour.
+- Once the deletion of an order began, or the address is gone, no parcel is stored.
+
+An order goes from `printing` to `shipped` once each of its cards is in a job that left. `delivered` is never set: the printer does not say.
 
 ## Claims and restrictive writes (BLOCK 5)
 

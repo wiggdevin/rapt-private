@@ -61,7 +61,7 @@ throws, or whose promise is rejected, is ignored: it changes no result.
 | A complaint arrives in the moment between that check and the request | It cannot be stored in between. The address is locked from the check until the request has started, and the webhook store takes the same lock. So the complaint is stored first and stops the email, or it is stored after the request began. The one exception is under "What the lock cannot promise" |
 | Many emails wait when a complaint about their address arrives | An email that waits for a **slot** has given the address back, so the complaint is stored without waiting for it and stops it. Emails that already queue for the **lock** go first, one after the other. Each of them starts its request if a slot is free, or gives the address back |
 | `fromName`, the sender or `replyTo` is changed between a timeout and its repeat | The repeat has the same key and another body. If Resend has the first email, it answers 409 and the result is `failed: invalid_idempotent_request`. Nothing is sent twice. If the first one never arrived, the repeat goes out with the new settings |
-| It is suppressed while an earlier attempt is still uncertain | Resend may hold the first email under this key and would answer 409 to another. So the key stays taken: `failed: idempotency_key_reused`. Send to the corrected address with a new key, such as `card_shipped/<shipment>/2` |
+| It is suppressed while an earlier attempt is still uncertain | Resend may hold the first email under this key and would answer 409 to another. So the key stays taken: `failed: idempotency_key_reused`. Mail to the corrected address needs a new key, such as `card_shipped/<parcel>/2`. Nothing writes or sends such mail yet |
 | Someone spoofs the sender | The sender comes only from configuration. `from` and `replyTo` on a message are ignored |
 | Header injection, several recipients | One plain address. No control characters in the subject |
 | Personal data in logs | A log event has no field for it: template, short key hash, status, code. Resend's error text can quote the address, so it is dropped |
@@ -174,7 +174,7 @@ The returned event has no address: match it by `providerId`.
    - Answer 400 for `MailWebhookError`, 500 for any other error, and 200 otherwise, but only after you acted on the event.
      Resend repeats after both 400 and 500.
    - Subscribe to delivered, bounced and complained.
-4. Use one idempotency key for each real event, such as `card_shipped/<shipment>`. Never a random value for each call.
+4. Use one idempotency key for each real event, such as `card_shipped/<parcel>`. Never a random value for each call.
    `null` is refused.
 5. Do not put personal data in `template`, tags or idempotency keys. Resend stores them.
 6. Alert on `failed`, on `deferred` with a 401, 403 or quota code, `api_key_rejected` or `suppression_unavailable`, and on

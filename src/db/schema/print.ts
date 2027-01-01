@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { check, foreignKey, index, integer, pgTable, primaryKey, text, unique, uniqueIndex } from "drizzle-orm/pg-core";
 import { createdAtColumn, hex64, oneOf, opaqueId, reasonCode, tstz, updatedAtColumn, usableTimes } from "./columns.js";
 import { cardEntitlements } from "./cards.js";
-import { orders } from "./orders.js";
+import { orderRecipients, orders } from "./orders.js";
 
 const VENDORS = ["prodigi", "truesense", "cardly", "local_la"] as const;
 
@@ -39,6 +39,10 @@ export const printJobs = pgTable(
     /** How the printer answered when the job had to be stopped there. */
     withdrawal: text("withdrawal"),
     withdrawAfter: tstz("withdraw_after"),
+    /** When to ask the printer next how far it is. */
+    followAfter: tstz("follow_after"),
+    /** Why a person should look at it at the printer, as the printer said last. */
+    attention: text("attention"),
     submittedAt: tstz("submitted_at"),
     shippedAt: tstz("shipped_at"),
     deliveredAt: tstz("delivered_at"),
@@ -84,6 +88,8 @@ export const printJobs = pgTable(
     check("print_jobs_withdrawal_check", sql`(withdrawal is null or ${oneOf("withdrawal", ["cancelled", "refused", "not_found"])}) and (handed_over_at is not null or num_nonnulls(withdrawal, withdraw_after) = 0)`),
     check("print_jobs_returned_check", sql`last_error_code is distinct from 'cards_returned' or (status = 'cancelled' and handed_over_at is null)`),
     check("print_jobs_handover_times_check", usableTimes("handed_over_at", "withdraw_after")),
+    check("print_jobs_attention_check", sql`attention in ('asset_download', 'vendor_issues', 'unknown_status')`),
+    check("print_jobs_follow_times_check", usableTimes("follow_after")),
   ],
 );
 
@@ -115,5 +121,31 @@ export const printJobItems = pgTable(
     // The bound card already references (item, order, edition). The guard checks that tuple and generation.
     check("print_job_items_copies_check", sql`copies = 1`),
     check("print_job_items_artwork_check", sql`artwork_sha256 is null or ${hex64("artwork_sha256")}`),
+  ],
+);
+
+/** A parcel that left the printer. It leads to the address, so it goes with the address (foreign key). */
+export const printParcels = pgTable(
+  "print_parcels",
+  {
+    id: text("id").primaryKey(),
+    printJobId: text("print_job_id").notNull(),
+    orderId: text("order_id").notNull(),
+    carrier: text("carrier"),
+    trackingNumber: text("tracking_number"),
+    trackingUrl: text("tracking_url"),
+    /** When we heard of it. The printer gives no time. */
+    createdAt: createdAtColumn(),
+    updatedAt: updatedAtColumn(),
+  },
+  (t) => [
+    index("print_parcels_order_idx").on(t.orderId),
+    index("print_parcels_job_idx").on(t.printJobId),
+    foreignKey({ name: "print_parcels_recipient_fk", columns: [t.orderId], foreignColumns: [orderRecipients.orderId] }).onDelete("cascade"),
+    foreignKey({ name: "print_parcels_job_fk", columns: [t.printJobId, t.orderId], foreignColumns: [printJobs.id, printJobs.orderId] }),
+    check("print_parcels_id_check", sql`id ~ '^parcel_[0-9a-f]{40}$'`),
+    check("print_parcels_text_check", sql`length(carrier) between 1 and 80 and length(tracking_number) between 1 and 80`),
+    check("print_parcels_url_check", sql`length(tracking_url) <= 2048 and tracking_url like 'https://%'`),
+    check("print_parcels_times_check", usableTimes("created_at", "updated_at")),
   ],
 );
