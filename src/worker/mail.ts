@@ -237,8 +237,8 @@ export function mailJob(database: PlaneCDatabase, emailHmacKey: Buffer, work: Ma
         }
       }
       const facts = { ...counts, ...some("held", outbox.held), ...some("canceled", outbox.canceled), ...some("leaseLost", leaseLost), ...some("notStored", notStored), ...some("notSent", notSent) };
-      if (notSent.length > 0) throw new JobFailure({ failure: "mail_not_sent", ...facts });
       for (const { mailId, reason } of outbox.held) if (reason !== MAIL_BUSY) waiting.delete(mailId);
+      if (notSent.length > 0) throw new JobFailure({ failure: "mail_not_sent", ...facts });
       for (const [mailId, { key, facts: outage }] of waiting) {
         if ((await outbox.state(key, Date.now()))?.state === "pending") throw new JobFailure({ failure: "mail_outage", outage, ...facts });
         waiting.delete(mailId);

@@ -186,6 +186,15 @@ describeWithDatabase("outgoing mail", (t) => {
     await force("update email_outbox set next_attempt_at = clock_timestamp() where id = $1", first.id);
     expect(await run(job)).toMatchObject({ held: [{ mailId: first.id }] });
     expect(await run(job)).toBeNull();
+    // The same when that run ends at another mail that has to wait.
+    const [third, fourth] = [await queued(), await queued()];
+    const again = open();
+    await failure(run(again));
+    await third.hold();
+    await force("update email_outbox set next_attempt_at = clock_timestamp() - interval '1 hour' where id = $1", third.id);
+    expect(await failure(run(again))).toMatchObject({ failure: "mail_not_sent", held: [{ mailId: third.id }], notSent: [{ mailId: fourth.id }] });
+    await new PostgresMailOutbox(t.database, KEY).cancel({ id: fourth.id });
+    expect(await run(again)).toBeNull();
   });
 
   /** While the mailer waits for a slot with the claim in hand. */
