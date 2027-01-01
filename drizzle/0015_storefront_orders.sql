@@ -111,7 +111,8 @@ begin
   return new;
 end $$;
 --> statement-breakpoint
--- An order can be paid without an address, and an erasure can take it away. Nothing goes to the printer without one.
+-- An order can be paid without an address, and an erasure can take it away. Nothing goes to the printer without one,
+-- so as with the payment, every attempt and every longer lease asks again.
 -- The lock holds off an erasure until the claim has committed.
 create function public.rapt_print_need_recipient() returns trigger
 language plpgsql security invoker set search_path = pg_catalog, pg_temp as $$
@@ -127,7 +128,6 @@ end $$;
 --> statement-breakpoint
 -- After print_jobs_guard, which comes first by name.
 create trigger print_jobs_need_recipient before update on public.print_jobs
-  for each row when (old.status = 'queued' and new.status = 'submitting')
-  execute function public.rapt_print_need_recipient();
+  for each row when (new.status = 'submitting') execute function public.rapt_print_need_recipient();
 --> statement-breakpoint
 grant update (customer_id) on public.orders to rapt_app;
