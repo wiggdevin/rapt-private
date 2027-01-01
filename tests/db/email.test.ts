@@ -66,11 +66,17 @@ describeWithDatabase("transactional email", (t) => {
     await expectRefused(enqueue(order, "gift_received", { order_item_id: (await seed()).item }), "email_outbox_item_fk");
     await expectRefused(enqueue(order, "card_shipped", { deletion_receipt_id: "other" }), "email_outbox_receipt_check");
     for (const template_refs of [
-      { order_id: "other" }, { orderId: "other" }, { order: "other" }, { order_item_id: item },
+      { order_id: "other" }, { orderId: "other" }, { ORDER_ID: order }, { order: "other" }, { order_item_id: item },
       { order_generation: 2 }, { html: "<b>body</b>" }, { request_id: "a@example.test" }, { reason: "free text" },
+      { nested: { order_id: order } }, { list: [order] },
     ]) {
       await expectRefused(enqueue(order, "order_confirmation", { template_refs }), "email_outbox_refs_check");
     }
+    const { rows: [{ customer_id: buyer }] } = await q("select customer_id from orders where id = $1", [order]);
+    const otherOrder = await seed();
+    const { rows: [{ customer_id: otherBuyer }] } = await q("select customer_id from orders where id = $1", [otherOrder.order]);
+    await expectRefused(enqueue(order, "card_shipped", { customer_id: otherBuyer }), "email_outbox_customer");
+    await enqueue(order, "card_shipped", { customer_id: buyer });
     const fields = { order_item_id: item, template_refs: { order_id: order, order_item_id: item }, idempotency_key: uid("key") };
     await enqueue(order, "card_shipped", fields);
     await expectRefused(enqueue(order, "card_shipped", fields), "email_outbox_idempotency_idx");
@@ -153,8 +159,20 @@ describeWithDatabase("transactional email", (t) => {
     const { rows: [withdrawn] } = await q("select copy_id, edition_id from card_entitlements where order_id = $1 and status = 'withdrawn'", [order]);
     for (const template_refs of [{ copy_id: withdrawn.copy_id }, { edition_id: withdrawn.edition_id }, { line_number: 2 }]) {
       await expectRefused(enqueue(order, "gift_received", { ...line, template_refs }), "email_outbox_refs_check");
+      await expectRefused(enqueue(order, "playback_turned_off", { ...line, template_refs }), "email_outbox_refs_check");
+      await expectRefused(enqueue(order, request, { ...line, template_refs }), "email_outbox_refs_check");
+    }
+    const foreign = await seed(1);
+    const { rows: [foreignCard] } = await q("select copy_id from card_entitlements where order_id = $1", [foreign.order]);
+    for (const name of ["playback_turned_off", request]) {
+      await expectRefused(enqueue(order, name, { template_refs: { copy_id: foreignCard.copy_id } }), "email_outbox_refs_check");
     }
     await claim(await enqueue(order, "gift_received", { ...line, template_refs: { line_number: 1 } }));
+    // Unminted refunded order still accepts lifecycle mail with matching line_number (left join).
+    const unminted = await seedOrder(t.sql, { lines: 1 });
+    await pay(t.sql, unminted);
+    await q("update orders set status = 'refunded' where id = $1", [unminted]);
+    await claim(await enqueue(unminted, "refund_issued", { template_refs: { line_number: 1 } }));
   });
 
   it.each(["refunded", "canceled", "withdrawn"])("separates fulfillment and lifecycle notices on an ACTIVE %s order", async (state) => {
@@ -253,14 +271,37 @@ describeWithDatabase("transactional email", (t) => {
     await expectRefused(claim(deleting), "email_outbox_request");
     const final = { ...generation, ...proof, deletion_receipt_revision: 2 };
     await expectRefused(enqueue(order, receipt, { ...final, order_generation: 1 }), "email_outbox_generation_check");
+    await expectRefused(enqueue(order, receipt, { ...final, template_refs: { line_number: 2 } }), "email_outbox_refs_check");
     for (const fields of [{ deletion_receipt_id: "wrong" }, { deletion_receipt_revision: 3 }, { deletion_receipt_revision: null }]) {
       await expectRefused(enqueue(order, receipt, { ...final, ...fields }), "email_outbox_receipt_check");
     }
     await claim(await enqueue(order, receipt, final));
-    const queued = await enqueue(order, receipt, final);
+    // A verified PROVISIONAL receipt with an outstanding external copy is sendable when it is the latest revision.
+    const lateCopy = uid("ext");
+    await q("begin");
+    try {
+      await q(`insert into external_copies (copy_id, order_id, kind, registered_at)
+        select $2, order_id, 'ai_vendor', recorded_at from deletion_sweeps where order_id = $1 and seq = 2`, [order, lateCopy]);
+      await q(`insert into deletion_incidents (order_id, contradicts_revision, detected_at, external_copy_ids, leftovers)
+        select order_id, 2, recorded_at, array[$2], 0 from deletion_sweeps where order_id = $1 and seq = 2`, [order, lateCopy]);
+      await q(`insert into deletion_receipt_revisions (order_id, revision, receipt_id, order_generation, status,
+        horizon_satisfied, ai_vendor, downloaded_print_composite, print_vendor, issued_at, internal_prefix_empty_verified_at,
+        corrects_revision, correction_opened_at)
+        select order_id, 3, $2, 2, 'PROVISIONAL', true, 'outstanding', 'not_applicable', 'not_applicable',
+          recorded_at, recorded_at, 2, recorded_at from deletion_sweeps where order_id = $1 and seq = 2`, [order, receiptId]);
+      await q("commit");
+    } catch (error) {
+      await q("rollback");
+      throw error;
+    }
+    // Superseded FINAL revision 2 is now refused, while latest verified PROVISIONAL revision 3 succeeds.
+    await expectRefused(enqueue(order, receipt, final), "email_outbox_receipt_check");
+    const provisional = { ...final, deletion_receipt_revision: 3 };
+    await claim(await enqueue(order, receipt, provisional));
+    const queued = await enqueue(order, receipt, provisional);
     await suppress(order, "hard_bounce");
     await expectRefused(claim(queued), "email_outbox_suppressed");
-    await expectRefused(enqueue(order, receipt, final), "email_outbox_suppressed");
+    await expectRefused(enqueue(order, receipt, provisional), "email_outbox_suppressed");
   });
 
   it("requires a due claim, one additional attempt and a fresh lease after expiry", async () => {
@@ -308,6 +349,10 @@ describeWithDatabase("transactional email", (t) => {
     if (state === "canceled") {
       await acknowledge(id, provider);
       expect(await read()).toMatchObject({ ...erased, status: "sent", provider_message_id: provider, template_refs: {} });
+      // An unclaimed canceled row (attempts = 0) must never accept a late acknowledgement.
+      const unclaimed = await enqueue(order, "order_confirmation");
+      await change(unclaimed, "status = 'canceled'");
+      await expectRefused(acknowledge(unclaimed), "email_outbox_terminal");
     }
     await expectRefused(acknowledge(id), "email_outbox_terminal");
     if (state === "sent") {
@@ -315,6 +360,15 @@ describeWithDatabase("transactional email", (t) => {
       await claim(duplicate);
       await expectRefused(acknowledge(duplicate, provider), "email_outbox_provider_idx");
     }
+  });
+
+  it("refuses sending -> pending after restriction while allowing cancel", async () => {
+    const { order, charge } = await seed();
+    const id = await enqueue(order, "order_confirmation");
+    await claim(id);
+    await insert(t.sql, "payment_restrictions", { stripe_charge_id: charge, hold: "refund" });
+    await expectRefused(change(id, "status = 'pending'"), ineligible);
+    await change(id, "status = 'canceled'");
   });
 
   it("stores event IDs once and allows only the suppression reason to change", async () => {

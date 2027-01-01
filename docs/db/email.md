@@ -40,18 +40,22 @@ references are refused. Never persist subjects, bodies or webhook payloads here.
 
 Use short READ COMMITTED transactions. Enqueue and every claim check eligibility
 immediately and again at commit. Leave the commit check deferred, retry SQLSTATE
-`40001` and wait for commit before dispatch. Claim a due or expired row with
-`FOR UPDATE SKIP LOCKED`, set `sending`, increment attempts once and supply a fresh
-token and future expiry. Return the **previous** uncertainty time to the
-[mailer](../mailer/mailer.md). The trigger records the first unsettled attempt
-and preserves it across expired leases. Settle with the ID and current token in
-the WHERE clause. A retry returns to `pending` with the outcome's uncertainty time.
+`40001` and wait for commit before dispatch. Keep claims and cancellations in
+separate transactions because the deferred check evaluates the row as written at
+each event. Claim a due or expired row with `FOR UPDATE SKIP LOCKED`, set `sending`,
+increment attempts once and supply a fresh token and future expiry. Return the
+**previous** uncertainty time to the [mailer](../mailer/mailer.md). The trigger
+records the first unsettled attempt and preserves it across expired leases. Settle
+with the ID and current token in the WHERE clause. A retry returns to `pending`
+with the outcome's uncertainty time; if a retry settlement hits an eligibility
+refusal, cancel the row rather than leaving it `sending`, and retry only on `40001`.
 
-Only `sending` and a late acknowledgement of `canceled` can become `sent`.
-Record the unique provider ID and send time together. Terminal states erase the
-address, HMAC and lease. Cancellation also clears references. Cancel stale mail
-to erase it when an order closes. The fence covers order deletion here. Customer
-erasure is a separate step.
+Only `sending` and a late acknowledgement of a previously claimed `canceled` row
+(`attempts > 0`) can become `sent`. Record the unique provider ID and send time
+together. Terminal states erase the address, HMAC and lease. Cancellation also clears
+references. Release requirement: D13 / the deletion flow must cancel live
+`email_outbox` rows when an order enters `DELETING`/`DELETED` and on customer
+erasure so recipient addresses never outlive deletion.
 
 ## Suppression
 

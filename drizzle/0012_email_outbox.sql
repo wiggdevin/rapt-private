@@ -129,17 +129,6 @@ begin
     ) then
       perform public.rapt_refuse('email_outbox_card_required', 'each addressed line needs an active card');
     end if;
-    -- A reference cannot redirect a line-scoped delivery to a different, unchecked card.
-    if mail.template_refs ?| array['copy_id', 'edition_id', 'sku', 'line_number'] and not exists (
-      select 1 from public.order_items i join public.card_entitlements c on c.order_item_id = i.id
-      where i.order_id = mail.order_id and (mail.order_item_id is null or i.id = mail.order_item_id)
-        and c.copy_id = coalesce(mail.template_refs ->> 'copy_id', c.copy_id)
-        and i.edition_id = coalesce(mail.template_refs ->> 'edition_id', i.edition_id)
-        and i.sku = coalesce(mail.template_refs ->> 'sku', i.sku)
-        and i.line_number::text = coalesce(mail.template_refs ->> 'line_number', i.line_number::text)
-    ) then
-      perform public.rapt_refuse('email_outbox_refs_check', 'the card references must identify a covered line');
-    end if;
   else
     -- A restriction can be the very reason for this notice. Check the fence alone.
     select deletion_state into state from public.order_fences
@@ -172,6 +161,19 @@ begin
     else
       perform public.rapt_refuse('email_outbox_template_check', 'unknown email template');
     end if;
+  end if;
+
+  -- Check card and line references across all templates. Left join so refunds before minting pass.
+  if mail.template_refs ?| array['copy_id', 'edition_id', 'sku', 'line_number'] and not exists (
+    select 1 from public.order_items i
+    left join public.card_entitlements c on c.order_item_id = i.id and c.order_id = i.order_id
+    where i.order_id = mail.order_id and (mail.order_item_id is null or i.id = mail.order_item_id)
+      and (not mail.template_refs ? 'copy_id' or c.copy_id = mail.template_refs ->> 'copy_id')
+      and (not mail.template_refs ? 'edition_id' or i.edition_id = mail.template_refs ->> 'edition_id')
+      and (not mail.template_refs ? 'sku' or i.sku = mail.template_refs ->> 'sku')
+      and (not mail.template_refs ? 'line_number' or i.line_number::text = mail.template_refs ->> 'line_number')
+  ) then
+    perform public.rapt_refuse('email_outbox_refs_check', 'the card references must identify a covered line');
   end if;
 
   if not pg_try_advisory_xact_lock_shared(5, hashtext(mail.recipient_email_hmac)) then
@@ -234,10 +236,10 @@ begin
     perform public.rapt_refuse('email_outbox_frozen', 'the delivery and its references cannot change');
   end if;
   if old.status in ('sent', 'failed', 'suppressed', 'canceled')
-     and not (old.status = 'canceled' and new.status = 'sent') then
+     and not (old.status = 'canceled' and old.attempts > 0 and new.status = 'sent') then
     perform public.rapt_refuse('email_outbox_terminal', 'a finished delivery only accepts a late acknowledgement after cancellation');
   end if;
-  if new.status = 'sent' and old.status not in ('sending', 'canceled') then
+  if new.status = 'sent' and (old.status not in ('sending', 'canceled') or old.attempts = 0) then
     perform public.rapt_refuse('email_outbox_unclaimed', 'pending mail must be claimed first');
   end if;
 
