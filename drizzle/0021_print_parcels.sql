@@ -3,7 +3,7 @@ ALTER TABLE "print_jobs" ADD COLUMN "follow_after" timestamp with time zone;
 --> statement-breakpoint
 ALTER TABLE "print_jobs" ADD COLUMN "attention" text;
 --> statement-breakpoint
-ALTER TABLE "print_jobs" ADD CONSTRAINT "print_jobs_attention_check" CHECK (("attention" is null or "attention" ~ '^[A-Za-z0-9_.:-]{1,120}$'));
+ALTER TABLE "print_jobs" ADD CONSTRAINT "print_jobs_attention_check" CHECK (("attention" in ('asset_download', 'vendor_issues', 'unknown_status')));
 --> statement-breakpoint
 ALTER TABLE "print_jobs" ADD CONSTRAINT "print_jobs_follow_times_check" CHECK (follow_after >= '1970-01-01 00:00:00+00' and follow_after < '10000-01-01 00:00:00+00');
 --> statement-breakpoint

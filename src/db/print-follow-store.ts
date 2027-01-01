@@ -26,12 +26,9 @@ export interface Recorded {
   notTold: number;
 }
 
-/**
- * The same parcel has the same id at every look, or the buyer would hear of it again. Its number stands in for an id that
- * the printer does not give. Without either, all such parcels of a job count as one.
- */
-const parcelId = (jobId: string, { id, trackingNumber }: PrintProgress["parcels"][number]): string =>
-  `parcel_${createHash("sha256").update(JSON.stringify([jobId, id === null ? "number" : "id", id ?? trackingNumber])).digest("hex").slice(0, 40)}`;
+/** The same parcel has the same id at every look, or the buyer would hear of it again. */
+const parcelId = (jobId: string, { id }: PrintProgress["parcels"][number]): string =>
+  `parcel_${createHash("sha256").update(JSON.stringify([jobId, id])).digest("hex").slice(0, 40)}`;
 
 /** Follows the orders that the printer took until they left. */
 export class PostgresPrintFollowStore {
@@ -57,9 +54,10 @@ export class PostgresPrintFollowStore {
   /** Keeps what the printer says, and queues one mail for each new parcel. Null if the job has ended meanwhile. */
   record(id: string, { stage, attention, parcels }: PrintProgress): Promise<Recorded | null> {
     return this.database.withTransaction(async (tx) => {
-      // The order before the job, as everywhere.
-      const { rows: [order] } = await tx.execute<{ orderId: string }>(sql`
-        select o.id as "orderId" from orders o where o.id = (select order_id from print_jobs where id = ${id}) for no key update`);
+      // The order and its fence before the job, as everywhere. No deletion can begin before the parcels are stored.
+      const { rows: [order] } = await tx.execute<{ orderId: string; active: boolean }>(sql`
+        select o.id as "orderId", f.deletion_state = 'ACTIVE' as active from orders o join order_fences f on f.order_id = o.id
+        where o.id = (select order_id from print_jobs where id = ${id}) for no key update of o for share of f`);
       if (!order) return null;
       // Only forward: an older answer can come after a newer one. What is over needs no attention.
       const { rows: [job] } = await tx.execute<{ status: Recorded["status"]; generation: number }>(sql`
@@ -77,13 +75,13 @@ export class PostgresPrintFollowStore {
       if (!job) return null;
       let told = 0;
       let notTold = 0;
-      for (const parcel of parcels) {
+      // Once the address is gone, or is about to go, nothing that leads to it is stored any more.
+      for (const parcel of order.active ? parcels : []) {
         const parcelKey = parcelId(id, parcel);
-        // Once the address is gone, or is about to go, nothing that leads to it is stored any more.
         const { rows: [stored] } = await tx.execute<{ created: boolean }>(sql`
           insert into print_parcels (id, print_job_id, order_id, carrier, tracking_number, tracking_url)
           select ${parcelKey}, ${id}, r.order_id, ${parcel.carrier}, ${parcel.trackingNumber}, ${parcel.trackingUrl}
-            from order_recipients r join order_fences f on f.order_id = r.order_id and f.deletion_state = 'ACTIVE' where r.order_id = ${order.orderId}
+            from order_recipients r where r.order_id = ${order.orderId}
           on conflict (id) do update set carrier = coalesce(excluded.carrier, print_parcels.carrier),
             tracking_number = coalesce(excluded.tracking_number, print_parcels.tracking_number),
             tracking_url = coalesce(excluded.tracking_url, print_parcels.tracking_url)
@@ -122,7 +120,8 @@ export class PostgresPrintFollowStore {
   async finishPrinting(): Promise<number> {
     return this.database.withTransaction(async (tx) => {
       const { rowCount } = await tx.execute(sql`update orders set status = 'shipped' where id in (
-        select o.id from orders o where o.status = 'printing' and not exists (select 1 from card_entitlements c where c.order_id = o.id
+        select o.id from orders o where o.status = 'printing'
+          and exists (select 1 from card_entitlements c where c.order_id = o.id) and not exists (select 1 from card_entitlements c where c.order_id = o.id
           and not exists (select 1 from print_job_items i join print_jobs j on j.id = i.print_job_id
             where i.copy_id = c.copy_id and j.status in ('shipped', 'delivered')))
         order by o.id limit 100 for no key update of o skip locked)`);

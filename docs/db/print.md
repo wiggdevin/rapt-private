@@ -113,11 +113,13 @@ sweeps have to run.
 ### Until it left
 
 **`print-follow`** asks the printer about each order that it took: an hour after that, 4 hours later, then every 12 hours, and once a
-day after three weeks. It never stops by itself, and the printer does not call us. So we may hear of a parcel up to 12 hours late, and the
-date in the mail is when we heard.
+day after three weeks. It never stops by itself, and the printer does not call us. So we may hear of a parcel 12 hours late, or a
+day late after three weeks, and the date in the mail is when we heard.
 
 - `status` only goes forward. If the printer stopped the order on its own, the job ends as `cancelled` and `orders-waiting` names the order.
-- Each parcel has an id made from the job and the printer's own id for it, or else its tracking number. The same parcel gives the same id
+- An order that left without a parcel to tell of is not `shipped` yet. We go on asking, and `attention` is `unknown_status`.
+- `attention` is one of a fixed list. It outlives the address, so it never holds the printer's own text.
+- Each parcel has an id made from the job and the printer's own id for it. The same parcel gives the same id
   at every look, so the buyer gets one `card_shipped` mail for it. What the carrier adds later is stored and sends no second mail.
 - Carrier text that is too long and links that are not `https` are left out. They do not hold up the order.
 - If the buyer may not be told at that moment, for example during a dispute, the parcel is still stored and the run counts it as `notTold`.

@@ -8,7 +8,7 @@ import { PostgresPrinterStore, type DueJob } from "../db/printer-store.js";
 import { finalPrefixFor } from "../deletion/fence.js";
 import { MediaLinkRefusedError, type MediaLinkSigner } from "../edge/media-links.js";
 import type { EdgeObjectStore } from "../edge/r2.js";
-import type { PrintOrder, PrintVendorPort } from "../print/vendor.js";
+import { PRINT_ATTENTION, type PrintOrder, type PrintVendorPort } from "../print/vendor.js";
 import type { QaDispositionAnswer } from "../qa/service.js";
 import { callPort, PortError } from "../stripe/failures.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
@@ -30,9 +30,11 @@ const link = z.string().nullable().transform((value) => {
 });
 const ProgressSchema = z.object({
   stage: z.enum(["accepted", "in_production", "shipped", "cancelled"]),
-  attention: z.string().regex(/^[A-Za-z0-9_.:-]{1,120}$/).nullable(),
-  parcels: z.array(z.object({ id: z.string().min(1).max(255).nullable(), carrier: shown, trackingNumber: shown, trackingUrl: link })).max(200),
-});
+  attention: z.enum(PRINT_ATTENTION).nullable().catch("unknown_status"),
+  parcels: z.array(z.object({ id: z.string().min(1).max(255), carrier: shown, trackingNumber: shown, trackingUrl: link })).max(200),
+  // Nobody asks about an order any more once it is shipped, so it is not while there is no parcel to tell the buyer about.
+}).transform((progress) => progress.stage === "shipped" && progress.parcels.length === 0
+  ? { ...progress, stage: "in_production" as const, attention: progress.attention ?? "unknown_status" } : progress);
 const WithdrawalSchema = z.enum(["cancelled", "refused"]);
 
 export interface PrinterWork {
@@ -96,7 +98,9 @@ export class Printer {
     // What the last run stored counts first, so that a printer that is down does not hold up an order that is done.
     const facts = { shippedOrders: await this.following.finishPrinting(), told: 0, notTold: 0 };
     return this.eachJob(signal, (seen) => this.following.takeNext(seen), async ({ id, vendorOrderId }) => {
-      const progress = await this.ask(async () => ProgressSchema.parse(await this.work.vendor.follow({ reference: id, vendorOrderId })));
+      const answer = await this.ask(() => this.work.vendor.follow({ reference: id, vendorOrderId }));
+      // One that cannot be read says nothing about the other orders, so it does not end the run.
+      const progress = ProgressSchema.parse(answer);
       const recorded = await this.following.record(id, progress);
       if (!recorded) return null;
       facts.told += recorded.told;

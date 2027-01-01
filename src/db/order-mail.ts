@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { CardShippedInput, OrderConfirmationInput } from "../emails/index.js";
 import type { PlaneCDatabase } from "./client.js";
 import { customers, orderItems, orderRecipients, orders, printParcels } from "./schema.js";
@@ -34,15 +34,15 @@ export async function orderConfirmationOf(database: PlaneCDatabase, orderId: str
   };
 }
 
-/** What the mail about a parcel says, read when it is sent. Null if the parcel was deleted with the address. */
-export async function cardShippedOf(database: PlaneCDatabase, parcelId: string): Promise<CardShippedInput | null> {
+/** What the mail about a parcel says, read when it is sent. Null if that order has no such parcel, or none any more. */
+export async function cardShippedOf(database: PlaneCDatabase, orderId: string, parcelId: string): Promise<CardShippedInput | null> {
   const [row] = await database.db.select().from(printParcels)
     .innerJoin(orders, eq(orders.id, printParcels.orderId))
     .innerJoin(orderRecipients, eq(orderRecipients.orderId, orders.id))
     .leftJoin(customers, eq(customers.id, orders.customerId))
-    .where(eq(printParcels.id, parcelId));
+    .where(and(eq(printParcels.id, parcelId), eq(printParcels.orderId, orderId)));
   if (!row) return null;
-  const { orderId, createdAt, carrier, trackingNumber, trackingUrl } = row.print_parcels;
+  const { createdAt, carrier, trackingNumber, trackingUrl } = row.print_parcels;
   return {
     orderId, parcelId, shippedAt: createdAt.toISOString(),
     ...(carrier && { carrier }), ...(trackingNumber && { trackingNumber }), ...(trackingUrl && { trackingUrl }),

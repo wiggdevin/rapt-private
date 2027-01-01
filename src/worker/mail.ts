@@ -123,7 +123,7 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
   }
 
   private async render({ row }: MailDeliveryClaim): Promise<RenderedEmail> {
-    if (row.templateName === "card_shipped") return this.renderShipped(row.idempotencyKey.slice("card_shipped/".length));
+    if (row.templateName === "card_shipped") return this.renderShipped(row.orderId, row.idempotencyKey.slice("card_shipped/".length));
     if (row.templateName !== "order_confirmation" || row.orderId === null) throw new NotRendered("no_template");
     const data = await orderConfirmationOf(this.database, row.orderId);
     if (!data) throw new NotRendered("order_not_paid");
@@ -137,8 +137,8 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
     }
   }
 
-  private async renderShipped(parcelId: string): Promise<RenderedEmail> {
-    const data = await cardShippedOf(this.database, parcelId);
+  private async renderShipped(orderId: string | null, parcelId: string): Promise<RenderedEmail> {
+    const data = orderId === null ? null : await cardShippedOf(this.database, orderId, parcelId);
     if (!data) throw new NotRendered("parcel_gone");
     const write = (parcel: typeof data) => renderEmail({ template: "card_shipped", data: parcel }, this.config);
     try {

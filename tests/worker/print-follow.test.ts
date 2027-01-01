@@ -28,7 +28,7 @@ describeWithDatabase("orders that the printer took", (t) => {
       update email_outbox set status = 'canceled', template_refs = '{}', recipient_email = null, recipient_email_hmac = null, lease_token = null, lease_expires_at = null where status in ('pending', 'sending')`);
   });
 
-  const at = (stage: PrintProgress["stage"], parcels: PrintProgress["parcels"] = [], attention: string | null = null): PrintProgress => ({ stage, attention, parcels });
+  const at = (stage: PrintProgress["stage"], parcels: PrintProgress["parcels"] = [], attention: PrintProgress["attention"] = null): PrintProgress => ({ stage, attention, parcels });
   const follow = (signal = QUIET) => {
     const vendor: PrintVendorPort = {
       version: "printer-1", submit: never, lookup: never, cancel: never,
@@ -98,12 +98,12 @@ describeWithDatabase("orders that the printer took", (t) => {
     expect(asked).toHaveLength(3);
   });
 
-  it("knows a parcel again without an id, and takes what the carrier says later", async () => {
+  it("knows a parcel again, and takes what the carrier says later", async () => {
     const { id, orderId } = await accepted();
-    const nameless = { ...PARCEL, id: null, trackingUrl: null };
-    answer = () => at("in_production", [nameless, nameless]);
+    const early = { ...PARCEL, trackingNumber: null, trackingUrl: null };
+    answer = () => at("in_production", [early, early]);
     expect(await follow()).toEqual({ told: 1 });
-    answer = () => at("in_production", [{ ...nameless, carrier: null, trackingUrl: PARCEL.trackingUrl }]);
+    answer = () => at("in_production", [{ ...PARCEL, carrier: null }]);
     await due(id);
     expect(await follow()).toBeNull();
     expect(await parcels(orderId)).toEqual([{ carrier: "USPS", tracking_number: "TEST0001", tracking_url: PARCEL.trackingUrl }]);
@@ -151,7 +151,7 @@ describeWithDatabase("orders that the printer took", (t) => {
 
   it("names an order with a problem at the printer, until it is over", async () => {
     const { id, orderId } = await accepted();
-    answer = () => at("accepted", [], "on_hold");
+    answer = () => at("accepted", [], "asset_download");
     expect(await follow()).toEqual({ needAttention: [id], needAttentionCount: 1 });
     expect(await waiting()).toEqual([{ orderId, reason: "print_attention" }]);
     answer = () => at("in_production");
@@ -234,11 +234,54 @@ describeWithDatabase("orders that the printer took", (t) => {
     expect(new Set(asked)).toEqual(new Set(jobs.map(({ id }) => id)));
   });
 
-  it("refuses an answer that it does not know", async () => {
+  it("refuses an answer that it does not know, and goes on with the other orders", async () => {
+    const [first, second] = [await accepted(), await accepted()];
+    await due(first.id, "2 hours");
+    const unnamed = { ...PARCEL, id: null };
+    for (const wrong of [{ stage: "Complete" }, { parcels: [unnamed] }, { parcels: Array(201).fill(PARCEL) }]) {
+      answer = (id) => (id === first.id ? { ...at("accepted"), ...wrong } as never : at("in_production"));
+      await force(`update print_jobs set follow_after = null where id in ('${first.id}', '${second.id}')`);
+      asked = [];
+      expect(await failed(follow())).toMatchObject({ failedCount: 1, failed: [{ printJobId: first.id }] });
+      expect(asked).toEqual([first.id, second.id]);
+    }
+    expect(await row(first.id)).toMatchObject({ status: "accepted" });
+    expect(await row(second.id)).toMatchObject({ status: "in_production" });
+  });
+
+  it("never keeps the printer's own words about a problem", async () => {
     const { id } = await accepted();
-    answer = () => ({ ...at("accepted"), stage: "Complete" }) as never;
-    expect(await failed(follow())).toMatchObject({ failedCount: 1 });
-    expect(await row(id)).toMatchObject({ status: "accepted" });
+    answer = () => ({ ...at("accepted"), attention: "TEST0001" }) as never;
+    expect(await follow()).toMatchObject({ needAttentionCount: 1 });
+    expect(await row(id)).toMatchObject({ attention: "unknown_status" });
+    await expect(q("update print_jobs set attention = 'TEST0001' where id = $1", id)).rejects.toMatchObject({ constraint: "print_jobs_attention_check" });
+  });
+
+  it("goes on asking about an order that left without a parcel", async () => {
+    const { id, orderId } = await accepted();
+    answer = () => at("shipped");
+    expect(await follow()).toEqual({ needAttention: [id], needAttentionCount: 1 });
+    expect(await row(id)).toMatchObject({ status: "in_production", attention: "unknown_status", shipped_at: null });
+    answer = () => at("shipped", [PARCEL]);
+    await due(id);
+    expect(await follow()).toMatchObject({ shippedCount: 1, told: 1 });
+    expect(await mails(orderId)).toHaveLength(1);
+  });
+
+  it("stores no parcel when a deletion begins at the same moment", async () => {
+    const { id, orderId } = await accepted();
+    answer = () => at("shipped", [PARCEL]);
+    await q("begin");
+    await startDeletion(t.sql, orderId);
+    const running = follow();
+    try {
+      await expect.poll(async () => (await q("select from pg_locks where not granted and pg_backend_pid() = any (pg_blocking_pids(pid))")).length).toBe(1);
+    } finally {
+      await q("commit");
+    }
+    expect(await running).toMatchObject({ shipped: [id] });
+    expect(await parcels(orderId)).toEqual([]);
+    expect(await mails(orderId)).toEqual([]);
   });
 
   it("lets one of two workers ask", async () => {
@@ -258,6 +301,10 @@ describeWithDatabase("orders that the printer took", (t) => {
     expect(await follow()).toBeNull();
     expect(await orderStatus(orderId)).toBe("printing");
     await force(`update print_job_items set print_job_id = '${id}' where copy_id = '${copyId}'`);
+    // An order without cards has nothing that left.
+    await force(`update card_entitlements set order_id = 'order_other' where order_id = '${orderId}'`);
+    expect(await follow()).toBeNull();
+    await force(`update card_entitlements set order_id = '${orderId}' where order_id = 'order_other'`);
     expect(await follow()).toEqual({ shippedOrders: 1 });
   });
 
@@ -298,6 +345,18 @@ describeWithDatabase("orders that the printer took", (t) => {
       const { facts, requests } = await send();
       expect(facts).toEqual({ sent: 1 });
       expect(requests[0]!.text).not.toContain("evil");
+    });
+
+    it("never tells a buyer about the parcel of someone else", async () => {
+      const [one, two] = [await accepted(), await accepted()];
+      answer = () => at("shipped", [PARCEL]);
+      await follow();
+      const [theirs] = await mails(two.orderId);
+      await force(`delete from email_outbox where id = '${theirs.id}'`);
+      await force(`update print_parcels set order_id = '${two.orderId}' where order_id = '${one.orderId}'`);
+      const { facts, requests } = await send();
+      expect(facts).toMatchObject({ notSent: [{ failure: "parcel_gone" }] });
+      expect(requests).toEqual([]);
     });
 
     it("gives up for good when the parcel is gone", async () => {

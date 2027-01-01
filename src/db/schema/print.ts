@@ -88,7 +88,7 @@ export const printJobs = pgTable(
     check("print_jobs_withdrawal_check", sql`(withdrawal is null or ${oneOf("withdrawal", ["cancelled", "refused", "not_found"])}) and (handed_over_at is not null or num_nonnulls(withdrawal, withdraw_after) = 0)`),
     check("print_jobs_returned_check", sql`last_error_code is distinct from 'cards_returned' or (status = 'cancelled' and handed_over_at is null)`),
     check("print_jobs_handover_times_check", usableTimes("handed_over_at", "withdraw_after")),
-    check("print_jobs_attention_check", reasonCode("attention")),
+    check("print_jobs_attention_check", sql`attention in ('asset_download', 'vendor_issues', 'unknown_status')`),
     check("print_jobs_follow_times_check", usableTimes("follow_after")),
   ],
 );
