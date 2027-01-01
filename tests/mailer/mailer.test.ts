@@ -149,6 +149,11 @@ describe("Resend mailer", () => {
     const dated = setup([error(429, "rate_limit_exceeded", { "retry-after": date })]);
     await dated.mailer.send(message);
     expect(dated.waits).toEqual([6000]);
+    // By the provider's clock, when that one is an hour behind ours.
+    const at = (ms: number) => new Date(T0 - 3_600_000 + ms).toUTCString();
+    const behind = setup([error(429, "rate_limit_exceeded", { date: at(0), "retry-after": at(7_000) })]);
+    await behind.mailer.send(message);
+    expect(behind.waits).toEqual([8000]);
     const down = setup([error(503, "service_unavailable", { "retry-after": "5" })]);
     await down.mailer.send(message);
     expect(down.waits).toEqual([6000]);
@@ -299,7 +304,7 @@ describe("Resend mailer", () => {
     expect(await t.mailer.dispatchDue()).toEqual([]);
     t.clock.ms += 120_000;
     expect((await t.mailer.dispatchDue()).map((r) => r.status)).toEqual(["sent"]);
-    expect(await t.outbox.settle("k", dead!.leaseToken, { state: "failed", code: "late" })).toBe(false);
+    expect(await t.outbox.settle("k", dead!.leaseToken, { state: "failed", code: "late", uncertainSinceMs: null })).toBe(false);
     expect(await t.outbox.state("k", t.clock.ms)).toMatchObject({ state: "sent" });
   });
 
@@ -629,7 +634,7 @@ describe("Resend mailer", () => {
       t.during.request = async () => {
         t.clock.ms += 121_000;
         const thief = await t.outbox.claimNext(t.clock.ms, 120_000);
-        await t.outbox.settle(message.idempotencyKey, thief!.leaseToken, { state: "failed", code: "theirs" });
+        await t.outbox.settle(message.idempotencyKey, thief!.leaseToken, { state: "failed", code: "theirs", uncertainSinceMs: null });
       };
       expect(await t.mailer.send(message)).toEqual({ status: "failed", code: "theirs" });
       expect(t.logs).toEqual([expect.objectContaining({ status: "failed", code: "lease_lost", httpStatus: 200 })]);

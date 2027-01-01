@@ -3,6 +3,7 @@ export {
   EmailValidationError,
   MAX_SUBJECT_LENGTH,
   SENDING_DOMAIN,
+  assertSendConfig,
   renderEmail,
   toDeletionReceiptInput,
   toResendRequest,

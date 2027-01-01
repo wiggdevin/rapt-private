@@ -76,6 +76,18 @@ describeWithDatabase("worker jobs", (t) => {
     }), id: uid("evt"), created: created + 1 };
     return { orderId: storefrontOrderId(key), paid, refunded };
   }
+  it("cancels orders that nobody paid, in more than one go, and leaves the young ones", async () => {
+    // More than one call takes.
+    await rows("insert into order_fences (order_id) select 'ord_old_' || n from generate_series(1, 501) n");
+    await rows("insert into orders (id) select 'ord_old_' || n from generate_series(1, 501) n");
+    // The application cannot set the time.
+    await t.sql.query("set session_replication_role = replica; update orders set created_at = now() - interval '16 days' where id like 'ord_old_%'; set session_replication_role = origin");
+    const young = await order();
+    expect(await open()("orders-abandoned")).toEqual({ canceled: 501 });
+    expect([await statusOf("ord_old_1"), await statusOf("ord_old_501"), await statusOf(young.orderId)]).toEqual(["canceled", "canceled", "pending_payment"]);
+    expect(await open()("orders-abandoned")).toBeNull();
+  });
+
   const deliver = async (event: unknown) =>
     expect((await http.send("/webhooks/stripe", signedStripe(http.deps.config, event))).status).toBe(200);
 
