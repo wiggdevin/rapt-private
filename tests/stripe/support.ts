@@ -33,6 +33,7 @@ export const WEBHOOK_CONFIG: StripeWebhookConfig = { signingSecret: SECRET, live
 export const CHECKOUT_CONFIG: CheckoutConfig = {
   successUrl: "https://raptcards.com/order-status/?session_id={CHECKOUT_SESSION_ID}",
   cancelUrl: "https://raptcards.com/cart/",
+  shippingCountries: ["US"],
   livemode: false,
 };
 
@@ -147,7 +148,7 @@ export interface HarnessOptions {
   processor?: ProcessorOptions;
   wrapInbox?: (inbox: WebhookInbox) => WebhookInbox;
   wrapOrders?: (orders: OrderCommands) => Pick<OrderCommands, "apply">;
-  wrapStripe?: (stripe: StripeApi) => Pick<StripeApi, "getChargeId">;
+  wrapStripe?: (stripe: StripeApi) => Pick<StripeApi, "getChargeId" | "getBuyer">;
   handler?: Pick<WebhookHandlerOptions, "onStored" | "onFailure">;
   /** False for an order that has not been through checkout. */
   checkedOut?: boolean;

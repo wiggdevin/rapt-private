@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  FAKE_BUYER,
   DrainIncompleteError,
   planEvent,
   restrictionOf,
@@ -267,6 +268,7 @@ const requestOf = (orderId: string, total: Money = TOTAL): CreateCheckoutSession
   lines: [{ description: "Card", unitAmountMinor: total.amountMinor, quantity: 1 }],
   successUrl: "https://raptcards.com/order-status/?session_id={CHECKOUT_SESSION_ID}",
   cancelUrl: "https://raptcards.com/cart/",
+  shippingCountries: ["US"],
   expiresAt: CREATED + 60 * 60,
 });
 
@@ -277,6 +279,7 @@ const namedIn = ({ lines, ...request }: CreateCheckoutSessionParams): CreateChec
   lines: lines.map(({ description, unitAmountMinor, quantity }) => ({ description, unitAmountMinor, quantity })),
   successUrl: request.successUrl,
   cancelUrl: request.cancelUrl,
+  shippingCountries: [...request.shippingCountries],
   expiresAt: request.expiresAt,
 });
 
@@ -333,7 +336,10 @@ const drain = ({ inbox, orders }: StripePorts) =>
   new StripeInboxProcessor({
     inbox,
     orders,
-    stripe: { getChargeId: async (paymentIntentId) => paymentIntentId.replace(/^pi_/, "ch_") },
+    stripe: {
+      getChargeId: async (paymentIntentId) => paymentIntentId.replace(/^pi_/, "ch_"),
+      getBuyer: async () => FAKE_BUYER,
+    },
   }).drain();
 
 /** The inbox itself said "not yet". The next drain goes on. */

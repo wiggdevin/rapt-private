@@ -28,6 +28,8 @@ export interface CreateCheckoutSessionParams {
   lines: { description: string; unitAmountMinor: number; quantity: number }[];
   successUrl: string;
   cancelUrl: string;
+  /** Two-letter codes. Stripe's page asks for an address in one of them. */
+  shippingCountries: string[];
   /** Unix seconds. */
   expiresAt: number;
 }
@@ -105,6 +107,7 @@ const AnsweredAttempt = z.object({
     lines: z.array(z.object({ description: z.string(), unitAmountMinor: z.number(), quantity: z.number() })),
     successUrl: z.string(),
     cancelUrl: z.string(),
+    shippingCountries: z.array(z.string()),
     expiresAt: z.number(),
   }),
   session: AnsweredSession.nullable(),
@@ -214,8 +217,8 @@ export class CheckoutService {
     if ((await this.secondsUntil(expiresAt)) < SHORTEST_SESSION_SECONDS) {
       throw new CheckoutError("checkout_window_closed");
     }
-    const { successUrl, cancelUrl } = this.config;
-    const request = { orderId: order.orderId, ...priced, successUrl, cancelUrl, expiresAt };
+    const { successUrl, cancelUrl, shippingCountries } = this.config;
+    const request = { orderId: order.orderId, ...priced, successUrl, cancelUrl, shippingCountries, expiresAt };
     return acrossPort(async () => AnsweredAttempt.parse(await this.orders.saveCheckoutRequest(request)));
   }
 
@@ -266,6 +269,9 @@ export function buildCheckoutSessionRequest(
     "adaptive_pricing[enabled]": "false",
     "metadata[order_id]": params.orderId,
     "payment_intent_data[metadata][order_id]": params.orderId,
+  });
+  params.shippingCountries.forEach((code, index) => {
+    form.set(`shipping_address_collection[allowed_countries][${index}]`, code);
   });
   params.lines.forEach((line, index) => {
     const item = `line_items[${index}]`;

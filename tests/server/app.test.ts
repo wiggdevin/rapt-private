@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createEnrollmentInvite, createPlaneCAuth } from "../../src/auth/index.js";
@@ -10,7 +11,7 @@ import { bootstrap, Browser, ORIGIN } from "../auth/support.js";
 import { pay, seedCustomer, seedOrder, uid } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
 import { harness, observe, signatureHeader, stripeEvent, WEBHOOK_CONFIG } from "../stripe/support.js";
-import { environment, openServer, post, signedBounce, signedStripe } from "./support.js";
+import { environment, openServer, post, shop, signedBounce, signedStripe } from "./support.js";
 
 it("validates both pools, keys, secrets, Stripe mode and the finished-file scope at startup", () => {
   const env = environment();
@@ -26,7 +27,16 @@ it("validates both pools, keys, secrets, Stripe mode and the finished-file scope
     { STRIPE_PREVIOUS_WEBHOOK_SECRET: "invalid" },
     { EMAIL_HMAC_KEY: Buffer.alloc(31).toString("base64") }, { STRIPE_LIVEMODE: "true" },
     { PRINT_ASSET_ALLOWED_HOSTS: "local.r2.cloudflarestorage.com" }, { RESEND_WEBHOOK_SECRET: "invalid" },
+    { STRIPE_SHIPPING_COUNTRIES: "us" }, { STRIPE_SHIPPING_COUNTRIES: "US,US" }, { STRIPE_SHIPPING_COUNTRIES: "US," },
+    { STOREFRONT_ORIGINS: "*" }, { STOREFRONT_ORIGINS: "https://raptcards.com/" }, { STOREFRONT_ORIGINS: "http://raptcards.com" },
+    { STOREFRONT_ORIGINS: "https://raptcards.com,null" },
+    { STRIPE_LIVEMODE: "true", STRIPE_API_KEY: env.STRIPE_API_KEY.replace("sk_test_", "sk_live_"), STOREFRONT_ORIGINS: "http://localhost:4173" },
   ]) expect(() => serverConfigFromEnv({ ...env, ...change })).toThrow();
+  expect(serverConfigFromEnv({ ...env, STRIPE_SHIPPING_COUNTRIES: "US, CA", STOREFRONT_ORIGINS: "https://raptcards.com, http://localhost:4173" }))
+    .toMatchObject({
+      checkout: { shippingCountries: ["US", "CA"], successUrl: "https://raptcards.com/order-status/?session_id={CHECKOUT_SESSION_ID}" },
+      storefrontOrigins: ["https://raptcards.com", "http://localhost:4173"],
+    });
   expect(serverConfigFromEnv({ ...env, STRIPE_PREVIOUS_WEBHOOK_SECRET: env.STRIPE_WEBHOOK_SECRET }).webhook.previousSigningSecret)
     .toBe(env.STRIPE_WEBHOOK_SECRET);
 });
@@ -59,7 +69,7 @@ it("bounds Web streams and fails closed without exposing database failures", asy
   const health = await send("/healthz");
   expect(health.status).toBe(503);
   expect(await health.json()).toEqual({ ok: false });
-  const status = await send("/api/order-status?sessionId=cs_unknown");
+  const status = await send("/order-status", shop({ sessionId: "cs_test_unknown" }));
   expect(status.status).toBe(503);
   expect(await status.json()).toEqual({ error: "unavailable" });
   const badShape = await send("/webhooks/stripe", signedStripe(config, {}));
@@ -67,8 +77,7 @@ it("bounds Web streams and fails closed without exposing database failures", asy
   expect(await badShape.json()).toEqual({ error: "unexpected_event_shape" });
   expect((await send("/webhooks/stripe", signedStripe(config, stripeEvent("charge.refunded", { id: "ch_test", payment_intent: "pi_test" })))).status).toBe(503);
   expect((await send("/webhooks/resend", signedBounce(config, "bounce@example.test"))).status).toBe(500);
-  expect((await send("/api/checkout-sessions", post({ orderId: "ord", price: 1 }))).status).toBe(400);
-  expect((await send("/api/checkout-sessions", post("x".repeat(MAX_WEBHOOK_BODY_BYTES)))).status).toBe(413);
+  expect((await send("/checkout-sessions", shop("x".repeat(16 * 1024), randomUUID()))).status).toBe(413);
 });
 
 describeWithDatabase("Plane C HTTP", (t) => {
@@ -84,7 +93,7 @@ describeWithDatabase("Plane C HTTP", (t) => {
       ["/unknown", "GET", 404], ["/api/auth/not-mounted", "GET", 404], ["/healthz", "POST", 405],
       ["/webhooks/stripe", "GET", 405], ["/webhooks/stripe", "POST", 400], ["/webhooks/resend", "POST", 400],
       ["/api/staff/print-jobs/next", "GET", 405],
-      ["/api/order-status?sessionId=cs_a&sessionId=cs_b", "GET", 400], ["/api/order-status?sessionId=cs_missing", "GET", 404],
+      ["/api/checkout-sessions", "POST", 404], ["/api/order-status", "GET", 404],
     ] as const) {
       const response = await http.send(path, method === "POST" ? post({}) : {});
       expect(response.status).toBe(status);
@@ -123,7 +132,7 @@ describeWithDatabase("Plane C HTTP", (t) => {
 
   it("returns 413 for fixed and chunked bodies over 1 MiB", async () => {
     const oversized = "x".repeat(MAX_WEBHOOK_BODY_BYTES + 1);
-    const response = await http.send("/api/checkout-sessions", { ...post({}), body: oversized });
+    const response = await http.send("/checkout-sessions", { ...shop({}, randomUUID()), body: oversized });
     expect(response.status).toBe(413);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await wire("/webhooks/stripe", {}, oversized)).toBe(413);

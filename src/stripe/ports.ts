@@ -1,3 +1,4 @@
+import type { Buyer } from "./buyer.js";
 import type { CheckoutAttempt, CreateCheckoutSessionParams, StripeCheckoutSession } from "./checkout.js";
 import type { OrderCommand, ReviewReason } from "./commands.js";
 import type { HandledEvent, InboxEvent, InboxLane, Money } from "./events.js";
@@ -94,6 +95,8 @@ export type RejectionReason = Extract<
   | "payment_reference_conflict"
   | "refund_does_not_fit_payment"
   | "refunds_exceed_payment"
+  | "buyer_email_unusable"
+  | "shipping_address_unusable"
 >;
 
 export type CommandResult =
@@ -159,10 +162,15 @@ export interface OrderCommands {
    * - A status older than the one on record is dropped (`refundSupersedes`, `disputeSupersedes`),
    *   and a refund total only grows.
    *
+   * `buyer` comes with a `mark_paid`. It is not part of the command, because commands are kept and compared, and it is
+   * personal data. An order without a customer gets this one and the address in the same step as its payment. An order
+   * that has a customer keeps it. If the buyer cannot be stored, the payment still counts: report
+   * `buyer_email_unusable` or `shipping_address_unusable` in `review`, unless the money needs a look first.
+   *
    * Throw if the command could not be applied yet. It is retried until it succeeds. End the work
    * before the processor's `callTimeoutMs`: the processor stops waiting, but cannot stop it.
    */
-  apply(command: OrderCommand): Promise<CommandResult>;
+  apply(command: OrderCommand, buyer?: Buyer): Promise<CommandResult>;
   /**
    * "May play" and "may print": the order was paid, it has not been canceled since and its deletion
    * has not started, and no restriction, pending or permanent, names its payment intent or its
@@ -182,10 +190,12 @@ export interface OrderCommands {
   saveCheckoutSession(orderId: string, session: StripeCheckoutSession): Promise<boolean>;
 }
 
-/** Both methods throw a plain `Error` if the request cannot be built. */
+/** Every method throws a plain `Error` if the request cannot be built. */
 export interface StripeApi {
   /** An unusable session raises CheckoutError("session_mismatch"). Stripe failures raise StripeApiError. */
   createCheckoutSession(params: CreateCheckoutSessionParams, idempotencyKey: string): Promise<StripeCheckoutSession>;
   /** The charge that paid a payment intent. Fails with `StripeApiError` if there is none yet. */
   getChargeId(paymentIntentId: string): Promise<string>;
+  /** Who paid on a checkout page, and where the card goes. Never log or keep the answer outside the order. */
+  getBuyer(checkoutSessionId: string): Promise<Buyer>;
 }

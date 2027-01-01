@@ -1,3 +1,4 @@
+import type { Buyer } from "./buyer.js";
 import { createHash } from "node:crypto";
 import type { CheckoutAttempt, CreateCheckoutSessionParams, StripeCheckoutSession } from "./checkout.js";
 import {
@@ -243,6 +244,7 @@ interface OrderState {
   checkoutRequest: CreateCheckoutSessionParams | null;
   checkoutSession: StripeCheckoutSession | null;
   payment: PaymentRecord | null;
+  buyer: Buyer | null;
 }
 
 export class InMemoryOrderCommands implements OrderCommands {
@@ -266,6 +268,7 @@ export class InMemoryOrderCommands implements OrderCommands {
       checkoutRequest: null,
       checkoutSession: null,
       payment: null,
+      buyer: null,
     });
   }
 
@@ -301,7 +304,7 @@ export class InMemoryOrderCommands implements OrderCommands {
     return this.restrictions.holdsOn(state.payment).length === 0;
   }
 
-  async apply(command: OrderCommand): Promise<CommandResult> {
+  async apply(command: OrderCommand, buyer?: Buyer): Promise<CommandResult> {
     const before = this.finished.get(command.commandId);
     if (before) {
       const { command: applied, review } = before;
@@ -309,7 +312,7 @@ export class InMemoryOrderCommands implements OrderCommands {
         applied.kind === "mark_paid" && command.kind === "mark_paid" ? paymentConflict(applied, command) : null;
       return conflict ? reject(conflict) : withReview("duplicate", review);
     }
-    const result = this.run(command);
+    const result = this.run(command, buyer);
     if (result.outcome !== "rejected") {
       this.finished.set(command.commandId, { command: copy(command), review: result.review });
       if (result.outcome === "applied") this.applied.push(copy(command));
@@ -329,10 +332,15 @@ export class InMemoryOrderCommands implements OrderCommands {
     return copy(this.aside);
   }
 
-  private run(command: OrderCommand): CommandResult {
+  /** Who paid for an order, or null while nobody has. */
+  buyer(orderId: string): Buyer | null {
+    return copy(this.orders.get(orderId)?.buyer ?? null);
+  }
+
+  private run(command: OrderCommand, buyer?: Buyer): CommandResult {
     switch (command.kind) {
       case "mark_paid":
-        return this.markPaid(command);
+        return this.markPaid(command, buyer);
       case "mark_payment_failed":
         return this.markPaymentFailed(command);
       case "withdraw_playback": {
@@ -345,7 +353,7 @@ export class InMemoryOrderCommands implements OrderCommands {
     }
   }
 
-  private markPaid(command: MarkPaidCommand): CommandResult {
+  private markPaid(command: MarkPaidCommand, buyer?: Buyer): CommandResult {
     const { orderId, checkoutSessionId, paymentIntentId, chargeId, amount } = command;
     const state = this.orders.get(orderId);
     if (!state) return reject("unknown_order");
@@ -372,6 +380,7 @@ export class InMemoryOrderCommands implements OrderCommands {
       disputes: {},
     };
     state.payment = payment;
+    state.buyer = copy(buyer ?? null);
     const named = this.aside.filter((entry) => samePayment(entry, command));
     const waiting = named.filter((entry) => !contradicts(entry, command));
     this.aside = this.aside.filter((entry) => !waiting.includes(entry));
@@ -379,7 +388,7 @@ export class InMemoryOrderCommands implements OrderCommands {
     if (waiting.length < named.length) return withReview("applied", "payment_reference_conflict");
     if (leftOut.length > 0) return withReview("applied", "refund_does_not_fit_payment");
     // Only now that all are in: on the way there, one that failed later can still count as paid out.
-    return withReview("applied", this.overRefunded(payment));
+    return withReview("applied", this.overRefunded(payment) ?? (buyer && missingFrom(buyer)));
   }
 
   private markPaymentFailed({ orderId, checkoutSessionId }: MarkPaymentFailedCommand): CommandResult {
@@ -455,6 +464,19 @@ const reject = (reason: RejectionReason): CommandResult => ({ outcome: "rejected
 const withReview = (outcome: "applied" | "duplicate", review: RejectionReason | undefined): CommandResult =>
   review === undefined ? { outcome } : { outcome, review };
 
+const missingFrom = ({ email, shipTo }: Buyer): RejectionReason | undefined =>
+  email === null ? "buyer_email_unusable" : shipTo === null ? "shipping_address_unusable" : undefined;
+
+/** Whoever pays on a `FakeStripeApi` page, unless the test says otherwise. */
+export const FAKE_BUYER: Buyer = {
+  email: "buyer@example.test",
+  name: "Example Buyer",
+  shipTo: {
+    name: "Example Buyer", line1: "1 Example Street", line2: null, city: "Los Angeles", state: "CA",
+    postalCode: "90001", country: "US",
+  },
+};
+
 const fingerprint = (params: CreateCheckoutSessionParams): string =>
   createHash("sha256").update(JSON.stringify(params)).digest("hex");
 
@@ -466,6 +488,7 @@ export class FakeStripeApi implements StripeApi {
     { fingerprint: string; session: StripeCheckoutSession; savedAtMs: number }
   >();
   private readonly charges = new Map<string, string>();
+  private readonly buyers = new Map<string, Buyer>();
   /** Every session created. A replayed request adds none. */
   readonly sessions: StripeCheckoutSession[] = [];
   /** Creates the session, then loses the reply. */
@@ -479,6 +502,15 @@ export class FakeStripeApi implements StripeApi {
   /** Without this, the charge of `pi_100` is `ch_100`. */
   setCharge(paymentIntentId: string, chargeId: string): void {
     this.charges.set(paymentIntentId, chargeId);
+  }
+
+  /** Without this, `FAKE_BUYER` pays. */
+  setBuyer(checkoutSessionId: string, buyer: Buyer): void {
+    this.buyers.set(checkoutSessionId, copy(buyer));
+  }
+
+  async getBuyer(checkoutSessionId: string): Promise<Buyer> {
+    return copy(this.buyers.get(checkoutSessionId) ?? FAKE_BUYER);
   }
 
   async getChargeId(paymentIntentId: string): Promise<string> {
@@ -498,7 +530,7 @@ export class FakeStripeApi implements StripeApi {
     const amountMinor = params.lines.reduce((sum, line) => sum + line.unitAmountMinor * line.quantity, 0);
     const total = { amountMinor, currency: params.currency };
     if (!isChargeable(total)) throw new StripeApiError("rejected");
-    const id = `cs_fake_${this.sessions.length + 1}`;
+    const id = `cs_test_fake${this.sessions.length + 1}`;
     const session: StripeCheckoutSession = {
       id,
       url: `https://checkout.stripe.com/c/pay/${id}`,

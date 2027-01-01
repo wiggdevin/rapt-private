@@ -1,3 +1,4 @@
+export { type Buyer, type ShippingAddress } from "./buyer.js";
 export * from "./checkout.js";
 export * from "./commands.js";
 export * from "./config.js";

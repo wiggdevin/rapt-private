@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { buildBuyerRequest, parseBuyer } from "./buyer.js";
 import {
   buildCheckoutSessionRequest,
   buildPaymentIntentRequest,
@@ -164,6 +165,7 @@ export function createStripeApi(options: StripeHttpOptions): StripeApi {
     createCheckoutSession: (params, key) =>
       call(() => buildCheckoutSessionRequest(params, key), parseCheckoutSessionResponse),
     getChargeId: id => call(() => buildPaymentIntentRequest(StripeIdSchema.parse(id)), parsePaymentIntentCharge),
+    getBuyer: id => call(() => buildBuyerRequest(StripeIdSchema.parse(id)), body => parseBuyer(body, id)),
   };
 }
 

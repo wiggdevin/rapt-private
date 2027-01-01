@@ -4,7 +4,7 @@ import { loadMediaBucket } from "../edge/config.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS } from "../deletion/horizon.js";
 import { MEDIA_LINK_MAX_SECONDS, mediaLinkScope } from "../edge/media-links.js";
 import { decodeSvixSecret } from "../mailer/webhook.js";
-import { CheckoutConfigSchema, StripeWebhookConfigSchema } from "../stripe/config.js";
+import { CheckoutConfigSchema, STOREFRONT_RETURN_URLS, StripeWebhookConfigSchema } from "../stripe/config.js";
 
 export class ServerConfigError extends Error {
   override readonly name = "ServerConfigError";
@@ -21,6 +21,16 @@ function optional(env: Env, name: string): string | undefined {
   if (value === undefined) return undefined;
   if (!value || value !== value.trim()) throw new ServerConfigError(`Invalid ${name}`);
   return value;
+}
+
+const list = (env: Env, name: string) => required(env, name).split(",").map((s) => s.trim());
+
+/** Exactly what a browser sends in `Origin`. Plain HTTP only from this machine, and never with real money. */
+function isStorefrontOrigin(value: string, livemode: boolean): boolean {
+  if (!URL.canParse(value)) return false;
+  const { origin, protocol, hostname } = new URL(value);
+  const local = !livemode && protocol === "http:" && ["localhost", "127.0.0.1"].includes(hostname);
+  return origin === value && (protocol === "https:" || local);
 }
 
 function integer(value: string, name: string, max: number): number {
@@ -64,9 +74,11 @@ export function serverConfigFromEnv(env: Env = process.env) {
   });
   if (!webhook.success) throw new ServerConfigError("Invalid STRIPE_WEBHOOK_SECRET or STRIPE_PREVIOUS_WEBHOOK_SECRET");
   const checkout = CheckoutConfigSchema.safeParse({
-    successUrl: required(env, "STRIPE_SUCCESS_URL"), cancelUrl: required(env, "STRIPE_CANCEL_URL"), livemode,
+    ...STOREFRONT_RETURN_URLS, shippingCountries: list(env, "STRIPE_SHIPPING_COUNTRIES"), livemode,
   });
-  if (!checkout.success) throw new ServerConfigError("Invalid Stripe return URLs");
+  if (!checkout.success) throw new ServerConfigError("Invalid STRIPE_SHIPPING_COUNTRIES");
+  const storefrontOrigins = list(env, "STOREFRONT_ORIGINS");
+  if (!storefrontOrigins.every((value) => isStorefrontOrigin(value, livemode))) throw new ServerConfigError("Invalid STOREFRONT_ORIGINS");
 
   // The first sweep removes artwork immediately. The second must outwait even the longest print GET.
   const { clockSkewSeconds, transactionDelaySeconds } = DEFAULT_DELETION_HORIZON_LIMITS;
@@ -80,7 +92,7 @@ export function serverConfigFromEnv(env: Env = process.env) {
     host,
     connection, pool, restrictingPool, callTimeoutMs, emailHmacKey, resendSecret,
     auth: authConfigFromEnv(env), maxGrantHorizonMs, media: { ...media, allowedHosts },
-    stripe: { apiKey, livemode }, webhook: webhook.data, checkout: checkout.data,
+    stripe: { apiKey, livemode }, webhook: webhook.data, checkout: checkout.data, storefrontOrigins,
   };
 }
 

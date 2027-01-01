@@ -98,6 +98,11 @@ export const REVIEW_REASONS = [
   // The buyer kept paying for the card, and playback is off. Only a person may turn it back on.
   "refund_did_not_complete",
   "dispute_closed_in_our_favour",
+  // The order is paid, but nobody can be reached: Stripe has no email for it, or one we cannot use. The
+  // customer and the address are missing. Both are in the payment in Stripe.
+  "buyer_email_unusable",
+  // The order is paid and has its customer, but no address to send the card to.
+  "shipping_address_unusable",
   // The commands port gave a reason that is not on this list.
   "unrecognized_refusal",
 ] as const;

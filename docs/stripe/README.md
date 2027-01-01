@@ -80,6 +80,11 @@ says `inquiry` until the next event for it arrives.
 - **By payment intent and by charge.** Stripe may leave the payment intent out of a refund or dispute.
   Then the charge alone turns the card off. Checkout events do not name the charge, so the processor
   asks Stripe for it before it marks an order paid. If Stripe does not answer, the payment waits.
+- **Who paid.** The processor asks Stripe for the email and address of the session at the same time, with
+  `StripeApi.getBuyer`, and hands them to `OrderCommands.apply` beside the command. They are never in an
+  event, a command, the inbox or a log. A buyer we cannot use does not stop the payment: the order is paid,
+  and a person gets `buyer_email_unusable` or `shipping_address_unusable`. An order that already has a
+  customer keeps its own.
 - **Partly readable.** If only the payment or charge can be read, for example in another API version,
   the card still goes off and a person looks at the rest. The same goes for a refund or dispute whose
   `object` says that it is something else. A payment event has to be readable in full and be a checkout
@@ -150,11 +155,11 @@ order. Lines must be in one currency, in whole cents, and add up to the order to
 from $0.50 to $999,999.99, which is what Stripe can charge. Shipping and tax are lines. Take discounts
 off the unit price first. Descriptions are catalog text only, never a name or a message.
 
-An order's email address is taken and checked before `start()`. The rule for it is in
-[recipient-addresses.md](recipient-addresses.md).
+The page asks the buyer for an email and for an address in one of the `shippingCountries`. What we accept
+as an email is in [recipient-addresses.md](recipient-addresses.md).
 
 - The buyer comes back to `https://raptcards.com/order-status/?session_id={CHECKOUT_SESSION_ID}`, or to
-  `https://raptcards.com/cart/` after canceling. Set them as `successUrl` and `cancelUrl`. Stripe fills in
+  `https://raptcards.com/cart/` after canceling. These are `STOREFRONT_RETURN_URLS`. Stripe fills in
   the placeholder. The page may not take the visit as proof of payment: only the webhook is.
 - The idempotency key is `checkout-session/<orderId>`, one per order.
 - The page closes 23 hours after the order was created. Stripe keeps a key for at least 24 hours, so
@@ -187,7 +192,8 @@ closes. A page may exist all the same. Look for it in the Stripe Dashboard befor
   `apiVersionMatches: false`. Alert on it. The inbox keeps `pinned`, `other` or `missing`, not the
   version.
 - Event types: exactly `HANDLED_EVENT_TYPES` in `events.ts`.
-- API key: write access to Checkout Sessions and read access to PaymentIntents. Nothing more. The
+- API key: write access to Checkout Sessions, which includes reading them, and read access to
+  PaymentIntents. Nothing more. The
   [sweep](sweep.md#the-client) has a key of its own.
 - Rotating the signing secret: roll it in Stripe with a delay, deploy the new one as `signingSecret`
   and the old one as `previousSigningSecret`, then remove the old one when Stripe has expired it.
@@ -206,6 +212,7 @@ The interfaces in `ports.ts` define the rules. The [conformance kit](conformance
 | Lease fencing | Conditional completion and release on event ID, leased state, attempt and unexpired deadline, by `clock_timestamp()` and after the row is locked. A timed-out worker must never overwrite a newer owner. |
 | Commands | Unique command ID committed with the effect. Unique payment-intent and session ownership, atomic order transition, and immutable accepted commercial facts. |
 | Repeated payment | Keep the session, charge, amount and currency of an applied `mark_paid` with its command id. A repeat that differs in any of them is rejected with a review code, never answered as a duplicate. |
+| Buyer | `apply` gets the buyer beside `mark_paid`. Store them in the transaction of the payment, and only if the order has no customer. If they cannot be stored, store the payment without them and answer with a review. Never put them in the command that is kept. |
 | Charge ownership | A charge belongs to one order, and an order has one charge. Unique constraint on the charge id. |
 | Session ownership | A checkout session belongs to one order, and an order has one session. Enforce both: a unique constraint on the session id, and a conditional write that never replaces an order's session with another. |
 | Session rule | `saveCheckoutSession` ties the session to the order before the buyer gets the address. Every later `mark_paid` and `mark_payment_failed` checks that tie in its own transaction and is rejected if it names another session. If none was saved, it is rejected as well, with `unknown_session`: the command never sets the tie. On a canceled or deleting order `mark_paid` is rejected and `mark_payment_failed` is a duplicate, also if no session was ever saved for it. |

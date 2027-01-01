@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { planEvent, REVIEW_REASONS, type OrderCommand, type ReviewReason } from "./commands.js";
+import { AnsweredBuyer, type Buyer } from "./buyer.js";
+import { planEvent, REVIEW_REASONS, type OrderCommand, type PaymentToConfirm, type ReviewReason } from "./commands.js";
 import { isConsistent, StripeFactsSchema, StripeIdSchema, type HandledEvent, type InboxLane } from "./events.js";
 import { callPort, failureCodeOf, PortError, type FailureCode } from "./failures.js";
 import type {
@@ -24,7 +25,7 @@ const ProcessorOptionsSchema = z
     stuckAfterAttempts: z.number().int().min(1).max(1_000).default(8),
   })
   .strict()
-  // An event takes at most two calls to other ports and one to the inbox. The lease has to outlast all three.
+  // An event waits at most twice for other ports, as the two lookups run together, and once for the inbox. The lease has to outlast all three.
   .refine(({ leaseMs, callTimeoutMs }) => leaseMs > 3 * callTimeoutMs, {
     message: "leaseMs must be more than three times callTimeoutMs",
     path: ["leaseMs"],
@@ -99,13 +100,13 @@ export class StripeInboxProcessor {
   private readonly restricting: { inbox: WebhookInbox; orders: Pick<OrderCommands, "apply"> };
   private readonly inbox: WebhookInbox;
   private readonly orders: Pick<OrderCommands, "apply">;
-  private readonly stripe: Pick<StripeApi, "getChargeId">;
+  private readonly stripe: Pick<StripeApi, "getChargeId" | "getBuyer">;
   private readonly options: z.output<typeof ProcessorOptionsSchema>;
 
   constructor(deps: {
     inbox: WebhookInbox;
     orders: Pick<OrderCommands, "apply">;
-    stripe: Pick<StripeApi, "getChargeId">;
+    stripe: Pick<StripeApi, "getChargeId" | "getBuyer">;
     restricting?: { inbox: WebhookInbox; orders: Pick<OrderCommands, "apply"> };
     options?: ProcessorOptions;
   }) {
@@ -205,16 +206,20 @@ export class StripeInboxProcessor {
     const { settle, review } = planEvent(event);
     let reason: ReviewReason | null = review;
     if (settle) {
-      const command =
-        settle.kind === "mark_paid"
-          ? { ...settle, chargeId: await this.chargeOf(settle.paymentIntentId) }
-          : settle;
-      const result = await this.apply(command);
+      const result = settle.kind === "mark_paid" ? await this.pay(settle) : await this.apply(settle);
       if (result.outcome === "rejected") reason = knownReason(result.reason);
       else if (result.review !== undefined) reason = knownReason(result.review);
     }
     if (reason === null) return { status: "processed" };
     return { status: "needs_review", reason, hold: restrictionOf(event)?.hold ?? null };
+  }
+
+  private async pay(payment: PaymentToConfirm): Promise<CommandResult> {
+    const [chargeId, buyer] = await Promise.all([
+      this.chargeOf(payment.paymentIntentId),
+      this.call(async () => AnsweredBuyer.parse(await this.stripe.getBuyer(payment.checkoutSessionId))),
+    ]);
+    return this.apply({ ...payment, chargeId }, buyer);
   }
 
   /** Without a real charge id, a dispute that names only the charge could not take the card off. */
@@ -225,9 +230,9 @@ export class StripeInboxProcessor {
   }
 
   /** An answer that is none of the three does not say that anything was done. */
-  private async apply(command: OrderCommand): Promise<CommandResult> {
+  private async apply(command: OrderCommand, buyer?: Buyer): Promise<CommandResult> {
     const orders = command.kind === "withdraw_playback" ? this.restricting.orders : this.orders;
-    const result = await this.call(() => orders.apply(command));
+    const result = await this.call(() => orders.apply(command, buyer));
     if (!["applied", "duplicate", "rejected"].includes(result.outcome)) throw new PortError("port_failed");
     return result;
   }

@@ -4,6 +4,7 @@ import {
   CheckoutService,
   DrainIncompleteError,
   FakeStripeApi,
+  type StripeApi,
   PortError,
   REVIEW_REASONS,
   StripeApiError,
@@ -109,15 +110,15 @@ const forged: [string, () => unknown, FailureCode][] = [
 describe("what a failing adapter says stays with the adapter", () => {
   it.each([
     ["the commands port", { wrapOrders: () => ({ apply: fails }) }, "port_failed"],
-    ["the Stripe port", { wrapStripe: () => ({ getChargeId: fails }) }, "port_failed"],
+    ["the Stripe port", { wrapStripe: (stripe: StripeApi) => ({ getBuyer: (id: string) => stripe.getBuyer(id), getChargeId: fails }) }, "port_failed"],
     [
       "the Stripe port, with a kind of its own",
-      { wrapStripe: () => ({ getChargeId: () => Promise.reject(new StripeApiError(MARKER as StripeApiErrorKind)) }) },
+      { wrapStripe: (stripe: StripeApi) => ({ getBuyer: (id: string) => stripe.getBuyer(id), getChargeId: () => Promise.reject(new StripeApiError(MARKER as StripeApiErrorKind)) }) },
       "stripe_unavailable",
     ],
     [
       "the Stripe port, which refuses",
-      { wrapStripe: () => ({ getChargeId: () => Promise.reject(new StripeApiError("rejected")) }) },
+      { wrapStripe: (stripe: StripeApi) => ({ getBuyer: (id: string) => stripe.getBuyer(id), getChargeId: () => Promise.reject(new StripeApiError("rejected")) }) },
       "stripe_rejected",
     ],
   ] satisfies [string, HarnessOptions, string][])(
@@ -609,6 +610,7 @@ describe("what is stored from an event or a request", () => {
       lines: [{ description, unitAmountMinor: 1899, quantity: 1 }],
       successUrl: CHECKOUT_CONFIG.successUrl,
       cancelUrl: CHECKOUT_CONFIG.cancelUrl,
+      shippingCountries: ["US"],
       expiresAt: order().createdAt.getTime() / 1000 + 3600,
     });
     const first = await stripe.createCheckoutSession(request(`Card for ${MARKER}`), "key");
@@ -617,7 +619,7 @@ describe("what is stored from an event or a request", () => {
       kind: "idempotency_mismatch",
     });
     const kept = Object.values(stripe).map((field: unknown) => (field instanceof Map ? [...field.entries()] : field));
-    expect(JSON.stringify(kept)).toContain("cs_fake_1");
+    expect(JSON.stringify(kept)).toContain("cs_test_fake1");
     expect(JSON.stringify(kept)).not.toContain(MARKER);
   });
 });

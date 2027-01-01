@@ -1,6 +1,6 @@
 # Orders
 
-`drizzle/0005_orders.sql` adds four tables.
+`drizzle/0005_orders.sql` adds four tables. `0015_storefront_orders.sql` lets an order wait for its customer.
 
 | Table | Class | Holds |
 |---|---|---|
@@ -19,6 +19,25 @@
 
 An order id has 1 to 64 letters, digits, `-` and `_`, and starts with a letter or a digit: what the fence, the audit
 log and Stripe all take. `newId("ord")` gives one.
+
+### An order of the shop
+
+`PostgresStorefrontOrders` makes it from a cart, before anybody knows who buys. Stripe's page asks for the email and the
+address, and the order gets both together with its payment.
+
+1. `place(key, cart)` derives the order id from the `Idempotency-Key`. So the primary key allows one order for each key,
+   also for two requests at the same moment. Only a hash of the key is stored, because the key opens the page again.
+2. It reads the price of each SKU, and refuses the whole cart with `product_unavailable` if one is unknown, inactive, not
+   in USD, without a price or out of stock. This reserves no stock.
+3. It inserts fence, order and lines in one transaction, and `CheckoutService.start` opens the page. Shipping and tax are 0.
+4. `mark_paid` stores the payment, finds or adds the customer by email, and adds the recipient, in one transaction. A
+   customer we have keeps their name, because anybody can type an address.
+5. If Stripe has no email or address that we can use, or the database refuses them, the order is `paid` all the same and
+   the event goes to a person: `buyer_email_unusable` or `shipping_address_unusable`. Without a customer the order cannot
+   get a recipient or go further than `paid`.
+
+`cancelAbandoned()` cancels shop orders that nobody has paid for 15 days after they were made. Nothing calls it yet. A
+payment that still arrives goes to a person as `order_closed`.
 
 ## Amounts
 
@@ -41,7 +60,8 @@ log and Stripe all take. `newId("ord")` gives one.
 | Discount, shipping, tax, fulfilment mode, checkout session | The same. Otherwise `orders_frozen` or `order_not_active` |
 | The recipient | `pending_payment`, `paid`, `generating`, `qa_flagged` and `printing`, and ACTIVE with a live customer. Otherwise `order_recipients_closed`, `order_not_active` or `customer_erased` |
 | Removing the recipient | `delivered`, `payment_failed`, `canceled` and `refunded`, during deletion or after customer erasure. Otherwise `order_recipients_needed` |
-| Customer, currency, id and `created_at` of an order; order, number and SKU of a line; order of a recipient | Never. Remove a line and add another one instead |
+| The customer | Once, from none to one, while ACTIVE and with a live customer. Otherwise `write_once`, `order_not_active` or `customer_erased` |
+| Currency, id and `created_at` of an order; order, number and SKU of a line; order of a recipient | Never. Remove a line and add another one instead |
 
 | Status | Leads to |
 |---|---|
@@ -55,7 +75,9 @@ log and Stripe all take. `newId("ord")` gives one.
 | `canceled` | `refunded`, if it was paid |
 | `payment_failed`, `refunded` | Nothing. A new attempt is a new order |
 
-Every other step is refused with `orders_status_transition`. An order becomes `paid` only when its payment is stored
+Every other step is refused with `orders_status_transition`. An order without a customer can only be `pending_payment`,
+`payment_failed`, `paid`, `canceled` or `refunded` (`orders_customer_check`), and takes no recipient
+(`order_recipients_customer`). An order becomes `paid` only when its payment is stored
 (`orders_paid_needs_payment`). That needs a line (`orders_paid_needs_lines`) and a total above 0 (`orders_paid_check`), and
 the database sets `paid_at`. An order that is not ACTIVE cannot become `paid`, `generating`, `qa_flagged` or `printing`. It
 can still be stopped, shipped and delivered.
@@ -87,7 +109,7 @@ Every write of the application that changes something leaves an audit row in the
 | Action | Target | `details` |
 |---|---|---|
 | `customer.add`, `.change` | `customer` | Nothing |
-| `order.add`, `.change` | `order` | `customer_id`, `status`, `from_status` if it changed, `kind` (the fulfilment mode), `amount_cents` (the total), `currency` |
+| `order.add`, `.change` | `order` | `customer_id` if it has one, `status`, `from_status` if it changed, `kind` (the fulfilment mode), `amount_cents` (the total), `currency` |
 | `order.add_line`, `.change_line`, `.remove_line` | `order_item` | `order_id`, `line_number`, `sku`, `edition_id`, `quantity`, `amount_cents` (the unit price), `personalized` |
 | `order.add_recipient`, `.change_recipient`, `.remove_recipient` | `order` | Nothing |
 
@@ -102,9 +124,10 @@ errors that it throws, never those of the driver.
 
 ## Left to later slices
 
-- **Checkout.** It checks that the email is one and that the address is complete. The database refuses only an empty or
-  blank email, recipient name or first address line. For that it knows ASCII white space only, and checkout does the full
-  check. City and postal code may be empty, because not every country has them.
+- **Shipping and tax** of a shop order, and a reservation of its stock.
+- **Fulfilment.** It has to wait for orders that are `paid` and have a customer and a recipient. The database refuses only
+  an empty or blank email, recipient name or first address line, and knows ASCII white space only. The full check is in
+  `src/stripe/buyer.ts`. City and postal code may be empty, because not every country has them.
 - **The Stripe adapter.** It stores the request that was sent to Stripe, and turns shipping, tax and discount into the
   lines of the checkout page, which add up to the total there. A `mark_paid` that comes late, for an order that is
   `payment_failed` or final in another way, must become a reason for a review, so that a person sees the money. It must

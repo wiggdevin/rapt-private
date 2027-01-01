@@ -42,8 +42,8 @@ export const orders = pgTable(
     id: text("id")
       .primaryKey()
       .references(() => orderFences.orderId, { onDelete: "restrict" }),
+    /** None until the payment. A shop order is made before Stripe has asked the buyer who they are. */
     customerId: text("customer_id")
-      .notNull()
       .references(() => customers.id, { onDelete: "restrict" }),
     status: text("status").notNull().default("pending_payment"),
     /** Written once. From then on the buyer can pay, so nothing that has a price changes any more. */
@@ -66,6 +66,7 @@ export const orders = pgTable(
     index("orders_customer_idx").on(t.customerId, t.createdAt),
     index("orders_status_idx").on(t.status, t.createdAt),
     index("orders_created_idx").on(t.createdAt),
+    index("orders_abandoned_idx").on(t.createdAt).where(sql`status = 'pending_payment' and customer_id is null`),
     index("orders_photo_expiry_idx").on(t.photoExpiresAt).where(sql`photo_expires_at is not null`),
     // What both `order_fences` and the audit log take.
     check("orders_id_check", sql`id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'`),
@@ -77,6 +78,11 @@ export const orders = pgTable(
     check(
       "orders_paid_check",
       sql`(status = 'canceled' or (status in ('pending_payment', 'payment_failed')) = (paid_at is null)) and (paid_at is null or total_cents > 0)`,
+    ),
+    // Without a customer an order cannot be made or sent.
+    check(
+      "orders_customer_check",
+      sql`customer_id is not null or status in ('pending_payment', 'payment_failed', 'paid', 'canceled', 'refunded')`,
     ),
     check("orders_stripe_session_check", stripeId("stripe_checkout_session_id")),
     check("orders_currency_check", currencyCode("currency")),

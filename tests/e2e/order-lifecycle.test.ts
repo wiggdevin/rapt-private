@@ -9,9 +9,9 @@ import { MEDIA_LINK_MIN_SECONDS, type MediaLink } from "../../src/edge/media-lin
 import { createStripeProcessor } from "../../src/server/app.js";
 import { bootstrap, Browser } from "../auth/support.js";
 import { replaceClock, TestLedger } from "../db/deletion-fixture.js";
-import { insert, recipientRow, seedCustomer, seedSku, sha256, uid } from "../db/fixtures.js";
+import { insert, seedCustomer, seedSku, sha256, uid } from "../db/fixtures.js";
 import { describeWithDatabase, expectRefused } from "../db/support.js";
-import { openServer, post, signedBounce, signedStripe } from "../server/support.js";
+import { openServer, post, shop, signedBounce, signedStripe } from "../server/support.js";
 import { stripeEvent } from "../stripe/support.js";
 
 describeWithDatabase("one order through Plane C", (t) => {
@@ -47,24 +47,19 @@ describeWithDatabase("one order through Plane C", (t) => {
       bundle_url: "https://cdn.example.test/art", min_shell_version: "1",
     });
     await insert(t.sql, "card_batches", { id: batchId, edition_id: editionId, key_id: keyId, quantity: 1 });
-    const orderId = uid("ord");
-    const orderItemId = uid("item");
-    const order = { orderId, orderGeneration: 1 };
-    await insert(t.sql, "order_fences", { order_id: orderId });
-    await insert(t.sql, "orders", { id: orderId, customer_id: customerId });
-    await insert(t.sql, "order_items", {
-      id: orderItemId, order_id: orderId, line_number: 1, sku, edition_id: editionId, quantity: 1, unit_price_cents: 900,
-    });
-    await insert(t.sql, "order_recipients", recipientRow(orderId));
-
-    const checkout = () => send("/api/checkout-sessions", post({ orderId }));
+    const cartKey = randomUUID();
+    const checkout = () => send("/checkout-sessions", shop({ items: [{ productId: sku, quantity: 1 }] }, cartKey));
     const page = await checkout();
     expect(page.status).toBe(200);
-    const { sessionId } = await page.json();
-    expect((await (await checkout()).json()).sessionId).toBe(sessionId);
+    const { id: sessionId } = await page.json();
+    expect((await (await checkout()).json()).id).toBe(sessionId);
     expect(stripe.sessions).toHaveLength(1);
-    const status = async () => (await send(`/api/order-status?sessionId=${sessionId}`)).json();
-    expect(await status()).toEqual({ status: "pending_payment" });
+    const status = async () => (await send("/order-status", shop({ sessionId }))).json();
+    const items = [{ productId: sku, quantity: 1 }];
+    expect(await status()).toEqual({ stage: "pending", items });
+    const [made] = await rows("select o.id, i.id as item from orders o join order_items i on i.order_id = o.id");
+    const { id: orderId, item: orderItemId } = made!;
+    const order = { orderId, orderGeneration: 1 };
 
     const processor = createStripeProcessor(deps);
     const deliver = async (event: ReturnType<typeof stripeEvent>) => {
@@ -87,7 +82,10 @@ describeWithDatabase("one order through Plane C", (t) => {
     }))).toBe("ignored");
     expect(queries.restricting).toBe(0);
     expect(await processor.drain()).toMatchObject({ processed: 1, retried: 0, needsReview: [] });
-    expect(await status()).toEqual({ status: "paid" });
+    expect(await status()).toEqual({ stage: "paid", items });
+    // The customer who was there before, and the address from Stripe's page.
+    expect(await rows("select customer_id from orders where id=$1", orderId)).toEqual([{ customer_id: customerId }]);
+    expect(await rows("select 1 from order_recipients where order_id=$1", orderId)).toHaveLength(1);
     const commands = new PostgresOrderCommands(database);
     expect(await commands.mayPlayOrPrint(orderId)).toBe(true);
     // Mint through the real entitlement guard after payment has committed.

@@ -1,4 +1,5 @@
 import { eq, isNull, sql } from "drizzle-orm";
+import type { Buyer } from "../stripe/buyer.js";
 import type { CheckoutAttempt, CreateCheckoutSessionParams, StripeCheckoutSession } from "../stripe/checkout.js";
 import {
   disputeSupersedes, paymentConflict, refundFits, refundsExceed, refundSupersedes,
@@ -9,9 +10,10 @@ import type { Money } from "../stripe/events.js";
 import type { CheckoutOrder, CommandResult, OrderCommands, RejectionReason } from "../stripe/ports.js";
 import { contradicts, type PaymentReference } from "../stripe/restrictions.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
-import { violatesConstraint } from "./errors.js";
+import { safeDbError, violatesConstraint } from "./errors.js";
+import { newId } from "./ids.js";
 import {
-  disputes, keptStripeCommands, orderCheckouts, orderFences, orderItems, orders, paymentRestrictions,
+  customers, disputes, keptStripeCommands, orderCheckouts, orderFences, orderItems, orderRecipients, orders, paymentRestrictions,
   payments, refunds, refundTotals, stripeCommands,
 } from "./schema.js";
 
@@ -204,7 +206,38 @@ async function wrongSession(tx: Tx, saved: string | null, session: string): Prom
   return other ? "session_bound_to_another_order" : "unknown_session";
 }
 
-async function markPaid(tx: Tx, c: MarkPaidCommand): Promise<CommandResult> {
+/** The database refused the buyer, and with them the whole transaction. The payment goes in again without them. */
+class BuyerRefused extends Error {}
+
+/** Gives a paid order its customer and its address. Returns what is missing. */
+async function writeBuyer(tx: Tx, orderId: string, { email, name, shipTo }: Buyer): Promise<RejectionReason | undefined> {
+  if (email === null) return "buyer_email_unusable";
+  // A returning buyer keeps the name we have: anybody can type an address at checkout.
+  await tx.insert(customers).values({ id: newId("cus"), email, name }).onConflictDoNothing({ target: customers.email });
+  const [customer] = await tx.select({ id: customers.id }).from(customers).where(eq(customers.email, email));
+  // Erased since the line above. The event comes back, and the buyer is then a new customer.
+  if (!customer) throw new Error("The customer changed");
+  await tx.update(orders).set({ customerId: customer.id }).where(eq(orders.id, orderId));
+  if (shipTo === null) return "shipping_address_unusable";
+  await tx.insert(orderRecipients).values({
+    orderId, recipientName: shipTo.name, addressLine1: shipTo.line1, addressLine2: shipTo.line2, city: shipTo.city,
+    state: shipTo.state, postalCode: shipTo.postalCode, countryCode: shipTo.country,
+  });
+  return undefined;
+}
+
+async function storeBuyer(tx: Tx, orderId: string, buyer: Buyer | undefined): Promise<RejectionReason | undefined> {
+  if (!buyer) return "buyer_email_unusable";
+  try {
+    return await writeBuyer(tx, orderId, buyer);
+  } catch (error) {
+    // A value or a rule, which will be the same next time. Anything else is worth another try.
+    if (/^2[23]/.test(safeDbError(error).sqlState ?? "")) throw new BuyerRefused();
+    throw error;
+  }
+}
+
+async function markPaid(tx: Tx, c: MarkPaidCommand, buyer?: Buyer): Promise<CommandResult> {
   const locked = await lockBooks(tx, c, await kept(tx, c));
   const waiting = await kept(tx, c);
   // A report may have committed while we waited. Never acquire its report lock after a payment lock.
@@ -223,7 +256,9 @@ async function markPaid(tx: Tx, c: MarkPaidCommand): Promise<CommandResult> {
   if (!isChargeable(c.amount)) return reject("amount_not_chargeable");
 
   await tx.insert(payments).values(paidRow(c));
-  return replay(tx, c, waiting, locked);
+  const missing = order.customerId === null ? await storeBuyer(tx, c.orderId, buyer) : undefined;
+  const result = await replay(tx, c, waiting, locked);
+  return result.outcome === "applied" ? done("applied", result.review ?? missing) : result;
 }
 
 async function failPayment(tx: Tx, c: MarkPaymentFailedCommand): Promise<CommandResult> {
@@ -237,19 +272,19 @@ async function failPayment(tx: Tx, c: MarkPaymentFailedCommand): Promise<Command
   return done("applied");
 }
 
-async function run(tx: Tx, c: OrderCommand): Promise<CommandResult> {
+async function run(tx: Tx, c: OrderCommand, buyer?: Buyer): Promise<CommandResult> {
   switch (c.kind) {
     case "withdraw_playback":
       await tx.insert(paymentRestrictions).values({ ...ids(c), eventId: c.eventId, hold: c.hold })
         .onConflictDoNothing({ target: paymentRestrictions.eventId });
       return done("applied");
-    case "mark_paid": return markPaid(tx, c);
+    case "mark_paid": return markPaid(tx, c, buyer);
     case "mark_payment_failed": return failPayment(tx, c);
     default: return record(tx, c);
   }
 }
 
-async function applyOnce(tx: Tx, c: OrderCommand): Promise<CommandResult> {
+async function applyOnce(tx: Tx, c: OrderCommand, buyer?: Buyer): Promise<CommandResult> {
   const { commandId, kind, eventId } = c;
   // Two-integer keys are disjoint from payments' bigint locks. Withdrawals have their own namespace.
   await tx.execute(sql`select pg_advisory_xact_lock(${kind === "withdraw_playback" ? 1 : 2}, hashtext(${commandId}))`);
@@ -266,7 +301,7 @@ async function applyOnce(tx: Tx, c: OrderCommand): Promise<CommandResult> {
     }
     return done("duplicate", before.review);
   }
-  const result = await run(tx, c);
+  const result = await run(tx, c, buyer);
   if (result.outcome !== "rejected") {
     await tx.insert(stripeCommands).values({
       commandId, kind, eventId, review: result.review, ...(c.kind === "mark_paid" ? paidRow(c) : {}),
@@ -306,12 +341,17 @@ export class PostgresOrderCommands implements OrderCommands {
     return this.database.withTransaction(work, { isolation: "read committed", statementTimeoutMs: 6_000 });
   }
 
-  async apply(command: OrderCommand): Promise<CommandResult> {
+  async apply(command: OrderCommand, buyer?: Buyer): Promise<CommandResult> {
     const copy = structuredClone(command);
+    let from = structuredClone(buyer);
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.unit((tx) => applyOnce(tx, copy));
+        return await this.unit((tx) => applyOnce(tx, copy, from));
       } catch (error) {
+        if (error instanceof BuyerRefused && from) {
+          from = undefined;
+          continue;
+        }
         if (!(error instanceof ReportsChanged) || attempt >= 4) throw error;
       }
     }

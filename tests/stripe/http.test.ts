@@ -2,6 +2,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as buyerRequests from "../../src/stripe/buyer.js";
 import * as checkoutRequests from "../../src/stripe/checkout.js";
 import * as sweepRequests from "../../src/stripe/sweep.js";
 import {
@@ -36,7 +37,7 @@ const page = {
   types: ["charge.refunded", "charge.dispute.created"], limit: 100, startingAfter: "evt_123", createdFrom: START_SECONDS,
 } satisfies ListEventsRequest;
 const params: CreateCheckoutSessionParams = {
-  orderId: ORDER_ID, currency: "USD", successUrl: CHECKOUT_CONFIG.successUrl, cancelUrl: CHECKOUT_CONFIG.cancelUrl,
+  orderId: ORDER_ID, currency: "USD", successUrl: CHECKOUT_CONFIG.successUrl, cancelUrl: CHECKOUT_CONFIG.cancelUrl, shippingCountries: ["US"],
   expiresAt: START_SECONDS + 7200, lines: [{ description: "Card & shipping", quantity: 1, unitAmountMinor: TOTAL.amountMinor }],
 };
 const idempotencyKey = checkoutIdempotencyKey(ORDER_ID);
@@ -103,7 +104,7 @@ describe("Stripe HTTP clients", () => {
       .mockResolvedValueOnce(Response.json({ data: [{ id: "evt_a", created: START_SECONDS }], has_more: true }));
     const stripe = createStripeApi({ ...config, fetch: send });
     const events = createStripeEventsApi({ ...config, apiKey: readKey, fetch: send });
-    expect(Object.keys(stripe).sort()).toEqual(["createCheckoutSession", "getChargeId"]);
+    expect(Object.keys(stripe).sort()).toEqual(["createCheckoutSession", "getBuyer", "getChargeId"]);
     expect(Object.keys(events)).toEqual(["listEvents"]);
     expect(await stripe.createCheckoutSession(params, idempotencyKey)).toEqual({
       id: reply.id, url, total: TOTAL, expiresAt: params.expiresAt, livemode: false,
@@ -115,6 +116,19 @@ describe("Stripe HTTP clients", () => {
     await checkRequest(send.mock.calls[2]!, buildListEventsRequest(page), readKey);
     checkPrivate(stripe);
     checkPrivate(events);
+  });
+
+  it("reads the buyer of one session, and keeps what the buyer typed out of an error", async () => {
+    const id = "cs_test_100";
+    const person = { id, customer_details: { email: BUYER_EMAIL.toUpperCase(), name: detail } };
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(person))
+      .mockResolvedValueOnce(Response.json({ ...person, id: "cs_test_200" }, { headers }));
+    const stripe = createStripeApi({ ...config, fetch: send });
+    expect(await stripe.getBuyer(id)).toMatchObject({ email: BUYER_EMAIL, shipTo: null });
+    await checkRequest(send.mock.calls[0]!, buyerRequests.buildBuyerRequest(id), apiKey);
+    await failed(stripe.getBuyer(id), "unavailable", requestId);
+    await expect(stripe.getBuyer("../refunds")).rejects.toThrow("Cannot build Stripe request");
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   it("sends one complete checkout POST on loopback even when the server returns 421", async () => {
@@ -341,6 +355,7 @@ describe("Stripe HTTP clients", () => {
     const broken = (): never => { throw Object.assign(new StripeApiError("rejected"), { cause: detail }); };
     vi.spyOn(checkoutRequests, "buildCheckoutSessionRequest").mockImplementation(broken);
     vi.spyOn(checkoutRequests, "buildPaymentIntentRequest").mockImplementation(broken);
+    vi.spyOn(buyerRequests, "buildBuyerRequest").mockImplementation(broken);
     vi.spyOn(sweepRequests, "buildListEventsRequest").mockImplementation(broken);
     await failed(checkoutWith(send).checkout.start(ORDER_ID));
     const h = harness({ wrapStripe: () => createStripeApi({ ...config, fetch: send }) });
