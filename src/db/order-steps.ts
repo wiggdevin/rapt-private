@@ -36,6 +36,8 @@ export const paidBack: SQL = sql`exists (
 export const paymentStands: SQL = sql`rapt_orders_may_play_or_print(o.id) and not ${paidBack}`;
 /** Every card of `o` is on. */
 export const allOn: SQL = sql`${hasCards} and not exists (select 1 from card_entitlements c where c.order_id = o.id and c.status <> 'active')`;
+/** Nothing holds back the print of `o`. Not whether its artwork is approved. */
+export const mayPrint: SQL = sql`o.status = 'generating' and ${allOn} and (${obstacle}) is null and ${paymentStands}`;
 export const personalized: SQL = sql`exists (select 1 from order_items i where i.order_id = o.id and i.personalized)`;
 /**
  * The cards of `o` that were never in a print job, with the last artwork of each and what the quality check said about it.

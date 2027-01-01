@@ -57,6 +57,20 @@ If media turned up again after a deletion, that list has a `finding` with an `id
 `POST /api/staff/orders/findings/review` takes `{ "orderId", "finding", "evidenceRef" }`, for owners only. The worker then looks
 at the storage again. The answer is 409 with `no_finding` if there is none, or a newer one.
 
+Artwork that the quality check does not approve by itself waits for an owner or operator:
+
+1. `POST /api/staff/artwork/reviews` lists what waits, oldest first, 50 at a time: the card, the reasons with what to look at, and
+   whether `mayApprove`. `orderId` picks one order, and `after` takes the last `id` of a page. Orders that are not going to
+   print are left out.
+2. `POST /api/staff/artwork/reviews/claim` with `{ "id" }` reserves one for 15 minutes and answers with a `link` to the file
+   that lasts 5. Claiming it again starts both anew.
+3. `POST /api/staff/artwork/reviews/resolve` takes `{ "id", "resolution" }`, `approve` or `reject`, from whoever holds the claim. That is
+   final. Once all cards of an order are approved, the worker queues it for print. A rejected card is only
+   [drawn again](docs/db/print.md) once something changed that can give another file.
+
+The answer is 409 with `already_claimed`, `not_claimed_by_reviewer`, `already_resolved` or `approval_not_allowed` if the rules say no, and
+403 with `media_refused` if the order may not print now.
+
 Owners and operators may sign links and claim (`POST /api/staff/print-jobs/next`) or cancel print
 jobs. The jobs of `prodigi` are not handed out, because the worker sends those. Cancellation takes `id`, returns `previousStatus` and `vendorCancellationNeeded` when a job
 was active beyond `queued`, and does not itself cancel a vendor order. Only owners can erase by

@@ -4,7 +4,7 @@ import {
   type QaOrderStatePort, type QaQueueErrorCode, type QaResolution, type QaReviewEvent, type QaStoreOptions,
 } from "../qa/ports.js";
 import { QaOpaqueIdSchema, type QaAssetKey, type QaDecisionRecord } from "../qa/types.js";
-import type { PlaneCDatabase, PlaneCQueryable } from "./client.js";
+import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "./client.js";
 import { DatabaseUsageError, safeDbError } from "./errors.js";
 import { orderFences, qaDecisions as decisions, qaExceptions as exceptions, qaReviewEvents as events } from "./schema.js";
 
@@ -108,19 +108,21 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
     }));
   }
 
-  claim(exceptionId: string, reviewerId: string): Promise<QaExceptionRecord> {
+  /** `within` is for a caller that has other rows to read or write with it, and that checks access itself. */
+  claim(exceptionId: string, reviewerId: string, within?: PlaneCTransaction): Promise<QaExceptionRecord> {
     return this.change(exceptionId, reviewerId, {
       // The trigger takes only the time between the two, and counts it from its own clock.
       status: "claimed", claimedBy: reviewerId, claimedAt: sql`now()`,
       claimExpiresAt: sql`now() + ${this.claimLeaseMs}::double precision * interval '1 millisecond'`,
-    });
+    }, within);
   }
 
-  async resolve(exceptionId: string, reviewerId: string, resolution: QaResolution): Promise<QaExceptionRecord> {
+  /** With `within`, a repeated call is refused as `already_resolved`, because the transaction is over by then. */
+  async resolve(exceptionId: string, reviewerId: string, resolution: QaResolution, within?: PlaneCTransaction): Promise<QaExceptionRecord> {
     try {
-      return await this.change(exceptionId, reviewerId, { status: "resolved", resolution, resolvedBy: reviewerId });
+      return await this.change(exceptionId, reviewerId, { status: "resolved", resolution, resolvedBy: reviewerId }, within);
     } catch (error) {
-      if (!(error instanceof QaQueueError) || error.code !== "already_resolved") throw error;
+      if (within || !(error instanceof QaQueueError) || error.code !== "already_resolved") throw error;
       const [row] = await exceptionsIn(this.database.db).where(eq(exceptions.exceptionId, exceptionId));
       if (row?.row.resolvedBy === reviewerId && row.row.resolution === resolution) return exceptionOf(row);
       throw error;
@@ -154,15 +156,18 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
     return row ? exceptionOf(row) : null;
   }
 
-  private change(exceptionId: string, reviewerId: string, set: Parameters<ReturnType<PlaneCQueryable["update"]>["set"]>[0]): Promise<QaExceptionRecord> {
+  private change(
+    exceptionId: string, reviewerId: string, set: Parameters<ReturnType<PlaneCQueryable["update"]>["set"]>[0], within?: PlaneCTransaction,
+  ): Promise<QaExceptionRecord> {
     if (!QaOpaqueIdSchema.safeParse(reviewerId).success) return Promise.reject(new QaQueueError("invalid_reviewer"));
-    return this.refusing(() => this.database.withTransaction(async (tx) => {
+    const work = async (tx: PlaneCTransaction) => {
       // A row that was queued only after this changed nothing would be found by the second statement.
       const changed = await tx.update(exceptions).set(set).where(eq(exceptions.exceptionId, exceptionId)).returning({ id: exceptions.exceptionId });
       const [row] = changed.length ? await exceptionsIn(tx).where(eq(exceptions.exceptionId, exceptionId)) : [];
       if (!row) throw new QaQueueError("not_found");
       return exceptionOf(row);
-    }));
+    };
+    return this.refusing(() => within ? work(within) : this.database.withTransaction(work));
   }
 
   private async refusing<T>(work: () => Promise<T>): Promise<T> {

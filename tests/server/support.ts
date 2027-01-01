@@ -6,6 +6,11 @@ import { serverConfigFromEnv, type ServerConfig } from "../../src/server/config.
 import { createPlaneCServer } from "../../src/server/index.js";
 import { FakeStripeApi, systemClock } from "../../src/stripe/index.js";
 import { ORIGIN, RP_ID } from "../auth/support.js";
+import { PostgresExceptionQueue, PostgresQaDecisionStore } from "../../src/db/index.js";
+import type { PlaneCDatabase } from "../../src/db/client.js";
+import { qaDecisionId, type QaDecisionRecord } from "../../src/qa/types.js";
+import { insert, seedPrintable, sha256, type Client } from "../db/fixtures.js";
+import { waiting } from "../qa/queue-cases.js";
 import { openAsApp } from "../db/stripe-store.js";
 import type { TestDatabase } from "../db/support.js";
 import { signatureHeader } from "../stripe/support.js";
@@ -91,4 +96,20 @@ export async function openServer(t: TestDatabase, settings: Record<string, strin
     await close();
     throw error;
   }
+}
+
+/** A paid order whose one card waits for a person to look at its artwork. */
+export async function seedReview(sql: Client, database: PlaneCDatabase, over: Partial<QaDecisionRecord> = {}) {
+  const { job: { orderId, items: [item] }, hold } = await seedPrintable(sql);
+  const { copyId, artworkSha256 } = item!;
+  await sql.query("update orders set status = 'generating' where id = $1", [orderId]);
+  const draw = async (revision: number, assetSha256: string) => {
+    await insert(sql, "print_artworks", {
+      copy_id: copyId, revision, order_id: orderId, order_generation: 1, content_sha256: assetSha256, placement: "{}", recipe: sha256("recipe"),
+    });
+    const key = { orderId, orderGeneration: 1, assetSha256 };
+    const decision = await new PostgresQaDecisionStore(database).insertIfAbsent(waiting(1, { ...key, decisionId: qaDecisionId(key), ...over }));
+    return (await new PostgresExceptionQueue(database).enqueue(decision)).exceptionId;
+  };
+  return { id: await draw(1, artworkSha256), orderId, copyId, sha256: artworkSha256, draw, hold };
 }

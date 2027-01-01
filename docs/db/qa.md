@@ -44,6 +44,22 @@ A test goes through all reasons and fails until the two lists agree.
 - `list({ after })` goes by age, then by id. An exception that is committed later with the same or an earlier time can be
   before the last row of a page. It is not on the next pages, so start from the beginning again after the last one.
 
+## People
+
+`PostgresArtworkReviews` (`src/db/artwork-reviews.ts`) is the queue behind the staff routes in the [README](../../README.md). In one
+transaction it checks who asks, changes the queue and writes the audit entry, so none of them happens without the others.
+
+- It knows only the last drawing of each card. What waits about an earlier one is not shown, and gives 404.
+- A claim checks with `rapt_media_check` that the order may print, before it takes the review. That is also the order in
+  which a deletion locks them. A refusal leaves the review open.
+- A decision is about the picture, so it is taken even if the order was refunded since the claim. Before it queues a print
+  job, the worker checks again, with the order locked, that it may print.
+- The link of a claim is for looking, like the one of `/api/staff/media/playback`, and is not listed as a copy outside our storage.
+  Only a print link is, because that one is there to take the file away. A reviewer must not keep the file.
+- The audit entry names the order, the card and the decision. It leaves out the id of the review, which is made from the
+  hash of the file: a deletion removes the review, and the log stays. (`print_artworks` is `append_only` and keeps the hash.)
+- Photos of customers (`customer_image`) are not shown yet. Nothing queues any.
+
 ## Deletion
 
 The SHA-256 of a photo is tied to a person. When an order stops being ACTIVE, `order_fences_forget_qa` deletes its decisions
