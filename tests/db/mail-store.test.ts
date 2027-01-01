@@ -245,12 +245,6 @@ describeWithDatabase("Postgres mail stores", (t) => {
     ["an attempt that was put back", false, "attempts = attempts + 1, next_attempt_at = now() + interval '1 hour'"],
   ])("does not cancel a mail after %s", async (_, leased, change) => {
     const row = await delivery();
-    await queue.enqueue(row);
-    if (leased) {
-      expect(await claim(row.id, 1)).not.toBeNull();
-      await t.sql.query("select pg_sleep(0.01)");
-    }
-    await events.record(bounce(row.recipientEmail));
     const meanwhile = (set: string) => t.sql.query(
       `begin; set local session_replication_role = replica; update email_outbox set ${set} where id = '${row.id}'; commit`,
     );
@@ -265,12 +259,18 @@ describeWithDatabase("Postgres mail stores", (t) => {
         };
       },
     });
-    const skipped: string[] = [];
+    const skipped: Array<[string, string]> = [];
     try {
+      await queue.enqueue(row);
+      if (leased) {
+        expect(await claim(row.id)).not.toBeNull();
+        await meanwhile("lease_expires_at = now() - interval '1 second'");
+      }
+      await events.record(bounce(row.recipientEmail));
       expect(await new PostgresMailOutbox(database, key).claimNext({
-        nowMs: Date.now(), leaseMs: 60_000, onSkipped: (id) => { skipped.push(id); },
+        nowMs: Date.now(), leaseMs: 60_000, onSkipped: (...skip) => { skipped.push(skip); },
       })).toBeNull();
-      expect(skipped).toEqual([row.id]);
+      expect(skipped).toEqual([[row.id, "email_outbox_suppressed"]]);
       expect(units).toBe(3);
       const { rows: [now] } = await t.sql.query("select status, recipient_email from email_outbox where id = $1", [row.id]);
       expect(now).toEqual({ status: leased ? "sending" : "pending", recipient_email: row.recipientEmail });

@@ -213,8 +213,9 @@ async function claimOne({ inbox }: StripePorts, lane: InboxLane): Promise<Claime
   assert(claimed.length <= 1, "claim returned more events than its limit");
   return claimed[0] ?? null;
 }
-async function mustClaim(ports: StripePorts, lane: InboxLane, event: HandledEvent): Promise<ClaimedEvent> {
-  const claimed = await claimOne(ports, lane);
+const mustClaim = async (ports: StripePorts, lane: InboxLane, event: HandledEvent): Promise<ClaimedEvent> =>
+  theOne(await claimOne(ports, lane), lane, event);
+function theOne(claimed: ClaimedEvent | null, lane: InboxLane, event: HandledEvent): ClaimedEvent {
   assert.equal(claimed?.event.eventId, event.eventId, `the ${lane} lane should have handed out this event`);
   assert.equal(claimed.lane, lane);
   return claimed;
@@ -247,11 +248,12 @@ function withdrawing(event: HandledEvent, beside: "delivery" | "payment" | "read
   let claimed: ClaimedEvent | undefined;
   return async (ports: StripePorts): Promise<void> => {
     const { ended } = repeats;
-    claimed ??= await mustClaim(ports, "restricting", event).catch((error: unknown) => {
+    if (!claimed) {
+      const got = await claimOne(ports, "restricting");
       // A claim skips a locked row, and a repeat may lock it. Then the worker asks again after the repeat.
-      if (repeats.begun > ended) throw new Error("not yet: the repeat may have the event");
-      throw error;
-    });
+      if (got === null && repeats.begun > ended) throw new Error("not yet: the repeat may have the event");
+      claimed = theOne(got, "restricting", event);
+    }
     await takeOff(ports, event).catch((error: unknown) => {
       if (beside === "delivery") throw error;
       assert.fail(`a ${beside} put off the withdrawal: ${String(error)}`);
