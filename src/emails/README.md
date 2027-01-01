@@ -31,7 +31,8 @@ second record. Before rendering, the caller must make sure that:
   once per order: a second delay is not announced;
 - `card_delivered` is sent only on the carrier's delivery report, and only while
   playback is on;
-- `deletion_request_received` is sent only once the request is recorded.
+- `deletion_request_received` is sent once a deletion has started, also when the
+  buyer did not ask for it, so the text claims no request.
   `externalCopies` and `internalPrefixEmptyVerifiedAt` are passed as the deletion
   record has them at that moment;
 - `playback_turned_off` is for a dispute or a withdrawal, sent only once a card

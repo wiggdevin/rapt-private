@@ -38,6 +38,7 @@ the order's present generation.
 | `delete_orders` | The ledger's answer for `DELETE_ORDER`, per order and generation. It does not refer to `order_fences` | insert |
 | `deletion_sweeps` | Every sweep that began. Without a result it is still running, or its process died | insert, set the result |
 | `deletion_incidents` | What was found after a FINAL receipt | insert |
+| `media_bucket_identity` | [Which bucket](../deletion/fence.md#which-bucket) holds the media of this database. One row at most | read |
 
 Nothing is ever deleted from them. The rows of the [print quality check](qa.md) are: they go in the same transaction that
 makes an order DELETING, by the trigger `order_fences_forget_qa`. A table for orders refers to `order_fences.order_id` and does not repeat
@@ -84,6 +85,14 @@ is not a usable timestamp`, and changes nothing. What the triggers enforce is no
 
 What the database refuses by itself, also for a connection that does not use the store, is in
 [deletion-tables.md](deletion-tables.md).
+
+## Beside the port
+
+- `PostgresDeletionRequests` shows the owner what a deletion ends, and starts it. Checking the person, comparing the
+  facts, the audit entry and the start are one transaction. Locked in this order: the order, then its fence.
+- `addExternalCopy` adds a copy in the transaction of a caller that already holds a shared lock on the ACTIVE order, such
+  as the route for print links.
+- `PostgresDeletionWork` finds the deletions to carry on, and the buyers to write to.
 
 ## Tests
 

@@ -8,6 +8,11 @@ import { PostgresStorefrontOrders } from "../db/storefront-orders.js";
 import { PostgresWebhookInbox } from "../db/stripe-inbox.js";
 import { PostgresOrderCommands } from "../db/stripe-orders.js";
 import { ArtworkError } from "../cards/artwork.js";
+import { identifiedFiles, IdentifiedMediaBucket, WrongBucketError } from "../deletion/bucket-identity.js";
+import { DeletionNotReadyError, OrphanedMediaError } from "../deletion/fence.js";
+import { BucketError } from "../deletion/s3-bucket.js";
+import { ServerConfigError } from "../server/config.js";
+import { mediaBucketIdentityOf } from "../db/media-bucket.js";
 import { PromotionReleaseError } from "../deletion/promotion.js";
 import { EdgeStoreError } from "../edge/r2.js";
 import { QaGateError } from "../qa/service.js";
@@ -16,7 +21,11 @@ import {
   DrainIncompleteError, StripeEventSweep, StripeInboxProcessor, SweepIncompleteError, systemClock, WrongStripeModeError,
   type Clock, type DrainReport, type InboxLane, type StripeApi, type StripeEventsApi, type SweepOptions, type SweepReport,
 } from "../stripe/index.js";
+import { BuyerMail } from "./buyer-mail.js";
 import { cardJobs, type CardWork } from "./cards.js";
+import { deletionsJob, type DeletionWork } from "./deletions.js";
+import { counted, listed, orNothing } from "./facts.js";
+import type { PrintWork } from "./print.js";
 import { mailJob, staleMailJob, type MailWork } from "./mail.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
 
@@ -25,8 +34,6 @@ const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 /** A backlog is worked off in runs of about this long, so that each one counts as a good run and is logged. */
 const DRAIN_FOR_MS = MINUTE;
-/** More ids than this say no more than their number does. */
-const IDS_IN_A_LINE = 50;
 /** Stripe can list an event a little after the time it gives for it. */
 const LISTED_LATE_SECONDS = 60 * 60;
 /** Further apart than this, one of the two clocks is wrong, and the cursor could move past what was never looked at. */
@@ -58,7 +65,12 @@ export function createStripeProcessor({ database, restricting, stripe, config }:
 export interface WorkerDeps extends StripeDeps {
   events: StripeEventsApi;
   /** Without it, no cards are made, and the paid orders are only reported. */
-  cards?: CardWork;
+  cards?: Omit<CardWork, "print"> & {
+    /** Its files go to the bucket of `deletions`, so that nothing is written where no deletion looks. */
+    print?: Omit<PrintWork, "files">;
+  };
+  /** Without it, media of a deletion stays where it is. */
+  deletions?: DeletionWork;
   /** Without it, mail stays in the outbox. */
   mail?: MailWork;
   config: StripeDeps["config"] & { livemode: boolean; sessionIdleMinutes: number };
@@ -68,13 +80,6 @@ export interface WorkerDeps extends StripeDeps {
   sweep?: SweepOptions;
   drainForMs?: number;
 }
-
-/** A list for the log. Only the fields named here go in, and only so many entries. */
-const listed = <T>(name: string, entries: readonly T[], show: (entry: T) => JobFacts): JobFacts =>
-  entries.length === 0 ? {} : { [name]: entries.slice(0, IDS_IN_A_LINE).map(show), [`${name}Count`]: entries.length };
-
-const counted = (name: string, count: number): JobFacts => (count === 0 ? {} : { [name]: count });
-const orNothing = (facts: JobFacts): JobFacts | null => (Object.keys(facts).length === 0 ? null : facts);
 
 const drainFacts = ({ processed, retried, leaseLost, needsReview, stuck }: DrainReport): JobFacts => ({
   ...counted("processed", processed), ...counted("retried", retried), ...counted("leaseLost", leaseLost),
@@ -97,6 +102,12 @@ export function describeError(error: unknown): JobFacts {
   if (error instanceof PlaneCDatabaseError) return { failure: "database_error", sqlState: safeDbError(error).sqlState };
   if (error instanceof ArtworkError) return { failure: error.code };
   if (error instanceof QaGateError) return { failure: `qa_${error.code}` };
+  if (error instanceof WrongBucketError) return { failure: error.code };
+  if (error instanceof BucketError) return { failure: `bucket_${error.operation}`, status: error.status, code: error.code };
+  if (error instanceof DeletionNotReadyError) {
+    return { failure: `deletion_${error.code}`, ...(error.cause !== undefined && { cause: describeError(error.cause) }) };
+  }
+  if (error instanceof OrphanedMediaError) return { failure: "deletion_orphaned_media", removed: error.removed };
   if (error instanceof EdgeStoreError) return { failure: `storage_${error.operation}`, status: error.status };
   // Somebody has to release it, or a deletion of this order waits for it.
   if (error instanceof PromotionReleaseError) return { failure: "promotion_not_released", promotionId: error.promotionId };
@@ -184,9 +195,7 @@ function abandonedJob(database: PlaneCDatabase, forMs: number): Job {
 
 function refundsJob(database: PlaneCDatabase, emailHmacKey: Buffer, forMs: number): Job {
   const refunds = new PostgresRefundStore(database, emailHmacKey);
-  /** Refunds of blocked addresses. They leave no mail behind, so without this every run would begin with all of them. An address can be corrected. */
-  const blocked = new Set<string>();
-  let forgetAt = performance.now() + HOUR;
+  const mail = new BuyerMail((without) => refunds.tellBuyers(without));
   return {
     name: "orders-refunded", everyMs: MINUTE, overdueAfterMs: 15 * MINUTE,
     async run(signal) {
@@ -195,22 +204,7 @@ function refundsJob(database: PlaneCDatabase, emailHmacKey: Buffer, forMs: numbe
       const goOn = () => !signal.aborted && performance.now() < until;
       let refunded = 0;
       for (let found = 1; found > 0 && goOn();) refunded += found = await refunds.finish();
-      if (performance.now() >= forgetAt) {
-        blocked.clear();
-        forgetAt = performance.now() + HOUR;
-      }
-      const seen = [...blocked];
-      let told = 0;
-      let notTold = 0;
-      for (let found = 1; found > 0 && goOn();) {
-        const batch = await refunds.tellBuyers(seen);
-        found = batch.seen.length;
-        seen.push(...batch.seen);
-        for (const id of batch.blocked) blocked.add(id);
-        told += batch.told;
-        notTold += batch.notTold;
-      }
-      return orNothing({ ...counted("told", told), ...counted("notTold", notTold), ...counted("refunded", refunded) });
+      return orNothing({ ...await mail.tell(goOn), ...counted("refunded", refunded) });
     },
   };
 }
@@ -219,13 +213,22 @@ function refundsJob(database: PlaneCDatabase, emailHmacKey: Buffer, forMs: numbe
 export function createWorkerJobs(deps: WorkerDeps): Job[] {
   const processor = createStripeProcessor(deps);
   const forMs = deps.drainForMs ?? DRAIN_FOR_MS;
+  const readIdentity = () => mediaBucketIdentityOf(deps.database);
+  const { deletions } = deps;
+  const { print, ...withoutPrint } = deps.cards ?? {};
+  // Files of an order that nobody can delete must not be written.
+  if (print && !deletions) throw new ServerConfigError("Printing needs the deletions: the media bucket, and the ledger's DELETE_ORDER");
+  const cards = deps.cards && {
+    ...withoutPrint, ...(print && deletions && { print: { ...print, files: identifiedFiles(deletions.bucket, readIdentity) } }),
+  } as CardWork;
   return [
     ...LANES.map((lane) => drainJob(processor, lane, forMs)),
     sweepJob(deps),
-    ...cardJobs({ database: deps.database, store: new PostgresCardStore(deps.database, deps.config.emailHmacKey), emailHmacKey: deps.config.emailHmacKey }, deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
+    ...cardJobs({ database: deps.database, store: new PostgresCardStore(deps.database, deps.config.emailHmacKey), emailHmacKey: deps.config.emailHmacKey }, cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
     ...(deps.mail ? [mailJob(deps.database, deps.config.emailHmacKey, deps.mail, { forMs })] : []),
     staleMailJob(deps.database, deps.config.emailHmacKey, forMs),
     refundsJob(deps.database, deps.config.emailHmacKey, forMs),
+    ...(deletions ? [deletionsJob(deps.database, deps.config, { media: new IdentifiedMediaBucket(deletions.bucket, readIdentity), append: deletions.append }, forMs, describeError)] : []),
     abandonedJob(deps.database, forMs),
     {
       name: "sign-in-cleanup", everyMs: HOUR, overdueAfterMs: 3 * HOUR,

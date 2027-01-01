@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { bigint, boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
 import { DEFAULT_DELETION_HORIZON_LIMITS, type DeletionHorizonLimits } from "../../deletion/horizon.js";
 import { EXTERNAL_COPY_KINDS, type ExternalCopyStatus, type OrderDeletionState, type SweepResultRefusal } from "../../deletion/ports.js";
-import { hex64, oneOf, pathSafeId, reasonCode, tstzMs, usableTimes } from "./columns.js";
+import { createdAtColumn, hex64, oneOf, pathSafeId, reasonCode, tstzMs, usableTimes } from "./columns.js";
 
 const STATES = ["ACTIVE", "DELETING", "DELETED"] as const satisfies OrderDeletionState[];
 
@@ -33,7 +33,8 @@ export const orderFences = pgTable(
      */
     deletedInTransaction: text("deleted_in_transaction"),
   },
-  () => [
+  (t) => [
+    index("order_fences_deleting_idx").on(t.deletionStartedAt).where(sql`deletion_state = 'DELETING'`),
     check("order_fences_id_check", pathSafeId("order_id")),
     check("order_fences_state_check", oneOf("deletion_state", STATES)),
     check(
@@ -260,5 +261,25 @@ export const deletionIncidents = pgTable(
       sql`leftovers >= 0 and (leftovers > 0 or cardinality(external_copy_ids) > 0) and array_position(external_copy_ids, null) is null and array_position(external_copy_ids, '') is null`,
     ),
     check("deletion_incidents_times_check", usableTimes("detected_at")),
+  ],
+);
+
+/**
+ * Which bucket holds the media of this database: one row, and an object in the bucket with the same value in its name.
+ * The worker looks for both before it believes a listing. src/operator/bind-media-bucket.ts writes them.
+ */
+export const mediaBucketIdentity = pgTable(
+  "media_bucket_identity",
+  {
+    onlyOne: boolean("only_one").primaryKey().default(true),
+    identity: text("identity").notNull(),
+    /** Of the address of the bucket, so that the same row cannot be bound to a second one. */
+    bucketSha256: text("bucket_sha256").notNull(),
+    createdAt: createdAtColumn(),
+  },
+  () => [
+    check("media_bucket_identity_one_check", sql`only_one`),
+    check("media_bucket_identity_value_check", hex64("identity")),
+    check("media_bucket_identity_bucket_check", hex64("bucket_sha256")),
   ],
 );

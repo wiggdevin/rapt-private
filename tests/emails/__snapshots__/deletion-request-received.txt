@@ -1,17 +1,17 @@
 Rapt Cards
 
-WE RECORDED YOUR DELETION REQUEST
+WE STARTED DELETING YOUR MEDIA
 
 Hi Sample Buyer,
 
-We recorded a request to delete the photos and personalized media for this order.
+We are deleting the photos and personalized media for this order.
 
-Deletion has started. We have not yet verified that our storage for this order is empty.
+We have not yet verified that our storage for this order is empty.
 
 Deletion is not yet confirmed for: AI image provider and Print partner. Copies outside our storage have to be confirmed separately.
 
 Order number: ord_test_1001
-Request recorded: January 20, 2027 at 16:00 UTC
+Deletion started: January 20, 2027 at 16:00 UTC
 Our storage: Not yet verified empty
 AI image provider: Not yet confirmed deleted
 Downloaded print file: No copy was held
@@ -22,7 +22,7 @@ We will email you a deletion receipt. It is marked provisional while any copy is
 This deletion covers digital files only. Printed cards that were already made or mailed are physical objects and are not part of it.
 
 --
-You are receiving this email because a deletion was requested for Rapt Cards order ord_test_1001.
+You are receiving this email because the media of your Rapt Cards order ord_test_1001 is being deleted.
 This is a service message about your order, not marketing.
 Questions? Email help@example.com.
 Rapt Cards · https://raptcards.com/

@@ -7,9 +7,10 @@ import type { ExternalCopyKey } from "./copy.js";
 import { ORDER_MESSAGE_KIND, greeting } from "./types.js";
 import type { TemplateContent, TemplateContext } from "./types.js";
 
+/** An outstanding copy may be one that nobody has been asked about yet, so this says no more than that. */
 const STATUS_LABELS: Record<DeletionReceiptData["externalCopies"][ExternalCopyKey], string> = {
   confirmed: "Deleted and confirmed",
-  outstanding: "Deletion requested, awaiting confirmation",
+  outstanding: "Not yet confirmed deleted",
   not_applicable: "No copy was held",
 };
 
@@ -62,8 +63,6 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
     ),
   );
 
-  // A copy found after a FINAL receipt is outstanding before anyone has been asked to delete it.
-  const statusLabels = isCorrection ? { ...STATUS_LABELS, outstanding: "Not yet confirmed deleted" } : STATUS_LABELS;
   const rows: Array<readonly [string, string]> = [
     ["Order number", data.orderId],
     ["Receipt number", data.receiptId],
@@ -74,7 +73,7 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
     ["Receipt status", isFinal ? "Final" : "Provisional"],
     ["Our storage verified empty", formatDateTime(data.internalPrefixEmptyVerifiedAt)],
   );
-  for (const key of COPY_ORDER) rows.push([COPY_LABELS[key], statusLabels[data.externalCopies[key]]]);
+  for (const key of COPY_ORDER) rows.push([COPY_LABELS[key], STATUS_LABELS[data.externalCopies[key]]]);
   rows.push([isCorrection ? "Revision issued" : "Receipt issued", formatDateTime(data.issuedAt)]);
   if (isFinal && data.finalizedAt) rows.push(["Finalized", formatDateTime(data.finalizedAt)]);
   blocks.push(details(rows));
@@ -106,7 +105,7 @@ export function deletionReceipt(data: DeletionReceiptData, ctx: TemplateContext)
     fallbackSubject: `${subjectLead} (${suffix})`,
     preheader: isCorrection ? correctedPreheader : preheader,
     blocks,
-    reason: `You are receiving this email because a deletion was requested for ${ctx.brandName} order ${data.orderId}.`,
+    reason: `You are receiving this email because the media of your ${ctx.brandName} order ${data.orderId} was deleted.`,
     kind: ORDER_MESSAGE_KIND,
     idempotencyKey: `deletion_receipt/${data.receiptId}/${data.status.toLowerCase()}${correctionKey}`,
     orderId: data.orderId,

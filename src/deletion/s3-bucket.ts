@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { assertBucketName } from "../edge/r2.js";
+import { assertBucketName, R2_REGION, r2Host, R2ObjectStore, type R2Location } from "../edge/r2.js";
 import { amzDate, encodeRfc3986, encodeS3Path, sha256Hex, signHeaders, type SigV4Credentials } from "../edge/sigv4.js";
 import type { CopyObjectResult, MediaBucket, StoredMedia } from "./bucket.js";
+import type { KnownBucket } from "./bucket-identity.js";
 import { isExactEtag } from "./keys.js";
 import { childrenOf, escapeXml, parseXml, textOf, type XmlElement } from "./xml.js";
 
@@ -97,6 +98,19 @@ function supportsStorage(version: unknown) {
   return match && match.slice(1).every(n => Number.isSafeInteger(Number(n))) &&
     Number(match[2]) >= (match[1] === "22" ? 23 : 17);
 }
+
+/** Throws if the account or the name cannot be one. */
+export const r2MediaBucket = ({ accountId, bucket, credentials }: R2Location): MediaBucket =>
+  new S3MediaBucket({ host: r2Host(accountId), region: R2_REGION, bucket, credentials });
+
+/** One bucket for everything that lists, removes and writes. */
+export const knownR2Bucket = (location: R2Location): KnownBucket => ({
+  media: r2MediaBucket(location), files: new R2ObjectStore(location), sha256: bucketSha256Of(location),
+});
+
+/** What the database keeps of the address of its bucket. */
+export const bucketSha256Of = ({ accountId, bucket }: Pick<R2Location, "accountId" | "bucket">): string =>
+  createHash("sha256").update(`https://${r2Host(accountId)}/${assertBucketName(bucket)}/`).digest("hex");
 
 export class S3MediaBucket implements MediaBucket {
   readonly #keepsVersions: boolean;

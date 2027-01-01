@@ -10,6 +10,7 @@
     "start": "node dist/server/index.js",
     "start:worker": "node dist/worker/index.js",
     "db:migrate": "npm run build && node dist/db/migrate.js",
+    "media:bind": "npm run build && node dist/operator/bind-media-bucket.js",
     "test": "vitest run"
   },
   "dependencies": {

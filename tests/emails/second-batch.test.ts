@@ -373,13 +373,13 @@ describe("card delivered", () => {
 });
 
 describe("deletion request received", () => {
-  it("records the request without calling anything finished that is not", () => {
+  it("says that it started without calling anything finished that is not", () => {
     const email = deletionRequest();
-    expect(email.subject).toBe("Deletion request received for order ord_test_1001");
-    expect(email.text).toContain("We recorded a request to delete the photos and personalized media for this order.");
-    expect(email.text).toContain("Request recorded: January 20, 2027 at 16:00 UTC");
+    expect(email.subject).toBe("Media deletion started for order ord_test_1001");
+    expect(email.text).toContain("We are deleting the photos and personalized media for this order.");
+    expect(email.text).toContain("Deletion started: January 20, 2027 at 16:00 UTC");
     expect(email.text).toContain(
-      "Deletion has started. We have not yet verified that our storage for this order is empty.",
+      "We have not yet verified that our storage for this order is empty.",
     );
     expect(email.text).toContain("Our storage: Not yet verified empty");
     expect(email.text).not.toMatch(/have been deleted|is complete|cannot restore/i);

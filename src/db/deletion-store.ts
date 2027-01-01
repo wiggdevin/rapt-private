@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import { assertTimestampMs, deadlineAfter, grantSettledAtMs, resolveHorizonLimits, type DeletionHorizonLimits } from "../deletion/horizon.js";
 import { assertReference, plainCopyId, plainCopyIds } from "../deletion/input.js";
 import { assertFencedOrderId, isFinalKeyOf } from "../deletion/keys.js";
@@ -32,6 +32,7 @@ import {
   deletionIncidents,
   deletionReceiptRevisions,
   deletionSweeps,
+  registeredMediaCopies,
   externalCopies,
   mediaPromotions,
   orderFences,
@@ -47,7 +48,7 @@ import { HEX64 } from "./schema/columns.js";
 export type AppendDeleteOrder = (orderId: string, orderGeneration: number) => Promise<{ ledgerSeq: number; headHash: string }>;
 
 /** What a step knows once it holds the lock on the order. Nobody else changes anything of this order until it ends. */
-interface Locked {
+export interface Locked {
   tx: PlaneCTransaction;
   /** Undefined for an unknown order. */
   fence: FenceRow | undefined;
@@ -55,7 +56,7 @@ interface Locked {
   /** The store's clock, read after the wait for the lock. */
   nowMs: number;
 }
-type LockedOrder = Locked & { fence: FenceRow };
+export type LockedOrder = Locked & { fence: FenceRow };
 
 /** As a subquery, so that one statement reads an order as a whole. */
 const inFlightPromotions = (orderId: string) =>
@@ -244,34 +245,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
 
   async beginDeletion(request: { orderId: string; horizonMs: number }): Promise<FencedOrderRecord> {
     const { orderId, horizonMs } = request;
-    return this.stepOnKnown(orderId, async ({ tx, fence, inFlight, nowMs }) => {
-      if (fence.deletionState === "DELETED") return orderOf(fence, inFlight);
-      const isStart = fence.deletionState === "ACTIVE";
-      // The database dates the start with the moment of this write, and moves this horizon with it.
-      const started = isStart
-        ? await updateFence(tx, orderId, {
-            deletionState: "DELETING",
-            orderGeneration: fence.orderGeneration + 1,
-            deletionStartedAt: new Date(nowMs),
-            horizonExpiresAt: new Date(deadlineAfter(nowMs, horizonMs)),
-          })
-        : fence;
-      // So what the grants need is worked out from the start that was stored. The expiry of a grant does not move.
-      const [startedAtMs, storedMs] = [timeOf(started.deletionStartedAt!), timeOf(started.horizonExpiresAt!)];
-      const horizonExpiresAtMs = (await readGrants(tx, orderId)).reduce(
-        (latest, grant) => Math.max(latest, grantSettledAtMs(startedAtMs, grant)),
-        Math.max(storedMs, deadlineAfter(startedAtMs, horizonMs)),
-      );
-      const isLater = horizonExpiresAtMs > storedMs;
-      const written = isLater ? await updateFence(tx, orderId, { horizonExpiresAt: new Date(horizonExpiresAtMs) }) : started;
-      const order = orderOf(written, inFlight);
-      // A repeat also writes a first revision that is missing. Without one, no sweep could finish the deletion.
-      if (isStart || !(await readReceipt(tx, orderId))) {
-        const receipt = firstReceiptRevision(order, await readCopies(tx, orderId), order.deletionStartedAtMs!);
-        await tx.insert(deletionReceiptRevisions).values(receiptRow(receipt));
-      }
-      return order;
-    });
+    return this.stepOnKnown(orderId, (order) => startDeletion(order, horizonMs));
   }
 
   /** No connection is held while the ledger is asked. Its answer is stored after it came, and never replaced. */
@@ -346,6 +320,9 @@ export class PostgresDeletionStore implements DurableDeletionStore {
         return { ok: true, receipt };
       }
       if (fence.deletionState !== "DELETED") await updateFence(tx, orderId, { deletionState: "DELETED" });
+      // All of them were under what this sweep found empty. The database gives the time.
+      await tx.update(registeredMediaCopies).set({ deletedAt: clock })
+        .where(and(eq(registeredMediaCopies.orderId, orderId), eq(registeredMediaCopies.location, "internal"), isNull(registeredMediaCopies.deletedAt)));
       return { ok: true, receipt: await reviseReceipt(order, receipt, copies, null, "clean") };
     });
   }
@@ -378,16 +355,7 @@ export class PostgresDeletionStore implements DurableDeletionStore {
 
   private async step<T>(orderId: string, work: (order: Locked) => Promise<T>): Promise<T> {
     assertFencedOrderId(orderId);
-    return this.database.withTransaction(async (tx) => {
-      // On its own: a statement sees the other tables as they were before it waited for the lock.
-      const [fence] = await tx.select().from(orderFences).where(eq(orderFences.orderId, orderId)).for("update");
-      if (fence) checkFence(fence);
-      const [read] = await tx
-        .select({ now: clock, inFlight: inFlightPromotions(orderId) })
-        .from(sql`(select 1) as one`);
-      const nowMs = assertTimestampMs(read!.now.getTime(), "The store clock");
-      return work({ tx, fence, inFlight: read!.inFlight, nowMs });
-    });
+    return this.database.withTransaction(async (tx) => work(await lockOrder(tx, orderId)));
   }
 
   private stepOnKnown<T>(orderId: string, work: (order: LockedOrder) => Promise<T>): Promise<T> {
@@ -396,6 +364,64 @@ export class PostgresDeletionStore implements DurableDeletionStore {
       return work({ fence, ...rest });
     });
   }
+}
+
+/** The first thing of every step. Undefined as `fence` for an unknown order. */
+export async function lockOrder(tx: PlaneCTransaction, orderId: string): Promise<Locked> {
+  // On its own: a statement sees the other tables as they were before it waited for the lock.
+  const [fence] = await tx.select().from(orderFences).where(eq(orderFences.orderId, orderId)).for("update");
+  if (fence) checkFence(fence);
+  const [read] = await tx
+    .select({ now: clock, inFlight: inFlightPromotions(orderId) })
+    .from(sql`(select 1) as one`);
+  return { tx, fence, inFlight: read!.inFlight, nowMs: assertTimestampMs(read!.now.getTime(), "The store clock") };
+}
+
+/**
+ * Who took a print job may have its sheet, whatever became of the job. The worker takes those for Prodigi, and there the
+ * sheet only leaves with the order that it sends. A number from the printer says so too, whoever stored it.
+ */
+export const sheetMayBeOut: SQL = sql`(attempts > 0 and (vendor <> 'prodigi' or handed_over_at is not null or vendor_order_id is not null))`;
+
+/** Inside the transaction of a caller that holds the lock, so that what it checked still holds when the deletion starts. */
+export async function startDeletion({ tx, fence, inFlight, nowMs }: LockedOrder, horizonMs: number): Promise<FencedOrderRecord> {
+  const { orderId } = fence;
+  if (fence.deletionState === "DELETED") return orderOf(fence, inFlight);
+  const isStart = fence.deletionState === "ACTIVE";
+  // A job is taken only for an ACTIVE order, so after this none can follow.
+  if (isStart) {
+    await tx.execute(sql`insert into external_copies (copy_id, order_id, kind, registered_at)
+      select id, order_id, 'print_vendor', ${new Date(nowMs)} from print_jobs where order_id = ${orderId} and ${sheetMayBeOut}
+      on conflict (copy_id) do nothing`);
+    // As at the handover: a row of another order, or one that was confirmed already, would leave a sheet out.
+    const { rowCount } = await tx.execute(sql`select 1 from print_jobs where order_id = ${orderId} and ${sheetMayBeOut}
+      and not exists (select 1 from external_copies c where c.copy_id = print_jobs.id and c.order_id = ${orderId} and c.kind = 'print_vendor' and c.confirmed_at is null)`);
+    if (rowCount) throw new Error("A printed sheet cannot be put on the list for the deletion");
+  }
+  // The database dates the start with the moment of this write, and moves this horizon with it.
+  const started = isStart
+    ? await updateFence(tx, orderId, {
+        deletionState: "DELETING",
+        orderGeneration: fence.orderGeneration + 1,
+        deletionStartedAt: new Date(nowMs),
+        horizonExpiresAt: new Date(deadlineAfter(nowMs, horizonMs)),
+      })
+    : fence;
+  // So what the grants need is worked out from the start that was stored. The expiry of a grant does not move.
+  const [startedAtMs, storedMs] = [timeOf(started.deletionStartedAt!), timeOf(started.horizonExpiresAt!)];
+  const horizonExpiresAtMs = (await readGrants(tx, orderId)).reduce(
+    (latest, grant) => Math.max(latest, grantSettledAtMs(startedAtMs, grant)),
+    Math.max(storedMs, deadlineAfter(startedAtMs, horizonMs)),
+  );
+  const isLater = horizonExpiresAtMs > storedMs;
+  const written = isLater ? await updateFence(tx, orderId, { horizonExpiresAt: new Date(horizonExpiresAtMs) }) : started;
+  const order = orderOf(written, inFlight);
+  // A repeat also writes a first revision that is missing. Without one, no sweep could finish the deletion.
+  if (isStart || !(await readReceipt(tx, orderId))) {
+    const receipt = firstReceiptRevision(order, await readCopies(tx, orderId), order.deletionStartedAtMs!);
+    await tx.insert(deletionReceiptRevisions).values(receiptRow(receipt));
+  }
+  return order;
 }
 
 function stateRefusal(fence: FenceRow | undefined): FenceRefusal | null {
@@ -477,6 +503,14 @@ async function readReceipt(db: PlaneCQueryable, orderId: string): Promise<Deleti
   const newest = db.select().from(deletionReceiptRevisions).where(isOfOrder).orderBy(desc(deletionReceiptRevisions.revision));
   const [row] = await newest.limit(1);
   return row ? receiptOf(row) : null;
+}
+
+/**
+ * Adds a copy under a new id, for a caller whose transaction already keeps the order ACTIVE with a shared lock. It does not
+ * ask for the lock of a step: two such callers would wait for each other.
+ */
+export async function addExternalCopy(tx: PlaneCTransaction, orderId: string, { copyId, kind }: ExternalCopyId): Promise<void> {
+  await tx.insert(externalCopies).values({ copyId, kind, orderId, registeredAt: clock });
 }
 
 /**

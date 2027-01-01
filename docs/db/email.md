@@ -55,6 +55,9 @@ Only `sending` and a late acknowledgement of a previously claimed `canceled` row
 together. Terminal states erase the address, HMAC and lease. Cancellation also clears
 references.
 
+The worker's `order-deletions` queues both deletion mails: the first once a deletion has started, the receipt once it may
+be sent. An order without a buyer, or whose buyer was erased, gets neither.
+
 [Migration 0013](crm-content.md) closes W2. On entry to `DELETING`, the fence
 cancels pending and sending rows except `deletion_request_received`. A request
 from the prior generation still fails the generation check. At `DELETED`, only

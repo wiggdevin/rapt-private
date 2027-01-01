@@ -102,6 +102,15 @@ function clientAddressFromEnv(env: Env): ((request: Request) => string | null) |
   };
 }
 
+export const MEDIA_BUCKET_NAMES = ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"] as const;
+
+const { clockSkewSeconds, transactionDelaySeconds } = DEFAULT_DELETION_HORIZON_LIMITS;
+/**
+ * The first sweep removes artwork immediately. The second must outwait even the longest print GET. The server starts
+ * deletions and the worker ends them, so both use this one.
+ */
+export const MAX_GRANT_HORIZON_MS = (MEDIA_LINK_MAX_SECONDS.print + clockSkewSeconds + transactionDelaySeconds) * 1000;
+
 /** For readers of settings that throw a plain error. Only the names we give are repeated. */
 function readable<T>(names: string, read: () => T): T {
   try {
@@ -132,10 +141,7 @@ export function serverConfigFromEnv(env: Env = process.env) {
   const storefrontOrigins = list(env, "STOREFRONT_ORIGINS");
   if (!storefrontOrigins.every((value) => isStorefrontOrigin(value, livemode))) throw new ServerConfigError("Invalid STOREFRONT_ORIGINS");
 
-  // The first sweep removes artwork immediately. The second must outwait even the longest print GET.
-  const { clockSkewSeconds, transactionDelaySeconds } = DEFAULT_DELETION_HORIZON_LIMITS;
-  const maxGrantHorizonMs = (MEDIA_LINK_MAX_SECONDS.print + clockSkewSeconds + transactionDelaySeconds) * 1000;
-  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]) required(env, name);
+  for (const name of MEDIA_BUCKET_NAMES) required(env, name);
   const media = loadMediaBucket(env);
   const mediaScope = readable("CLOUDFLARE_ACCOUNT_ID or R2_BUCKET_MEDIA", () => mediaLinkScope(media));
   const allowedHosts = required(env, "PRINT_ASSET_ALLOWED_HOSTS").split(",").map((s) => s.trim());
@@ -146,7 +152,7 @@ export function serverConfigFromEnv(env: Env = process.env) {
     host,
     clientAddress: clientAddressFromEnv(env),
     ...database, emailHmacKey, resendSecret,
-    auth: authConfigFromEnv(env), maxGrantHorizonMs, media: { ...media, allowedHosts },
+    auth: authConfigFromEnv(env), maxGrantHorizonMs: MAX_GRANT_HORIZON_MS, media: { ...media, allowedHosts },
     stripe: { apiKey, livemode }, webhook: webhook.data, checkout: checkout.data, storefrontOrigins,
   };
 }

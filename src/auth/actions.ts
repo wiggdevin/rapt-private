@@ -9,6 +9,7 @@ const OWNER = Object.freeze(["owner"] as const);
 export const ACTION_ROLES = Object.freeze({
   "media.playback": CONSOLE_ROLES,
   "media.print": CONSOLE_ROLES,
+  "orders.delete": OWNER,
   "orders.erase": OWNER,
   "print.claim": CONSOLE_ROLES,
   "print.cancel": CONSOLE_ROLES,

@@ -1,9 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { RefundIssuedInput } from "../emails/index.js";
-import { MailInvalidError } from "../mailer/types.js";
+import { queueBuyerMail, type Told } from "./buyer-mail.js";
 import type { PlaneCDatabase } from "./client.js";
-import { safeDbError } from "./errors.js";
-import { newId } from "./ids.js";
 import { PostgresMailOutbox } from "./mail-store.js";
 
 const AT_ONCE = 100;
@@ -11,8 +9,6 @@ const AT_ONCE = 100;
 const TOLD_AFTER = sql`interval '15 minutes'`;
 /** How long a full refund has to stand before the order is over. What follows from that cannot be undone. */
 const SETTLED_AFTER = sql`interval '1 day'`;
-
-const deletionBegan = new Set(["order_not_active", "email_outbox_generation_check"]);
 
 /** The refund `r` is money of the payment `p`, by the rules the books use: one id is equal, and neither is another one. */
 const ofPayment: SQL = sql`(r.stripe_payment_intent_id = p.stripe_payment_intent_id or r.stripe_charge_id = p.stripe_charge_id)
@@ -42,11 +38,8 @@ export class PostgresRefundStore {
     this.mail = new PostgresMailOutbox(database, emailHmacKey);
   }
 
-  /**
-   * Queues one mail for each refund, also for a part of the price. Returns how many, the refunds it looked at, those of a blocked address, which
-   * will not change, and how many mails were refused. One that is refused does not stop the others.
-   */
-  async tellBuyers(without: readonly string[]): Promise<{ told: number; seen: string[]; blocked: string[]; notTold: number }> {
+  /** Queues one mail for each refund, also for a part of the price. `without` has the refunds that were looked at already. */
+  async tellBuyers(without: readonly string[]): Promise<Told> {
     const { rows } = await this.database.db.execute<{
       refundId: string; orderId: string; orderGeneration: number; customerId: string; recipientEmail: string;
     }>(sql`select r.stripe_refund_id as "refundId", o.id as "orderId", f.order_generation as "orderGeneration",
@@ -58,27 +51,10 @@ export class PostgresRefundStore {
         and r.stripe_refund_id <> all(${sql.param([...without])}::text[])
         and not exists (select 1 from email_outbox m where m.idempotency_key = 'refund_issued/' || o.id || '/' || r.stripe_refund_id)
       order by r.updated_at, r.stripe_refund_id limit ${AT_ONCE}`);
-    let told = 0;
-    let notTold = 0;
-    const blocked: string[] = [];
-    for (const { refundId, orderId, ...to } of rows) {
-      try {
-        const result = await this.mail.enqueue({
-          ...to, id: newId("mail"), templateName: "refund_issued", idempotencyKey: keyOf(orderId, refundId), orderId,
-          templateRefs: { order_id: orderId },
-        });
-        if (result === "created") told++;
-        if (result === "suppressed") blocked.push(refundId);
-      } catch (error) {
-        const { sqlState, constraint } = safeDbError(error);
-        // Its deletion began meanwhile. That raised the generation too.
-        if (deletionBegan.has(constraint ?? "")) continue;
-        // Only what this row itself is refused for. An outage is no reason to go through the others.
-        if (!(error instanceof MailInvalidError) && !sqlState?.startsWith("23")) throw error;
-        notTold++;
-      }
-    }
-    return { told, seen: rows.map(({ refundId }) => refundId), blocked, notTold };
+    return queueBuyerMail(this.mail, rows.map(({ refundId, orderId, ...to }) => ({
+      about: refundId,
+      mail: { ...to, templateName: "refund_issued", idempotencyKey: keyOf(orderId, refundId), orderId, templateRefs: { order_id: orderId } },
+    })));
   }
 
   /** Orders whose whole payment went back become `refunded`. That is final. Returns how many. */

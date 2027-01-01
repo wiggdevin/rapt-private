@@ -8,6 +8,9 @@ import { isDirectEntry } from "../server/entry.js";
 import { createCardKeys } from "../cards/keys.js";
 import type { CardLedgerPort } from "../cards/ledger.js";
 import type { CardWork } from "./cards.js";
+import type { AppendDeleteOrder } from "../db/deletion-store.js";
+import { knownR2Bucket } from "../deletion/s3-bucket.js";
+import type { DeletionWork } from "./deletions.js";
 import { createStripeApi, createStripeEventsApi } from "../stripe/index.js";
 import { workerConfigFromEnv, type WorkerConfig } from "./config.js";
 import { createWorkerJobs, describeError } from "./jobs.js";
@@ -31,6 +34,8 @@ const logLine: WorkerLog = (line) => console.log(JSON.stringify({ at: new Date()
 /** What this package cannot build itself. Whoever has it starts the worker with `runWorker`. */
 export interface Connections {
   ledger?: CardLedgerPort;
+  /** DELETE_ORDER in both durable logs of the ledger. */
+  deletions?: AppendDeleteOrder;
 }
 
 /** Cards stay off without the ledger. There is no source of card fronts yet, so none are printed either. */
@@ -40,9 +45,15 @@ export function cardWorkOf({ cardMasterKey }: Pick<WorkerConfig, "cardMasterKey"
   return undefined;
 }
 
+/** Media is deleted only with the bucket and the ledger. Either one alone is fine: nothing is deleted then. */
+export function deletionWorkOf({ media }: Pick<WorkerConfig, "media">, { deletions: append }: Connections): DeletionWork | undefined {
+  return media && append ? { bucket: knownR2Bucket(media), append } : undefined;
+}
+
 async function start(connections: Connections): Promise<void> {
   const config = workerConfigFromEnv();
   const cards = cardWorkOf(config, connections);
+  const deletions = deletionWorkOf(config, connections);
   const { livemode } = config;
   const database = new PlaneCDatabase(config.connection, { ...config.pool, applicationName: "rapt-worker" });
   const restricting = new PlaneCDatabase(config.connection, { ...config.restrictingPool, applicationName: "rapt-worker-restricting" });
@@ -53,6 +64,7 @@ async function start(connections: Connections): Promise<void> {
       stripe: createStripeApi({ apiKey: config.apiKey, livemode }),
       events: createStripeEventsApi({ apiKey: config.sweepApiKey, livemode }),
       ...(cards && { cards }),
+      ...(deletions && { deletions }),
       ...(config.mail && { mail: config.mail }),
     });
     const runner = new JobRunner(jobs, logLine, describeError);
