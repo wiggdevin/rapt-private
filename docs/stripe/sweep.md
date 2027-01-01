@@ -42,6 +42,27 @@ try {
 }
 ```
 
+The [worker](../../README.md#worker) does this. Its `from` is in the table `stripe_sweep_cursor`, one row with
+`next_from` in Unix seconds: every event that Stripe created before it is in the inbox, or in the lost period
+below. The very first run sets it to 29 days back before it looks at anything, so a first run that fails keeps its
+place too. What is older than that was never covered.
+
+| Run | Cursor |
+|---|---|
+| Finished | An hour before the run began, because Stripe can list an event a little late. Only if the cursor is still what the run read. Otherwise another run found a gap in the meantime |
+| `SweepIncompleteError` | `nextFrom`, or the cursor if that is earlier |
+| Any other error | Stays |
+
+So a run after an outage of more than 3 days looks back to the last good one by itself. If that was more than
+30 days ago, Stripe no longer lists some of it. An hour less than that already counts, by the later of two clocks. The worker stores that period with the cursor and logs it as
+`lostFrom` and `lostBefore` at every run. Look up the refunds and disputes between them in the Dashboard, then
+clear it: `update stripe_sweep_cursor set lost_from = null, lost_before = null`.
+
+- **The run needs two clocks that agree.** If the worker's and the database's are more than 5 minutes apart, it
+  fails with `clocks_differ`. On a clock that is ahead, the cursor would move past events nobody has looked at.
+- **Refunds and disputes have a pool of their own,** and so does the cursor. A busy pool for payments holds up
+  only missed payments.
+
 `run` returns only if every event Stripe listed for the period is in the inbox. Every run starts over from
 the newest event.
 
@@ -54,8 +75,8 @@ A run looks back 3 days, as long as Stripe retries in live mode. It reads at mos
 After 10 minutes it starts on no further page or event, and only finishes the one it is at. If anything is
 left to look at, the run fails with `limit_reached`. The limits are in `SweepOptions`.
 
-After an outage of more than 3 days, run it once with `lookbackDays: 30` and higher limits. Stripe keeps
-events no longer than that. Older refunds and disputes have to be looked up in the Dashboard. The same goes
+Without the cursor, run it once with `lookbackDays: 30` and higher limits after an outage of more than 3 days.
+Stripe keeps events no longer than that. Older refunds and disputes have to be looked up in the Dashboard. The same goes
 if `from` is more than 30 days ago.
 
 ## What to alert on
@@ -64,6 +85,8 @@ if `from` is more than 30 days ago.
 |---|---|---|
 | `replayed` has events older than a few minutes | Webhooks are not arriving. The card of a refund or dispute is off already, if we can match its payment | Check the endpoint in Stripe: enabled, right URL, right secret, all of `HANDLED_EVENT_TYPES` |
 | `replayed` has only events of the last minutes | Their webhooks may still be on the way | Nothing |
+| `clocks_differ` | The worker's clock or the database's is wrong. Nothing was looked at | Set the clock |
+| `lostFrom`, `lostBefore` | Stripe no longer lists events of this period that we never looked at | Look them up in the Dashboard, then clear the period |
 | `checked: 0` | A quiet period. If the shop did sell, the key has no access, or is for another account or mode | Check the key |
 | `WrongStripeModeError` | A test key in production, or the other way round. Nothing of the other mode was stored | Change the key |
 | `SweepIncompleteError` with `event_unreadable` | We cannot read an event in `report.unreadable`. **Its card may still be on.** If it is a refund or dispute, missed payments wait until it can be read. But if it came up among the payments, those of earlier pages are already stored, and a drain can bring the card on | Look it up in Stripe by its id, and fix the reader |

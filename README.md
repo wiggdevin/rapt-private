@@ -19,10 +19,9 @@ proxy). Terminate HTTPS at a trusted proxy and keep cookies, URL query strings (
 | `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET`, `PASSKEY_RP_ID`, `PASSKEY_RP_NAME` | [Console sign-in and idle limits](docs/db/auth.md). Note: `createPlaneCAuth` mounts without `clientAddress` by default, so unauthenticated sign-in shares one 120/min bucket until a trusted-proxy extractor is explicitly configured. |
 | `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_MEDIA`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `PRINT_ASSET_ALLOWED_HOSTS` | Private media signing. Include the exact [finished-file scope](docs/edge/signed-urls.md) in the comma-separated host list. |
 
-Stripe delivery acknowledges durable intake only. A separate worker running
-`createStripeProcessor(deps).drain()` is a release prerequisite to process the
-[inbox](docs/db/stripe-inbox.md). Restricting deliveries, claims, withdrawals and settlements use
-the dedicated pool.
+Stripe delivery acknowledges durable intake only. The [worker](#worker) processes the
+[inbox](docs/db/stripe-inbox.md), so the service needs both processes. Restricting deliveries, claims,
+withdrawals and settlements use the dedicated pool.
 
 The shop's pages call two open routes. Both take JSON of at most 16 KiB and send CORS headers for
 `STOREFRONT_ORIGINS`. Neither has a rate limit of its own yet, so set one at the proxy.
@@ -47,3 +46,38 @@ was active beyond `queued`, and does not itself cancel a vendor order. Only owne
 `customerId`; erasure shares the pool's `statementTimeoutMs` (<= 6s), so test large customer
 histories or isolate erasure if needed. All staff actions except cancellation require sign-in within
 15 minutes. The server reads the address for erasure from the locked customer row.
+
+## Worker
+
+Run `npm run build` and `npm run start:worker` beside the server, on the same database. Each job has its own
+clock. It never overlaps itself, and one that fails or hangs does not hold up the others.
+
+| Job | Every | Overdue after | Does |
+|---|---|---|---|
+| `stripe-restricting` | 5 s | 2 min | Takes cards off after a refund or dispute, on the dedicated pool |
+| `stripe-accounting` | 5 s | 2 min | Books refunds and disputes |
+| `stripe-standard` | 5 s | 2 min | Payments |
+| `stripe-sweep` | 1 h | 3 h | Stores [events whose webhook never arrived](docs/stripe/sweep.md) |
+| `sign-in-cleanup` | 1 h | 3 h | Removes [expired sign-in rows](docs/db/auth.md) |
+
+A long backlog is worked off in runs of about a minute each.
+
+After a failure an hourly job is tried again a minute later, and then after twice as long each time, up to an
+hour. A job that runs every 5 seconds slows down to once a minute.
+
+| Settings | Purpose |
+|---|---|
+| `DATABASE_URL`, `DATABASE_POOL_MAX`, `STRIPE_RESTRICTING_POOL_MAX`, `STRIPE_POOL_WAIT_MS`, `STRIPE_STATEMENT_MS` | As for the server. The worker opens two pools of its own, so count their connections too. |
+| `STRIPE_API_KEY`, `STRIPE_LIVEMODE` | As for the server. |
+| `STRIPE_SWEEP_API_KEY` | A restricted key for the sweep only, with the [access it needs](docs/stripe/sweep.md#the-client). |
+| `EMAIL_HMAC_KEY` | The same key as the server's. With another one the worker would not recognise a buyer whose address was erased. |
+| `AUTH_SESSION_IDLE_MINUTES` | The same value as the server's. |
+| `WORKER_HOST`, `WORKER_PORT` | Where `GET /health` answers. Default `127.0.0.1:3001`. Keep it private. |
+
+- **Health.** `GET /health` answers 200, or 503 while a job is overdue, with the state of each job. Point the
+  host's check at it and alert on 503.
+- **Log.** One JSON line per run that did something or failed, with ids, counts and fixed codes only. Alert on
+  `needsReview`, `stuck`, `lostFrom`, and on `ok: false` with a high `failuresInARow`.
+- **Two at once.** Safe, for example during a deploy. They share the inbox and the sweep's cursor.
+- **Stopping.** On SIGTERM or SIGINT it starts nothing more and gives running jobs 30 seconds. It exits with 1
+  if one did not end. Events it had claimed come back when their lease ends.

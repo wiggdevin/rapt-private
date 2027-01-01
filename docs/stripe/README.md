@@ -21,7 +21,8 @@ Import from `src/stripe/index.ts`. The package root still exports only `webhooks
    payment, or was of a type we ignored then, does a later delivery that names one set the restriction.
 3. **Acknowledge.** 200 goes back only after the store has committed. A refunded card is already off.
 4. **Process.** `StripeInboxProcessor.drain()` claims stored events and issues commands. Call it from
-   `onStored` for speed and from a schedule (once a minute) so nothing waits on a lost call. Drains
+   `onStored` for speed and from a schedule (once a minute) so nothing waits on a lost call. [The worker](../../README.md#worker)
+   calls `drainLane(lane)` instead, for each lane every 5 seconds. Drains
    may overlap, so start each one on time even if the last is still running.
 
 | Reply | Meaning | What Stripe does |

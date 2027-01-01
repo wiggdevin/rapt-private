@@ -68,6 +68,7 @@ const rights: Record<string, string> = {
   staging_upload_grants: "INSERT,SELECT",
   stripe_commands: "INSERT,SELECT",
   stripe_events: "INSERT,SELECT", // and UPDATE of where it is in the work
+  stripe_sweep_cursor: "INSERT,SELECT,UPDATE",
 };
 
 it("makes ids that are safe in a path and do not repeat", () => {

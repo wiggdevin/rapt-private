@@ -24,6 +24,17 @@ export interface AuthConfig {
   readonly sessionIdleMinutes: number;
 }
 
+export function sessionIdleMinutesFromEnv(env: Env): number {
+  const idle = env["AUTH_SESSION_IDLE_MINUTES"] ?? String(DEFAULT_IDLE_MINUTES);
+  const sessionIdleMinutes = /^\d+$/.test(idle) ? Number(idle) : NaN;
+  try {
+    checkIdleMinutes(sessionIdleMinutes);
+  } catch {
+    throw new AuthConfigError("AUTH_SESSION_IDLE_MINUTES must be a whole number from 5 to 60");
+  }
+  return sessionIdleMinutes;
+}
+
 export function authConfigFromEnv(env: Env = process.env): AuthConfig {
   const secret = env["BETTER_AUTH_SECRET"] ?? "";
   const url = env["BETTER_AUTH_URL"] ?? "";
@@ -58,12 +69,5 @@ export function authConfigFromEnv(env: Env = process.env): AuthConfig {
   }
   // Nor for an IP address, whole or in part.
   if (/^[0-9.]+$/.test(rpId)) throw new AuthConfigError("PASSKEY_RP_ID must be a domain name, not an IP address or a number");
-  const idle = env["AUTH_SESSION_IDLE_MINUTES"] ?? String(DEFAULT_IDLE_MINUTES);
-  const sessionIdleMinutes = /^\d+$/.test(idle) ? Number(idle) : NaN;
-  try {
-    checkIdleMinutes(sessionIdleMinutes);
-  } catch {
-    throw new AuthConfigError("AUTH_SESSION_IDLE_MINUTES must be a whole number from 5 to 60");
-  }
-  return { secret, origin: parsed.origin, rpId, rpName, sessionIdleMinutes };
+  return { secret, origin: parsed.origin, rpId, rpName, sessionIdleMinutes: sessionIdleMinutesFromEnv(env) };
 }
