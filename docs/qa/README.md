@@ -137,7 +137,8 @@ for the old bytes.
 | `qa_exceptions` | `exception_id` pk, `decision_id` fk, `status`, `claimed_by`, `claimed_at`, `claim_expires_at`, `resolution`, `resolved_by`, `resolved_at`, `created_at` | unique (`decision_id`) |
 | `qa_review_events` | `exception_id` fk, `sequence`, `kind`, `reviewer_id`, `previous_reviewer_id`, `resolution`, `at` | pk (`exception_id`, `sequence`) |
 
-These are `QaDecisionRecord`, `QaExceptionRecord` and `QaReviewEvent`. The rules for an adapter:
+These are `QaDecisionRecord`, `QaExceptionRecord` and `QaReviewEvent`. The stores on Postgres are in
+[`src/db/qa-store.ts`](../../src/db/qa-store.ts), and [docs/db/qa.md](../db/qa.md) says how they keep these rules:
 
 - `claim` and `resolve` must each be a single conditional `UPDATE`, so two reviewers can never both win.
 - Every change of an exception writes its event in the same transaction. Events are only ever added,
@@ -149,8 +150,8 @@ These are `QaDecisionRecord`, `QaExceptionRecord` and `QaReviewEvent`. The rules
   field makes the answer `needs_reevaluation`.
 - `resolve` must refuse to approve a decision with a reason code whose `humanMayApprove` is false. The
   gate checks this again before it answers `printable`.
-- Every call the service makes gets an `AbortSignal` and a limit of 10 seconds. Cancel the statement
-  when the signal aborts.
+- Every call the service makes gets an `AbortSignal` and a limit of 10 seconds. Start nothing once the
+  signal is aborted, and let no statement run for longer than that.
 - The SHA-256 of a customer photo is tied to a person: delete all three kinds of row with the order.
 
 ### Migration note for the database-backed stores
@@ -522,8 +523,8 @@ thresholds, change the `label` in `config.ts` too, and run the tests.
 - **QR codes.** The check reads pixels, not a printed card: ink spread, paper texture and glare are
   untested, and so is any phone. The known gaps are on the
   [checklist](#before-automatic-approval-may-be-turned-on).
-- **Stores.** Only the in-memory stores and the in-memory order state exist. Transactions, cancelled statements and two processes
-  racing on Postgres are untested.
+- **Stores.** The ones on Postgres are tested against a local server, with two connections at a time. No
+  service uses them yet, and they have not run under load.
 - **Known blind spots.** Strong noise can hide blur. An upscaled photo passes the DPI check and is
   caught only if it looks blurry. A slightly rotated image with thin wedges at the edges, a soft-edged
   bar, colour profiles and out-of-gamut colours are not detected.

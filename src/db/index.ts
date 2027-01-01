@@ -47,3 +47,4 @@ export {
 } from "./mail-store.js";
 export { PostgresMediaStore } from "./media-store.js";
 export { PostgresPrintStore } from "./print-store.js";
+export { PostgresExceptionQueue, PostgresQaDecisionStore, PostgresQaOrderState } from "./qa-store.js";
