@@ -57,6 +57,12 @@ const paymentStands: SQL = sql`rapt_orders_may_play_or_print(o.id) and not exist
 const toMake: SQL = sql`o.status = 'paid' and not ${hasCards}`;
 const toSwitchOn: SQL = sql`o.id in (select c.order_id from card_entitlements c where c.order_id is not null and c.status = 'pending_durable' and c.restricted_at is null)`;
 
+export interface WhichOrders {
+  without?: readonly string[];
+  only?: string;
+  limit?: number;
+}
+
 /** The cards of paid orders, from the payment until they can play. */
 export class PostgresCardStore {
   private readonly mail: PostgresMailOutbox;
@@ -65,21 +71,22 @@ export class PostgresCardStore {
     this.mail = new PostgresMailOutbox(database, emailHmacKey);
   }
 
-  private async next(due: SQL, seen: readonly string[], limit: number): Promise<string[]> {
+  private async next(due: SQL, { without = [], only, limit = 20 }: WhichOrders): Promise<string[]> {
+    const wanted = only === undefined ? sql`o.id <> all(${sql.param([...without])}::text[])` : sql`o.id = ${only}`;
     const { rows } = await this.database.db.execute<{ id: string }>(sql`select o.id from orders o
-      where ${due} and o.id <> all(${sql.param([...seen])}::text[]) and (${obstacle}) is null and ${paymentStands}
+      where ${due} and ${wanted} and (${obstacle}) is null and ${paymentStands}
       order by o.paid_at, o.id limit ${limit}`);
     return rows.map(({ id }) => id);
   }
 
-  /** Paid orders that need cards, oldest first, without those in `seen`. */
-  ordersToMake(seen: readonly string[] = [], limit = 20): Promise<string[]> {
-    return this.next(toMake, seen, limit);
+  /** Paid orders that need cards, oldest first. */
+  ordersToMake(which: WhichOrders = {}): Promise<string[]> {
+    return this.next(toMake, which);
   }
 
   /** Orders with cards that were never on. */
-  ordersToSwitchOn(seen: readonly string[] = [], limit = 20): Promise<string[]> {
-    return this.next(toSwitchOn, seen, limit);
+  ordersToSwitchOn(which: WhichOrders = {}): Promise<string[]> {
+    return this.next(toSwitchOn, which);
   }
 
   /**
@@ -143,7 +150,9 @@ export class PostgresCardStore {
   switchOn(orderId: string, recorded: readonly string[]): Promise<number> {
     return this.database.withTransaction(async (tx) => {
       await tx.select({ id: orders.id }).from(orders).where(eq(orders.id, orderId)).for("no key update");
-      // In a statement of its own, which sees what was committed before the lock. No card can join the order after it.
+      // In a statement of its own, which sees what was committed before the lock. No card can join the order after it. An
+      // erased buyer or a change of stock a moment later is the same as one right after the commit, so neither is locked. A
+      // refund is not, because it has to find the cards that it takes off. `rapt_media_check` below sees to that.
       const due = await tx.execute(sql`select 1 from orders o where o.id = ${orderId} and ${toSwitchOn} and (${obstacle}) is null
         and not exists (select 1 from card_entitlements c where c.order_id = o.id and c.status <> 'active'
           and c.copy_id <> all(${sql.param([...recorded])}::text[]))`);

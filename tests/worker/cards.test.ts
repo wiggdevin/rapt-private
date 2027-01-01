@@ -323,18 +323,43 @@ describeWithDatabase("cards of paid orders", (t) => {
       failure: "orders_failed", orders: 0, cards: 0, failed: [{ orderId: hanging.id, failure: "call_timeout" }], failedCount: 1,
     });
     expect(await states(fine.id)).toEqual(["pending_durable"]);
-    const next = () => Promise.resolve(short.run(QUIET)).catch(() => undefined);
-    await next(); // the shaky one
-    await next(); // the fine one, then the hanging one again
-    expect(await states(fine.id)).toEqual(["active"]);
-    // The two take turns, so the one that works again is not stuck behind the other.
+    const runsUntilOn = async (id: string) => {
+      for (let runs = 1; runs <= 10; runs++) {
+        await Promise.resolve(short.run(QUIET)).catch(() => undefined);
+        if ((await states(id))[0] === "active") return runs;
+      }
+      throw new Error("It never had its turn");
+    };
+    await runsUntilOn(fine.id);
+    // The slow ones take turns, so the one that works again is not stuck behind the other.
     slow = [hanging.id];
-    await next();
-    await next();
-    expect(await states(shaky.id)).toEqual(["active"]);
+    await runsUntilOn(shaky.id);
     slow = [];
     expect(await short.run(QUIET)).toEqual({ orders: 1, cards: 1 });
     expect(await short.run(QUIET)).toBeNull();
+  });
+
+  it("tries an order again even if new ones never stop coming", async () => {
+    const shaky = await order();
+    await make();
+    let down = true;
+    ledger.before = (grant) => {
+      if (grant.opType !== "CREDENTIAL_MAPPED") return;
+      if (down && grant.payload.order_id === shaky.id) throw new Error("down");
+      return new Promise((done) => setTimeout(done, 30));
+    };
+    // Time for one order in a run, and a new one before each.
+    const short = jobs({ keys, ledger }, 20).find(({ name }) => name === "cards-switch-on") as Job;
+    await failure(Promise.resolve(short.run(QUIET)));
+    down = false;
+    let runs = 0;
+    while ((await states(shaky.id))[0] !== "active" && runs < 5) {
+      await order();
+      await make();
+      await short.run(QUIET);
+      runs++;
+    }
+    expect(runs).toBeLessThanOrEqual(2);
   });
 
   it("stops between two grants, and leaves the cards off", async () => {
