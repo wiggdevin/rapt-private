@@ -14,6 +14,7 @@ import { MailInvalidError } from "../mailer/types.js";
 import { safeDbError, violatesConstraint } from "./errors.js";
 import { newId } from "./ids.js";
 import { emailAddressHmac } from "./mail-store.js";
+import { productName } from "./product-name.js";
 import {
   customers, disputes, keptStripeCommands, orderCheckouts, orderFences, orderItems, orderRecipients, orders, paymentRestrictions,
   payments, refunds, refundTotals, stripeCommands,
@@ -327,12 +328,12 @@ function attempt(row: Checkout | null): CheckoutAttempt | null {
   };
 }
 
-/** SKU is catalog text. No recipient or personalization fields go to Checkout. */
+/** The name is made from the SKU, which is catalog text. No recipient or personalization fields go to Checkout. */
 function pricedLines(order: typeof orders.$inferSelect, items: (typeof orderItems.$inferSelect)[]): CheckoutOrder["lines"] {
   const { currency, discountCents, shippingCents, taxCents, totalCents } = order;
   const line = (description: string, amountMinor: number, quantity = 1) =>
     ({ description, unitAmount: { currency, amountMinor }, quantity });
-  const lines = items.map((item) => line(item.sku, item.unitPriceCents, item.quantity));
+  const lines = items.map((item) => line(productName(item.sku), item.unitPriceCents, item.quantity));
   if (!lines.length) return [];
   if (shippingCents) lines.push(line("Shipping", shippingCents));
   if (taxCents) lines.push(line("Tax", taxCents));

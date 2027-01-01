@@ -216,6 +216,9 @@ describeWithDatabase("a whole order, from the shop to its deletion", (t) => {
     expect(await isAt("pending")).toBe(true);
     expect(await shop.findOrder("cs_test_nobody")).toBeNull();
 
+    const [{ request }] = await rows("select request from order_checkouts") as [{ request: { lines: { description: string }[] } }];
+    expect(request.lines.map(({ description }) => description).sort()).toEqual(["Snow Globe", "Teddy Bear"]);
+
     // Paid.
     const [order] = await rows("select id, total_cents from orders");
     const [intent, charge, amount] = [uid("pi"), uid("ch"), Number(order!.total_cents)];

@@ -1,11 +1,8 @@
 import { and, eq } from "drizzle-orm";
 import type { CardShippedInput, OrderConfirmationInput } from "../emails/index.js";
 import type { PlaneCDatabase } from "./client.js";
+import { productName } from "./product-name.js";
 import { customers, orderItems, orderRecipients, orders, printParcels } from "./schema.js";
-
-/** `snow-globe` becomes `Snow Globe`. The catalog has no names yet, and the shop's product ids are made of them. */
-const productName = (sku: string): string =>
-  sku.split(/[-_]+/).filter(Boolean).map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ") || sku;
 
 function nameAndAddress(customerName: string | null | undefined, to: typeof orderRecipients.$inferSelect | null) {
   const name = customerName?.trim();

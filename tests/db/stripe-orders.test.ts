@@ -166,7 +166,7 @@ describeWithDatabase("Stripe order commands", (t) => {
     await t.sql.query("update orders set shipping_cents = 50, tax_cents = 15 where id = $1", [id]);
     const read = () => orders().getCheckoutOrder(id);
     expect((await read())?.lines.map(({ description, unitAmount }) => [description, unitAmount.amountMinor]))
-      .toEqual([[expect.stringMatching(/^sku_/), 900], ["Shipping", 50], ["Tax", 15]]);
+      .toEqual([[expect.stringMatching(/^Sku [0-9a-z ]+$/), 900], ["Shipping", 50], ["Tax", 15]]);
     await t.sql.query("update orders set discount_cents = 100 where id = $1", [id]);
     expect((await read())?.lines).toMatchObject([{ quantity: 1, unitAmount: { amountMinor: 865 } }]);
   });
