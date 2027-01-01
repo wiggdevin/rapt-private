@@ -65,6 +65,7 @@ clock. It never overlaps itself, and one that fails or hangs does not hold up th
 | `cards-print` | 5 s | 5 min | Draws the [artwork of each card](docs/db/print.md#artwork), has it checked and queues the print job. Not connected yet |
 | `print-submit` | 30 s | 15 min | Sends [queued jobs to the printer](docs/db/print.md#at-the-printer), each once. Not connected yet |
 | `print-withdraw` | 30 s | 15 min | Cancels jobs there whose order has ended. Not connected yet |
+| `print-follow` | 30 s | 15 min | Asks how far [orders at the printer](docs/db/print.md#until-it-left) are, and queues the mail for each parcel. Not connected yet |
 | `mail-send` | 5 s | 15 min | Sends the [queued mail](docs/mailer/mailer.md#the-worker). Only with `RESEND_API_KEY` |
 | `mail-expire` | 1 h | 3 h | Cancels mail that nobody sent for 8 days, also without `RESEND_API_KEY`, because each row holds an address |
 | `orders-abandoned` | 1 h | 3 h | Cancels [shop orders that nobody paid](docs/db/orders.md) for 15 days |
