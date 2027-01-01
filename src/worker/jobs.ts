@@ -129,7 +129,7 @@ function sweepJob({ database, restricting, events, config, clock = systemClock, 
         try {
           await move();
         } catch (cause) {
-          throw new JobFailure({ failure: "cursor_not_kept", ...lost, ...facts, cursor: describeError(cause) });
+          throw new JobFailure({ ...lost, ...facts, failure: "cursor_not_kept", cursor: describeError(cause) });
         }
       };
       try {

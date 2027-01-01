@@ -262,6 +262,10 @@ describeWithDatabase("worker jobs", (t) => {
       expect(await failed(open()("stripe-sweep"))).toMatchObject({
         failure: "cursor_not_kept", checked: 1, replayed: [{ eventId: refunded.id }], cursor: { failure: "database_error" },
       });
+      events.before = () => { throw new StripeApiError("unavailable"); };
+      const both = await failed(open()("stripe-sweep"));
+      expect(both).toMatchObject({ failure: "cursor_not_kept", checked: 0, cursor: { failure: "database_error" } });
+      expect(both["failures"]).toHaveLength(1);
     } finally {
       await rows("drop trigger no on stripe_sweep_cursor");
     }
