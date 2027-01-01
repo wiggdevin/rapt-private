@@ -186,6 +186,22 @@ describeWithDatabase("orders that the printer took", (t) => {
     expect(await mails(orderId)).toEqual([]);
   });
 
+  it("does not take a fault in queueing the mail for a refusal, and comes back to it", async () => {
+    const { id, orderId } = await accepted();
+    answer = () => at("shipped", [PARCEL]);
+    await q(`create function test_fault() returns trigger language plpgsql as $$ begin perform public.rapt_refuse('email_outbox_refs_check', 'a fault'); end $$;
+      create trigger test_fault before insert on email_outbox for each row execute function test_fault()`);
+    try {
+      expect(await failed(follow())).toMatchObject({ failedCount: 1 });
+    } finally {
+      await q("drop trigger test_fault on email_outbox; drop function test_fault()");
+    }
+    expect(await row(id)).toMatchObject({ status: "accepted" });
+    expect(await parcels(orderId)).toEqual([]);
+    await due(id);
+    expect(await follow()).toMatchObject({ shipped: [id], told: 1 });
+  });
+
   it("stores nothing that leads to an address once a deletion began or the buyer is erased", async () => {
     const one = await accepted();
     const two = await accepted();
