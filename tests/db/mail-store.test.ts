@@ -217,6 +217,68 @@ describeWithDatabase("Postgres mail stores", (t) => {
     expect(await queue.cancel({ id: extra.id })).toBe(false);
   });
 
+  const suppressed = async (minutesDue: number) => {
+    const row = await delivery();
+    await queue.enqueue(row);
+    await t.sql.query("update email_outbox set next_attempt_at = now() - $2 * interval '1 minute' where id = $1", [row.id, minutesDue]);
+    await events.record(bounce(row.recipientEmail));
+    return row.id;
+  };
+
+  it("names every mail it skipped when it may cancel and skip no more", async () => {
+    const ids = [await suppressed(3), await suppressed(2), await suppressed(1)];
+    const skipped: Array<[string, string]> = [];
+    try {
+      await expectRefused(queue.claimNext({
+        nowMs: Date.now(), leaseMs: 60_000, maxCancels: 0, maxSkips: 1, onSkipped: (...skip) => { skipped.push(skip); },
+      }), "email_outbox_suppressed");
+      expect(skipped).toEqual(ids.slice(0, 2).map((id) => [id, "email_outbox_suppressed"]));
+    } finally {
+      for (const id of ids) await queue.cancel({ id });
+    }
+  });
+
+  // Another worker has the mail again between the refused claim and the cancellation.
+  it.each([
+    ["a new claim, even if that one has expired too", true, "lease_token = gen_random_uuid(), attempts = attempts + 1"],
+    ["a renewal of the same lease", true, "lease_expires_at = now() + interval '1 minute'"],
+    ["an attempt that was put back", false, "attempts = attempts + 1, next_attempt_at = now() + interval '1 hour'"],
+  ])("does not cancel a mail after %s", async (_, leased, change) => {
+    const row = await delivery();
+    const meanwhile = (set: string) => t.sql.query(
+      `begin; set local session_replication_role = replica; update email_outbox set ${set} where id = '${row.id}'; commit`,
+    );
+    let units = 0;
+    const database = new Proxy(t.database, {
+      get(target, name) {
+        const value: unknown = Reflect.get(target, name, target);
+        if (typeof value !== "function") return value;
+        return async (...args: unknown[]) => {
+          if (name === "withTransaction" && ++units === 2) await meanwhile(change);
+          return value.apply(target, args);
+        };
+      },
+    });
+    const skipped: Array<[string, string]> = [];
+    try {
+      await queue.enqueue(row);
+      if (leased) {
+        expect(await claim(row.id)).not.toBeNull();
+        await meanwhile("lease_expires_at = now() - interval '1 second'");
+      }
+      await events.record(bounce(row.recipientEmail));
+      expect(await new PostgresMailOutbox(database, key).claimNext({
+        nowMs: Date.now(), leaseMs: 60_000, onSkipped: (...skip) => { skipped.push(skip); },
+      })).toBeNull();
+      expect(skipped).toEqual([[row.id, "email_outbox_suppressed"]]);
+      expect(units).toBe(3);
+      const { rows: [now] } = await t.sql.query("select status, recipient_email from email_outbox where id = $1", [row.id]);
+      expect(now).toEqual({ status: leased ? "sending" : "pending", recipient_email: row.recipientEmail });
+    } finally {
+      await meanwhile("status = 'canceled', lease_token = null, lease_expires_at = null, recipient_email = null, recipient_email_hmac = null, template_refs = '{}'");
+    }
+  });
+
   it("returns exists on idempotent redelivery after a payment hold", async () => {
     const input = await delivery();
     const { charge } = await pay(t.sql, input.orderId);

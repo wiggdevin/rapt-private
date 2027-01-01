@@ -129,6 +129,8 @@ const BOOKED = ["record_refund_total", "record_refund", "record_dispute"] as con
 const FULL: Money = { amountMinor: 1899, currency: "USD" };
 
 /** Replaces methods of the working ports. It runs once for every worker. */
+/** Where a repeat is under way, for a mistake that only shows then. */
+const repeating = new WeakMap<Parts, InboxEvent>();
 type Breakage = (parts: Parts, atStep: AtStep) => { inbox?: object; orders?: object };
 
 function inMemoryStore(breakage?: Breakage, callMs = 0): () => Promise<StripeStore> {
@@ -813,6 +815,26 @@ const MISTAKES: [mistake: string, caughtBy: string, Breakage][] = [
           await atStep();
           if (waits && pending) restrictions.addPending(pending);
           return inbox.insertIfNew(event, pending);
+        },
+      },
+    }),
+  ],
+  [
+    "hands an event out under the wrong lane while a repeat of it is on its way",
+    "a claim in the middle of a repeat",
+    (parts, atStep) => ({
+      inbox: {
+        async insertIfNew(event: InboxEvent, pending: Restriction | null) {
+          const answer = await parts.inbox.insertIfNew(event, pending);
+          if (answer === "duplicate") repeating.set(parts, event);
+          await atStep();
+          repeating.delete(parts);
+          return answer;
+        },
+        async claim(request: Parameters<typeof parts.inbox.claim>[0]) {
+          const event = repeating.get(parts);
+          // Without a lease, so a worker that only asks again would never notice.
+          return event ? [{ event, lane: "accounting", attempt: 1 }] : parts.inbox.claim(request);
         },
       },
     }),
