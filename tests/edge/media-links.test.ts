@@ -97,7 +97,7 @@ describe("links to private media", () => {
 
   it("makes the same link again for the time it was signed, and never one that lasts longer", async () => {
     const print = { orderId: "ord-1", filename: "final.mp4", use: "print" as const };
-    const at = clock.ms;
+    const at = clock.ms = Math.floor(clock.ms / 1000) * 1000 + 999;
     const first = await signer.sign(print);
     clock.ms += 20 * 3600_000;
     expect(await signer.sign(print, at)).toEqual(first);

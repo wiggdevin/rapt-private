@@ -147,6 +147,8 @@ describeWithDatabase("print jobs at the printer", (t) => {
     expect(await row(id)).toMatchObject({ status: "accepted", withdrawal: "refused" });
     const next = await queued();
     expect(await submit()).toEqual({ submitted: [next.id], submittedCount: 1 });
+    await q("update orders set status = 'generating' where id = $1", next.orderId);
+    expect(await submit()).toEqual({ printing: 1 });
   });
 
   it("sends nothing but the files that were approved", async () => {
@@ -159,17 +161,15 @@ describeWithDatabase("print jobs at the printer", (t) => {
     expect(printer.calls).toEqual([`submit ${good.id}`]);
   });
 
-  it("sends no card that came to the job after the gate was asked", async () => {
+  it("sends nothing when the lines of the job changed after the gate was asked", async () => {
     const { id } = await queued();
     gate = async () => {
-      await force(`insert into print_job_items select (jsonb_populate_record(i, jsonb_build_object('copy_id', c.copy_id, 'artwork_sha256', repeat('e', 64)))).*
-        from print_job_items i, card_entitlements c where i.print_job_id = '${id}' and c.copy_id <> i.copy_id limit 1`);
+      await force(`update print_job_items set artwork_sha256 = repeat('e', 64) where print_job_id = '${id}'`);
       return "printable";
     };
-    await queued().then(({ id: other }) => q("update print_jobs set status = 'cancelled' where id = $1", other));
     expect(await submit()).toBeNull();
     expect(printer.calls).toEqual([]);
-    await force(`delete from print_job_items where artwork_sha256 = repeat('e', 64)`);
+    await force(`delete from print_job_items where print_job_id = '${id}'`);
   });
 
   it("sends nothing when a deletion begins while the links are signed", async () => {
