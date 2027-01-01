@@ -178,11 +178,11 @@ describeWithDatabase("quality check on Postgres", (t) => {
     });
   });
 
-  it("writes nothing when the signal is aborted at any statement", async () => {
+  it("writes nothing when the signal is aborted at any statement or before the commit", async () => {
     const abortedAt = (nth: number) => ({ throwIfAborted: () => { if (--nth === 0) throw new Error("too late"); } }) as AbortSignal;
     for (const [table, checks, write] of [
-      ["qa_decisions", 4, (signal: AbortSignal) => decisions().insertIfAbsent(waiting(1), { signal })],
-      ["qa_exceptions", 5, (signal: AbortSignal) => queue().enqueue(waiting(1), { signal })],
+      ["qa_decisions", 5, (signal: AbortSignal) => decisions().insertIfAbsent(waiting(1), { signal })],
+      ["qa_exceptions", 6, (signal: AbortSignal) => queue().enqueue(waiting(1), { signal })],
     ] as const) {
       for (let nth = 1; nth <= checks; nth++) {
         await expect(write(abortedAt(nth))).rejects.toThrow("too late");

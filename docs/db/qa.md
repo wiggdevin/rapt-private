@@ -39,8 +39,8 @@ A test goes through all reasons and fails until the two lists agree.
 - `enqueue` refuses a record whose `outcome` is not `exception`. Otherwise it uses only its id: what is queued is the stored
   row, and the trigger checks the stored outcome again.
 - The same resolution by the same reviewer again returns the row. Another one is refused.
-- An aborted signal stops a store before its next statement, and the transaction is rolled back. A statement that is
-  running ends at the statement timeout of the connection. If the commit was sent already, the next try finds the row.
+- An aborted signal stops a store before its next statement or its commit, and the transaction is rolled back. A statement
+  that is running ends at the statement timeout of the connection. If the commit was sent already, the next try finds the row.
 - `list({ after })` goes by age, then by id. An exception that is committed later with the same or an earlier time can be
   before the last row of a page. It is not on the next pages, so start from the beginning again after the last one.
 

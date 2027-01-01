@@ -21,8 +21,8 @@ const exceptionsIn = (database: PlaneCQueryable) => database.select({ row: getTa
   .from(exceptions).innerJoin(decisions, eq(decisions.decisionId, exceptions.decisionId)).$dynamic();
 
 /**
- * The signal is looked at before each statement, and an aborted transaction writes nothing. A statement that runs already
- * is not cut off: the statement timeout ends it.
+ * The signal is looked at before each statement and before the commit, and an aborted transaction writes nothing. A
+ * statement that runs already is not cut off: the statement timeout ends it.
  */
 export class PostgresQaDecisionStore implements QaDecisionStorePort {
   constructor(private readonly database: PlaneCDatabase) {}
@@ -43,6 +43,7 @@ export class PostgresQaDecisionStore implements QaDecisionStorePort {
       await tx.insert(decisions).values({ ...row, decidedAt: new Date(decidedAt) }).onConflictDoNothing();
       const stored = await this.read(tx, row, signal);
       if (!stored) throw new DatabaseUsageError("The decision id belongs to another file");
+      signal?.throwIfAborted(); // the last look before the commit
       return stored;
     });
   }
@@ -102,6 +103,7 @@ export class PostgresExceptionQueue implements ExceptionQueuePort {
       await tx.insert(exceptions).values({ exceptionId: `qax_${decisionId}`, decisionId }).onConflictDoNothing();
       const queued = await this.one(tx, decisionId, signal);
       if (!queued) throw new QaQueueError("not_found");
+      signal?.throwIfAborted(); // the last look before the commit
       return queued;
     }));
   }
