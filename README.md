@@ -140,3 +140,20 @@ started deletion waits with its media still there. The worker refuses to print w
 - **Two at once.** Safe, for example during a deploy. They share the inbox and the sweep's cursor.
 - **Stopping.** On SIGTERM or SIGINT it starts nothing more and gives running jobs 30 seconds. It exits with 1
   if one did not end. Events it had claimed come back when their lease ends.
+
+## One whole order, on your machine
+
+`tests/e2e/whole-order.test.ts` takes one order from the shop to its deletion: bought, paid, cards made and drawn, approved,
+printed, shipped, refunded, withdrawn in the ledger, deleted, and no table names the buyer afterwards. The server, the worker's
+jobs and the database run as they do in production. Time passes by making everything in the database older.
+
+```sh
+export DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres DATABASE_DIRECT_URL=postgres://postgres@127.0.0.1:5432/postgres
+STOREFRONT_REPO=../shop STOREFRONT_REF=HEAD npm run order:local
+```
+
+- **The shop.** `STOREFRONT_REPO` is a checkout of the shop, which has `web/shop/checkout-client.js`. The command loads that file from the commit that
+  `STOREFRONT_REF` names and sends its requests the way a browser does. `npm test` and CI do not have the shop, so they use a
+  stand-in with the same requests.
+- **What it does not show.** Stripe, Resend, the printer, the bucket, the ledger and the card fronts are stand-ins. The reviewer
+  approves through the database, because there is no page for that yet.

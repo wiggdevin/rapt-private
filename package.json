@@ -11,6 +11,7 @@
     "start:worker": "node dist/worker/index.js",
     "db:migrate": "npm run build && node dist/db/migrate.js",
     "media:bind": "npm run build && node dist/operator/bind-media-bucket.js",
+    "order:local": "WHOLE_ORDER=required vitest run tests/e2e/whole-order.test.ts",
     "test": "vitest run"
   },
   "dependencies": {
