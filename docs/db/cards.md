@@ -34,6 +34,33 @@ restricted status again renews the restriction and invalidates earlier decisions
 The coordinator must still record the operation in Log A, Witness B and the atomic decision
 object before expanding access.
 
+## Cards of a paid order
+
+The [worker](../../README.md#worker) takes a paid order through two steps.
+
+1. **Make.** One transaction inserts a batch for each order line and a card for each copy, all `pending_durable`, and
+   moves the order from `paid` to `generating`. So two workers, or a crash, cannot make them twice.
+2. **Switch on.** Each batch, then each of its cards, goes to the [ledger](../../src/cards/ledger.ts) as
+   `BATCH_MINTED` and `CREDENTIAL_MAPPED`. Only when all are final does one transaction activate the cards and put
+   `order_confirmation` in the outbox. A run that was cut off sends the same operations again.
+
+Until the coordinator is connected there is no ledger, so the second step does not run and the cards stay off.
+
+Both steps leave an order alone while it has no customer or address, an edition of it is not active, a line comes from
+physical stock (those cards were printed earlier, with their own links), or one of its cards was withdrawn. `orders-waiting`
+names it with that reason. An order under a refund, a dispute or a deletion is left alone without a report.
+
+## The master key
+
+A card's secret is the first 128 bits of `HMAC(secret key, copy id)`. It is stored nowhere, so the artwork can be made again
+after a crash. The database and the ledger hold `HMAC(hash key, secret)`. Both keys are derived from `CARD_MASTER_KEY`.
+Looking a card up needs the hash key only, and that key cannot make a link. `key_id` is a fingerprint of the hash key.
+
+- Whoever has the master key and a copy id can make that card's link. Only the worker gets it.
+- A new master key gives a new `key_id`. Cards printed before need the old hash key for as long as they should play, and
+  artwork of an older `key_id` needs the old master key. So finish what is in print before changing it, and keep every key.
+- If it is lost, printed cards still play as long as the hash key is kept, but no link can be made again.
+
 ## Approval lock order
 
 Use READ COMMITTED. Auth verifies the WebAuthn assertion and updates its counter.

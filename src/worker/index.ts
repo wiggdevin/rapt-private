@@ -5,6 +5,7 @@ import { PlaneCDatabase } from "../db/client.js";
 import { DatabaseConfigError, DatabaseUsageError } from "../db/errors.js";
 import { ServerConfigError } from "../server/config.js";
 import { isDirectEntry } from "../server/entry.js";
+import { createCardKeys } from "../cards/keys.js";
 import { createStripeApi, createStripeEventsApi } from "../stripe/index.js";
 import { workerConfigFromEnv } from "./config.js";
 import { createWorkerJobs, describeError } from "./jobs.js";
@@ -36,6 +37,8 @@ async function start(): Promise<void> {
       database, restricting, config,
       stripe: createStripeApi({ apiKey: config.apiKey, livemode }),
       events: createStripeEventsApi({ apiKey: config.sweepApiKey, livemode }),
+      // The coordinator is not connected yet, so cards stay off.
+      ...(config.cardMasterKey && { cards: { keys: createCardKeys(config.cardMasterKey) } }),
     });
     const runner = new JobRunner(jobs, logLine, describeError);
     const server = createHealthServer(runner);
