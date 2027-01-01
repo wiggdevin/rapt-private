@@ -27,7 +27,7 @@ Use the application connection for all HTTP traffic.
 | `POST /approvals/deny`, `POST /approvals/withdraw` | Deny a proposal or revoke an unused approval |
 
 Every other method and path returns 404. Supply `clientAddress(request)` only from a
-trusted proxy. Each sign-in route permits 20 attempts per client per minute, grouping
+trusted proxy; the server does so with [`TRUSTED_PROXY_HEADER`](../../README.md#plane-c-http-server). Each sign-in route permits 20 attempts per client per minute, grouping
 IPv6 clients by /64, with a backstop of 6,000 per minute. Missing addresses and
 addresses that normalize to an empty string share a limit of 120 per minute per route.
 Enrolment with a valid invite and signed-in approval requests each have a separate

@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { authConfigFromEnv } from "../auth/config.js";
 import { connectionConfigFromEnv, MAX_POOL_MAX, poolMaxFromEnv, type Env } from "../db/config.js";
 import { loadMediaBucket } from "../edge/config.js";
@@ -82,11 +83,39 @@ export function keyFromEnv(env: Env, name: string): Buffer {
 
 export const emailHmacKeyFromEnv = (env: Env): Buffer => keyFromEnv(env, "EMAIL_HMAC_KEY");
 
+const PROXY_HEADERS = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] as const;
+
+/**
+ * Reads the caller's address from the one header that the proxy in front sets itself. Null if it is not exactly one
+ * address, and then the caller shares a limit with all others like that.
+ */
+function clientAddressFromEnv(env: Env): ((request: Request) => string | null) | undefined {
+  const name = optional(env, "TRUSTED_PROXY_HEADER")?.toLowerCase();
+  if (name === undefined) return undefined;
+  const header = PROXY_HEADERS.find((known) => known === name);
+  if (!header) throw new ServerConfigError(`TRUSTED_PROXY_HEADER must be one of ${PROXY_HEADERS.join(", ")}`);
+  return (request) => {
+    const value = request.headers.get(header) ?? "";
+    // A proxy adds the address it saw at the end of this list. Whatever comes before it can be the caller's invention.
+    const address = (header === "x-forwarded-for" ? value.slice(value.lastIndexOf(",") + 1) : value).trim();
+    return isIP(address) ? address : null;
+  };
+}
+
+/** For readers of settings that throw a plain error. Only the names we give are repeated. */
+function readable<T>(names: string, read: () => T): T {
+  try {
+    return read();
+  } catch {
+    throw new ServerConfigError(`Missing or invalid ${names}`);
+  }
+}
+
 export function serverConfigFromEnv(env: Env = process.env) {
   const database = databaseConfigFromEnv(env);
   const emailHmacKey = emailHmacKeyFromEnv(env);
   const resendSecret = required(env, "RESEND_WEBHOOK_SECRET");
-  decodeSvixSecret(resendSecret);
+  readable("RESEND_WEBHOOK_SECRET", () => decodeSvixSecret(resendSecret));
   const livemode = livemodeFromEnv(env);
   const apiKey = stripeKeyFromEnv(env, "STRIPE_API_KEY", livemode);
   const previousSigningSecret = optional(env, "STRIPE_PREVIOUS_WEBHOOK_SECRET");
@@ -106,13 +135,16 @@ export function serverConfigFromEnv(env: Env = process.env) {
   // The first sweep removes artwork immediately. The second must outwait even the longest print GET.
   const { clockSkewSeconds, transactionDelaySeconds } = DEFAULT_DELETION_HORIZON_LIMITS;
   const maxGrantHorizonMs = (MEDIA_LINK_MAX_SECONDS.print + clockSkewSeconds + transactionDelaySeconds) * 1000;
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]) required(env, name);
   const media = loadMediaBucket(env);
+  const mediaScope = readable("CLOUDFLARE_ACCOUNT_ID or R2_BUCKET_MEDIA", () => mediaLinkScope(media));
   const allowedHosts = required(env, "PRINT_ASSET_ALLOWED_HOSTS").split(",").map((s) => s.trim());
-  if (!allowedHosts.includes(mediaLinkScope(media))) throw new ServerConfigError("Missing media scope in PRINT_ASSET_ALLOWED_HOSTS");
+  if (!allowedHosts.includes(mediaScope)) throw new ServerConfigError("Missing media scope in PRINT_ASSET_ALLOWED_HOSTS");
   const host = optional(env, "HOST");
   return {
     port: integer(env.PORT ?? "3000", "PORT", 65535),
     host,
+    clientAddress: clientAddressFromEnv(env),
     ...database, emailHmacKey, resendSecret,
     auth: authConfigFromEnv(env), maxGrantHorizonMs, media: { ...media, allowedHosts },
     stripe: { apiKey, livemode }, webhook: webhook.data, checkout: checkout.data, storefrontOrigins,

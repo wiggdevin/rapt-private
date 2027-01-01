@@ -4,7 +4,7 @@ import { AuthConfigError } from "../auth/config.js";
 import { createPlaneCAuth, type Handler } from "../auth/index.js";
 import { json } from "../auth/principal.js";
 import { PlaneCDatabase } from "../db/client.js";
-import { DatabaseUsageError } from "../db/errors.js";
+import { DatabaseConfigError, DatabaseUsageError } from "../db/errors.js";
 import { createStripeApi, MAX_WEBHOOK_BODY_BYTES } from "../stripe/index.js";
 import { BodyTooLarge, createPlaneCHandler, readBounded } from "./app.js";
 import { ServerConfigError, serverConfigFromEnv } from "./config.js";
@@ -57,13 +57,19 @@ export function createPlaneCServer(handler: Handler, origin: string) {
   return server;
 }
 
+/** What the log says when the server cannot start. Our own errors name the setting and never what it holds. Others are not shown. */
+export function startupFailure(error: unknown): string {
+  const named = [ServerConfigError, AuthConfigError, DatabaseConfigError, DatabaseUsageError].some((known) => error instanceof known);
+  return named ? `Plane C could not start: ${(error as Error).name}: ${(error as Error).message}` : "Plane C could not start";
+}
+
 async function start() {
   const config = serverConfigFromEnv();
   const database = new PlaneCDatabase(config.connection, config.pool);
   const restricting = new PlaneCDatabase(config.connection, config.restrictingPool);
   const closePools = () => Promise.all([database.close(), restricting.close()]);
   try {
-    const auth = createPlaneCAuth(database, config.auth);
+    const auth = createPlaneCAuth(database, config.auth, { clientAddress: config.clientAddress });
     const handler = createPlaneCHandler({ database, restricting, auth, config, stripe: createStripeApi(config.stripe) });
     const server = createPlaneCServer(handler, config.auth.origin);
     await new Promise<void>((resolve, reject) => {
@@ -99,11 +105,7 @@ async function start() {
 
 if (isDirectEntry(import.meta.url)) {
   void start().catch((error: unknown) => {
-    if (error instanceof ServerConfigError || error instanceof AuthConfigError || error instanceof DatabaseUsageError) {
-      console.error(`Plane C could not start: ${error.name}: ${error.message}`);
-    } else {
-      console.error("Plane C could not start");
-    }
+    console.error(startupFailure(error));
     process.exitCode = 1;
   });
 }

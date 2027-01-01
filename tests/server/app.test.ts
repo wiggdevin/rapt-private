@@ -6,7 +6,8 @@ import { runAgentDenialDrill } from "../../src/auth/testing.js";
 import { PlaneCDatabase } from "../../src/db/client.js";
 import { PostgresPrintStore } from "../../src/db/index.js";
 import { createPlaneCHandler, STAFF_ROUTES } from "../../src/server/app.js";
-import { serverConfigFromEnv } from "../../src/server/config.js";
+import { ServerConfigError, serverConfigFromEnv } from "../../src/server/config.js";
+import { startupFailure } from "../../src/server/index.js";
 import { FakeStripeApi, MAX_WEBHOOK_BODY_BYTES, StripeInboxProcessor, StripeWebhookIntake, systemClock } from "../../src/stripe/index.js";
 import { bootstrap, Browser, ORIGIN } from "../auth/support.js";
 import { pay, seedCustomer, seedOrder, seedPrintable, uid } from "../db/fixtures.js";
@@ -40,6 +41,59 @@ it("validates both pools, keys, secrets, Stripe mode and the finished-file scope
     });
   expect(serverConfigFromEnv({ ...env, STRIPE_PREVIOUS_WEBHOOK_SECRET: env.STRIPE_WEBHOOK_SECRET }).webhook.previousSigningSecret)
     .toBe(env.STRIPE_WEBHOOK_SECRET);
+});
+
+it("says which setting is wrong and never what it holds", () => {
+  const env = environment();
+  const message = (change: Record<string, string | undefined>) => {
+    try {
+      serverConfigFromEnv({ ...env, ...change });
+    } catch (error) {
+      expect(error).toBeInstanceOf(ServerConfigError);
+      return (error as Error).message;
+    }
+    throw new Error("The settings were taken");
+  };
+  expect(message({ RESEND_WEBHOOK_SECRET: "whsec_c2hvcnQ=" })).toBe("Missing or invalid RESEND_WEBHOOK_SECRET");
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]) {
+    expect(message({ [name]: undefined })).toBe(`Missing or invalid ${name}`);
+  }
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA"]) expect(message({ [name]: "not/valid" })).toBe("Missing or invalid CLOUDFLARE_ACCOUNT_ID or R2_BUCKET_MEDIA");
+  for (const value of ["x-made-up", "x-real-ip,x-forwarded-for", ""]) {
+    const refused = message({ TRUSTED_PROXY_HEADER: value });
+    expect(refused).toContain("TRUSTED_PROXY_HEADER");
+    if (value) expect(refused).not.toContain(value);
+  }
+});
+
+it("logs the name of a broken setting when it cannot start, and nothing of other errors", () => {
+  const failure = (change: Record<string, string>) => {
+    try {
+      serverConfigFromEnv({ ...environment(), ...change });
+    } catch (error) {
+      return startupFailure(error);
+    }
+    throw new Error("The settings were taken");
+  };
+  const database = failure({ DATABASE_URL: "postgres://someone:hunter2@db.example.test:port/rapt" });
+  expect(database).toMatch(/^Plane C could not start: DatabaseConfigError: .*DATABASE_URL/);
+  expect(database).not.toMatch(/hunter2|someone|example/);
+  expect(failure({ PORT: "http" })).toBe("Plane C could not start: ServerConfigError: Invalid PORT");
+  expect(startupFailure(new Error("password hunter2"))).toBe("Plane C could not start");
+});
+
+it("takes the caller's address only from the chosen header, and only if it is one address", () => {
+  const read = (name: string | undefined, headers: Record<string, string>) =>
+    serverConfigFromEnv({ ...environment(), ...(name && { TRUSTED_PROXY_HEADER: name }) }).clientAddress?.(new Request(ORIGIN, { headers }));
+  const all = { "cf-connecting-ip": "192.0.2.1", "x-real-ip": "192.0.2.2", "x-forwarded-for": "198.51.100.9, 192.0.2.3" };
+  expect(read(undefined, all)).toBeUndefined();
+  expect(read("cf-connecting-ip", all)).toBe("192.0.2.1");
+  expect(read("X-Real-IP", all)).toBe("192.0.2.2");
+  expect(read("x-forwarded-for", all)).toBe("192.0.2.3");
+  expect(read("x-forwarded-for", { "x-forwarded-for": "2001:db8::1" })).toBe("2001:db8::1");
+  for (const value of ["192.0.2.1, 192.0.2.2", "unknown", "192.0.2.1:443"]) expect(read("x-real-ip", { "x-real-ip": value })).toBeNull();
+  for (const value of ["192.0.2.1, ", "192.0.2.1, unknown"]) expect(read("x-forwarded-for", { "x-forwarded-for": value })).toBeNull();
+  expect(read("x-real-ip", { "cf-connecting-ip": "192.0.2.1" })).toBeNull();
 });
 
 it("keeps refund intake, withdrawal and handover on the restricting lane, then accounts on main", async () => {
@@ -103,6 +157,47 @@ describeWithDatabase("Plane C HTTP", (t) => {
       expect(response.headers.get("content-type")).toContain("application/json");
       if (status === 405) expect(response.headers.get("allow")).toBe(method === "GET" ? "POST" : "GET");
       await response.json();
+    }
+  });
+
+  it("gives callers behind the trusted proxy a limit each, and strangers without an address one together", async () => {
+    const proxied = await openServer(t, { TRUSTED_PROXY_HEADER: "x-real-ip" });
+    try {
+      await t.sql.query("delete from auth_rate_limits");
+      const options = "/api/auth/passkey/generate-authenticate-options";
+      const callers: Record<string, string>[] = [{ "x-real-ip": "192.0.2.1" }, { "x-real-ip": "192.0.2.2" }, { "x-real-ip": "192.0.2.1" }, { "x-forwarded-for": "192.0.2.3" }];
+      for (const headers of callers) {
+        await (await proxied.send(options, { headers })).body?.cancel();
+      }
+      // Without the setting, the same header gives nobody a limit of their own.
+      await (await http.send(options, { headers: { "x-real-ip": "192.0.2.4" } })).body?.cancel();
+      const { rows } = await t.sql.query("select split_part(key, ':', 2) as kind, count from auth_rate_limits where key like 'sign-in-options:%' order by kind, count");
+      expect(rows).toEqual([{ kind: "backstop", count: 3 }, { kind: "client", count: 1 }, { kind: "client", count: 2 }, { kind: "shared", count: 2 }]);
+    } finally {
+      await proxied.close();
+    }
+  });
+
+  it.each([
+    // The proxy added its line after the caller's own.
+    ["x-forwarded-for", [{ kind: "backstop", count: 2 }, { kind: "client", count: 2 }]],
+    // It should have replaced the caller's line. Nobody can tell which one is true.
+    ["x-real-ip", [{ kind: "backstop", count: 1 }, { kind: "client", count: 1 }, { kind: "shared", count: 1 }]],
+  ])("reads %s from several header lines", async (name, counted) => {
+    const proxied = await openServer(t, { TRUSTED_PROXY_HEADER: name });
+    try {
+      await t.sql.query("delete from auth_rate_limits");
+      for (const lines of [["192.0.2.5"], ["198.51.100.9", "192.0.2.5"]]) {
+        await new Promise<void>((resolve, reject) => {
+          request(`${proxied.base}/api/auth/passkey/generate-authenticate-options`, { headers: { [name]: lines } }, (res) => {
+            res.resume().on("end", resolve);
+          }).on("error", reject).end();
+        });
+      }
+      const { rows } = await t.sql.query("select split_part(key, ':', 2) as kind, count from auth_rate_limits where key like 'sign-in-options:%' order by kind, count");
+      expect(rows).toEqual(counted);
+    } finally {
+      await proxied.close();
     }
   });
 
