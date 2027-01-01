@@ -184,8 +184,9 @@ function abandonedJob(database: PlaneCDatabase, forMs: number): Job {
 
 function refundsJob(database: PlaneCDatabase, emailHmacKey: Buffer, forMs: number): Job {
   const refunds = new PostgresRefundStore(database, emailHmacKey);
-  /** Refunds of blocked addresses. They leave no mail behind, so without this every run would begin with all of them. */
+  /** Refunds of blocked addresses. They leave no mail behind, so without this every run would begin with all of them. An address can be corrected. */
   const blocked = new Set<string>();
+  let forgetAt = performance.now() + HOUR;
   return {
     name: "orders-refunded", everyMs: MINUTE, overdueAfterMs: 15 * MINUTE,
     async run(signal) {
@@ -194,6 +195,10 @@ function refundsJob(database: PlaneCDatabase, emailHmacKey: Buffer, forMs: numbe
       const goOn = () => !signal.aborted && performance.now() < until;
       let refunded = 0;
       for (let found = 1; found > 0 && goOn();) refunded += found = await refunds.finish();
+      if (performance.now() >= forgetAt) {
+        blocked.clear();
+        forgetAt = performance.now() + HOUR;
+      }
       const seen = [...blocked];
       let told = 0;
       let notTold = 0;

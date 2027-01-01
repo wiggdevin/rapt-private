@@ -210,17 +210,23 @@ describeWithDatabase("refunds", (t) => {
     expect(await run()).toEqual({ told: 1 });
   });
 
-  it("does not ask about a blocked address again and again", async () => {
+  it("asks about a blocked address once an hour, because it can be corrected", async () => {
     const { orderId, intent } = await paid();
     const [{ email }] = await q("select c.email from customers c join orders o on o.customer_id = c.id where o.id = $1", orderId);
     await insert(t.sql, "email_suppressions", { email_hmac_hex: emailAddressHmac(email, KEY), reason: "manual" });
     await refund(intent, { amount_cents: 1 });
     const enqueue = vi.spyOn(PostgresMailOutbox.prototype, "enqueue");
+    const clock = vi.spyOn(performance, "now");
     try {
       const one = job();
       expect([await one.run(QUIET), await one.run(QUIET), enqueue.mock.calls.length]).toEqual([null, null, 1]);
+      await q("update customers set email = $2 where id = (select customer_id from orders where id = $1)", orderId, `${uid("new")}@example.com`);
+      const later = performance.now() + 60 * 60_000;
+      clock.mockImplementation(() => later); // An hour later, the corrected address gets its mail.
+      expect(await one.run(QUIET)).toEqual({ told: 1 });
     } finally {
       enqueue.mockRestore();
+      clock.mockRestore();
     }
   });
 
