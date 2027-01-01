@@ -1,8 +1,9 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { emailAddressHmac, PostgresMailOutbox } from "../../src/db/mail-store.js";
-import { PostgresRefundStore } from "../../src/db/refund-store.js";
+import { PostgresRefundStore, refundIssuedOf } from "../../src/db/refund-store.js";
 import { createWorkerJobs } from "../../src/worker/jobs.js";
 import { mailJob } from "../../src/worker/mail.js";
+import { MailInvalidError } from "../../src/mailer/types.js";
 import { JobFailure } from "../../src/worker/runner.js";
 import { insert, pay, seedOrder, startDeletion, uid, type Row } from "../db/fixtures.js";
 import { describeWithDatabase } from "../db/support.js";
@@ -23,9 +24,13 @@ describeWithDatabase("refunds", (t) => {
   };
   beforeEach(() => force("delete from refunds; delete from email_outbox"));
 
-  const run = () => createWorkerJobs({
+  const job = () => createWorkerJobs({
     database: t.database, restricting: {}, config: { emailHmacKey: KEY, callTimeoutMs: 100, livemode: false, sessionIdleMinutes: 30 },
-  } as unknown as Parameters<typeof createWorkerJobs>[0]).find(({ name }) => name === "orders-refunded")!.run(QUIET);
+  } as unknown as Parameters<typeof createWorkerJobs>[0]).find(({ name }) => name === "orders-refunded")!;
+  const run = () => job().run(QUIET);
+  /** Somebody waits for what the test's own connection holds. */
+  const waiting = () => vi.waitFor(async () => expect(
+    await q("select 1 from pg_stat_activity where pg_backend_pid() = any (pg_blocking_pids(pid))")).not.toEqual([]), { timeout: 5_000 });
   const paid = async (overrides: Row = {}) => {
     const orderId = await seedOrder(t.sql, { lines: 1, ...overrides });
     return { orderId, ...await pay(t.sql, orderId) };
@@ -104,6 +109,45 @@ describeWithDatabase("refunds", (t) => {
     expect(await statusOf(orderId)).toBe("refunded");
   });
 
+  /** A report whose cards are off already, so its pending restriction is gone, and which the books do not have yet. */
+  const unbooked = (ids: { paymentIntentId?: string; chargeId?: string }, status = "waiting"): [string, ...unknown[]] => [
+    `insert into stripe_events (event_id, type, occurred_at, livemode, api_version, facts, stripe_payment_intent_id, stripe_charge_id, start_lane, lane, status, attempt)
+      values ($1, 'refund.failed', '2026-01-01', false, 'pinned', $2, $3, $4, 'restricting', 'accounting', $5, 1)`,
+    uid("evt"), JSON.stringify({ kind: "refund", ...ids }), ids.paymentIntentId ?? null, ids.chargeId ?? null, status,
+  ];
+
+  it.each(["waiting", "leased"])("waits for a report that has turned the cards off and is %s to be booked", async (status) => {
+    const { orderId, intent, charge } = await paid();
+    await refund(intent);
+    for (const ids of [{ paymentIntentId: intent }, { chargeId: charge }]) {
+      const [text, event, ...rest] = unbooked(ids, status);
+      await force(text, event, ...rest);
+      expect(await new PostgresRefundStore(t.database, KEY).finish()).toBe(0);
+      await force("update stripe_events set status = 'processed' where event_id = $1", event);
+    }
+    expect(await run()).toEqual({ told: 1, refunded: 1 });
+    expect(await statusOf(orderId)).toBe("refunded");
+  });
+
+  it("looks at the reports only once it has the order", async () => {
+    const { orderId, intent } = await paid();
+    await refund(intent);
+    await q("set session_replication_role = replica");
+    await q("begin");
+    await q("select 1 from orders where id = $1 for update", orderId);
+    const running = new PostgresRefundStore(t.database, KEY).finish();
+    try {
+      await waiting();
+      const [text, ...values] = unbooked({ paymentIntentId: intent });
+      await q(text, ...values);
+    } finally {
+      await q("commit");
+      await q("set session_replication_role = origin");
+    }
+    expect(await running).toBe(0);
+    expect(await statusOf(orderId)).toBe("paid");
+  });
+
   it("sees a failure that is being booked at that moment", async () => {
     const { orderId, intent, charge } = await paid();
     const refundId = await refund(intent);
@@ -112,7 +156,7 @@ describeWithDatabase("refunds", (t) => {
     await q("update refunds set status = 'failed' where stripe_refund_id = $1", refundId);
     const running = new PostgresRefundStore(t.database, KEY).finish();
     try {
-      await vi.waitFor(async () => expect(await q("select 1 from pg_locks where not granted")).not.toEqual([]), { timeout: 5_000 });
+      await waiting();
     } finally {
       await q("commit");
     }
@@ -133,7 +177,7 @@ describeWithDatabase("refunds", (t) => {
     await q("select rapt_erase_customer(c.id, $2) from customers c join orders o on o.customer_id = c.id where o.id = $1", erased.orderId, "a".repeat(64));
     await refund(deleted.intent);
     await refund(erased.intent);
-    expect(await new PostgresRefundStore(t.database, KEY).tellBuyers([])).toEqual({ told: 0, seen: [] });
+    expect(await new PostgresRefundStore(t.database, KEY).tellBuyers([])).toEqual({ told: 0, seen: [], blocked: [], notTold: 0 });
     expect(await run()).toEqual({ refunded: 2 });
   });
 
@@ -164,6 +208,46 @@ describeWithDatabase("refunds", (t) => {
     const { intent } = await paid();
     await refund(intent, { amount_cents: 1 });
     expect(await run()).toEqual({ told: 1 });
+  });
+
+  it("does not ask about a blocked address again and again", async () => {
+    const { orderId, intent } = await paid();
+    const [{ email }] = await q("select c.email from customers c join orders o on o.customer_id = c.id where o.id = $1", orderId);
+    await insert(t.sql, "email_suppressions", { email_hmac_hex: emailAddressHmac(email, KEY), reason: "manual" });
+    await refund(intent, { amount_cents: 1 });
+    const enqueue = vi.spyOn(PostgresMailOutbox.prototype, "enqueue");
+    try {
+      const one = job();
+      expect([await one.run(QUIET), await one.run(QUIET), enqueue.mock.calls.length]).toEqual([null, null, 1]);
+    } finally {
+      enqueue.mockRestore();
+    }
+  });
+
+  it.each([
+    ["a mail that the database refuses", Object.assign(new Error("refused"), { code: "23514", constraint: "email_outbox_other" }), true],
+    ["an address that is none", new MailInvalidError("to"), true],
+    ["an outage", new Error("gone"), false],
+  ])("ends orders whatever happens to the mail: %s", async (_what, error, goesOn) => {
+    const [first, second] = [await paid(), await paid()];
+    await refund(first.intent, {}, "3 days");
+    await refund(second.intent);
+    const spy = vi.spyOn(PostgresMailOutbox.prototype, "enqueue").mockRejectedValueOnce(error);
+    try {
+      if (goesOn) expect(await run()).toEqual({ told: 1, notTold: 1, refunded: 2 });
+      else await expect(run()).rejects.toThrow("gone");
+    } finally {
+      spy.mockRestore();
+    }
+    expect([await statusOf(first.orderId), await statusOf(second.orderId)]).toEqual(["refunded", "refunded"]);
+    expect(await mailOf(second.orderId)).toHaveLength(goesOn ? 1 : 0);
+  });
+
+  it("writes no mail from the refund of another payment", async () => {
+    const [mine, other] = [await paid(), await paid()];
+    const refundId = await refund(mine.intent);
+    expect(await refundIssuedOf(t.database, mine.orderId, refundId)).toMatchObject({ refund: { amountCents: 900, paidCents: 900, currency: "USD" } });
+    expect(await refundIssuedOf(t.database, other.orderId, refundId)).toBeNull();
   });
 
   const send = async () => {

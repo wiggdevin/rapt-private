@@ -184,22 +184,28 @@ function abandonedJob(database: PlaneCDatabase, forMs: number): Job {
 
 function refundsJob(database: PlaneCDatabase, emailHmacKey: Buffer, forMs: number): Job {
   const refunds = new PostgresRefundStore(database, emailHmacKey);
+  /** Refunds of blocked addresses. They leave no mail behind, so without this every run would begin with all of them. */
+  const blocked = new Set<string>();
   return {
     name: "orders-refunded", everyMs: MINUTE, overdueAfterMs: 15 * MINUTE,
     async run(signal) {
+      // First, so that no mail can keep an order from ending.
       const until = performance.now() + forMs;
       const goOn = () => !signal.aborted && performance.now() < until;
-      const seen: string[] = [];
+      let refunded = 0;
+      for (let found = 1; found > 0 && goOn();) refunded += found = await refunds.finish();
+      const seen = [...blocked];
       let told = 0;
+      let notTold = 0;
       for (let found = 1; found > 0 && goOn();) {
         const batch = await refunds.tellBuyers(seen);
         found = batch.seen.length;
         seen.push(...batch.seen);
+        for (const id of batch.blocked) blocked.add(id);
         told += batch.told;
+        notTold += batch.notTold;
       }
-      let refunded = 0;
-      for (let found = 1; found > 0 && goOn();) refunded += found = await refunds.finish();
-      return orNothing({ ...counted("told", told), ...counted("refunded", refunded) });
+      return orNothing({ ...counted("told", told), ...counted("notTold", notTold), ...counted("refunded", refunded) });
     },
   };
 }
