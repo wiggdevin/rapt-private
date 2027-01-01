@@ -429,8 +429,14 @@ describeWithDatabase("Plane C deletions", (t) => {
     });
     const unpaid = await seedOrder(t.sql, { lines: 1, stripe_checkout_session_id: null });
     expect((await remove({ orderId: unpaid })).body.wouldLose).toMatchObject({ openCheckout: false });
-    await q("update orders set stripe_checkout_session_id = $2 where id = $1", unpaid, uid("cs"));
+    const session = uid("cs");
+    await q("update orders set stripe_checkout_session_id = $2 where id = $1", unpaid, session);
     expect((await remove({ orderId: unpaid })).body.wouldLose).toMatchObject({ openCheckout: true });
+    await insert(t.sql, "order_checkouts", {
+      order_id: unpaid, session_id: session, session_url: "https://example.test/pay", expires_at: new Date(Date.now() - 1_000),
+      livemode: false, amount_cents: 900, currency: "USD",
+    });
+    expect((await remove({ orderId: unpaid })).body.wouldLose).toMatchObject({ openCheckout: false });
     const bare = uid("ord");
     await insert(t.sql, "order_fences", { order_id: bare });
     const { body } = await remove({ orderId: bare });

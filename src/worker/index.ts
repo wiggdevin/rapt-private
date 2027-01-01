@@ -9,7 +9,7 @@ import { createCardKeys } from "../cards/keys.js";
 import type { CardLedgerPort } from "../cards/ledger.js";
 import type { CardWork } from "./cards.js";
 import type { AppendDeleteOrder } from "../db/deletion-store.js";
-import { bucketSha256Of, r2MediaBucket } from "../deletion/s3-bucket.js";
+import { knownR2Bucket } from "../deletion/s3-bucket.js";
 import type { DeletionWork } from "./deletions.js";
 import { createStripeApi, createStripeEventsApi } from "../stripe/index.js";
 import { workerConfigFromEnv, type WorkerConfig } from "./config.js";
@@ -47,7 +47,7 @@ export function cardWorkOf({ cardMasterKey }: Pick<WorkerConfig, "cardMasterKey"
 
 /** Media is deleted only with the bucket and the ledger. Either one alone is fine: nothing is deleted then. */
 export function deletionWorkOf({ media }: Pick<WorkerConfig, "media">, { deletions: append }: Connections): DeletionWork | undefined {
-  return media && append ? { bucket: { media: r2MediaBucket(media), sha256: bucketSha256Of(media) }, append } : undefined;
+  return media && append ? { bucket: knownR2Bucket(media), append } : undefined;
 }
 
 async function start(connections: Connections): Promise<void> {

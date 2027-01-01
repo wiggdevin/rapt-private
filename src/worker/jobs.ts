@@ -25,6 +25,7 @@ import { BuyerMail } from "./buyer-mail.js";
 import { cardJobs, type CardWork } from "./cards.js";
 import { deletionsJob, type DeletionWork } from "./deletions.js";
 import { counted, listed, orNothing } from "./facts.js";
+import type { PrintWork } from "./print.js";
 import { mailJob, staleMailJob, type MailWork } from "./mail.js";
 import { JobFailure, type Job, type JobFacts } from "./runner.js";
 
@@ -64,7 +65,10 @@ export function createStripeProcessor({ database, restricting, stripe, config }:
 export interface WorkerDeps extends StripeDeps {
   events: StripeEventsApi;
   /** Without it, no cards are made, and the paid orders are only reported. */
-  cards?: CardWork;
+  cards?: Omit<CardWork, "print"> & {
+    /** Its files go to the bucket of `deletions`, so that nothing is written where no deletion looks. */
+    print?: Omit<PrintWork, "files">;
+  };
   /** Without it, media of a deletion stays where it is. */
   deletions?: DeletionWork;
   /** Without it, mail stays in the outbox. */
@@ -211,12 +215,12 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
   const forMs = deps.drainForMs ?? DRAIN_FOR_MS;
   const readIdentity = () => mediaBucketIdentityOf(deps.database);
   const { deletions } = deps;
-  let { cards } = deps;
-  if (cards?.print) {
-    // Files of an order that nobody can delete must not be written.
-    if (!deletions) throw new ServerConfigError("Printing needs the deletions: the media bucket, and the ledger's DELETE_ORDER");
-    cards = { ...cards, print: { ...cards.print, files: identifiedFiles(cards.print.files, deletions.bucket, readIdentity) } };
-  }
+  const { print, ...withoutPrint } = deps.cards ?? {};
+  // Files of an order that nobody can delete must not be written.
+  if (print && !deletions) throw new ServerConfigError("Printing needs the deletions: the media bucket, and the ledger's DELETE_ORDER");
+  const cards = deps.cards && {
+    ...withoutPrint, ...(print && deletions && { print: { ...print, files: identifiedFiles(deletions.bucket, readIdentity) } }),
+  } as CardWork;
   return [
     ...LANES.map((lane) => drainJob(processor, lane, forMs)),
     sweepJob(deps),

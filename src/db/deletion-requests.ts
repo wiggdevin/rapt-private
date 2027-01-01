@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { OrderDeletionState } from "../deletion/ports.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
-import { lockOrder, startDeletion } from "./deletion-store.js";
+import { lockOrder, sheetMayBeOut, startDeletion } from "./deletion-store.js";
 
 /** What the owner has to know before the media of an order is gone for good. Ids, codes and numbers only. */
 export type DeletionConsequences = {
@@ -76,7 +76,8 @@ export class PostgresDeletionRequests {
 async function consequencesOf(tx: PlaneCTransaction, orderId: string): Promise<DeletionConsequences> {
   const { rows: [row] } = await tx.execute<DeletionConsequences>(sql`select
     (select o.status from orders o where o.id = ${orderId}) as "orderStatus",
-    exists (select 1 from orders o where o.id = ${orderId} and o.status = 'pending_payment' and o.stripe_checkout_session_id is not null) as "openCheckout",
+    exists (select 1 from orders o where o.id = ${orderId} and o.status = 'pending_payment' and o.stripe_checkout_session_id is not null
+      and not exists (select 1 from order_checkouts c where c.order_id = o.id and c.expires_at <= clock_timestamp())) as "openCheckout",
     (select count(*)::integer from card_entitlements c where c.order_id = ${orderId} and c.status = 'active') as "activeCards",
     (select coalesce(jsonb_agg(jsonb_build_object('template', m.template_name, 'count', m.n) order by m.template_name), '[]') from (
       select template_name, count(*) as n from email_outbox where order_id = ${orderId} and status in ('pending', 'sending')
@@ -88,14 +89,14 @@ async function consequencesOf(tx: PlaneCTransaction, orderId: string): Promise<D
     (select coalesce(jsonb_agg(jsonb_build_object('id', d.stripe_dispute_id, 'status', d.status) order by d.stripe_dispute_id), '[]')
       from disputes d where d.status not in ('won', 'lost', 'warning_closed', 'prevented') and exists (select 1 from payments p
         where p.order_id = ${orderId} and (p.stripe_payment_intent_id = d.stripe_payment_intent_id or p.stripe_charge_id = d.stripe_charge_id))) as "openDisputes",
-    (select coalesce(jsonb_agg(distinct h.hold), '[]') from payments p join (select stripe_payment_intent_id, stripe_charge_id, hold from payment_restrictions
+    (select coalesce(jsonb_agg(distinct h.hold order by h.hold), '[]') from payments p join (select stripe_payment_intent_id, stripe_charge_id, hold from payment_restrictions
       union all select stripe_payment_intent_id, stripe_charge_id, hold from pending_restrictions) h
         on h.stripe_payment_intent_id = p.stripe_payment_intent_id or h.stripe_charge_id = p.stripe_charge_id where p.order_id = ${orderId}) as "paymentHolds",
     (select coalesce(jsonb_agg(jsonb_build_object('kind', e.kind, 'count', e.n) order by e.kind), '[]') from (
       select kind, count(*) as n from (
         select kind from external_copies where order_id = ${orderId} and confirmed_at is null
         -- The start adds these.
-        union all select 'print_vendor' from print_jobs j where j.order_id = ${orderId} and j.attempts > 0
+        union all select 'print_vendor' from print_jobs j where j.order_id = ${orderId} and ${sheetMayBeOut}
           and not exists (select 1 from external_copies x where x.copy_id = j.id)) c group by kind) e) as "copiesElsewhere"`);
   return row!;
 }

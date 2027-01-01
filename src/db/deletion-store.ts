@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import { assertTimestampMs, deadlineAfter, grantSettledAtMs, resolveHorizonLimits, type DeletionHorizonLimits } from "../deletion/horizon.js";
 import { assertReference, plainCopyId, plainCopyIds } from "../deletion/input.js";
 import { assertFencedOrderId, isFinalKeyOf } from "../deletion/keys.js";
@@ -377,16 +377,27 @@ export async function lockOrder(tx: PlaneCTransaction, orderId: string): Promise
   return { tx, fence, inFlight: read!.inFlight, nowMs: assertTimestampMs(read!.now.getTime(), "The store clock") };
 }
 
+/**
+ * Who took a print job may have its sheet, whatever became of the job. The worker takes those for Prodigi, and there the
+ * sheet only leaves with the order that it sends.
+ */
+export const sheetMayBeOut: SQL = sql`(attempts > 0 and (vendor <> 'prodigi' or handed_over_at is not null))`;
+
 /** Inside the transaction of a caller that holds the lock, so that what it checked still holds when the deletion starts. */
 export async function startDeletion({ tx, fence, inFlight, nowMs }: LockedOrder, horizonMs: number): Promise<FencedOrderRecord> {
   const { orderId } = fence;
   if (fence.deletionState === "DELETED") return orderOf(fence, inFlight);
   const isStart = fence.deletionState === "ACTIVE";
-  // Who took a print job may have its sheet, whatever became of the job. A job is taken only for an ACTIVE order, so after
-  // this none can follow.
-  if (isStart) await tx.execute(sql`insert into external_copies (copy_id, order_id, kind, registered_at)
-    select id, order_id, 'print_vendor', ${new Date(nowMs)} from print_jobs where order_id = ${orderId} and attempts > 0
-    on conflict (copy_id) do nothing`);
+  // A job is taken only for an ACTIVE order, so after this none can follow.
+  if (isStart) {
+    await tx.execute(sql`insert into external_copies (copy_id, order_id, kind, registered_at)
+      select id, order_id, 'print_vendor', ${new Date(nowMs)} from print_jobs where order_id = ${orderId} and ${sheetMayBeOut}
+      on conflict (copy_id) do nothing`);
+    // As at the handover: a row of another order, or one that was confirmed already, would leave a sheet out.
+    const { rowCount } = await tx.execute(sql`select 1 from print_jobs where order_id = ${orderId} and ${sheetMayBeOut}
+      and not exists (select 1 from external_copies c where c.copy_id = print_jobs.id and c.order_id = ${orderId} and c.kind = 'print_vendor' and c.confirmed_at is null)`);
+    if (rowCount) throw new Error("A printed sheet cannot be put on the list for the deletion");
+  }
   // The database dates the start with the moment of this write, and moves this horizon with it.
   const started = isStart
     ? await updateFence(tx, orderId, {

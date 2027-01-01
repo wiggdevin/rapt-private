@@ -115,12 +115,9 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
         id: row.id, leaseToken: row.leaseToken, lastErrorCode: code, uncertainSinceAt: previousUncertainSinceAt,
         ...(final ? { outcome: "failed" } : { outcome: "pending", nextAttemptAt: new Date(claimedAtMs + (code === "render_failed" ? MINUTE : HOUR)) }),
       });
-      if (!settled && code.endsWith("_gone")) {
-        // The order went on after the claim, which canceled the mail. That is no failure.
-        this.canceled.push({ mailId: row.id, reason: "erased_or_ineligible" });
-        return this.claimNext(nowMs, leaseMs);
-      }
-      throw new NotRendered(code);
+      const state = !settled && code.endsWith("_gone") ? await this.outbox.stateOf(row.idempotencyKey, nowMs) : null;
+      // The order went on after the claim, and that canceled the mail.
+      throw new NotRendered(state?.state === "failed" && state.code === "canceled" ? "canceled" : code);
     }
   }
 
@@ -288,8 +285,10 @@ export function mailJob(database: PlaneCDatabase, emailHmacKey: Buffer, work: Ma
             continue;
           }
           if (!(error instanceof NotRendered)) throw error;
-          waiting.delete(outbox.claimed?.mailId ?? "");
-          notSent.push({ ...outbox.claimed, failure: error.code });
+          const mailId = outbox.claimed?.mailId ?? "";
+          waiting.delete(mailId);
+          if (error.code === "canceled") outbox.canceled.push({ mailId, reason: "erased_or_ineligible" });
+          else notSent.push({ ...outbox.claimed, failure: error.code });
         }
       }
       const facts = { ...counts, ...some("held", outbox.held), ...some("canceled", outbox.canceled), ...some("leaseLost", leaseLost), ...some("notStored", notStored), ...some("notSent", notSent) };

@@ -36,13 +36,15 @@ export async function identitiesIn(bucket: Pick<SweepableBucket, "listMedia">): 
   return found;
 }
 
+/** Everything here reaches one bucket, so it is made from one set of settings (`knownR2Bucket`). */
 export interface KnownBucket {
   media: MediaBucket;
+  files: EdgeObjectStore;
   /** `bucketSha256Of` the address that the settings give. */
   sha256: string;
 }
 
-async function checkedKey({ media, sha256 }: KnownBucket, readIdentity: ReadBucketIdentity): Promise<string> {
+async function checkedKey({ media, sha256 }: Pick<KnownBucket, "media" | "sha256">, readIdentity: ReadBucketIdentity): Promise<string> {
   const bound = await readIdentity();
   if (!bound) throw new WrongBucketError("bucket_not_bound");
   const key = identityKeyOf(bound.identity);
@@ -59,7 +61,7 @@ export const isNamedOnly = (found: readonly StoredMedia[], key: string): boolean
  * another bucket is empty too. The name is asked for through the same client, so it has the same account, bucket and folder.
  */
 export class IdentifiedMediaBucket implements MediaBucket {
-  constructor(private readonly bucket: KnownBucket, private readonly readIdentity: ReadBucketIdentity) {}
+  constructor(private readonly bucket: Pick<KnownBucket, "media" | "sha256">, private readonly readIdentity: ReadBucketIdentity) {}
 
   async *listMedia(prefix: string): AsyncIterable<StoredMedia> {
     await this.check();
@@ -85,10 +87,10 @@ export class IdentifiedMediaBucket implements MediaBucket {
  * The same for what writes finished files: a file in another bucket would never be swept. It is another client than the one
  * that lists, so it has to find the name as well.
  */
-export const identifiedFiles = (files: EdgeObjectStore, bucket: KnownBucket, readIdentity: ReadBucketIdentity): EdgeObjectStore => ({
-  get: (key) => files.get(key),
+export const identifiedFiles = (bucket: KnownBucket, readIdentity: ReadBucketIdentity): EdgeObjectStore => ({
+  get: (key) => bucket.files.get(key),
   async put(key, body, options) {
-    if (!await files.get(await checkedKey(bucket, readIdentity))) throw new WrongBucketError("wrong_bucket");
-    return files.put(key, body, options);
+    if (!await bucket.files.get(await checkedKey(bucket, readIdentity))) throw new WrongBucketError("wrong_bucket");
+    return bucket.files.put(key, body, options);
   },
 });

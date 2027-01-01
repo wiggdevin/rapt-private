@@ -110,7 +110,7 @@ answers again. There is no need to wait. Another promotion gets another id and d
   and they take their turn behind the others.
 - **The list of copies can be closed at once.** Print links and orders at Prodigi add their copy before they leave, and
   both need an ACTIVE order. A print job that staff took has none yet, so the start itself adds one for every job that
-  anybody ever took, also if it was canceled or failed afterwards.
+  anybody ever took, also if it was canceled or failed afterwards. One for Prodigi counts only if its order was sent.
 - **The worker does this only after every server runs the version with the deletion lane.** An older one gives out print
   links without adding their copy.
 - **Nothing calls `confirmExternalDeletion` or `scanForOrphans` yet.** So a receipt with a copy elsewhere stays

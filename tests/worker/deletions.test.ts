@@ -333,7 +333,7 @@ describeWithDatabase("deletions", (t) => {
   });
 
   it("goes on through a dispute and with a job at the printer, whose copy stays open", async () => {
-    const { job: print } = await seedPrintable(t.sql);
+    const print = { ...(await seedPrintable(t.sql)).job, vendor: "cardly" };
     const { orderId } = print;
     const queue = new PostgresPrintStore(t.database);
     await queue.enqueuePrintJob(print as never);
@@ -354,17 +354,32 @@ describeWithDatabase("deletions", (t) => {
 
   it("counts a sheet that somebody took before the job was canceled, and none that nobody took", async () => {
     const queue = new PostgresPrintStore(t.database);
-    const [taken, waiting] = [(await seedPrintable(t.sql)).job, (await seedPrintable(t.sql)).job];
-    await queue.enqueuePrintJob(taken as never);
-    expect(await queue.claimNextPrintJob({ leaseOwner: "staff", leaseMs: 60_000 })).toMatchObject({ id: taken.id });
-    await q("update print_jobs set status = 'cancelled', lease_owner = null, lease_expires_at = null where id = $1", taken.id);
+    const [taken, unsent, waiting] = [
+      { ...(await seedPrintable(t.sql)).job, vendor: "cardly" }, (await seedPrintable(t.sql)).job, { ...(await seedPrintable(t.sql)).job, vendor: "cardly" },
+    ] as const;
+    // The worker took the one for Prodigi, and the order was stopped before it was sent.
+    for (const job of [taken, unsent]) {
+      await queue.enqueuePrintJob(job as never);
+      expect(await queue.claimNextPrintJob({ leaseOwner: "somebody", leaseMs: 60_000 })).toMatchObject({ id: job.id });
+      await q("update print_jobs set status = 'cancelled', lease_owner = null, lease_expires_at = null where id = $1", job.id);
+    }
     await queue.enqueuePrintJob(waiting as never);
-    for (const { orderId } of [taken, waiting]) await startedByOwner(orderId);
+    for (const { orderId } of [taken, unsent, waiting]) await startedByOwner(orderId);
     await run();
     await pass(HORIZON);
     await run();
     expect(await store().getReceipt(taken.orderId)).toMatchObject({ status: "PROVISIONAL" });
-    expect(await store().getReceipt(waiting.orderId)).toMatchObject({ status: "FINAL" });
+    for (const { orderId } of [unsent, waiting]) expect(await store().getReceipt(orderId)).toMatchObject({ status: "FINAL" });
+  });
+
+  it("does not start while another order has the copy id of a printed sheet", async () => {
+    const queue = new PostgresPrintStore(t.database);
+    const job = { ...(await seedPrintable(t.sql)).job, vendor: "cardly" };
+    await queue.enqueuePrintJob(job as never);
+    await queue.claimNextPrintJob({ leaseOwner: "staff", leaseMs: 60_000 });
+    await insert(t.sql, "external_copies", { copy_id: job.id, order_id: await withMedia(), kind: "print_vendor", registered_at: new Date(now) });
+    await expect(startedByOwner(job.orderId)).rejects.toThrow("printed sheet");
+    expect(await store().getOrder(job.orderId)).toMatchObject({ deletionState: "ACTIVE" });
   });
 
   it("marks the copies in our own storage as deleted once the last sweep found nothing", async () => {
@@ -428,6 +443,6 @@ describeWithDatabase("deletions", (t) => {
     const names = (extra: object) => jobs(extra).map(({ name }) => name);
     expect(names({})).toContain("order-deletions");
     expect(names({ deletions: undefined })).not.toContain("order-deletions");
-    expect(() => jobs({ deletions: undefined, cards: { print: { files: {} } } })).toThrow("Printing needs the deletions");
+    expect(() => jobs({ deletions: undefined, cards: { print: {} } })).toThrow("Printing needs the deletions");
   });
 });
