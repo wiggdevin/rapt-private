@@ -144,7 +144,7 @@ The returned event has no address: match it by `providerId`.
      statement if it is null. Return the value from **before** this claim, not what `RETURNING` gives: otherwise a mail
      that was certainly not sent counts as uncertain and is given up after 23 h. `settle` must compare the lease token. Final states erase address, subject and body.
      `enqueue` replaces a `suppressed` row when the digest differs and its `uncertainSinceMs` is null, and only then.
-   - Suppression, `whileNotSuppressed(address, start)`: **lock the address, read, call `start`, unlock.** One way in
+   - Suppression, `whileNotSuppressed(address, start, uncertainSinceMs)`: **lock the address, read, call `start`, unlock.** One way in
      Postgres is a transaction on the primary with `pg_advisory_xact_lock(<hash of the address>)`, then the read, then
      `start()`, then the commit. Under READ COMMITTED, the read must be its own statement after the lock, or it can miss a
      complaint that committed while it waited. A lagging replica would miss it too.

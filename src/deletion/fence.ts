@@ -54,8 +54,9 @@ export interface DeletionFenceOptions {
   /** Told about a failed cancellation. The deletion goes on without it, also if this throws. */
   onCancelFailure?: (error: unknown) => void;
   /**
-   * Asked before a DELETED order is proven empty once more. With false, the receipt stays as it is. For a caller without a
-   * person behind it: after a finding, somebody has to find out why first.
+   * Asked before a DELETED order that looks empty is recorded as such once more. With false, the receipt stays as it is.
+   * For a caller without a person behind it: after a finding, somebody has to find out why first. Media that is there is
+   * always recorded and removed.
    */
   mayCheckAgain?: (orderId: string) => Promise<boolean>;
   /** Waits before the release of a promotion is tried again. `failures` counts from 1. For tests. */
@@ -279,13 +280,13 @@ export class RaceFreeDeletionFence {
   /** For an order that was already proven empty: it looks before it removes, so that a finding is never lost. */
   private async checkAgain(orderId: string, begun?: SweepTicket): Promise<DeletionReceiptRecord> {
     const ticket = begun ?? (await this.beginSweep(orderId, "second"));
+    const found = await this.listOrder(orderId);
+    if (countOf(found) > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, found));
     // After the ticket: an earlier finding is seen here, and a later one makes the ticket worthless.
     if (this.mayCheckAgain && !(await this.mayCheckAgain(orderId))) {
       const receipt = await this.store.getReceipt(orderId);
       if (receipt) return receipt;
     }
-    const found = await this.listOrder(orderId);
-    if (countOf(found) > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, found));
     return this.recordClean(orderId, ticket);
   }
 

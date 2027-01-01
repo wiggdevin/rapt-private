@@ -50,7 +50,7 @@ export class PostgresMailSuppression extends MailStore implements MailSuppressio
    * Rejects once the claim is over, because the lease ran out, or the buyer or the order was erased. False would say
    * that the address is suppressed, and that is final. And everything that the claim checked is checked again, because
    * the mailer may have waited since: the buyer still has this address, and nothing holds the order back. If that fails,
-   * the row is canceled, and the answer is false. This claim sent nothing then, so `uncertainSinceAt` from before it stays.
+   * the row is canceled, and the answer is false. `uncertainSinceAt` is since when an earlier request may have arrived, or null.
    *
    * All of it stays locked until the request has begun. An erasure or a refund that comes at that moment tries again.
    */
@@ -399,7 +399,7 @@ export class PostgresMailOutbox extends MailStore {
       if (outcome !== "pending" || sqlState !== "23514" || !constraint || !retryRefusals.has(constraint)) throw error;
       // The failed retry (including any deferred check) rolled back. Another worker may have taken over.
       return this.database.withTransaction(async (tx) => {
-        const changed = await tx.update(mail).set({ status: "canceled" }).where(holds).returning({ id: mail.id });
+        const changed = await tx.update(mail).set({ status: "canceled", uncertainSinceAt }).where(holds).returning({ id: mail.id });
         return changed.length ? "canceled" : false;
       });
     }

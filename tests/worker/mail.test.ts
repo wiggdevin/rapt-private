@@ -233,6 +233,29 @@ describeWithDatabase("outgoing mail", (t) => {
     expect(requests).toEqual([]);
   });
 
+  it.each([[500, true], [429, false]])("knows whether its own request with the answer %i may have arrived when its next one is canceled", async (status, uncertain) => {
+    const { id, hold } = await queued();
+    answer = () => new Response("{}", { status });
+    expect(await run(open(60_000, { sleep: async () => void (await hold()) }))).toMatchObject({ canceledCount: 1 });
+    expect(requests).toHaveLength(1);
+    const row = await rowOf(id);
+    expect(row.status).toBe("canceled");
+    expect(row.uncertain_since_at !== null).toBe(uncertain);
+  });
+
+  it.each([[500, true], [429, false]])("knows it too when the answer %i comes after the refund began", async (status, uncertain) => {
+    const { id, hold } = await queued();
+    answer = async () => {
+      await hold();
+      return new Response("{}", { status, headers: { "retry-after": "3600" } });
+    };
+    await run().catch(() => undefined);
+    expect(requests).toHaveLength(1);
+    const row = await rowOf(id);
+    expect(row.status).toBe("canceled");
+    expect(row.uncertain_since_at !== null).toBe(uncertain);
+  });
+
   it("puts a mail back whose claim ran out, and does not take its address for a suppressed one", async () => {
     const { id, email } = await queued();
     const job = meanwhile(() => force("update email_outbox set lease_expires_at = clock_timestamp() - interval '1 second' where id = $1", id));

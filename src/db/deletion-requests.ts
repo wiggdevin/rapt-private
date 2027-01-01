@@ -51,7 +51,7 @@ export interface CopiesOfOrder {
   copies: CopyElsewhere[];
 }
 
-/** `order_active`: new copies could still be made, and a print link that is out still works. */
+/** `deletion_not_finished`: a print link that is out may still work, or a file may still come late. */
 export type CopyConfirmed = { result: "confirmed" | "already"; copy: CopyElsewhere } | { result: "deletion_not_finished" };
 
 const copyElsewhere = ({ copyId, kind, registeredAtMs, confirmation }: ExternalCopyRecord): CopyElsewhere => ({

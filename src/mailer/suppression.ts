@@ -15,9 +15,12 @@ export interface MailSuppressionPort {
    * While the address is locked, NO suppression of it may be committed: `MailWebhookStorePort.record` takes the same
    * lock. So a complaint is stored either before the read, which then stops the email, or after the request began.
    *
+   * `uncertainSinceMs` is since when an earlier request may have reached the provider, or null. A port that gives the
+   * email up for good instead of starting it stores that.
+   *
    * Reject when the list cannot be read, and when the lock and the read together take longer than a few seconds.
    */
-  whileNotSuppressed(address: string, start: () => undefined): Promise<boolean>;
+  whileNotSuppressed(address: string, start: () => undefined, uncertainSinceMs: number | null): Promise<boolean>;
 }
 
 /**

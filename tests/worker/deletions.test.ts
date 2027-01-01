@@ -480,6 +480,27 @@ describeWithDatabase("deletions", (t) => {
     expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
   });
 
+  it("records media that came late also when another process made the receipt FINAL in the meantime", async () => {
+    const orderId = await begun();
+    await run();
+    await pass(HORIZON);
+    const other = new RaceFreeDeletionFence({ media, others: [] }, store(), { maxGrantHorizonMs: MAX_GRANT_HORIZON_MS });
+    const real = PostgresDeletionStore.prototype.beginSweep;
+    const underway = vi.spyOn(PostgresDeletionStore.prototype, "beginSweep").mockImplementationOnce(async function (this: PostgresDeletionStore, request) {
+      const ticket = await real.call(this, request);
+      expect(await other.finalizeSweepAndIssueReceipt({ orderId })).toMatchObject({ status: "FINAL" });
+      await media.putObject(`orders/${orderId}/late.jpg`, "x");
+      return ticket;
+    });
+    try {
+      expect(await failureOf(run())).toMatchObject({ failure: "orders_failed", failed: [{ orderId }] });
+    } finally {
+      underway.mockRestore();
+    }
+    expect(await filesOf(orderId)).toEqual([]);
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
+  });
+
   it("tells of a later open receipt only if the mail about the one before never left", async () => {
     const { orderId, confirm } = await waitingFor({ sheet: "print_vendor", draft: "ai_vendor" });
     await pass(1_000);
