@@ -267,13 +267,13 @@ export const publicationApprovals = pgTable(
     check(
       "publication_approvals_rollback_targets_check",
       sql`jsonb_typeof(pre_signed_rollback_targets) = 'array' and not jsonb_path_exists(pre_signed_rollback_targets,
-        '$[*] ? (@.type() != "string" || !(@ like_regex "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"))')`,
+        'strict $[*] ? (@.type() != "string" || !(@ like_regex "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"))')`,
     ),
     check(
       "publication_approvals_signature_check",
       sql`signature is null or (jsonb_typeof(signature) = 'object' and signature ? 'credentialId'
         and signature - array['credentialId', 'publicKey', 'authenticatorData', 'clientDataJSON', 'signature'] = '{}'::jsonb
-        and not jsonb_path_exists(signature, '$.* ? (@.type() != "string" || !(@ like_regex "^[A-Za-z0-9_+/-]+=*$"))'))`,
+        and not jsonb_path_exists(signature, 'strict $.* ? (@.type() != "string" || !(@ like_regex "^[A-Za-z0-9_+/-]+=*$"))'))`,
     ),
   ],
 );
