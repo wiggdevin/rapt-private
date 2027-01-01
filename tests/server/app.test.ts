@@ -6,6 +6,7 @@ import { runAgentDenialDrill } from "../../src/auth/testing.js";
 import { PlaneCDatabase } from "../../src/db/client.js";
 import { createPlaneCHandler, STAFF_ROUTES } from "../../src/server/app.js";
 import { ServerConfigError, serverConfigFromEnv } from "../../src/server/config.js";
+import { startupFailure } from "../../src/server/index.js";
 import { FakeStripeApi, MAX_WEBHOOK_BODY_BYTES, StripeInboxProcessor, StripeWebhookIntake, systemClock } from "../../src/stripe/index.js";
 import { bootstrap, Browser, ORIGIN } from "../auth/support.js";
 import { pay, seedCustomer, seedOrder, uid } from "../db/fixtures.js";
@@ -54,9 +55,26 @@ it("says which setting is wrong and never what it holds", () => {
   };
   expect(message({ RESEND_WEBHOOK_SECRET: "whsec_c2hvcnQ=" })).toBe("Missing or invalid RESEND_WEBHOOK_SECRET");
   for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]) {
-    expect(message({ [name]: undefined })).toContain(name);
+    expect(message({ [name]: undefined })).toBe(`Missing or invalid ${name}`);
   }
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA"]) expect(message({ [name]: "not/valid" })).toBe("Missing or invalid CLOUDFLARE_ACCOUNT_ID or R2_BUCKET_MEDIA");
   for (const value of ["forwarded", "x-real-ip,x-forwarded-for", ""]) expect(message({ TRUSTED_PROXY_HEADER: value })).toContain("TRUSTED_PROXY_HEADER");
+});
+
+it("logs the name of a broken setting when it cannot start, and nothing of other errors", () => {
+  const failure = (change: Record<string, string>) => {
+    try {
+      serverConfigFromEnv({ ...environment(), ...change });
+    } catch (error) {
+      return startupFailure(error);
+    }
+    throw new Error("The settings were taken");
+  };
+  const database = failure({ DATABASE_URL: "postgres://someone:hunter2@db.example.test:port/rapt" });
+  expect(database).toMatch(/^Plane C could not start: DatabaseConfigError: .*DATABASE_URL/);
+  expect(database).not.toMatch(/hunter2|someone|example/);
+  expect(failure({ PORT: "http" })).toBe("Plane C could not start: ServerConfigError: Invalid PORT");
+  expect(startupFailure(new Error("password hunter2"))).toBe("Plane C could not start");
 });
 
 it("takes the caller's address only from the chosen header, and only if it is one address", () => {
@@ -142,8 +160,9 @@ describeWithDatabase("Plane C HTTP", (t) => {
     try {
       await t.sql.query("delete from auth_rate_limits");
       const options = "/api/auth/passkey/generate-authenticate-options";
-      for (const headers of [{ "x-real-ip": "192.0.2.1" }, { "x-real-ip": "192.0.2.2" }, { "x-real-ip": "192.0.2.1" }, { "x-forwarded-for": "192.0.2.3" }]) {
-        await (await proxied.send(options, { headers: headers as Record<string, string> })).body?.cancel();
+      const callers: Record<string, string>[] = [{ "x-real-ip": "192.0.2.1" }, { "x-real-ip": "192.0.2.2" }, { "x-real-ip": "192.0.2.1" }, { "x-forwarded-for": "192.0.2.3" }];
+      for (const headers of callers) {
+        await (await proxied.send(options, { headers })).body?.cancel();
       }
       // Without the setting, the same header gives nobody a limit of their own.
       await (await http.send(options, { headers: { "x-real-ip": "192.0.2.4" } })).body?.cancel();

@@ -133,9 +133,11 @@ export function serverConfigFromEnv(env: Env = process.env) {
   // The first sweep removes artwork immediately. The second must outwait even the longest print GET.
   const { clockSkewSeconds, transactionDelaySeconds } = DEFAULT_DELETION_HORIZON_LIMITS;
   const maxGrantHorizonMs = (MEDIA_LINK_MAX_SECONDS.print + clockSkewSeconds + transactionDelaySeconds) * 1000;
-  const media = readable("CLOUDFLARE_ACCOUNT_ID, R2_BUCKET_MEDIA, R2_ACCESS_KEY_ID or R2_SECRET_ACCESS_KEY", () => loadMediaBucket(env));
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_MEDIA", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]) required(env, name);
+  const media = loadMediaBucket(env);
+  const mediaScope = readable("CLOUDFLARE_ACCOUNT_ID or R2_BUCKET_MEDIA", () => mediaLinkScope(media));
   const allowedHosts = required(env, "PRINT_ASSET_ALLOWED_HOSTS").split(",").map((s) => s.trim());
-  if (!allowedHosts.includes(mediaLinkScope(media))) throw new ServerConfigError("Missing media scope in PRINT_ASSET_ALLOWED_HOSTS");
+  if (!allowedHosts.includes(mediaScope)) throw new ServerConfigError("Missing media scope in PRINT_ASSET_ALLOWED_HOSTS");
   const host = optional(env, "HOST");
   return {
     port: integer(env.PORT ?? "3000", "PORT", 65535),

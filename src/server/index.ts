@@ -57,6 +57,12 @@ export function createPlaneCServer(handler: Handler, origin: string) {
   return server;
 }
 
+/** What the log says when the server cannot start. Our own errors name the setting and never what it holds. Others are not shown. */
+export function startupFailure(error: unknown): string {
+  const named = [ServerConfigError, AuthConfigError, DatabaseConfigError, DatabaseUsageError].some((known) => error instanceof known);
+  return named ? `Plane C could not start: ${(error as Error).name}: ${(error as Error).message}` : "Plane C could not start";
+}
+
 async function start() {
   const config = serverConfigFromEnv();
   const database = new PlaneCDatabase(config.connection, config.pool);
@@ -99,8 +105,7 @@ async function start() {
 
 if (isDirectEntry(import.meta.url)) {
   void start().catch((error: unknown) => {
-    const named = [ServerConfigError, AuthConfigError, DatabaseConfigError, DatabaseUsageError].some((known) => error instanceof known);
-    console.error(named ? `Plane C could not start: ${(error as Error).name}: ${(error as Error).message}` : "Plane C could not start");
+    console.error(startupFailure(error));
     process.exitCode = 1;
   });
 }
