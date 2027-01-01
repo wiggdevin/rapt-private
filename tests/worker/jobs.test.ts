@@ -54,7 +54,7 @@ describeWithDatabase("worker jobs", (t) => {
     return (error as JobFailure).facts;
   };
   const cursor = () => new PostgresSweepCursor(http.deps.restricting);
-  const place = async () => (await cursor().read())?.nextFrom;
+  const place = async (): Promise<number> => (await rows("select next_from::float8 as at from stripe_sweep_cursor"))[0]?.at;
   const rows = async (text: string, ...values: unknown[]) => (await t.sql.query(text, values)).rows;
   const statusOf = async (orderId: string) => (await rows("select status from orders where id = $1", orderId))[0].status;
 
@@ -145,8 +145,7 @@ describeWithDatabase("worker jobs", (t) => {
     const { orderId, paid, refunded } = await order();
     events.events = [refunded, paid];
     expect(await run("stripe-sweep")).toMatchObject({ checked: 2, replayedCount: 2, replayed: [{ eventId: refunded.id }, { eventId: paid.id }] });
-    // Nobody knows yet what was looked at, so it is all that Stripe has.
-    expect(events.requests[0]!.createdFrom).toBe(now - 30 * DAY);
+    expect(events.requests[0]!.createdFrom).toBe(now - 29 * DAY);
     for (const lane of ["standard", "restricting", "accounting"]) await run(`stripe-${lane}`);
     expect(await booked(refunded)).toEqual([{ fully_refunded: true }]);
     expect(await mayPlay(orderId)).toBe(false);
@@ -165,7 +164,7 @@ describeWithDatabase("worker jobs", (t) => {
 
   it("goes back to where a failed sweep began, also in a new worker days later", async () => {
     const began = now - 3 * DAY;
-    await cursor().advance(null, now - HOUR);
+    await cursor().open(now - HOUR);
     events.before = () => { throw new StripeApiError("unavailable"); };
     expect(await failed(open()("stripe-sweep"))).toMatchObject({ failure: "stripe_unavailable", failures: ["stripe_unavailable"] });
     expect(await place()).toBe(began);
@@ -179,7 +178,7 @@ describeWithDatabase("worker jobs", (t) => {
   });
 
   it("does not move the cursor past a gap that another worker found during the run", async () => {
-    await cursor().advance(null, now - DAY);
+    await cursor().open(now - DAY);
     events.before = () => cursor().holdAt(now - 5 * DAY);
     await open()("stripe-sweep");
     expect(await place()).toBe(now - 5 * DAY);
@@ -187,7 +186,7 @@ describeWithDatabase("worker jobs", (t) => {
 
   it("stops a sweep between events and keeps its place", async () => {
     const stop = new AbortController();
-    await cursor().advance(null, now - HOUR);
+    await cursor().open(now - HOUR);
     events.before = () => stop.abort();
     events.events = [(await order()).refunded];
     expect(await failed(open()("stripe-sweep", stop.signal))).toMatchObject({ failure: "limit_reached", checked: 0 });
@@ -195,42 +194,71 @@ describeWithDatabase("worker jobs", (t) => {
   });
 
   it("says what Stripe no longer has until somebody has looked it up, also in a new worker", async () => {
-    await cursor().advance(null, now - 40 * DAY);
-    const lost = { lostFrom: now - 40 * DAY, lostBefore: now - 30 * DAY };
+    await cursor().open(now - 40 * DAY);
+    const lost = { lostFrom: now - 40 * DAY, lostBefore: now - 30 * DAY + HOUR };
     expect(await open()("stripe-sweep")).toEqual({ ...lost, checked: 0 });
-    expect(await cursor().read()).toEqual({ nextFrom: now - HOUR, lost });
+    expect(await cursor().open(0)).toEqual({ nextFrom: now - HOUR, lost });
     now += HOUR;
     expect(await open()("stripe-sweep")).toEqual({ ...lost, checked: 0 });
     // A second one makes the period longer and never shorter.
     now += 35 * DAY;
-    const both = { ...lost, lostBefore: now - 30 * DAY };
+    const both = { ...lost, lostBefore: now - 30 * DAY + HOUR };
     expect(await open()("stripe-sweep")).toEqual({ ...both, checked: 0 });
-    expect(await cursor().read()).toEqual({ nextFrom: now - HOUR, lost: both });
+    expect(await cursor().open(0)).toEqual({ nextFrom: now - HOUR, lost: both });
     await rows("update stripe_sweep_cursor set lost_from = null, lost_before = null");
     expect(await open()("stripe-sweep")).toEqual({ checked: 0 });
   });
 
   it("keeps a lost period out of the cursor until the run is through", async () => {
-    await cursor().advance(null, now - 40 * DAY);
+    await cursor().open(now - 40 * DAY);
     events.before = () => { throw new StripeApiError("unavailable"); };
-    expect(await failed(open()("stripe-sweep"))).toMatchObject({ lostFrom: now - 40 * DAY, lostBefore: now - 30 * DAY });
-    expect(await cursor().read()).toEqual({ nextFrom: now - 40 * DAY, lost: null });
+    expect(await failed(open()("stripe-sweep"))).toMatchObject({ lostFrom: now - 40 * DAY, lostBefore: now - 30 * DAY + HOUR });
+    expect(await cursor().open(0)).toEqual({ nextFrom: now - 40 * DAY, lost: null });
   });
 
-  it("looks at all that Stripe has until a first run is through, and survives a clock that was set back", async () => {
+  it("keeps where the very first run began, however long the next one takes to come", async () => {
+    const began = now - 29 * DAY;
     events.before = () => { throw new StripeApiError("unavailable"); };
     await failed(open()("stripe-sweep"));
-    expect(await cursor().read()).toBeNull();
+    now += 23 * HOUR;
+    // Stripe still has all of it.
+    expect(await failed(open()("stripe-sweep"))).not.toHaveProperty("lostFrom");
+    now += 31 * DAY;
     events.before = () => undefined;
-    now += 60;
-    expect(await open()("stripe-sweep")).toEqual({ checked: 0 });
-    expect(events.requests.at(-1)!.createdFrom).toBe(now - 30 * DAY);
+    expect(await open()("stripe-sweep")).toEqual({ lostFrom: began, lostBefore: now - 30 * DAY + HOUR, checked: 0 });
+    expect(events.requests.at(-1)!.createdFrom).toBe(began);
     now -= 2 * HOUR;
-    expect(await open()("stripe-sweep")).toEqual({ checked: 0 });
+    await expect(open()("stripe-sweep")).resolves.toMatchObject({ checked: 0 });
+  });
+
+  it("counts what is lost by the later of the two clocks", async () => {
+    const read = now - 30 * DAY + HOUR - 120;
+    for (const [own, database] of [[now - 240, now], [now, now - 240]] as const) {
+      await t.sql.query("set session_replication_role = replica; delete from stripe_sweep_cursor; set session_replication_role = origin");
+      await cursor().open(read);
+      const run = open({ clock: { now: () => new Date(own * 1000) }, databaseNow: async () => database });
+      expect(await run("stripe-sweep")).toMatchObject({ lostFrom: read, lostBefore: now - 30 * DAY + HOUR });
+      expect(await place()).toBe(now - 240 - HOUR);
+    }
+  });
+
+  it("still says what it found if its place cannot be kept", async () => {
+    await cursor().open(now - HOUR);
+    const { refunded } = await order();
+    events.events = [refunded];
+    await rows("create function pg_temp.no() returns trigger language plpgsql as $$ begin raise exception 'no'; end $$");
+    await rows("create trigger no before update on stripe_sweep_cursor for each row execute function pg_temp.no()");
+    try {
+      expect(await failed(open()("stripe-sweep"))).toMatchObject({
+        failure: "cursor_not_kept", checked: 1, replayed: [{ eventId: refunded.id }], cursor: { failure: "database_error" },
+      });
+    } finally {
+      await rows("drop trigger no on stripe_sweep_cursor");
+    }
   });
 
   it("does not move the cursor on a clock that is wrong", async () => {
-    await cursor().advance(null, now - HOUR);
+    await cursor().open(now - HOUR);
     for (const ahead of [6 * DAY, -6 * DAY, 301]) {
       const run = open({ clock: { now: () => new Date((now + ahead) * 1000) } });
       expect(await failed(run("stripe-sweep"))).toEqual({ failure: "clocks_differ", aheadBySeconds: ahead });
@@ -247,7 +275,7 @@ describeWithDatabase("worker jobs", (t) => {
     await deliver(paid);
     await open()("stripe-standard");
     expect(await mayPlay(orderId)).toBe(true);
-    await cursor().advance(null, now - HOUR);
+    await cursor().open(now - HOUR);
     const { database, config } = http.deps;
     let release = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -272,7 +300,7 @@ describeWithDatabase("worker jobs", (t) => {
   it("leaves the cursor and stores nothing when the key is for the other mode", async () => {
     events.events = [{ ...(await order()).refunded, livemode: true }];
     await expect(open()("stripe-sweep")).rejects.toMatchObject({ name: "WrongStripeModeError" });
-    expect(await cursor().read()).toBeNull();
+    expect(await place()).toBe(now - 29 * DAY);
   });
 
   it("removes expired sign-in rows", async () => {

@@ -44,16 +44,17 @@ try {
 
 The [worker](../../README.md#worker) does this. Its `from` is in the table `stripe_sweep_cursor`, one row with
 `next_from` in Unix seconds: every event that Stripe created before it is in the inbox, or in the lost period
-below. Without a row, so at the very first run, it looks back 30 days.
+below. The very first run sets it to 29 days back before it looks at anything, so a first run that fails keeps its
+place too. What is older than that was never covered.
 
 | Run | Cursor |
 |---|---|
 | Finished | An hour before the run began, because Stripe can list an event a little late. Only if the cursor is still what the run read. Otherwise another run found a gap in the meantime |
-| `SweepIncompleteError` | `nextFrom`, or the cursor if that is earlier. Without a row, still none |
+| `SweepIncompleteError` | `nextFrom`, or the cursor if that is earlier |
 | Any other error | Stays |
 
 So a run after an outage of more than 3 days looks back to the last good one by itself. If that was more than
-30 days ago, Stripe no longer lists some of it. The worker stores that period with the cursor and logs it as
+30 days ago, Stripe no longer lists some of it. An hour less than that already counts, by the later of two clocks. The worker stores that period with the cursor and logs it as
 `lostFrom` and `lostBefore` at every run. Look up the refunds and disputes between them in the Dashboard, then
 clear it: `update stripe_sweep_cursor set lost_from = null, lost_before = null`.
 

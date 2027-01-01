@@ -22,6 +22,8 @@ const LISTED_LATE_SECONDS = 60 * 60;
 const CLOCKS_APART_SECONDS = 5 * 60;
 /** Stripe keeps its events for 30 days. */
 const STRIPE_KEEPS_SECONDS = 30 * 24 * 60 * 60;
+/** Where the very first run begins. A day less than Stripe has, or a second try would already come too late for it. */
+const FIRST_LOOK_BACK_SECONDS = STRIPE_KEEPS_SECONDS - 24 * 60 * 60;
 
 interface StripeDeps {
   database: PlaneCDatabase;
@@ -112,30 +114,31 @@ function sweepJob({ database, restricting, events, config, clock = systemClock, 
       const own = Math.floor(clock.now().getTime() / 1000);
       if (!(Math.abs(own - other) <= CLOCKS_APART_SECONDS)) throw new JobFailure({ failure: "clocks_differ", aheadBySeconds: own - other });
       const start = Math.min(own, other);
-      const oldest = start - STRIPE_KEEPS_SECONDS;
-      const place = await cursor.read();
-      const read = place?.nextFrom ?? null;
-      // Stripe no longer has some of what was missed. It has to be looked up by hand, so every run says it until that is done.
-      const gap = read !== null && read < oldest ? { lostFrom: read, lostBefore: oldest } : null;
-      const lost = gap && place?.lost
-        ? { lostFrom: Math.min(gap.lostFrom, place.lost.lostFrom), lostBefore: Math.max(gap.lostBefore, place.lost.lostBefore) }
-        : gap ?? place?.lost;
+      const { nextFrom: read, lost: before } = await cursor.open(start - FIRST_LOOK_BACK_SECONDS);
+      // By the later clock, and with time to spare: better a little too much to look up by hand than an event nobody heard of.
+      const kept = Math.max(own, other) - STRIPE_KEEPS_SECONDS + LISTED_LATE_SECONDS;
+      const gap = read < kept ? { lostFrom: read, lostBefore: kept } : null;
+      // Every run says it until somebody has looked it up.
+      const lost = gap && before
+        ? { lostFrom: Math.min(gap.lostFrom, before.lostFrom), lostBefore: Math.max(gap.lostBefore, before.lostBefore) }
+        : gap ?? before;
+      const keepPlace = async (facts: JobFacts, move: () => Promise<void>) => {
+        try {
+          await move();
+        } catch (cause) {
+          throw new JobFailure({ failure: "cursor_not_kept", ...lost, ...facts, cursor: describeError(cause) });
+        }
+      };
       try {
-        // Without a cursor nobody knows what was looked at, so it is all that Stripe has. A clock that was set back
-        // must not make the sweep refuse its own cursor.
-        const report = await sweep.run({ from: Math.min(read ?? oldest, start), signal });
-        await cursor.advance(read, start - LISTED_LATE_SECONDS, gap);
-        return { ...lost, ...sweepFacts(report) };
+        // A clock that was set back must not make the sweep refuse its own cursor.
+        const facts = sweepFacts(await sweep.run({ from: Math.min(read, start), signal }));
+        await keepPlace(facts, () => cursor.advance(read, start - LISTED_LATE_SECONDS, gap));
+        return { ...lost, ...facts };
       } catch (error) {
         if (!(error instanceof SweepIncompleteError)) throw error;
-        const facts = { failure: error.failures[0], failures: error.failures, ...lost, ...sweepFacts(error.report) };
-        try {
-          // No cursor already means everything that Stripe has.
-          if (read !== null) await cursor.holdAt(error.nextFrom);
-        } catch (cause) {
-          throw new JobFailure({ ...facts, cursor: describeError(cause) });
-        }
-        throw new JobFailure(facts);
+        const facts = { failure: error.failures[0], failures: error.failures, ...sweepFacts(error.report) };
+        await keepPlace(facts, () => cursor.holdAt(error.nextFrom));
+        throw new JobFailure({ ...lost, ...facts });
       }
     },
   };

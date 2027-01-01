@@ -25,11 +25,12 @@ export class PostgresSweepCursor {
     return Number(rows[0]?.now);
   }
 
-  /** Null before the first run. */
-  async read(): Promise<SweepPlace | null> {
+  /** Where the next run has to begin. The very first one sets that down before it looks, or its failure would leave no trace. */
+  async open(firstFrom: number): Promise<SweepPlace> {
+    await this.database.db.insert(stripeSweepCursor).values({ nextFrom: firstFrom }).onConflictDoNothing();
     const { nextFrom, lostFrom, lostBefore } = stripeSweepCursor;
     const [row] = await this.database.db.select({ nextFrom, lostFrom, lostBefore }).from(stripeSweepCursor).where(ROW);
-    if (!row) return null;
+    if (!row) throw new Error("The sweep has no cursor");
     const lost = row.lostFrom === null || row.lostBefore === null ? null : { lostFrom: row.lostFrom, lostBefore: row.lostBefore };
     return { nextFrom: row.nextFrom, lost };
   }
@@ -39,11 +40,7 @@ export class PostgresSweepCursor {
    * back in the meantime, that one found a gap which this one may not have looked at. A lost period goes in
    * with the same statement, because after it nothing else shows that it was ever missed.
    */
-  async advance(read: number | null, nextFrom: number, lost: LostPeriod | null = null): Promise<void> {
-    if (read === null) {
-      await this.database.db.insert(stripeSweepCursor).values({ nextFrom, ...lost }).onConflictDoNothing();
-      return;
-    }
+  async advance(read: number, nextFrom: number, lost: LostPeriod | null = null): Promise<void> {
     const { lostFrom, lostBefore } = stripeSweepCursor;
     await this.database.db.update(stripeSweepCursor).set({
       nextFrom,
@@ -53,9 +50,6 @@ export class PostgresSweepCursor {
 
   /** After a run that did not finish. Never moves the cursor forward. */
   async holdAt(nextFrom: number): Promise<void> {
-    await this.database.db.insert(stripeSweepCursor).values({ nextFrom }).onConflictDoUpdate({
-      target: stripeSweepCursor.id,
-      set: { nextFrom: sql`least(${stripeSweepCursor.nextFrom}, excluded.next_from)` },
-    });
+    await this.database.db.update(stripeSweepCursor).set({ nextFrom: sql`least(${stripeSweepCursor.nextFrom}, ${nextFrom})` }).where(ROW);
   }
 }
