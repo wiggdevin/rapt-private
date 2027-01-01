@@ -67,6 +67,17 @@ describeWithDatabase("Postgres mail stores", (t) => {
       await short.close(1_000);
     }
     expect(started).toBe(false);
+    await t.sql.query("begin");
+    try {
+      await t.sql.query("set local lock_timeout = 0");
+      const { rows: [applied] } = await t.sql.query(
+        `select set_config('lock_timeout', coalesce(least(nullif(setting::integer, 0), 4000), 4000)::text, true) as v
+         from pg_settings where name = 'lock_timeout'`,
+      );
+      expect(applied.v).toBe("4s");
+    } finally {
+      await t.sql.query("rollback");
+    }
   });
 
   it("waits behind an uncommitted webhook and sees its suppression in a fresh snapshot", async () => {
@@ -116,6 +127,9 @@ describeWithDatabase("Postgres mail stores", (t) => {
     const soft = { ...bounce(other), event: { ...bounce(other).event, permanent: false }, suppress: null };
     expect((await events.record(soft)).event).toMatchObject({ permanent: false });
     expect((await events.record(soft)).event).toMatchObject({ permanent: false });
+    const permNoSuppress = { ...bounce(other), suppress: null };
+    expect((await events.record(permNoSuppress)).event).toMatchObject({ permanent: true });
+    expect((await events.record(permNoSuppress)).event).toMatchObject({ permanent: true });
   });
 
   const delivery = async (): Promise<MailEnqueue> => {
@@ -140,11 +154,16 @@ describeWithDatabase("Postgres mail stores", (t) => {
     } catch (error) {
       leaked = error;
     }
-    const err = leaked as { message?: string; detail?: string; cause?: unknown; params?: unknown };
-    expect(err.message ?? "").not.toContain(privateInput.recipientEmail);
-    expect(err.detail ?? "").not.toContain(privateInput.recipientEmail);
-    expect(String(err.cause ?? "")).not.toContain(privateInput.recipientEmail);
-    expect(JSON.stringify(err.params ?? null)).not.toContain(privateInput.recipientEmail);
+    expect(leaked).toBeInstanceOf(Error);
+    const seen = new WeakSet<object>();
+    const containsAddress = (value: unknown): boolean => {
+      if (typeof value === "string") return value.includes(privateInput.recipientEmail);
+      if (!value || typeof value !== "object") return false;
+      if (seen.has(value)) return false;
+      seen.add(value);
+      return Object.getOwnPropertyNames(value).some((name) => containsAddress((value as Record<string, unknown>)[name]));
+    };
+    expect(containsAddress(leaked)).toBe(false);
     await events.record(bounce(input.recipientEmail));
     expect(await queue.enqueue(input)).toBe("exists");
     expect(await queue.enqueue({ ...await delivery(), recipientEmail: input.recipientEmail })).toBe("suppressed");
@@ -160,14 +179,20 @@ describeWithDatabase("Postgres mail stores", (t) => {
     expect(await queue.acknowledgeLate({ id: input.id, providerMessageId: uid("msg"), sentAt: new Date() })).toBe(false);
   });
 
-  it("skips a suppressed head row, uses DB clock for leases, and requires nextAttemptAt on pending settle", async () => {
-    const blocked = await delivery();
+  it("cancels a suppressed head row, drains >maxSkips suppressed rows, uses DB clock, and validates pending settle", async () => {
+    const suppressed = address();
+    await events.record(bounce(suppressed));
+    const blocked: string[] = [];
+    for (let i = 0; i < 27; i++) {
+      const row = await delivery();
+      await queue.enqueue(row);
+      await t.sql.query("update email_outbox set next_attempt_at = now() - interval '10 minutes' where id = $1", [row.id]);
+      await events.record(bounce(row.recipientEmail));
+      blocked.push(row.id);
+    }
     const eligible = await delivery();
-    await queue.enqueue(blocked);
     await queue.enqueue(eligible);
-    await t.sql.query("update email_outbox set next_attempt_at = now() - interval '10 minutes' where id = $1", [blocked.id]);
     await t.sql.query("update email_outbox set next_attempt_at = now() - interval '5 minutes' where id = $1", [eligible.id]);
-    await events.record(bounce(blocked.recipientEmail));
     const skipped: Array<[string, string]> = [];
     const claimed = (await queue.claimNext({
       nowMs: Date.now() - 120_000,
@@ -175,12 +200,23 @@ describeWithDatabase("Postgres mail stores", (t) => {
       onSkipped: (id, constraint) => { skipped.push([id, constraint]); },
     }))!;
     expect(claimed.row.id).toBe(eligible.id);
-    expect(skipped).toEqual([[blocked.id, "email_outbox_suppressed"]]);
+    expect(skipped).toHaveLength(27);
+    expect(skipped.every(([, constraint]) => constraint === "email_outbox_suppressed")).toBe(true);
+    const { rows: canceled } = await t.sql.query(
+      "select id, status, recipient_email, template_refs from email_outbox where id = any($1::text[])",
+      [blocked],
+    );
+    expect(canceled).toHaveLength(27);
+    expect(canceled.every((r) => r.status === "canceled" && r.recipient_email === null && Object.keys(r.template_refs).length === 0)).toBe(true);
     expect(claimed.row.leaseExpiresAt!.getTime()).toBeGreaterThan(Date.now() + 30_000);
     await expect(queue.settle({ id: eligible.id, leaseToken: claimed.row.leaseToken, outcome: "pending" }))
       .rejects.toThrow("nextAttemptAt");
     expect(await queue.settle({ id: eligible.id, leaseToken: claimed.row.leaseToken, outcome: "failed" })).toBe(true);
-    await t.sql.query("update email_outbox set status = 'canceled' where id = $1", [blocked.id]);
+
+    const extra = await delivery();
+    await queue.enqueue(extra);
+    expect(await queue.cancel({ id: extra.id })).toBe(true);
+    expect(await queue.cancel({ id: extra.id })).toBe(false);
   });
 
   it("returns exists on idempotent redelivery after a payment hold", async () => {

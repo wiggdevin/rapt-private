@@ -67,9 +67,12 @@ export class PostgresMailWebhookStore extends MailStore implements MailWebhookSt
     const row = { providerEventId: eventId, providerMessageId: providerId, type, occurredAt: new Date(nowMs) };
     return this.database.withTransaction(async (tx) => {
       if (digests.length) {
-        // Sort by actual hashtext key so hash collisions cannot reverse lock order.
-        await tx.execute(sql`select pg_advisory_xact_lock(5, k)
-          from (select distinct hashtext(d) as k from unnest(${sql`array[${sql.join(digests.map((d) => sql`${d}`), sql`, `)}]::text[]`}) as d order by 1) as keys`);
+        // Fetch distinct sorted hashtext keys first, then lock in a loop so lock order is guaranteed.
+        const keys = await tx.execute<{ k: number }>(sql`select distinct hashtext(d) as k
+          from unnest(array[${sql.join(digests.map((d) => sql`${d}`), sql`, `)}]::text[]) as d order by 1`);
+        for (const { k } of keys.rows) {
+          await tx.execute(sql`select pg_advisory_xact_lock(5, ${k})`);
+        }
       }
       const added = await tx.insert(emailEvents).values(row).onConflictDoNothing().returning();
       const recorded = added.length !== 0;
@@ -82,10 +85,9 @@ export class PostgresMailWebhookStore extends MailStore implements MailWebhookSt
       }
       const [stored] = recorded ? added : await tx.select().from(emailEvents).where(eq(emailEvents.providerEventId, eventId));
       if (!stored) throw new Error("Missing stored mail event");
-      // 0012 stores no permanence bit: trust the event on first insert, infer on matching bounce replay.
-      const permanent = recorded && entry.event.type === "bounced"
-        ? entry.event.permanent
-        : suppress !== null && stored.type === type && stored.providerMessageId === providerId;
+      // 0012 stores no permanence bit: keep insert and matching bounce replay consistent.
+      const permanent = stored.type === type && stored.providerMessageId === providerId &&
+        entry.event.type === "bounced" && (entry.event.permanent || suppress !== null);
       return { recorded, event: webhookEvent(stored, permanent) };
     });
   }
@@ -106,9 +108,13 @@ export type MailEnqueue = Pick<typeof mail.$inferInsert,
 type ClaimOptions = {
   nowMs: number;
   leaseMs: number;
-  /** Bound on ineligible rows skipped in a single `claimNext` scan. Defaults to 25. */
+  /** Bound on non-permanent ineligible rows skipped in a single `claimNext` scan. Defaults to 25. */
   maxSkips?: number;
-  /** Called when `claimNext` skips a row refused by an eligibility constraint. */
+  /** Bound on permanently ineligible rows canceled in a single `claimNext` scan. Defaults to 100. */
+  maxCancels?: number;
+  /** Optional IDs excluded from this scan. */
+  excludeIds?: readonly string[];
+  /** Called synchronously when `claimNext` skips or cancels an ineligible row. */
   onSkipped?: (id: string, constraint: string) => void;
 };
 export interface MailDeliveryClaim {
@@ -133,6 +139,12 @@ const retryRefusals = new Set([
   "email_outbox_customer", "email_outbox_card_required", "email_outbox_request", "email_outbox_receipt_check",
   "email_outbox_refs_check", "order_not_active", "media_order_ineligible", "media_edition_restricted", "media_card_ineligible",
 ]);
+// These refusals cannot become eligible again under 0012, so claimNext cancels them via CAS instead of stalling the queue.
+const permanentClaimRefusals = new Set([
+  "email_outbox_suppressed", "email_erased", "customer_erased",
+  "email_outbox_generation_check", "email_outbox_request", "email_outbox_receipt_check",
+]);
+type PickedMail = { id: string; status: Delivery["status"]; attempts: number; leaseToken: string | null };
 
 /** Relational delivery queue. Render from references only after a successful claim. */
 export class PostgresMailOutbox extends MailStore {
@@ -166,47 +178,82 @@ export class PostgresMailOutbox extends MailStore {
   }
 
   /**
-   * Claims the next eligible due row, skipping rows refused by eligibility checks instead of
-   * silently canceling them so recoverable holds are not discarded. Reports skipped IDs via `onSkipped`.
+   * Claims the next eligible due row. Permanently ineligible rows (suppressed, erased, superseded)
+   * are canceled via CAS in a separate short transaction so they cannot stall the queue. Other
+   * eligibility refusals are skipped up to `maxSkips` and reported via `onSkipped`.
    */
   async claimNext(options: ClaimOptions): Promise<MailDeliveryClaim | null> {
     const maxSkips = options.maxSkips ?? 25;
+    const maxCancels = options.maxCancels ?? 100;
     if (!Number.isInteger(maxSkips) || maxSkips < 0) throw new DatabaseUsageError("Invalid maxSkips");
-    const skipped: string[] = [];
-    for (let i = 0; i <= maxSkips; i++) {
-      let candidateId: string | undefined;
+    if (!Number.isInteger(maxCancels) || maxCancels < 0) throw new DatabaseUsageError("Invalid maxCancels");
+    const skipped: string[] = [...(options.excludeIds ?? [])];
+    let skipCount = 0;
+    let cancelCount = 0;
+    while (true) {
+      let picked: PickedMail | undefined;
       try {
-        return await this.take(options, undefined, skipped, (picked) => {
-          candidateId = picked;
+        return await this.take(options, undefined, skipped, (candidate) => {
+          picked = candidate;
         });
       } catch (error) {
         const { sqlState, constraint } = safeDbError(error);
-        if (!candidateId || sqlState !== "23514" || !constraint || !retryRefusals.has(constraint) || i === maxSkips) {
-          throw error;
+        if (!picked || sqlState !== "23514" || !constraint || !retryRefusals.has(constraint)) throw error;
+        if (permanentClaimRefusals.has(constraint) && cancelCount < maxCancels) {
+          const canceled = await this.cancelPicked(picked);
+          if (canceled) cancelCount++;
+          else skipped.push(picked.id);
+          options.onSkipped?.(picked.id, constraint);
+          continue;
         }
-        skipped.push(candidateId);
-        options.onSkipped?.(candidateId, constraint);
+        if (skipCount >= maxSkips) throw error;
+        skipCount++;
+        skipped.push(picked.id);
+        options.onSkipped?.(picked.id, constraint);
       }
     }
-    return null;
   }
 
-  claim({ id, ...options }: ClaimOptions & { id: string }): Promise<MailDeliveryClaim | null> {
+  /** Cancels a pending or expired-lease delivery without raw SQL. */
+  async cancel({ id }: { id: string }): Promise<boolean> {
+    return this.database.withTransaction(async (tx) => {
+      const changed = await tx.update(mail).set({ status: "canceled" }).where(and(
+        eq(mail.id, id),
+        or(eq(mail.status, "pending"), and(eq(mail.status, "sending"), lte(mail.leaseExpiresAt, sql`clock_timestamp()`))),
+      )).returning({ id: mail.id });
+      return changed.length > 0;
+    });
+  }
+
+  private async cancelPicked(picked: PickedMail): Promise<boolean> {
+    const unchanged = picked.status === "sending" && picked.leaseToken !== null
+      ? and(eq(mail.id, picked.id), eq(mail.status, "sending"), eq(mail.leaseToken, picked.leaseToken))
+      : and(eq(mail.id, picked.id), eq(mail.status, "pending"), eq(mail.attempts, picked.attempts));
+    return this.database.withTransaction(async (tx) => {
+      const changed = await tx.update(mail).set({ status: "canceled" }).where(unchanged).returning({ id: mail.id });
+      return changed.length > 0;
+    });
+  }
+
+  claim({ id, ...options }: Pick<ClaimOptions, "nowMs" | "leaseMs"> & { id: string }): Promise<MailDeliveryClaim | null> {
     return this.take(options, id);
   }
 
   private async take(
-    { nowMs, leaseMs }: ClaimOptions,
+    { nowMs, leaseMs }: Pick<ClaimOptions, "nowMs" | "leaseMs">,
     id?: string,
     skipped: string[] = [],
-    onPicked?: (picked: string) => void,
+    onPicked?: (picked: PickedMail | undefined) => void,
   ): Promise<MailDeliveryClaim | null> {
     if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isSafeInteger(leaseMs) || leaseMs <= 0 ||
         nowMs + leaseMs >= Date.UTC(10000, 0)) throw new DatabaseUsageError("Invalid mail lease times");
     // Include the whole requested millisecond (Postgres stores microseconds), capped by the server clock.
     const due = sql`least(statement_timestamp(), to_timestamp(${nowMs}::double precision / 1000) + interval '999 microseconds')`;
     return this.database.withTransaction(async (tx) => {
-      const [before] = await tx.select({ id: mail.id, uncertain: mail.uncertainSinceAt }).from(mail)
+      onPicked?.(undefined);
+      const [before] = await tx.select({
+        id: mail.id, status: mail.status, attempts: mail.attempts, leaseToken: mail.leaseToken, uncertain: mail.uncertainSinceAt,
+      }).from(mail)
         .where(and(
           id === undefined ? undefined : eq(mail.id, id),
           skipped.length ? notInArray(mail.id, skipped) : undefined,
@@ -218,7 +265,7 @@ export class PostgresMailOutbox extends MailStore {
         .orderBy(sql`coalesce(${mail.leaseExpiresAt}, ${mail.nextAttemptAt})`, mail.id)
         .limit(1).for("update", { skipLocked: true });
       if (!before) return null;
-      onPicked?.(before.id);
+      onPicked?.(before);
       const [row] = await tx.update(mail).set({
         status: "sending", attempts: sql`${mail.attempts} + 1`, leaseToken: randomUUID(),
         // Use the database clock so a worker lagging behind wall time cannot write an expired lease.

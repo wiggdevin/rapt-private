@@ -65,24 +65,32 @@ export class PostgresMediaStore {
     });
   }
 
+  /**
+   * Claims the next eligible due job. Because `0011_media.sql` validates eligibility on every update,
+   * refused rows cannot be deferred while remaining queued; they are skipped up to `maxSkips` and
+   * reported synchronously via `onSkipped` so the caller can cancel or pass `excludeIds`.
+   */
   async claimNextModeBJob({
     leaseOwner,
     leaseMs,
     maxSkips = 25,
+    excludeIds,
     onSkipped,
   }: {
     leaseOwner: string;
     leaseMs: number;
     maxSkips?: number;
+    excludeIds?: readonly string[];
     onSkipped?: (id: string, constraint: string) => void;
   }): Promise<(Job & Lease) | null> {
     if (!Number.isInteger(maxSkips) || maxSkips < 0) throw new DatabaseUsageError("Invalid maxSkips");
     const leaseExpiresAt = expiry(leaseMs);
-    const skipped: string[] = [];
-    for (let i = 0; i <= maxSkips; i++) {
+    const skipped: string[] = [...(excludeIds ?? [])];
+    for (let skipCount = 0; ; ) {
       let candidateId: string | undefined;
       try {
         return await this.database.withTransaction(async (tx) => {
+          candidateId = undefined;
           const [next] = await tx.select({ id: jobs.id }).from(jobs).where(and(
             skipped.length ? notInArray(jobs.id, skipped) : undefined,
             or(
@@ -100,14 +108,14 @@ export class PostgresMediaStore {
         });
       } catch (error) {
         const { sqlState, constraint } = safeDbError(error);
-        if (!candidateId || sqlState !== "23514" || !constraint || !mediaEligibilityRefusals.has(constraint) || i === maxSkips) {
+        if (!candidateId || sqlState !== "23514" || !constraint || !mediaEligibilityRefusals.has(constraint) || skipCount >= maxSkips) {
           throw error;
         }
+        skipCount++;
         skipped.push(candidateId);
         onSkipped?.(candidateId, constraint);
       }
     }
-    return null;
   }
 
   async renewModeBJobLease(input: Lease & { leaseMs: number }): Promise<boolean> {
@@ -123,8 +131,11 @@ export class PostgresMediaStore {
   async transitionModeBJob(input: Step & (Lease | { id: string; leaseOwner?: never; runCount?: never })): Promise<boolean> {
     const { id, status, lastErrorCode, availableAt } = structuredClone(input);
     const stopping = status === "cancelled" || status === "rejected_stale" || status === "failed";
+    const terminalForStop = status === "failed"
+      ? ["promoted", "cancelled", "rejected_stale", "failed"]
+      : ["promoted", "cancelled", "rejected_stale"];
     const current = input.leaseOwner !== undefined ? holds(input, stopping)
-      : and(eq(jobs.id, id), stopping ? notInArray(jobs.status, ["promoted", "cancelled", "rejected_stale"]) : ne(jobs.status, "running"));
+      : and(eq(jobs.id, id), stopping ? notInArray(jobs.status, terminalForStop) : ne(jobs.status, "running"));
     return this.database.withTransaction(async (tx) => {
       const changed = await tx.update(jobs).set({ status, lastErrorCode: lastErrorCode ?? null, availableAt })
         .where(current).returning({ id: jobs.id });

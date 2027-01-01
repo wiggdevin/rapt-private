@@ -43,34 +43,48 @@ export class PostgresPrintStore {
     });
   }
 
+  /**
+   * Claims the next eligible due job. Ineligible `queued` rows are deferred by `deferHoldMs`
+   * via CAS in a separate short transaction (keeping them intact if a hold resolves) so they do
+   * not stall the queue. Expired `submitting` rows that cannot be deferred are skipped up to `maxSkips`.
+   */
   async claimNextPrintJob({
     leaseOwner,
     leaseMs,
     maxSkips = 25,
+    maxDeferrals = 100,
+    deferHoldMs = 300_000,
+    excludeIds,
     onSkipped,
   }: {
     leaseOwner: string;
     leaseMs: number;
     maxSkips?: number;
+    maxDeferrals?: number;
+    deferHoldMs?: number;
+    excludeIds?: readonly string[];
     onSkipped?: (id: string, constraint: string) => void;
   }): Promise<(Job & Lease) | null> {
     if (!Number.isInteger(maxSkips) || maxSkips < 0) throw new DatabaseUsageError("Invalid maxSkips");
+    if (!Number.isInteger(maxDeferrals) || maxDeferrals < 0) throw new DatabaseUsageError("Invalid maxDeferrals");
+    if (!Number.isSafeInteger(deferHoldMs) || deferHoldMs <= 0) throw new DatabaseUsageError("Invalid deferHoldMs");
     const leaseExpiresAt = expiry(leaseMs);
-    const skipped: string[] = [];
-    for (let i = 0; i <= maxSkips; i++) {
-      let candidateId: string | undefined;
+    const skipped: string[] = [...(excludeIds ?? [])];
+    for (let skipCount = 0, deferCount = 0; ; ) {
+      let picked: { id: string; status: Job["status"]; attempts: number } | undefined;
       try {
         return await this.database.withTransaction(async (tx) => {
+          picked = undefined;
           // Lock only the job here. With that lock held we must never wait for parents. 0010's
           // rapt_print_check_claim probes order, fence, sorted editions/cards and payment without
           // waiting, releases the probe locks, then checks again at commit. Contention raises 40001.
-          const [next] = await tx.select({ id: jobs.id }).from(jobs).where(and(
+          const [next] = await tx.select({ id: jobs.id, status: jobs.status, attempts: jobs.attempts }).from(jobs).where(and(
             skipped.length ? notInArray(jobs.id, skipped) : undefined,
             lte(jobs.nextAttemptAt, due),
             or(eq(jobs.status, "queued"), and(eq(jobs.status, "submitting"), lte(jobs.leaseExpiresAt, due))),
           )).orderBy(jobs.nextAttemptAt, jobs.id).limit(1).for("update", { skipLocked: true });
           if (!next) return null;
-          candidateId = next.id;
+          picked = next;
           const [row] = await tx.update(jobs).set({
             status: "submitting", leaseOwner, leaseExpiresAt, attempts: sql`${jobs.attempts} + 1`,
           }).where(eq(jobs.id, next.id)).returning();
@@ -79,14 +93,25 @@ export class PostgresPrintStore {
         });
       } catch (error) {
         const { sqlState, constraint } = safeDbError(error);
-        if (!candidateId || sqlState !== "23514" || !constraint || !printEligibilityRefusals.has(constraint) || i === maxSkips) {
-          throw error;
+        if (!picked || sqlState !== "23514" || !constraint || !printEligibilityRefusals.has(constraint)) throw error;
+        if (picked.status === "queued" && deferCount < maxDeferrals) {
+          const deferred = await this.database.withTransaction(async (tx) => {
+            const changed = await tx.update(jobs).set({ nextAttemptAt: expiry(deferHoldMs) }).where(and(
+              eq(jobs.id, picked!.id), eq(jobs.status, "queued"), eq(jobs.attempts, picked!.attempts),
+            )).returning({ id: jobs.id });
+            return changed.length > 0;
+          });
+          if (deferred) deferCount++;
+          skipped.push(picked.id);
+          onSkipped?.(picked.id, constraint);
+          continue;
         }
-        skipped.push(candidateId);
-        onSkipped?.(candidateId, constraint);
+        if (skipCount >= maxSkips) throw error;
+        skipCount++;
+        skipped.push(picked.id);
+        onSkipped?.(picked.id, constraint);
       }
     }
-    return null;
   }
 
   /** Only submitting can hold a lease. Recheck eligibility just before handoff and optionally extend that lease. */
@@ -111,7 +136,11 @@ export class PostgresPrintStore {
     });
   }
 
-  /** A worker can report a failed submission. Later vendor events must identify the accepted order. */
+  /**
+   * A worker can report a failed submission. Later vendor events must identify the accepted order.
+   * Returns `false` for harmless duplicate or out-of-order events as well as mismatched vendor IDs
+   * or terminal/cancelled rows; callers should not retry or alert on `false` alone.
+   */
   async recordPrintOutcome(input:
     | (Lease & { status: "failed"; lastErrorCode: string })
     | { id: string; vendorOrderId: string; status: "in_production" | "shipped" | "delivered" | "failed";

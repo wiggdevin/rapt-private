@@ -56,9 +56,11 @@ describeWithDatabase("Postgres media store", (t) => {
     const { grant, job } = await sale();
     await store.recordUploadGrant(grant);
     await store.enqueueModeBJob(job);
-    const lease = (await claim(100))!;
-    await t.sql.query("select pg_sleep(0.11)");
+    const lease = (await claim(250))!;
+    await t.sql.query("select pg_sleep(0.30)");
     expect(await store.recordVendorJobId({ ...lease, aiVendorJobId: uid("vendor") })).toBe(false);
+    expect(await store.transitionModeBJob({ id: job.id, status: "failed", lastErrorCode: "expired" })).toBe(true);
+    expect(await store.transitionModeBJob({ id: job.id, status: "failed", lastErrorCode: "expired" })).toBe(false);
     expect(await store.transitionModeBJob({ id: job.id, status: "cancelled" })).toBe(true);
   });
 
@@ -102,11 +104,19 @@ describeWithDatabase("Postgres media store", (t) => {
     await store.recordUploadGrant(other.grant);
     await store.enqueueModeBJob({ ...other.job, availableAt: new Date(Date.now() - 5_000) });
     const skipped: Array<[string, string]> = [];
+    await expectRefused(store.claimNextModeBJob({ leaseOwner: "worker", leaseMs: 60_000, maxSkips: 0 }), "media_order_ineligible");
+    const firstClaim = (await store.claimNextModeBJob({
+      leaseOwner: "worker",
+      leaseMs: 60_000,
+      excludeIds: [job.id],
+    }))!;
+    expect(firstClaim).toMatchObject({ id: other.job.id, status: "running", runCount: 1 });
+    expect(await store.transitionModeBJob({ id: other.job.id, leaseOwner: "worker", runCount: firstClaim.runCount, status: "queued" })).toBe(true);
     expect(await store.claimNextModeBJob({
       leaseOwner: "worker",
       leaseMs: 60_000,
       onSkipped: (id, constraint) => { skipped.push([id, constraint]); },
-    })).toMatchObject({ id: other.job.id, status: "running", runCount: 1 });
+    })).toMatchObject({ id: other.job.id, status: "running", runCount: 2 });
     expect(skipped).toEqual([[job.id, "media_order_ineligible"]]);
     expect(await store.transitionModeBJob({ id: job.id, status: "cancelled" })).toBe(true);
     expect(await store.transitionModeBJob({ id: job.id, status: "cancelled" })).toBe(false);

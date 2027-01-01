@@ -100,25 +100,36 @@ describeWithDatabase("Postgres print store", (t) => {
     expect(await read(id)).toMatchObject({ status: "cancelled", lease_owner: null });
   });
 
-  it("rolls back invalid lines and skips a held head job without consuming an attempt", async () => {
-    const { job, hold } = await sale();
+  it("rolls back invalid lines and defers >maxSkips held queued jobs to claim eligible work", async () => {
+    const heldIds: string[] = [];
+    for (let i = 0; i < 27; i++) {
+      const held = await sale();
+      if (i === 0) {
+        const wrong = { ...held.job.items[0]!, copyId: uid("other") };
+        await expectRefused(store.enqueuePrintJob({ ...held.job, items: [wrong] }), "print_jobs_card_ineligible");
+      }
+      await store.enqueuePrintJob({ ...held.job, nextAttemptAt: new Date(Date.now() - 10_000) });
+      await held.hold();
+      heldIds.push(held.job.id);
+    }
     const other = await sale();
-    const { id } = job;
-    const wrong = { ...job.items[0]!, copyId: uid("other") };
-    await expectRefused(store.enqueuePrintJob({ ...job, items: [wrong] }), "print_jobs_card_ineligible");
-    await store.enqueuePrintJob({ ...job, nextAttemptAt: new Date(Date.now() - 10_000) });
     await store.enqueuePrintJob({ ...other.job, nextAttemptAt: new Date(Date.now() - 5_000) });
-    await hold();
     const skipped: Array<[string, string]> = [];
     expect(await store.claimNextPrintJob({
       leaseOwner: "worker",
       leaseMs: 60_000,
       onSkipped: (skippedId, constraint) => { skipped.push([skippedId, constraint]); },
     })).toMatchObject({ id: other.job.id, status: "submitting", attempts: 1 });
-    expect(skipped).toEqual([[id, "print_jobs_order_ineligible"]]);
-    expect(await read(id)).toMatchObject({ status: "queued", attempts: 0 });
-    expect(await store.cancelPrintJob({ id })).toBe(true);
-    expect(await store.cancelPrintJob({ id })).toBe(false);
+    expect(skipped).toHaveLength(27);
+    expect(skipped.every(([, constraint]) => constraint === "print_jobs_order_ineligible")).toBe(true);
+    const { rows: deferred } = await t.sql.query(
+      "select id, status, attempts, next_attempt_at from print_jobs where id = any($1::text[])",
+      [heldIds],
+    );
+    expect(deferred).toHaveLength(27);
+    expect(deferred.every((r) => r.status === "queued" && r.attempts === 0 && r.next_attempt_at.getTime() > Date.now() + 60_000)).toBe(true);
+    expect(await store.cancelPrintJob({ id: heldIds[0]! })).toBe(true);
+    expect(await store.cancelPrintJob({ id: heldIds[0]! })).toBe(false);
     expect(await store.cancelPrintJob({ id: other.job.id })).toBe(true);
   });
 
