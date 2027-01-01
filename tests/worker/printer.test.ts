@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { sql } from "drizzle-orm";
+import pg from "pg";
 import { beforeEach, expect, it } from "vitest";
 import { PostgresCardStore, PostgresDeletionStore, PostgresPrinterStore, PostgresPrintStore } from "../../src/db/index.js";
 import { mediaLinkScope, MediaLinkSigner } from "../../src/edge/media-links.js";
@@ -96,6 +96,19 @@ describeWithDatabase("print jobs at the printer", (t) => {
     files.set(fileOf(job.orderId, job.items[0]!), Buffer.from(job.items[0]!.copyId));
     return { id: job.id, orderId: job.orderId, item: job.items[0]!, hold };
   }
+  /** Commits `change` once the work begun meanwhile waits for it. */
+  const whileOpen = async <T>(change: string, begin: () => Promise<T>, meanwhile = async () => {}): Promise<T> => {
+    await q(`begin; ${change}`);
+    const running = begin();
+    running.catch(() => {});
+    try {
+      await expect.poll(async () => (await q("select from pg_locks where not granted and pg_backend_pid() = any (pg_blocking_pids(pid))")).length).toBe(1);
+      await meanwhile();
+    } finally {
+      await q("commit");
+    }
+    return running;
+  };
   const row = async (id: string) => (await q("select * from print_jobs where id = $1", id))[0];
   /** The handover stays when it was, because the links are of that time. `alsoHandover` moves it too. */
   const older = (id: string, age: string, alsoHandover = false) => force(`update print_jobs set ${["created_at", "next_attempt_at", "lease_expires_at", "withdraw_after", ...(alsoHandover ? ["handed_over_at"] : [])]
@@ -176,7 +189,7 @@ describeWithDatabase("print jobs at the printer", (t) => {
   it.each([
     ["belongs to another order", (id: string, other: string) => q("insert into external_copies (copy_id, order_id, kind, registered_at) values ($1, $2, 'print_vendor', now())", id, other)],
     ["was confirmed as gone", (id: string, _other: string, own: string) => q(`insert into external_copies (copy_id, order_id, kind, registered_at, confirmed_at, confirmed_by, evidence_ref)
-      values ($1, $2, 'print_vendor', clock_timestamp(), clock_timestamp(), 'staff', 'mail')`, id, own)],
+      values ($1, $2, 'print_vendor', clock_timestamp(), date_trunc('milliseconds', clock_timestamp()), 'staff', 'mail')`, id, own)],
   ] as const)("sends nothing when its entry for a deletion %s", async (_what, enter) => {
     const [own, other] = [await queued(), await queued()];
     gate = async ({ orderId }) => (orderId === own.orderId ? "printable" : "blocked");
@@ -184,6 +197,39 @@ describeWithDatabase("print jobs at the printer", (t) => {
     expect(await failed(submit())).toMatchObject({ failedCount: 1 });
     expect(printer.calls).toEqual([]);
     expect(await row(own.id)).toMatchObject({ handed_over_at: null });
+  });
+
+  it("sends nothing when its entry for a deletion is being confirmed as gone", async () => {
+    const { id, orderId } = await queued();
+    await q("insert into external_copies (copy_id, order_id, kind, registered_at) values ($1, $2, 'print_vendor', clock_timestamp())", id, orderId);
+    const facts = await whileOpen(
+      `update external_copies set confirmed_at = date_trunc('milliseconds', clock_timestamp()), confirmed_by = 'staff', evidence_ref = 'mail' where copy_id = '${id}'`,
+      () => failed(submit()),
+    );
+    expect(facts).toMatchObject({ failedCount: 1 });
+    expect(printer.calls).toEqual([]);
+    expect(await row(id)).toMatchObject({ handed_over_at: null });
+  });
+
+  it("lets nobody confirm its entry for a deletion as gone before the handover is stored", async () => {
+    const { id, orderId } = await queued();
+    await q("insert into external_copies (copy_id, order_id, kind, registered_at) values ($1, $2, 'print_vendor', clock_timestamp())", id, orderId);
+    // Holds the handover at its commit, after all of its checks.
+    await q(`create function wait_at_commit() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(42); return null; end $$;
+      create constraint trigger wait_at_commit after update on print_jobs deferrable initially deferred
+        for each row when (old.handed_over_at is null and new.handed_over_at is not null) execute function wait_at_commit()`);
+    const other = new pg.Client(t.connection());
+    await other.connect();
+    try {
+      const facts = await whileOpen("select pg_advisory_xact_lock(42)", submit, async () => {
+        await expect(other.query(`set lock_timeout = 100; update external_copies set confirmed_at = date_trunc('milliseconds', clock_timestamp()),
+          confirmed_by = 'staff', evidence_ref = 'mail' where copy_id = '${id}'`)).rejects.toThrow("lock timeout");
+      });
+      expect(facts).toMatchObject({ submitted: [id] });
+    } finally {
+      await other.end();
+      await q("drop trigger wait_at_commit on print_jobs; drop function wait_at_commit()");
+    }
   });
 
   it("sends nothing when a deletion begins while the links are signed", async () => {
@@ -548,13 +594,16 @@ describeWithDatabase("print jobs at the printer", (t) => {
 
     // A claim that commits while the migration waits for it.
     await force("update print_jobs set status = 'queued', attempts = 0, lease_owner = null, lease_expires_at = null");
-    let migrating: Promise<unknown> | undefined;
-    await t.database.withTransaction(async (tx) => {
-      await tx.execute(sql`update print_jobs set status = 'submitting', attempts = 1, lease_owner = 'w', lease_expires_at = now() + interval '5 minutes'`);
-      migrating = q(check!).then(() => "migrated", (error: Error) => error.message);
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    });
-    expect(await migrating).toContain("settle it first");
+    const other = new pg.Client(t.connection());
+    await other.connect();
+    try {
+      await expect(whileOpen(
+        "update print_jobs set status = 'submitting', attempts = 1, lease_owner = 'w', lease_expires_at = now() + interval '5 minutes'",
+        () => other.query(check!),
+      )).rejects.toThrow("settle it first");
+    } finally {
+      await other.end();
+    }
   });
 
   it("keeps the facts of a handover in the database", async () => {

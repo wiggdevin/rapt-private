@@ -129,9 +129,10 @@ export class PostgresPrinterStore {
       if (!rows[0]) return false;
       await tx.execute(sql`insert into external_copies (copy_id, order_id, kind, registered_at)
         values (${id}, ${rows[0].orderId}, 'print_vendor', clock_timestamp()) on conflict (copy_id) do nothing`);
-      // A row of another order, or one that somebody confirmed as gone, would leave this copy out of a deletion.
+      // A row of another order, or one that somebody confirmed as gone, would leave this copy out of a deletion. The lock
+      // makes a confirmation under way finish first.
       const { rowCount } = await tx.execute(sql`select 1 from external_copies
-        where copy_id = ${id} and order_id = ${rows[0].orderId} and kind = 'print_vendor' and confirmed_at is null`);
+        where copy_id = ${id} and order_id = ${rows[0].orderId} and kind = 'print_vendor' and confirmed_at is null for share`);
       if (!rowCount) throw new Error("The copy at the printer cannot be put on the list for a deletion");
       return true;
     })).then((done) => done ?? false);
