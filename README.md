@@ -49,7 +49,9 @@ value. [The worker does the rest](docs/deletion/fence.md#who-calls-the-steps).
 
 `POST /api/staff/orders/copies` with `{ "orderId" }` lists the copies elsewhere, for owners only. Once one of them is gone,
 `POST /api/staff/orders/copies/confirm` takes `{ "orderId", "copyId", "evidenceRef" }`, where the last one names the proof, such
-as a ticket, and never holds it. That is final too. Before a deletion has started, the answer is 409 with `order_active`.
+as a ticket, and never holds it. That is final too. Ask for the
+proof only when the list says `DELETED`: until then a link could give the file out once more, and the answer is 409 with
+`deletion_not_finished`.
 
 Owners and operators may sign links and claim (`POST /api/staff/print-jobs/next`) or cancel print
 jobs. The jobs of `prodigi` are not handed out, because the worker sends those. Cancellation takes `id`, returns `previousStatus` and `vendorCancellationNeeded` when a job

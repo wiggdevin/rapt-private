@@ -219,7 +219,17 @@ describeWithDatabase("outgoing mail", (t) => {
   it("does not send after a refund that began meanwhile", async () => {
     const { id, hold } = await queued();
     expect(await run(meanwhile(hold))).toMatchObject({ canceledCount: 1 });
-    expect((await rowOf(id)).status).toBe("canceled");
+    // No request began, so it cannot have reached the buyer.
+    expect(await rowOf(id)).toMatchObject({ status: "canceled", uncertain_since_at: null });
+    expect(requests).toEqual([]);
+  });
+
+  it("still knows that an earlier attempt may have arrived when the next one is canceled", async () => {
+    const { id, hold } = await queued();
+    await force("update email_outbox set uncertain_since_at = clock_timestamp() - interval '1 hour', attempts = 1 where id = $1", id);
+    const { uncertain_since_at } = await rowOf(id);
+    expect(await run(meanwhile(hold))).toMatchObject({ canceledCount: 1 });
+    expect(await rowOf(id)).toMatchObject({ status: "canceled", uncertain_since_at });
     expect(requests).toEqual([]);
   });
 

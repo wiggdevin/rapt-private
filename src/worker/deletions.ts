@@ -29,8 +29,10 @@ export function deletionsJob(
   forMs: number, describe: (error: unknown) => JobFacts,
 ): Job {
   const store = new PostgresDeletionStore(database, (orderId, generation) => callPort(() => append(orderId, generation), callTimeoutMs));
-  const fence = new RaceFreeDeletionFence({ media, others: [] }, store, { maxGrantHorizonMs: MAX_GRANT_HORIZON_MS });
   const work = new PostgresDeletionWork(database, emailHmacKey);
+  const fence = new RaceFreeDeletionFence({ media, others: [] }, store, {
+    maxGrantHorizonMs: MAX_GRANT_HORIZON_MS, mayCheckAgain: async (orderId) => (await work.due({ only: orderId })).length > 0,
+  });
   const mail = new BuyerMail((without) => work.tellBuyers(without));
   const behind = new Retries();
   return {
@@ -46,8 +48,6 @@ export function deletionsJob(
         if (!before || before.deletionState === "ACTIVE") return 0;
         if (before.deletionState === "DELETED") {
           // Every copy elsewhere is confirmed now. This looks at our own storage again before it says so.
-          const receipt = await store.getReceipt(orderId);
-          if (receipt?.status !== "PROVISIONAL" || receipt.internalPrefixEmptyVerifiedAt === null) return 0;
           if ((await fence.finalizeSweepAndIssueReceipt({ orderId })).status === "FINAL") confirmed++;
           return 1;
         }

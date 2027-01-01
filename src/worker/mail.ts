@@ -54,6 +54,7 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
   /** The key of that mail, for `state`. */
   claimedKey = "";
   private leaseToken = "";
+  private uncertainBefore: Date | null = null;
   /** What to add to a time of this machine to get the database's. */
   private clockShiftMs = 0;
   /** What may not go out now, and what never may and was canceled. New since a run began. */
@@ -94,6 +95,7 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
     this.claimed = { mailId: row.id, template: row.templateName, orderId: row.orderId };
     this.claimedKey = row.idempotencyKey;
     this.leaseToken = row.leaseToken;
+    this.uncertainBefore = previousUncertainSinceAt;
     // The first is what the database will compare an uncertain attempt with, so not even a microsecond later.
     const claimedAtMs = (previousUncertainSinceAt === null && row.uncertainSinceAt ? row.uncertainSinceAt : row.updatedAt).getTime();
     this.clockShiftMs = claimedAtMs - nowMs;
@@ -123,7 +125,8 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
 
   /** The mailer asks right before each request, and the claim may be over by then. */
   async whileNotSuppressed(address: string, start: () => undefined): Promise<boolean> {
-    return this.claimed !== null && this.suppression.whileClaimed({ id: this.claimed.mailId, leaseToken: this.leaseToken }, address, start);
+    return this.claimed !== null
+      && this.suppression.whileClaimed({ id: this.claimed.mailId, leaseToken: this.leaseToken, uncertainSinceAt: this.uncertainBefore }, address, start);
   }
 
   private async render({ row }: MailDeliveryClaim): Promise<RenderedEmail> {

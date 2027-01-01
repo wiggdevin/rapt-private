@@ -50,11 +50,11 @@ export class PostgresMailSuppression extends MailStore implements MailSuppressio
    * Rejects once the claim is over, because the lease ran out, or the buyer or the order was erased. False would say
    * that the address is suppressed, and that is final. And everything that the claim checked is checked again, because
    * the mailer may have waited since: the buyer still has this address, and nothing holds the order back. If that fails,
-   * the row is canceled, and the answer is false.
+   * the row is canceled, and the answer is false. This claim sent nothing then, so `uncertainSinceAt` from before it stays.
    *
    * All of it stays locked until the request has begun. An erasure or a refund that comes at that moment tries again.
    */
-  async whileClaimed(claim: MailLease, address: string, start: () => undefined): Promise<boolean> {
+  async whileClaimed({ uncertainSinceAt, ...claim }: MailLease & { uncertainSinceAt?: Date | null }, address: string, start: () => undefined): Promise<boolean> {
     let begun = false;
     const once = (): undefined => {
       begun = true;
@@ -67,7 +67,7 @@ export class PostgresMailSuppression extends MailStore implements MailSuppressio
         if (begun) throw error;
         const { sqlState, constraint } = safeDbError(error);
         if (error instanceof AddressChanged || (sqlState === "23514" && constraint && retryRefusals.has(constraint))) {
-          await this.database.withTransaction((tx) => tx.update(mail).set({ status: "canceled" }).where(held(claim)));
+          await this.database.withTransaction((tx) => tx.update(mail).set({ status: "canceled", uncertainSinceAt }).where(held(claim)));
           return false;
         }
         // Somebody else has the order or the buyer, as a rule for a few milliseconds.

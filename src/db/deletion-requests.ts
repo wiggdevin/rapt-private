@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { DeletionReceiptRecord, ExternalCopyKind, ExternalCopyRecord, OrderDeletionState } from "../deletion/ports.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { confirmCopy, lockOrder, readCopies, readReceipt, sheetMayBeOut, startDeletion } from "./deletion-store.js";
+import { orderFences } from "./schema.js";
 
 /** What the owner has to know before the media of an order is gone for good. Ids, codes and numbers only. */
 export type DeletionConsequences = {
@@ -51,7 +52,7 @@ export interface CopiesOfOrder {
 }
 
 /** `order_active`: new copies could still be made, and a print link that is out still works. */
-export type CopyConfirmed = { result: "confirmed" | "already"; copy: CopyElsewhere } | { result: "order_active" };
+export type CopyConfirmed = { result: "confirmed" | "already"; copy: CopyElsewhere } | { result: "deletion_not_finished" };
 
 const copyElsewhere = ({ copyId, kind, registeredAtMs, confirmation }: ExternalCopyRecord): CopyElsewhere => ({
   copyId, kind, registeredAt: new Date(registeredAtMs).toISOString(),
@@ -100,8 +101,8 @@ export class PostgresDeletionRequests {
   async copies(orderId: string, authorize: DeletionRequestHooks["authorize"]): Promise<CopiesOfOrder | null> {
     return this.database.withTransaction(async (tx) => {
       await authorize(tx);
-      // With the lock, so that the receipt and the copies are of one moment.
-      const { fence } = await lockOrder(tx, orderId);
+      // So that the receipt and the copies are of one moment. Shared, because links and mails take that lock too.
+      const [fence] = await tx.select({ deletionState: orderFences.deletionState }).from(orderFences).where(eq(orderFences.orderId, orderId)).for("share");
       if (!fence) return null;
       const copies = (await readCopies(tx, orderId)).sort((a, b) => a.registeredAtMs - b.registeredAtMs || (a.copyId < b.copyId ? -1 : 1));
       return { state: fence.deletionState, receipt: (await readReceipt(tx, orderId))?.status ?? null, copies: copies.map(copyElsewhere) };
@@ -120,7 +121,8 @@ export class PostgresDeletionRequests {
       await authorize(tx);
       const { fence, ...locked } = await lockOrder(tx, orderId);
       if (!fence) return null;
-      if (fence.deletionState === "ACTIVE") return { result: "order_active" };
+      // Until the horizon has passed, a link from before the deletion could give the file out once more.
+      if (fence.deletionState !== "DELETED") return { result: "deletion_not_finished" };
       const confirmed = await confirmCopy({ ...locked, fence }, confirmation);
       if (!confirmed) return null;
       if (confirmed.isNew) await onConfirm(tx);

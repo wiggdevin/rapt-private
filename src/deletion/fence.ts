@@ -53,6 +53,11 @@ export interface DeletionFenceOptions {
   jobs?: DeletionJobCanceller;
   /** Told about a failed cancellation. The deletion goes on without it, also if this throws. */
   onCancelFailure?: (error: unknown) => void;
+  /**
+   * Asked before a DELETED order is proven empty once more. With false, the receipt stays as it is. For a caller without a
+   * person behind it: after a finding, somebody has to find out why first.
+   */
+  mayCheckAgain?: (orderId: string) => Promise<boolean>;
   /** Waits before the release of a promotion is tried again. `failures` counts from 1. For tests. */
   pauseAfter?: PauseAfter;
 }
@@ -121,11 +126,12 @@ export class RaceFreeDeletionFence {
   private readonly allBuckets: readonly SweepableBucket[];
   private readonly cancellation: Readonly<Pick<DeletionFenceOptions, "jobs" | "onCancelFailure">>;
   private readonly pauseAfter: PauseAfter;
+  private readonly mayCheckAgain: DeletionFenceOptions["mayCheckAgain"];
 
   constructor(
     { media, others }: FenceBuckets,
     private readonly store: DurableDeletionStore,
-    { limits, maxGrantHorizonMs, pauseAfter, ...cancellation }: DeletionFenceOptions = {},
+    { limits, maxGrantHorizonMs, pauseAfter, mayCheckAgain, ...cancellation }: DeletionFenceOptions = {},
   ) {
     this.limits = resolveHorizonLimits(limits);
     this.deletionHorizonMs = effectiveHorizonMs(this.limits, maxGrantHorizonMs);
@@ -133,6 +139,7 @@ export class RaceFreeDeletionFence {
     this.allBuckets = Object.freeze([media, ...others]);
     this.cancellation = Object.freeze(cancellation);
     this.pauseAfter = pauseAfter ?? pauseLonger;
+    this.mayCheckAgain = mayCheckAgain;
   }
 
   async registerActiveOrder(orderId: string): Promise<FencedOrderRecord> {
@@ -272,6 +279,11 @@ export class RaceFreeDeletionFence {
   /** For an order that was already proven empty: it looks before it removes, so that a finding is never lost. */
   private async checkAgain(orderId: string, begun?: SweepTicket): Promise<DeletionReceiptRecord> {
     const ticket = begun ?? (await this.beginSweep(orderId, "second"));
+    // After the ticket: an earlier finding is seen here, and a later one makes the ticket worthless.
+    if (this.mayCheckAgain && !(await this.mayCheckAgain(orderId))) {
+      const receipt = await this.store.getReceipt(orderId);
+      if (receipt) return receipt;
+    }
     const found = await this.listOrder(orderId);
     if (countOf(found) > 0) throw new OrphanedMediaError(orderId, await this.recordOrphans(orderId, ticket, found));
     return this.recordClean(orderId, ticket);

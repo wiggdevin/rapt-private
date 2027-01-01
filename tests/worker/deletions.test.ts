@@ -447,12 +447,35 @@ describeWithDatabase("deletions", (t) => {
     expect(await filesOf(orderId)).toEqual([]);
     await pass(1_000);
     expect(await due()).toEqual([]);
-    // Found between the question which ones are due and the look at this one.
-    const stale = vi.spyOn(PostgresDeletionWork.prototype, "due").mockResolvedValueOnce([orderId]);
+    expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
+  });
+
+  it.each(["DELETED", "DELETING"])("does not finish a receipt when another process finds media while this one holds an order that was %s", async (state) => {
+    const scanner = () => new RaceFreeDeletionFence({ media, others: [] }, store(), { maxGrantHorizonMs: MAX_GRANT_HORIZON_MS });
+    let orderId: string;
+    if (state === "DELETED") {
+      const waiting = await waitingFor({ sheet: "print_vendor" });
+      orderId = waiting.orderId;
+      await pass(1_000);
+      await waiting.confirm("sheet");
+    } else {
+      orderId = await begun();
+      await run();
+      await pass(HORIZON);
+    }
+    const real = PostgresDeletionStore.prototype.beginSweep;
+    const late = vi.spyOn(PostgresDeletionStore.prototype, "beginSweep").mockImplementationOnce(async function (this: PostgresDeletionStore, request) {
+      if (state === "DELETING") await scanner().finalizeSweepAndIssueReceipt({ orderId });
+      await media.putObject(`orders/${orderId}/late.jpg`, "x");
+      await pass(1_000);
+      expect(await scanner().scanForOrphans()).toMatchObject({ cleaned: [orderId] });
+      await pass(1_000);
+      return real.call(this, request);
+    });
     try {
-      expect(await run()).toBeNull();
+      await run();
     } finally {
-      stale.mockRestore();
+      late.mockRestore();
     }
     expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", internalPrefixEmptyVerifiedAt: null });
   });

@@ -55,7 +55,7 @@ const MAX_STOREFRONT_BODY_BYTES = 16 * 1024;
 const deleteInput = z.strictObject({ orderId: OrderIdSchema, confirm: z.string().regex(HEX64).optional() });
 const copiesInput = z.strictObject({ orderId: OrderIdSchema });
 /** A reference to the proof, such as a ticket or a message id. Never the proof itself: that may name people. */
-const confirmCopyInput = z.strictObject({ orderId: OrderIdSchema, copyId: id, evidenceRef: id });
+const confirmCopyInput = z.strictObject({ orderId: OrderIdSchema, copyId: id, evidenceRef: id.max(120) });
 const eraseInput = z.strictObject({ customerId: id });
 const cancelInput = z.strictObject({ id });
 
@@ -188,7 +188,7 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
           authorize, onConfirm: (tx) => writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "order", id: copy.orderId }, details: { copy_id: copy.copyId } }),
         });
         if (!answer) return notFound();
-        return answer.result === "order_active" ? json({ error: answer.result }, 409) : json(answer);
+        return answer.result === "deletion_not_finished" ? json({ error: answer.result }, 409) : json(answer);
       }
       case "orders.erase": {
         const { customerId } = await input(request, eraseInput);

@@ -292,6 +292,7 @@ describeWithDatabase("Plane C HTTP", (t) => {
       if (action === "orders.copy_confirm") {
         await insert(t.sql, "external_copies", { copy_id: `sheet-${orderId}`, order_id: orderId, kind: "ai_vendor", registered_at: new Date(Date.now() - 1_000) });
         await new PostgresDeletionStore(direct, async () => { throw new Error("unused"); }).beginDeletion({ orderId, horizonMs: 1_000 });
+        await over(t, orderId);
       }
       const result = await runAgentDenialDrill({
         database: direct, action, createHandler: http.withGuard,
@@ -356,6 +357,16 @@ describeWithDatabase("Plane C print jobs", (t) => {
     }
   });
 });
+
+/** As if the horizon had passed and the second sweep had found nothing. */
+async function over(t: { sql: Parameters<typeof insert>[0] }, orderId: string) {
+  await t.sql.query("set session_replication_role = replica");
+  try {
+    await t.sql.query("update order_fences set deletion_state = 'DELETED' where order_id = $1", [orderId]);
+  } finally {
+    await t.sql.query("set session_replication_role = origin");
+  }
+}
 
 describeWithDatabase("Plane C deletions", (t) => {
   let http: Awaited<ReturnType<typeof openServer>>;
@@ -449,7 +460,7 @@ describeWithDatabase("Plane C deletions", (t) => {
     expect((await remove({ orderId: bare, confirm: body.confirm })).body).toMatchObject({ result: "started" });
   });
 
-  it("lists the copies elsewhere and stores who confirmed one, for good and never before the deletion", async () => {
+  it("lists the copies elsewhere and stores who confirmed one, for good and never before the deletion is over", async () => {
     const orderId = await seedOrder(t.sql);
     const other = await seedOrder(t.sql);
     const [sheet, second, foreign] = [uid("sheet"), uid("sheet"), uid("sheet")];
@@ -461,8 +472,11 @@ describeWithDatabase("Plane C deletions", (t) => {
     const copy = (copyId: string, confirmedAt: unknown = null) => ({ copyId, kind: "print_vendor", registeredAt: expect.any(String), confirmedAt });
 
     expect(await list()).toEqual({ state: "ACTIVE", receipt: null, copies: [copy(sheet), copy(second)] });
-    expect(await confirm(sheet)).toEqual({ status: 409, body: { error: "order_active" } });
+    expect(await confirm(sheet)).toEqual({ status: 409, body: { error: "deletion_not_finished" } });
     await remove({ orderId, confirm: (await remove({ orderId })).body.confirm });
+    // A link may still give the file out.
+    expect(await confirm(sheet)).toEqual({ status: 409, body: { error: "deletion_not_finished" } });
+    await over(t, orderId);
 
     const confirmed = await confirm(sheet);
     expect(confirmed).toEqual({ status: 200, body: { result: "confirmed", copy: copy(sheet, expect.any(String)) } });
@@ -473,12 +487,12 @@ describeWithDatabase("Plane C deletions", (t) => {
     expect(await q("select actor_id, details from audit_log where target_id = $1 and action = 'orders.copy_confirm'", orderId)).toEqual([
       { actor_id: owner, details: { copy_id: sheet } },
     ]);
-    expect(await list()).toEqual({ state: "DELETING", receipt: "PROVISIONAL", copies: [confirmed.body.copy, copy(second)] });
+    expect(await list()).toEqual({ state: "DELETED", receipt: "PROVISIONAL", copies: [confirmed.body.copy, copy(second)] });
 
     for (const answer of [confirm(foreign), confirm("sheet_unknown"), confirm(sheet, "ticket-1", "ord_unknown"), ask("orders/copies", { orderId: "ord_unknown" })]) {
       expect((await answer).status).toBe(404);
     }
-    expect((await confirm(second, "a@example.test")).status).toBe(400);
+    for (const proof of ["a@example.test", "a".repeat(121)]) expect((await confirm(second, proof)).status).toBe(400);
     expect(await q("select confirmed_at from external_copies where copy_id = any($1)", [foreign, second])).toEqual([{ confirmed_at: null }, { confirmed_at: null }]);
   });
 
