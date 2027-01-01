@@ -53,9 +53,16 @@ refusal, cancel the row rather than leaving it `sending`, and retry only on `400
 Only `sending` and a late acknowledgement of a previously claimed `canceled` row
 (`attempts > 0`) can become `sent`. Record the unique provider ID and send time
 together. Terminal states erase the address, HMAC and lease. Cancellation also clears
-references. Release requirement: D13 / the deletion flow must cancel live
-`email_outbox` rows when an order enters `DELETING`/`DELETED` and on customer
-erasure so recipient addresses never outlive deletion.
+references.
+
+[Migration 0013](crm-content.md) closes W2. On entry to `DELETING`, the fence
+cancels pending and sending rows except `deletion_request_received`. A request
+from the prior generation still fails the generation check. At `DELETED`, only
+`deletion_receipt` is exempt and the order loses its recipient. Customer erasure
+cancels every live match by buyer, order or address digest, including receipts.
+Enqueue, claim and retry lock the buyer and the class 6 address key through
+commit. Before dispatch, recheck the live lease and erasure under those locks
+as well as taking the suppression lock below.
 
 ## Suppression
 

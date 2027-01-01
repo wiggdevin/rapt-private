@@ -111,7 +111,6 @@ describeWithDatabase("transactional email", (t) => {
       c.query("update card_entitlements set status = 'withdrawn' where order_item_id = $1", [s.item])],
     ["pending withdrawal", "media_card_ineligible", (c, s) =>
       c.query("update card_entitlements set status = 'pending_durable' where order_item_id = $1", [s.item])],
-    ["deletion", "order_not_active", (c, s) => startDeletion(c, s.order)],
     ["suppression", "email_outbox_suppressed", (c, s) => suppress(s.order, "complaint", c)],
   ];
 
@@ -222,11 +221,48 @@ describeWithDatabase("transactional email", (t) => {
     });
   });
 
+  const canceled = async (id: string) => {
+    const { rows } = await q("select status, recipient_email, recipient_email_hmac, template_refs, lease_token from email_outbox where id = $1", [id]);
+    expect(rows).toEqual([{ status: "canceled", recipient_email: null, recipient_email_hmac: null, template_refs: {}, lease_token: null }]);
+    await expectRefused(claim(id), "email_outbox_terminal");
+  };
+
+  it("serializes a deletion sweep with a claim in either lock order", async () => {
+    for (const first of ["claim", "deletion"]) {
+      const { order } = await seed();
+      const id = await enqueue(order);
+      await q("reset role");
+      try {
+        await twoConnections(t, async (worker, writer, waits) => {
+          if (first === "claim") {
+            await claim(id, "1 minute", worker);
+            const sweep = startDeletion(writer, order);
+            await waits(writer);
+            // The deferred check cannot lock the changing fence. Aborting releases the mail row.
+            await expect(worker.query("commit")).rejects.toMatchObject({ code: "40001" });
+            await sweep;
+            await writer.query("commit");
+          } else {
+            await startDeletion(writer, order);
+            const refused = expectRefused(claim(id, "1 minute", worker), "email_outbox_terminal");
+            await waits(worker);
+            await writer.query("commit");
+            await refused;
+          }
+        });
+      } finally {
+        await q("set role rapt_app");
+      }
+      await canceled(id);
+    }
+  });
+
   it("binds deletion mail to the current generation and the verified receipt revision", async () => {
     const { order } = await seed();
-    const pending: [string, string][] = [];
-    for (const name of fulfillment) pending.push([await enqueue(order, name), "order_not_active"]);
-    for (const name of lifecycle) pending.push([await enqueue(order, name), "email_outbox_generation_check"]);
+    const pending: string[] = [];
+    for (const name of [...fulfillment, ...lifecycle]) pending.push(await enqueue(order, name));
+    const sending = await enqueue(order);
+    await claim(sending);
     await claim(await enqueue(order, request));
     const stale = await enqueue(order, request);
     const receiptId = uid("receipt");
@@ -242,11 +278,13 @@ describeWithDatabase("transactional email", (t) => {
       for (const name of [...fulfillment, ...lifecycle]) {
         await expectRefused(enqueue(order, name, generation), "order_not_active");
       }
-      for (const [id, rule] of pending) await expectRefused(claim(id), rule);
-      await expectRefused(claim(stale), "email_outbox_generation_check");
+      for (const id of pending) await canceled(id);
       await expectRefused(enqueue(order, receipt, { ...generation, ...proof }), "email_outbox_receipt_check");
     };
     await blocked();
+    await expectRefused(claim(stale), "email_outbox_generation_check");
+    await canceled(sending);
+    await acknowledge(sending); // a previously claimed cancellation can still settle
     await claim(await enqueue(order, request, generation));
     const deleting = await enqueue(order, request, generation);
 
@@ -268,7 +306,8 @@ describeWithDatabase("transactional email", (t) => {
         recorded_at, recorded_at, recorded_at from deletion_sweeps where order_id = $1 and seq = 2`, [order, receiptId]);
     await blocked();
     await expectRefused(enqueue(order, request, generation), "email_outbox_request");
-    await expectRefused(claim(deleting), "email_outbox_request");
+    await canceled(stale);
+    await canceled(deleting);
     const final = { ...generation, ...proof, deletion_receipt_revision: 2 };
     await expectRefused(enqueue(order, receipt, { ...final, order_generation: 1 }), "email_outbox_generation_check");
     await expectRefused(enqueue(order, receipt, { ...final, template_refs: { line_number: 2 } }), "email_outbox_refs_check");
