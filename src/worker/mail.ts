@@ -111,10 +111,15 @@ class OrderMailOutbox implements MailOutboxPort, MailSuppressionPort {
         : error instanceof EmailValidationError || error instanceof MailInvalidError ? "render_refused" : "render_failed";
       // Nothing was sent by this claim, so what was known about the ones before it stays as it was.
       const final = ["wrong_key", "parcel_gone", "refund_gone", "deletion_gone"].includes(code) || claimedAtMs - row.createdAt.getTime() > MAX_MAIL_AGE_MS;
-      await this.outbox.settle({
+      const settled = await this.outbox.settle({
         id: row.id, leaseToken: row.leaseToken, lastErrorCode: code, uncertainSinceAt: previousUncertainSinceAt,
         ...(final ? { outcome: "failed" } : { outcome: "pending", nextAttemptAt: new Date(claimedAtMs + (code === "render_failed" ? MINUTE : HOUR)) }),
       });
+      if (!settled && code.endsWith("_gone")) {
+        // The order went on after the claim, which canceled the mail. That is no failure.
+        this.canceled.push({ mailId: row.id, reason: "erased_or_ineligible" });
+        return this.claimNext(nowMs, leaseMs);
+      }
       throw new NotRendered(code);
     }
   }

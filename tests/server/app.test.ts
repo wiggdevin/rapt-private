@@ -371,7 +371,7 @@ describeWithDatabase("Plane C deletions", (t) => {
   const remove = (body: unknown) => ask("orders/delete", body);
   const stateOf = async (orderId: string) => (await q("select deletion_state as s from order_fences where order_id = $1", orderId))[0].s;
   const audits = (orderId: string) => q("select action from audit_log where target_id = $1 and action = 'orders.delete'", orderId);
-  const nothing = { cardsThatStopPlaying: 0, unsentMail: [], printJobs: [], openDisputes: [], copiesElsewhere: [] };
+  const nothing = { openCheckout: false, activeCards: 0, deliveryAddress: true, qaDecisions: 0, paymentHolds: [], unsentMail: [], printJobs: [], openDisputes: [], copiesElsewhere: [] };
 
   it("shows what would be lost, and starts only once that was confirmed", async () => {
     const { job } = await seedPrintable(t.sql);
@@ -385,7 +385,7 @@ describeWithDatabase("Plane C deletions", (t) => {
     const look = await remove({ orderId });
     expect(look).toEqual({ status: 200, body: {
       result: "preview", state: "ACTIVE", confirm: expect.stringMatching(/^[0-9a-f]{64}$/),
-      wouldLose: { ...nothing, orderStatus: "paid", cardsThatStopPlaying: 1, printJobs: [{ id: job.id, vendor: "prodigi", status: "queued" }] },
+      wouldLose: { ...nothing, orderStatus: "paid", activeCards: 1, printJobs: [{ id: job.id, vendor: "prodigi", status: "queued" }] },
     } });
     expect(await remove({ orderId })).toEqual(look);
     expect(await stateOf(orderId)).toBe("ACTIVE");
@@ -399,11 +399,18 @@ describeWithDatabase("Plane C deletions", (t) => {
     expect(await stateOf(orderId)).toBe("ACTIVE");
     expect(await audits(orderId)).toEqual([]);
 
-    const started = await remove({ orderId, confirm: changed.body.confirm });
+    // Stripe's first word about a payment counts before it is booked, and booking it changes nothing.
+    await insert(t.sql, "pending_restrictions", { event_id: uid("evt"), stripe_charge_id: charge, hold: "dispute" });
+    const held = await remove({ orderId, confirm: changed.body.confirm });
+    expect(held).toMatchObject({ status: 409, body: { wouldLose: { paymentHolds: ["dispute"] } } });
+    await insert(t.sql, "payment_restrictions", { stripe_payment_intent_id: intent, hold: "dispute" });
+    expect((await remove({ orderId })).body.confirm).toBe(held.body.confirm);
+
+    const started = await remove({ orderId, confirm: held.body.confirm });
     expect(started).toMatchObject({ status: 200, body: { result: "started", state: "DELETING" } });
     const { startedAt, horizonExpiresAt } = started.body;
     expect(Date.parse(horizonExpiresAt) - Date.parse(startedAt)).toBeGreaterThanOrEqual(http.deps.config.maxGrantHorizonMs);
-    for (const confirm of [undefined, changed.body.confirm]) {
+    for (const confirm of [undefined, held.body.confirm]) {
       expect(await remove({ orderId, confirm })).toEqual({ status: 200, body: { ...started.body, result: "already" } });
     }
     expect(await audits(orderId)).toHaveLength(1);
@@ -420,10 +427,14 @@ describeWithDatabase("Plane C deletions", (t) => {
     expect((await remove({ orderId })).body.wouldLose).toMatchObject({
       unsentMail: [{ template: "order_confirmation", count: 1 }], copiesElsewhere: [{ kind: "ai_vendor", count: 1 }],
     });
+    const unpaid = await seedOrder(t.sql, { lines: 1, stripe_checkout_session_id: null });
+    expect((await remove({ orderId: unpaid })).body.wouldLose).toMatchObject({ openCheckout: false });
+    await q("update orders set stripe_checkout_session_id = $2 where id = $1", unpaid, uid("cs"));
+    expect((await remove({ orderId: unpaid })).body.wouldLose).toMatchObject({ openCheckout: true });
     const bare = uid("ord");
     await insert(t.sql, "order_fences", { order_id: bare });
     const { body } = await remove({ orderId: bare });
-    expect(body.wouldLose).toEqual({ ...nothing, orderStatus: null });
+    expect(body.wouldLose).toEqual({ ...nothing, orderStatus: null, deliveryAddress: false });
     expect((await remove({ orderId: bare, confirm: body.confirm })).body).toMatchObject({ result: "started" });
   });
 

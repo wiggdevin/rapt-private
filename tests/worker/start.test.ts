@@ -38,5 +38,5 @@ it("deletes media only with both the bucket and the ledger", () => {
   expect(deletionWorkOf({ media: null }, {})).toBeUndefined();
   expect(deletionWorkOf({ media }, {})).toBeUndefined();
   expect(deletionWorkOf({ media: null }, { deletions })).toBeUndefined();
-  expect(deletionWorkOf({ media }, { deletions })).toMatchObject({ append: deletions, media: expect.anything() });
+  expect(deletionWorkOf({ media }, { deletions })).toMatchObject({ append: deletions, bucket: { media: expect.anything(), sha256: expect.stringMatching(/^[0-9a-f]{64}$/) } });
 });

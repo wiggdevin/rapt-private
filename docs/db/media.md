@@ -62,8 +62,8 @@ cancellation or stale rejection. Those three states freeze the entire row.
 Keep non-PII operational metadata indefinitely, including after `DELETED`. Use opaque
 IDs, machine codes, digests and storage keys only. Never store media bytes, signed
 URLs, customer filenames or vendor payloads here. The deletion fence purges the
-bytes from object storage and verifies the swept prefixes. Mark each internal copy
-deleted once. A reference can recur only after its previous row is marked deleted.
+bytes from object storage and verifies the swept prefixes. The last clean sweep marks
+every internal copy of the order as deleted. Mark each one that goes earlier once. A reference can recur only after its previous row is marked deleted.
 
 For each external copy, register a unique `external_copy_id` in the existing
 [deletion store](deletion-store.md) first. The link must match the order and kind.

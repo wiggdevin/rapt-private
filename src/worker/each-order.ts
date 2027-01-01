@@ -3,7 +3,10 @@ import { JobFailure, type JobFacts } from "./runner.js";
 
 const IDS_IN_A_LINE = 50;
 
-/** Orders that failed in an earlier run, the one that has waited longest first. Kept in memory: after a restart all are new. */
+/**
+ * Orders that come after the new ones: they failed in an earlier run, or `work` put them here because they wait for something.
+ * The one that has waited longest first. Kept in memory: after a restart all are new.
+ */
 export class Retries {
   readonly ids = new Set<string>();
   first = false;

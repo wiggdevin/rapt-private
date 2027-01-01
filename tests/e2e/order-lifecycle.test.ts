@@ -249,9 +249,10 @@ describeWithDatabase("one order through Plane C", (t) => {
     const confirm = (copyId: string) => fence.confirmExternalDeletion({
       orderId, copyId, confirmedBy: "prodigi", evidenceRef: uid("confirmation"),
     });
-    // The print link that staff took counts as a copy of its own.
-    const [downloaded] = await rows("select copy_id from external_copies where order_id=$1 and kind='downloaded_print_composite'", orderId);
-    expect(await confirm(downloaded.copy_id)).toMatchObject({ status: "PROVISIONAL" });
+    // The print link and the print job that staff took count as copies of their own.
+    const others = await rows("select copy_id from external_copies where order_id=$1 and copy_id <> $2", orderId, copy.copyId);
+    expect(others).toHaveLength(2);
+    for (const { copy_id } of others) expect(await confirm(copy_id)).toMatchObject({ status: "PROVISIONAL" });
     const proof = await confirm(copy.copyId);
     if (proof?.status !== "FINAL") throw new Error("Missing final receipt");
     const receipt = () => mail("deletion_receipt", {

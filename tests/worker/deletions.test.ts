@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { AppendDeleteOrder } from "../../src/db/deletion-store.js";
-import { emailAddressHmac, PostgresDeletionRequests, PostgresDeletionStore, PostgresPrintStore } from "../../src/db/index.js";
+import { emailAddressHmac, PostgresDeletionRequests, PostgresDeletionStore, PostgresMailOutbox, PostgresPrintStore } from "../../src/db/index.js";
 import { PostgresDeletionWork } from "../../src/db/deletion-work.js";
 import { identityKeyOf } from "../../src/deletion/bucket-identity.js";
 import { DEFAULT_DELETION_HORIZON_LIMITS, effectiveHorizonMs, InMemoryMediaBucket, RaceFreeDeletionFence, type StoredMedia } from "../../src/deletion/fence.js";
@@ -47,7 +47,7 @@ describeWithDatabase("deletions", (t) => {
 
   const jobs = (extra: object = {}) => createWorkerJobs({
     database: t.database, restricting: {}, config: { emailHmacKey: KEY, callTimeoutMs: 1_000, livemode: false, sessionIdleMinutes: 30 },
-    deletions: { media, append: (...entry: Parameters<AppendDeleteOrder>) => append(...entry) }, ...extra,
+    deletions: { bucket: { media, sha256: sha256("bucket") }, append: (...entry: Parameters<AppendDeleteOrder>) => append(...entry) }, ...extra,
   } as unknown as Parameters<typeof createWorkerJobs>[0]);
   const job = () => jobs().find(({ name }) => name === "order-deletions")!;
   const run = () => job().run(QUIET);
@@ -309,20 +309,108 @@ describeWithDatabase("deletions", (t) => {
     for (const orderId of [gone, blocked]) expect(await mailOf(orderId)).toEqual([]);
   });
 
+  it("is no failed mail when the deletion went on between the claim and the text", async () => {
+    const orderId = await begun();
+    expect(await run()).toMatchObject({ started: 1, told: 1 });
+    const { claimNext } = PostgresMailOutbox.prototype;
+    const claim = vi.spyOn(PostgresMailOutbox.prototype, "claimNext").mockImplementationOnce(async function (this: PostgresMailOutbox, options) {
+      const claimed = await claimNext.call(this, options);
+      await pass(HORIZON);
+      await store().closeExternalCopies({ orderId, copies: [] });
+      const sweep = await store().beginSweep({ orderId, kind: "second" });
+      if (!sweep.ok) throw new Error(sweep.reason);
+      expect(await store().recordSweep({ orderId, seq: sweep.ticket.seq, leftovers: 0 })).toMatchObject({ ok: true });
+      return claimed;
+    });
+    try {
+      expect(await mailJob(t.database, KEY, { apiKey: `re_${"a".repeat(24)}`, replyTo: "help@example.test" }, {
+        forMs: 5_000, sleep: async () => {}, rateLimiter: { take: () => 0 }, fetch: async () => { throw new Error("Nothing may be sent"); },
+      }).run(QUIET)).toMatchObject({ canceled: [{ reason: "erased_or_ineligible" }] });
+    } finally {
+      claim.mockRestore();
+    }
+    expect(await mailOf(orderId)).toEqual([{ key: `deletion_request_received/${orderId}`, status: "canceled" }]);
+  });
+
   it("goes on through a dispute and with a job at the printer, whose copy stays open", async () => {
     const { job: print } = await seedPrintable(t.sql);
     const { orderId } = print;
     const queue = new PostgresPrintStore(t.database);
     await queue.enqueuePrintJob(print as never);
     expect(await queue.claimNextPrintJob({ leaseOwner: "worker", leaseMs: 60_000 })).toMatchObject({ id: print.id, status: "submitting" });
-    await q("insert into external_copies (order_id, copy_id, kind, registered_at) values ($1, $2, 'print_vendor', date_trunc('milliseconds', rapt_deletion_clock()))", orderId, print.id);
+    // Nobody wrote down that the sheet went out.
+    expect(await q("select 1 from external_copies where order_id = $1", orderId)).toEqual([]);
+    const look = await new PostgresDeletionRequests(t.database, HORIZON).request(orderId, undefined, hooks);
+    expect(look).toMatchObject({ wouldLose: { copiesElsewhere: [{ kind: "print_vendor", count: 1 }] } });
     await startedByOwner(orderId);
+    expect(await q("select copy_id, kind from external_copies where order_id = $1", orderId)).toEqual([{ copy_id: print.id, kind: "print_vendor" }]);
     expect(await run()).toMatchObject({ started: 1 });
     const [payment] = await q("select stripe_payment_intent_id as intent, stripe_charge_id as charge from payments where order_id = $1", orderId);
     await insert(t.sql, "payment_restrictions", { stripe_charge_id: payment.charge, hold: "dispute" });
     await pass(HORIZON);
     expect(await run()).toMatchObject({ finished: 1 });
     expect(await store().getReceipt(orderId)).toMatchObject({ status: "PROVISIONAL", horizonSatisfied: true, externalCopies: { print_vendor: "outstanding" } });
+  });
+
+  it("counts a sheet that somebody took before the job was canceled, and none that nobody took", async () => {
+    const queue = new PostgresPrintStore(t.database);
+    const [taken, waiting] = [(await seedPrintable(t.sql)).job, (await seedPrintable(t.sql)).job];
+    await queue.enqueuePrintJob(taken as never);
+    expect(await queue.claimNextPrintJob({ leaseOwner: "staff", leaseMs: 60_000 })).toMatchObject({ id: taken.id });
+    await q("update print_jobs set status = 'cancelled', lease_owner = null, lease_expires_at = null where id = $1", taken.id);
+    await queue.enqueuePrintJob(waiting as never);
+    for (const { orderId } of [taken, waiting]) await startedByOwner(orderId);
+    await run();
+    await pass(HORIZON);
+    await run();
+    expect(await store().getReceipt(taken.orderId)).toMatchObject({ status: "PROVISIONAL" });
+    expect(await store().getReceipt(waiting.orderId)).toMatchObject({ status: "FINAL" });
+  });
+
+  it("marks the copies in our own storage as deleted once the last sweep found nothing", async () => {
+    const orderId = await withMedia();
+    await insert(t.sql, "registered_media_copies", {
+      id: `copy-${orderId}`, order_id: orderId, order_generation: 1, location: "internal", reference: `orders/${orderId}/file.jpg`,
+    });
+    const deletedAt = async () => (await q("select deleted_at from registered_media_copies where order_id = $1", orderId))[0].deleted_at;
+    await startedByOwner(orderId);
+    await run();
+    expect(await deletedAt()).toBeNull();
+    await pass(HORIZON);
+    await run();
+    expect(await deletedAt()).not.toBeNull();
+  });
+
+  it("lets an order that waits take its turn behind the others", async () => {
+    const stuck = await withMedia();
+    await store().registerPromotion({ orderId: stuck, generation: 1, promotionId: "promotion-1", finalKey: `orders/${stuck}/late.jpg` });
+    await startedByOwner(stuck);
+    await pass(HORIZON);
+    const same = job();
+    await same.run(QUIET);
+    // In every second run one of those that wait comes first.
+    await same.run(QUIET);
+    const newcomer = await begun();
+    const order = new Set<string>();
+    const { getOrder } = PostgresDeletionStore.prototype;
+    const seen = vi.spyOn(PostgresDeletionStore.prototype, "getOrder").mockImplementation(function (this: PostgresDeletionStore, id) {
+      order.add(id);
+      return getOrder.call(this, id);
+    });
+    try {
+      expect(await same.run(QUIET)).toMatchObject({ started: 1, waiting: [{ orderId: stuck }] });
+    } finally {
+      seen.mockRestore();
+    }
+    expect([...order]).toEqual([newcomer, stuck]);
+  });
+
+  it("tells the buyers even when the sweeps used up the run", async () => {
+    await begun();
+    expect(await jobs({ drainForMs: 300, deletions: { bucket: { media, sha256: sha256("bucket") }, append: async (...entry: Parameters<AppendDeleteOrder>) => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return append(...entry);
+    } } }).find(({ name }) => name === "order-deletions")!.run(QUIET)).toMatchObject({ told: 1 });
   });
 
   it("leaves the other jobs working in a database that has no place for the bucket yet", async () => {

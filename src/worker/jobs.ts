@@ -215,7 +215,7 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
   if (cards?.print) {
     // Files of an order that nobody can delete must not be written.
     if (!deletions) throw new ServerConfigError("Printing needs the deletions: the media bucket, and the ledger's DELETE_ORDER");
-    cards = { ...cards, print: { ...cards.print, files: identifiedFiles(cards.print.files, readIdentity) } };
+    cards = { ...cards, print: { ...cards.print, files: identifiedFiles(cards.print.files, deletions.bucket, readIdentity) } };
   }
   return [
     ...LANES.map((lane) => drainJob(processor, lane, forMs)),
@@ -224,7 +224,7 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
     ...(deps.mail ? [mailJob(deps.database, deps.config.emailHmacKey, deps.mail, { forMs })] : []),
     staleMailJob(deps.database, deps.config.emailHmacKey, forMs),
     refundsJob(deps.database, deps.config.emailHmacKey, forMs),
-    ...(deletions ? [deletionsJob(deps.database, deps.config, { ...deletions, media: new IdentifiedMediaBucket(deletions.media, readIdentity) }, forMs, describeError)] : []),
+    ...(deletions ? [deletionsJob(deps.database, deps.config, { media: new IdentifiedMediaBucket(deletions.bucket, readIdentity), append: deletions.append }, forMs, describeError)] : []),
     abandonedJob(deps.database, forMs),
     {
       name: "sign-in-cleanup", everyMs: HOUR, overdueAfterMs: 3 * HOUR,

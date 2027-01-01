@@ -32,6 +32,7 @@ import {
   deletionIncidents,
   deletionReceiptRevisions,
   deletionSweeps,
+  registeredMediaCopies,
   externalCopies,
   mediaPromotions,
   orderFences,
@@ -319,6 +320,9 @@ export class PostgresDeletionStore implements DurableDeletionStore {
         return { ok: true, receipt };
       }
       if (fence.deletionState !== "DELETED") await updateFence(tx, orderId, { deletionState: "DELETED" });
+      // All of them were under what this sweep found empty. The database gives the time.
+      await tx.update(registeredMediaCopies).set({ deletedAt: clock })
+        .where(and(eq(registeredMediaCopies.orderId, orderId), eq(registeredMediaCopies.location, "internal"), isNull(registeredMediaCopies.deletedAt)));
       return { ok: true, receipt: await reviseReceipt(order, receipt, copies, null, "clean") };
     });
   }
@@ -378,6 +382,11 @@ export async function startDeletion({ tx, fence, inFlight, nowMs }: LockedOrder,
   const { orderId } = fence;
   if (fence.deletionState === "DELETED") return orderOf(fence, inFlight);
   const isStart = fence.deletionState === "ACTIVE";
+  // Who took a print job may have its sheet, whatever became of the job. A job is taken only for an ACTIVE order, so after
+  // this none can follow.
+  if (isStart) await tx.execute(sql`insert into external_copies (copy_id, order_id, kind, registered_at)
+    select id, order_id, 'print_vendor', ${new Date(nowMs)} from print_jobs where order_id = ${orderId} and attempts > 0
+    on conflict (copy_id) do nothing`);
   // The database dates the start with the moment of this write, and moves this horizon with it.
   const started = isStart
     ? await updateFence(tx, orderId, {

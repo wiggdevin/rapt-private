@@ -102,6 +102,10 @@ function supportsStorage(version: unknown) {
 export const r2MediaBucket = ({ accountId, bucket, credentials }: R2Location): MediaBucket =>
   new S3MediaBucket({ host: r2Host(accountId), region: R2_REGION, bucket, credentials });
 
+/** What the database keeps of the address of its bucket. */
+export const bucketSha256Of = ({ accountId, bucket }: Pick<R2Location, "accountId" | "bucket">): string =>
+  createHash("sha256").update(`https://${r2Host(accountId)}/${assertBucketName(bucket)}/`).digest("hex");
+
 export class S3MediaBucket implements MediaBucket {
   readonly #keepsVersions: boolean;
   readonly #keyPrefix: string;

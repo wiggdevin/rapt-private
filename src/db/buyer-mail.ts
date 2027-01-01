@@ -16,7 +16,7 @@ export interface Told {
   told: number;
   /** Everything that was looked at. */
   seen: string[];
-  /** Those of a blocked address, which will not change. */
+  /** Those of a blocked address or an erased buyer, which will not change. */
   blocked: string[];
   /** How many mails were refused. */
   notTold: number;
@@ -29,7 +29,7 @@ export async function queueBuyerMail(outbox: PostgresMailOutbox, due: readonly D
     try {
       const answer = await outbox.enqueue({ ...mail, id: newId("mail") });
       if (answer === "created") result.told++;
-      if (answer === "suppressed") result.blocked.push(about);
+      if (answer === "suppressed" || answer === "erased") result.blocked.push(about);
     } catch (error) {
       const { sqlState, constraint } = safeDbError(error);
       if (movedOn.has(constraint ?? "")) continue;
