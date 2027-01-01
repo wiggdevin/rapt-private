@@ -23,6 +23,13 @@ describeWithDatabase("artwork that waits for a person", (t) => {
   const events = async (id: string) => (await q("select kind from qa_review_events where exception_id = $1 order by sequence", id)).map(({ kind }) => kind);
   const audits = (orderId: string) => q("select action, actor_role, target_type, details from audit_log where target_id = $1 and action like 'artwork.%' order by id", orderId);
   const seed = (over?: Parameters<typeof seedReview>[2]) => seedReview(t.sql, http.deps.database, over);
+  /** One more card in the order of this one. */
+  const addCard = async (like: string, status = "active") => {
+    const [card] = await q("select * from card_entitlements where copy_id = $1", like);
+    const copyId = uid("copy");
+    await insert(t.sql, "card_entitlements", { ...card, copy_id: copyId, status, secret_hmac_hex: sha256(copyId) });
+    return copyId;
+  };
   const asOwner = async (...statements: string[]) => {
     await q("set session_replication_role = replica");
     try {
@@ -87,7 +94,7 @@ describeWithDatabase("artwork that waits for a person", (t) => {
     const entry = { actor_role: "operator", target_type: "order" };
     const claimed = { ...entry, action: "artwork.review_claim", details: { copy_id: copyId } };
     expect(await audits(orderId)).toEqual([claimed, claimed, { ...entry, action: "artwork.review_resolve", details: { copy_id: copyId, decision: "approve" } }]);
-    // The audit log stays when the order is deleted, and the hash of the file does not.
+    // The audit log stays when the order is deleted, and the review does not.
     expect(await q("select 1 from audit_log a where strpos(a::text, $1) > 0 or strpos(a::text, $2) > 0", id, file)).toEqual([]);
   });
 
@@ -136,8 +143,17 @@ describeWithDatabase("artwork that waits for a person", (t) => {
     await q("update card_entitlements set status = 'withdrawn' where copy_id = $1", withdrawn.copyId);
     const canceled = await seed();
     await q("update orders set status = 'canceled' where id = $1", canceled.orderId);
+    const edition = await seed();
+    await q("update edition_pointers set status = 'withdrawn' where edition_id = (select edition_id from card_entitlements where copy_id = $1)", edition.copyId);
+    // Another card of the same order is off, and nothing of an order is printed without the rest.
+    const sibling = await seed();
+    await asOwner(`update order_items set quantity = 2 where order_id = '${sibling.orderId}'`);
+    await addCard(sibling.copyId, "withdrawn");
+    const early = await seed();
+    await asOwner(`update order_items set quantity = 2 where order_id = '${early.orderId}'`);
+    await addCard(early.copyId, "pending_durable");
     expect(await list()).toEqual([]);
-    for (const { id, orderId } of [held, withdrawn, canceled]) {
+    for (const { id, orderId } of [held, withdrawn, canceled, edition, sibling, early]) {
       expect(await claim(id)).toEqual({ status: 403, body: { error: "media_refused" } });
       expect(await rowOf(id)).toMatchObject({ status: "open" });
       expect(await events(id)).toEqual(["queued"]);
@@ -148,6 +164,8 @@ describeWithDatabase("artwork that waits for a person", (t) => {
     expect(await list()).toMatchObject([{ id: shipped.id }]);
     await asOwner(`update orders set status = 'shipped' where id = '${shipped.orderId}'`);
     expect(await list()).toEqual([]);
+    expect((await claim(shipped.id)).status).toBe(404);
+    expect(await rowOf(shipped.id)).toMatchObject({ status: "open" });
     // The file goes with the order.
     const deleted = await seed();
     await claim(deleted.id);
@@ -166,10 +184,9 @@ describeWithDatabase("artwork that waits for a person", (t) => {
 
     const model = (await q("select d.*, a.recipe from qa_decisions d join print_artworks a on a.content_sha256 = d.asset_sha256 where d.order_id = $1", first.orderId))[0];
     const { orderId } = first;
-    const [card] = await q("select * from card_entitlements where copy_id = $1", first.copyId);
+    await asOwner(`update order_items set quantity = 52 where order_id = '${orderId}'`);
     for (let n = 0; n < 51; n++) {
-      const copyId = uid("copy");
-      await insert(t.sql, "card_entitlements", { ...card, copy_id: copyId, secret_hmac_hex: sha256(copyId) });
+      const copyId = await addCard(first.copyId);
       const key = { orderId, orderGeneration: 1, assetSha256: sha256(copyId) };
       await insert(t.sql, "print_artworks", { copy_id: copyId, revision: 1, order_id: orderId, order_generation: 1, content_sha256: key.assetSha256, placement: "{}", recipe: model.recipe });
       await q(`insert into qa_decisions select (jsonb_populate_record(d, jsonb_build_object('decision_id', $1::text, 'asset_sha256', $2::text))).* from qa_decisions d where d.decision_id = $3`,
@@ -200,6 +217,23 @@ describeWithDatabase("artwork that waits for a person", (t) => {
     await failing(() => resolve(id, "approve"));
     expect(await rowOf(id)).toMatchObject({ status: "claimed" });
     expect(await audits(orderId)).toHaveLength(1);
+  });
+
+  it("does not claim a drawing that was replaced, or an order that was printed, before the order was locked", async () => {
+    const reviews = new PostgresArtworkReviews(http.deps.database);
+    const after = vi.fn();
+    for (const change of [
+      (one: Awaited<ReturnType<typeof seed>>) => insert(t.sql, "print_artworks", {
+        copy_id: one.copyId, revision: 2, order_id: one.orderId, order_generation: 1, content_sha256: sha256(uid("file")), placement: "{}", recipe: sha256("new"),
+      }),
+      (one: Awaited<ReturnType<typeof seed>>) => asOwner(`update orders set status = 'printing' where id = '${one.orderId}'`),
+    ]) {
+      const one = await seed();
+      const before = async () => { await change(one); return "link"; };
+      expect(await reviews.claim(one.id, "reviewer", { authorize: async () => {}, before, after })).toBeNull();
+      expect(await rowOf(one.id)).toMatchObject({ status: "open" });
+    }
+    expect(after).not.toHaveBeenCalled();
   });
 
   it("neither tells nor changes anything when access ended after the request came in", async () => {

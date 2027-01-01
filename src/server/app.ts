@@ -254,7 +254,7 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
         const { id, resolution } = await input(request, resolveReviewInput);
         const result = await new PostgresArtworkReviews(database).resolve(id, person.userId, resolution, {
           authorize,
-          // Without the id of the review: it is made from the hash of the file, which goes when the order is deleted.
+          // Without the id of the review: it is made from the hash of the file. A deletion removes the review, and the log stays.
           after: (tx, { orderId, copyId }) => writeAudit(tx, {
             action, actor, outcome: "allowed", target: { type: "order", id: orderId }, details: { copy_id: copyId, decision: resolution },
           }),

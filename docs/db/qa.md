@@ -52,8 +52,12 @@ transaction it checks who asks, changes the queue and writes the audit entry, so
 - It knows only the last drawing of each card. What waits about an earlier one is not shown, and gives 404.
 - A claim checks with `rapt_media_check` that the order may print, before it takes the review. That is also the order in
   which a deletion locks them. A refusal leaves the review open.
+- A decision is about the picture, so it is taken even if the order was refunded since the claim. Before it queues a print
+  job, the worker checks again, with the order locked, that it may print.
+- The link of a claim is for looking, like the one of `/api/staff/media/playback`, and is not listed as a copy outside our storage.
+  Only a print link is, because that one is there to take the file away. A reviewer must not keep the file.
 - The audit entry names the order, the card and the decision. It leaves out the id of the review, which is made from the
-  hash of the file: the log stays when the order is deleted, and the hash does not.
+  hash of the file: a deletion removes the review, and the log stays. (`print_artworks` is `append_only` and keeps the hash.)
 - Photos of customers (`customer_image`) are not shown yet. Nothing queues any.
 
 ## Deletion

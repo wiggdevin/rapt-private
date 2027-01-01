@@ -2,7 +2,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import type { ArtworkPlacement } from "../cards/artwork.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { DatabaseUsageError } from "./errors.js";
-import { allOn, nextOrders, obstacle, paymentStands, personalized, unqueued, type WhichOrders } from "./order-steps.js";
+import { allOn, mayPrint, nextOrders, personalized, unqueued, type WhichOrders } from "./order-steps.js";
 import { PostgresPrintStore } from "./print-store.js";
 import { cardEntitlements as cards, editionPointers as editions, printArtworks as artworks, type printJobs } from "./schema.js";
 
@@ -115,8 +115,7 @@ export class PostgresArtworkStore {
       // The same locks as a new revision and another worker that queues. What follows sees what those committed.
       await tx.execute(sql`select 1 from orders where id = ${orderId} for no key update`);
       await tx.execute(sql`select 1 from order_fences where order_id = ${orderId} for update`);
-      const due = await tx.execute(sql`select 1 from orders o where o.id = ${orderId} and o.status = 'generating' and ${allOn}
-        and (${obstacle}) is null and ${paymentStands}`);
+      const due = await tx.execute(sql`select 1 from orders o where o.id = ${orderId} and ${mayPrint}`);
       const cards = due.rows.length > 0 ? await this.cardsToPrint(orderId, tx) : [];
       const [first] = cards;
       if (!first || cards.some(({ state }) => state !== "approved") || basis(cards) !== basis(checked)) return 0;

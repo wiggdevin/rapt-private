@@ -2,7 +2,7 @@ import { sql, type SQL } from "drizzle-orm";
 import type { QaResolution } from "../qa/ports.js";
 import { QA_REASONS, type QaReasonCode } from "../qa/reasons.js";
 import type { PlaneCDatabase, PlaneCQueryable, PlaneCTransaction } from "./client.js";
-import { paymentStands } from "./order-steps.js";
+import { mayPrint } from "./order-steps.js";
 import { PostgresExceptionQueue } from "./qa-store.js";
 
 /** The artwork of one card that waits for a person. */
@@ -70,24 +70,30 @@ export class PostgresArtworkReviews {
   list(reviewerId: string, { orderId, after }: { orderId?: string; after?: string }, authorize: Step): Promise<ArtworkReview[]> {
     return this.database.withTransaction(async (tx) => {
       await authorize(tx);
-      const found = await rows(tx, sql`e.status in ('open', 'claimed') and o.status = 'generating' and c.status = 'active'
+      const found = await rows(tx, sql`e.status in ('open', 'claimed') and ${mayPrint}
         and ${orderId === undefined ? sql`true` : sql`d.order_id = ${orderId}`}
         and ${after === undefined ? sql`true` : sql`coalesce((e.created_at, e.exception_id) >
           (select l.created_at, l.exception_id from qa_exceptions l where l.exception_id = ${after}), true)`}
-        and ${paymentStands} order by e.created_at, e.exception_id limit ${PAGE}`);
+        order by e.created_at, e.exception_id limit ${PAGE}`);
       return found.map((row) => reviewOf(row, reviewerId));
     });
   }
 
-  /** Whoever claims it has 15 minutes, and claiming again starts them anew. Null if there is no such review. */
+  /**
+   * Whoever claims it has 15 minutes, and claiming again starts them anew. Null if there is no such review. `before` locks the order
+   * and refuses one that may not print.
+   */
   claim<T>(id: string, reviewerId: string, { authorize, before, after }: {
     authorize: Step; before: StepFor<T | null>; after: StepFor<void>;
   }): Promise<{ review: ArtworkReview; link: T } | null> {
     return this.database.withTransaction(async (tx) => {
       await authorize(tx);
-      const review = await this.one(tx, id, reviewerId);
-      const link = review && await before(tx, review);
-      if (!review || !link) return null;
+      const [found] = await rows(tx, sql`e.exception_id = ${id}`);
+      const link = found && await before(tx, reviewOf(found, reviewerId));
+      // Until the order was locked it could be printed, or the card drawn again.
+      const [row] = link ? await rows(tx, sql`e.exception_id = ${id} and ${mayPrint}`) : [];
+      if (!row || !link) return null;
+      const review = reviewOf(row, reviewerId);
       const { claimExpiresAt } = await this.queue.claim(id, reviewerId, tx);
       await after(tx, review);
       return { review: { ...review, claim: { mine: true, until: claimExpiresAt! } }, link };
@@ -109,10 +115,5 @@ export class PostgresArtworkReviews {
       await after(tx, reviewOf(row, reviewerId));
       return "resolved";
     });
-  }
-
-  private async one(tx: PlaneCTransaction, id: string, reviewerId: string): Promise<ArtworkReview | null> {
-    const [row] = await rows(tx, sql`e.exception_id = ${id}`);
-    return row ? reviewOf(row, reviewerId) : null;
   }
 }
