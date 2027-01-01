@@ -214,7 +214,7 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
   it("sends the order to the printer, and draws the cards again if the settings change before that", async () => {
     const sent: PrintOrder[] = [];
     const vendor: PrintVendorPort = {
-      version: "printer-1", lookup: async () => null, cancel: async () => "cancelled",
+      version: "printer-1", lookup: async () => null, cancel: async () => "cancelled", follow: () => Promise.reject(new Error("not in this test")),
       submit: async (one) => { sent.push(one); return { vendorOrderId: uid("vendor"), canceled: false }; },
     };
     const printer = { vendor, links: { sign: async ({ filename }: { filename: string }) => ({ method: "GET" as const, url: `https://files.example.test/${filename}`, expiresAtMs: 0 }) } };
