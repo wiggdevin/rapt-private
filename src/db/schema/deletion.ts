@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { bigint, boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
 import { DEFAULT_DELETION_HORIZON_LIMITS, type DeletionHorizonLimits } from "../../deletion/horizon.js";
 import { EXTERNAL_COPY_KINDS, type ExternalCopyStatus, type OrderDeletionState, type SweepResultRefusal } from "../../deletion/ports.js";
-import { createdAtColumn, hex64, oneOf, pathSafeId, reasonCode, tstzMs, usableTimes } from "./columns.js";
+import { createdAtColumn, hex64, oneOf, pathSafeId, reasonCode, tstz, tstzMs, usableTimes } from "./columns.js";
 
 const STATES = ["ACTIVE", "DELETING", "DELETED"] as const satisfies OrderDeletionState[];
 
@@ -235,6 +235,27 @@ export const deletionSweeps = pgTable(
     check("deletion_sweeps_result_check", sql`num_nonnulls(recorded_at, leftovers, confirmed_copies) in (0, 3) and leftovers >= 0`),
     check("deletion_sweeps_refusal_check", sql`refusal is null or (leftovers is not distinct from 0 and ${oneOf("refusal", RESULT_REFUSALS)})`),
     check("deletion_sweeps_times_check", usableTimes("horizon_expires_at", "began_at", "recorded_at")),
+  ],
+);
+
+/**
+ * Append-only. A person found out why media turned up again after a deletion. `finding` is how many sweeps
+ * had left media by then, so the next finding needs a review of its own, whichever sweep records it.
+ */
+export const deletionReviews = pgTable(
+  "deletion_reviews",
+  {
+    orderId: text("order_id").notNull().references(() => orderFences.orderId),
+    finding: integer("finding").notNull(),
+    reviewedBy: text("reviewed_by").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    reviewedAt: tstz("reviewed_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orderId, t.finding] }),
+    check("deletion_reviews_reviewed_by_check", reasonCode("reviewed_by")),
+    check("deletion_reviews_evidence_check", reasonCode("evidence_ref")),
+    check("deletion_reviews_times_check", usableTimes("reviewed_at")),
   ],
 );
 

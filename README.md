@@ -53,6 +53,10 @@ as a ticket, and never holds it. That is final too. Ask for the
 proof only when the list says `DELETED`: until then a link could give the file out once more, and the answer is 409 with
 `deletion_not_finished`.
 
+If media turned up again after a deletion, that list has a `finding` with an `id`, and the receipt stays open. Once you know why,
+`POST /api/staff/orders/findings/review` takes `{ "orderId", "finding", "evidenceRef" }`, for owners only. The worker then looks
+at the storage again. The answer is 409 with `no_finding` if there is none, or a newer one.
+
 Owners and operators may sign links and claim (`POST /api/staff/print-jobs/next`) or cancel print
 jobs. The jobs of `prodigi` are not handed out, because the worker sends those. Cancellation takes `id`, returns `previousStatus` and `vendorCancellationNeeded` when a job
 was active beyond `queued`, and does not itself cancel a vendor order. Only owners can erase by
@@ -82,6 +86,8 @@ clock. It never overlaps itself, and one that fails or hangs does not hold up th
 | `mail-expire` | 1 h | 3 h | Cancels mail that nobody sent for 8 days, also without `RESEND_API_KEY`, because each row holds an address |
 | `orders-refunded` | 1 min | 15 min | Ends [orders whose payment went back](docs/db/payments.md#after-a-refund) and queues a mail for each refund |
 | `order-deletions` | 1 min | 15 min | Carries on the [deletions that the owner started](docs/deletion/fence.md#who-calls-the-steps) and queues their mails. Only with the media bucket, and when [started with the ledger](#with-the-ledger) |
+| `deletion-orphans` | 1 day | 3 days | Lists all media and removes what [turned up after a deletion](docs/deletion/fence.md#media-that-turns-up-later). Under the same conditions |
+| `deletions-watch` | 1 h | 3 h | Names the [deletions that need a person](docs/deletion/fence.md#what-needs-a-person), from the database alone |
 | `orders-abandoned` | 1 h | 3 h | Cancels [shop orders that nobody paid](docs/db/orders.md) for 15 days |
 | `orders-waiting` | 1 h | 3 h | Names the paid orders that stand still for over 15 minutes, and why |
 
@@ -115,7 +121,7 @@ started deletion waits with its media still there. The worker refuses to print w
 
 - **Health.** `GET /health` answers 200, or 503 while a job is overdue, with the state of each job. Point the
   host's check at it and alert on 503.
-- **Log.** One JSON line per run that did something or failed, with ids, counts and fixed codes only. Alert on
+- **Log.** One JSON line per run that did something or failed, with ids, counts and fixed codes only. Alert on `"alert": true`,
   `needsReview`, `stuck`, `lostFrom`, `waiting`, `notSent`, `leaseLost`, `notStored`, and on `ok: false` with a high `failuresInARow`.
 - **Two at once.** Safe, for example during a deploy. They share the inbox and the sweep's cursor.
 - **Stopping.** On SIGTERM or SIGINT it starts nothing more and gives running jobs 30 seconds. It exits with 1

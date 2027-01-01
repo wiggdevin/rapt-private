@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { isSendableDeletionReceipt, summarizeExternalCopies } from "../deletion/receipts.js";
 import { toDeletionReceiptInput, type DeletionReceiptInput, type DeletionRequestReceivedInput } from "../emails/index.js";
 import { queueBuyerMail, type Told } from "./buyer-mail.js";
@@ -10,6 +10,9 @@ import { customers, deletionReceiptRevisions, externalCopies, orderFences, order
 
 const AT_ONCE = 100;
 
+/** How many sweeps of the order left media. While a receipt has no verification time, this is the id of the last finding. */
+export const findingsOf = (orderId: SQL) => sql`(select count(*)::integer from deletion_sweeps w where w.order_id = ${orderId} and w.leftovers > 0)`;
+
 /** Which deletions can go on, and which buyers have not heard of theirs. */
 export class PostgresDeletionWork {
   private readonly mail: PostgresMailOutbox;
@@ -20,7 +23,7 @@ export class PostgresDeletionWork {
 
   /**
    * Deletions with a step that need not wait for the horizon, or whose horizon has passed, and finished ones whose copies
-   * elsewhere have all been confirmed since. The oldest first. Not one where media turned up again: a person looks first.
+   * elsewhere have all been confirmed since. The oldest first. Where media turned up again, a person looks first.
    */
   async due({ without = [], only, limit = 20 }: WhichOrders): Promise<string[]> {
     const wanted = only === undefined ? sql`f.order_id <> all(${sql.param([...without])}::text[])` : sql`f.order_id = ${only}`;
@@ -28,9 +31,10 @@ export class PostgresDeletionWork {
       where ${wanted} and ((f.deletion_state = 'DELETING' and (f.durable_delete_recorded_at is null or f.first_sweep_done_at is null
           or f.external_copies_closed_at is null or f.horizon_expires_at <= rapt_deletion_clock()))
         or (f.deletion_state = 'DELETED' and exists (select 1 from deletion_receipt_revisions r where r.order_id = f.order_id
-            and r.status = 'PROVISIONAL' and r.internal_prefix_empty_verified_at is not null
-            and not exists (select 1 from deletion_receipt_revisions n where n.order_id = r.order_id and n.revision > r.revision))
-          and not exists (select 1 from external_copies c where c.order_id = f.order_id and c.confirmed_at is null)))
+            and r.status = 'PROVISIONAL' and not exists (select 1 from deletion_receipt_revisions n where n.order_id = r.order_id and n.revision > r.revision)
+            and case when r.internal_prefix_empty_verified_at is null
+              then exists (select 1 from deletion_reviews v where v.order_id = f.order_id and v.finding = ${findingsOf(sql`f.order_id`)})
+              else not exists (select 1 from external_copies c where c.order_id = f.order_id and c.confirmed_at is null) end)))
       order by f.deletion_started_at, f.order_id limit ${limit}`);
     return rows.map(({ id }) => id);
   }

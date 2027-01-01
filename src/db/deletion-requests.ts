@@ -3,7 +3,8 @@ import { eq, sql } from "drizzle-orm";
 import type { DeletionReceiptRecord, ExternalCopyKind, ExternalCopyRecord, OrderDeletionState } from "../deletion/ports.js";
 import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { confirmCopy, lockOrder, readCopies, readReceipt, sheetMayBeOut, startDeletion } from "./deletion-store.js";
-import { orderFences } from "./schema.js";
+import { findingsOf } from "./deletion-work.js";
+import { deletionReviews, orderFences } from "./schema.js";
 
 /** What the owner has to know before the media of an order is gone for good. Ids, codes and numbers only. */
 export type DeletionConsequences = {
@@ -49,7 +50,12 @@ export interface CopiesOfOrder {
   /** Null before a deletion. */
   receipt: DeletionReceiptRecord["status"] | null;
   copies: CopyElsewhere[];
+  /** Media turned up after the deletion had ended, and the receipt stays open until somebody says why. */
+  finding: { id: number; foundAt: string; reviewed: boolean } | null;
 }
+
+/** `no_finding`: none, or another one than that. Look again. */
+export type FindingReviewed = { result: "reviewed" | "already" | "no_finding" };
 
 /** `deletion_not_finished`: a print link that is out may still work, or a file may still come late. */
 export type CopyConfirmed = { result: "confirmed" | "already"; copy: CopyElsewhere } | { result: "deletion_not_finished" };
@@ -105,7 +111,32 @@ export class PostgresDeletionRequests {
       const [fence] = await tx.select({ deletionState: orderFences.deletionState }).from(orderFences).where(eq(orderFences.orderId, orderId)).for("share");
       if (!fence) return null;
       const copies = (await readCopies(tx, orderId)).sort((a, b) => a.registeredAtMs - b.registeredAtMs || (a.copyId < b.copyId ? -1 : 1));
-      return { state: fence.deletionState, receipt: (await readReceipt(tx, orderId))?.status ?? null, copies: copies.map(copyElsewhere) };
+      const receipt = await readReceipt(tx, orderId);
+      const isFinding = fence.deletionState === "DELETED" && receipt?.internalPrefixEmptyVerifiedAt === null;
+      const finding = isFinding ? await lastFinding(tx, orderId) : null;
+      return { state: fence.deletionState, receipt: receipt?.status ?? null, copies: copies.map(copyElsewhere), finding };
+    });
+  }
+
+  /**
+   * Stores that a person knows why media turned up again. `finding` is the one that they saw. The worker then looks at our
+   * own storage again and goes on with the receipt. Null for an unknown order.
+   */
+  async reviewFinding(
+    { orderId, finding, reviewedBy, evidenceRef }: { orderId: string; finding: number; reviewedBy: string; evidenceRef: string },
+    { authorize, onReview }: Pick<DeletionRequestHooks, "authorize"> & { onReview: (tx: PlaneCTransaction) => Promise<void> },
+  ): Promise<FindingReviewed | null> {
+    return this.database.withTransaction(async (tx) => {
+      await authorize(tx);
+      const { fence } = await lockOrder(tx, orderId);
+      if (!fence) return null;
+      if (fence.deletionState !== "DELETED" || (await readReceipt(tx, orderId))?.internalPrefixEmptyVerifiedAt !== null) return { result: "no_finding" };
+      const last = await lastFinding(tx, orderId);
+      if (last.id !== finding) return { result: "no_finding" };
+      if (last.reviewed) return { result: "already" };
+      await tx.insert(deletionReviews).values({ orderId, finding, reviewedBy, evidenceRef });
+      await onReview(tx);
+      return { result: "reviewed" };
     });
   }
 
@@ -129,6 +160,14 @@ export class PostgresDeletionRequests {
       return { result: confirmed.isNew ? "confirmed" : "already", copy: copyElsewhere(confirmed.copy) };
     });
   }
+}
+
+async function lastFinding(tx: PlaneCTransaction, orderId: string): Promise<{ id: number; foundAt: string; reviewed: boolean }> {
+  const { rows: [row] } = await tx.execute<{ id: number; foundAtMs: number; reviewed: boolean }>(sql`select f.id,
+      (select extract(epoch from max(w.recorded_at)) * 1000 from deletion_sweeps w where w.order_id = ${orderId} and w.leftovers > 0)::float8 as "foundAtMs",
+      exists (select 1 from deletion_reviews v where v.order_id = ${orderId} and v.finding = f.id) as reviewed
+    from (select ${findingsOf(sql`${orderId}`)} as id) f`);
+  return { id: row!.id, foundAt: new Date(row!.foundAtMs).toISOString(), reviewed: row!.reviewed };
 }
 
 /** One statement, and every list in a fixed order: the same facts always give the same digest. */

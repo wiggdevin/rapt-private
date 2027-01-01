@@ -27,6 +27,7 @@ export const STAFF_ROUTES = [
   { method: "POST", path: "/api/staff/orders/delete", action: "orders.delete" },
   { method: "POST", path: "/api/staff/orders/copies", action: "orders.copies" },
   { method: "POST", path: "/api/staff/orders/copies/confirm", action: "orders.copy_confirm" },
+  { method: "POST", path: "/api/staff/orders/findings/review", action: "orders.finding_review" },
   { method: "POST", path: "/api/staff/orders/erase", action: "orders.erase" },
   { method: "POST", path: "/api/staff/print-jobs/next", action: "print.claim" },
   { method: "POST", path: "/api/staff/print-jobs/cancel", action: "print.cancel" },
@@ -56,6 +57,8 @@ const deleteInput = z.strictObject({ orderId: OrderIdSchema, confirm: z.string()
 const copiesInput = z.strictObject({ orderId: OrderIdSchema });
 /** A reference to the proof, such as a ticket or a message id. Never the proof itself: that may name people. */
 const confirmCopyInput = z.strictObject({ orderId: OrderIdSchema, copyId: id, evidenceRef: id.max(120) });
+/** `finding` is the id that the list of copies gave. */
+const reviewInput = z.strictObject({ orderId: OrderIdSchema, finding: z.number().int().positive().max(2 ** 31 - 1), evidenceRef: id.max(120) });
 const eraseInput = z.strictObject({ customerId: id });
 const cancelInput = z.strictObject({ id });
 
@@ -189,6 +192,14 @@ function staffHandler({ database, auth, config }: PlaneCDeps, action: typeof STA
         });
         if (!answer) return notFound();
         return answer.result === "deletion_not_finished" ? json({ error: answer.result }, 409) : json(answer);
+      }
+      case "orders.finding_review": {
+        const review = await input(request, reviewInput);
+        const answer = await new PostgresDeletionRequests(database, horizonMs).reviewFinding({ ...review, reviewedBy: person.userId }, {
+          authorize, onReview: (tx) => writeAudit(tx, { action, actor, outcome: "allowed", target: { type: "order", id: review.orderId } }),
+        });
+        if (!answer) return notFound();
+        return answer.result === "no_finding" ? json({ error: answer.result }, 409) : json(answer);
       }
       case "orders.erase": {
         const { customerId } = await input(request, eraseInput);

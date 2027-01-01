@@ -782,6 +782,13 @@ describe("the orphan scan", () => {
     expect(await everything()).toEqual(["staging//x", "tmp/not an id/x"]);
   });
 
+  it("reports a file beside the folders, also with the name of a finished order", async () => {
+    await deletedOrder();
+    await media.putObject("orders/ord-1", "x");
+    expect(await fence.scanForOrphans()).toEqual({ cleaned: [], failed: [], unclear: [], unknownOrders: ["orders/ord-1"] });
+    expect(await everything()).toEqual(["orders/ord-1"]);
+  });
+
   it("does not take an empty second listing for an answer", async () => {
     await deletedOrder();
     const receipts = await store.listReceiptRevisions(ORDER);

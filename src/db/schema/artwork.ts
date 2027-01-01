@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
+import { check, index, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
 import type { ArtworkPlacement } from "../../cards/artwork.js";
 import { cardEntitlements } from "./cards.js";
 import { createdAtColumn, hex64 } from "./columns.js";
@@ -27,6 +27,7 @@ export const printArtworks = pgTable(
     primaryKey({ columns: [t.copyId, t.revision] }),
     // One file belongs to one card, as in `print_job_items`.
     unique("print_artworks_content_key").on(t.contentSha256),
+    index("print_artworks_order_idx").on(t.orderId),
     // So a mistake cannot draw the same card forever.
     check("print_artworks_revision_check", sql`revision between 1 and 100`),
     check("print_artworks_content_check", hex64("content_sha256")),

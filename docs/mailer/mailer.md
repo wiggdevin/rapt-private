@@ -188,7 +188,7 @@ Compared with the versions in the earlier, unmerged pull request:
 
 | Before | Now |
 |---|---|
-| `MailSuppressionPort.isSuppressed(address)` | `whileNotSuppressed(address, start)`, and `start` is synchronous. The in-memory class still has `isSuppressed` for tests |
+| `MailSuppressionPort.isSuppressed(address)` | `whileNotSuppressed(address, start, uncertainSinceMs)`, and `start` is synchronous. The in-memory class still has `isSuppressed` for tests |
 | `MailSuppressionPort.suppress(address, reason, nowMs)` | Gone from the port: `MailWebhookStorePort.record` adds suppressions. The in-memory class has `suppress(address, reason)`, which waits while the address is locked, and `transaction` |
 | A store error left the webhook handler as it was | `MailWebhookStoreError`, without the original |
 | `MailRateLimiterPort.reserve(nowMs, maxWaitMs)`, a promise | `take(nowMs)`, an answer at once: zero and the slot is taken, or the time until the next one and nothing is taken |

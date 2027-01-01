@@ -286,13 +286,18 @@ describeWithDatabase("Plane C HTTP", (t) => {
     const body = action === "orders.erase" ? { customerId: await seedCustomer(t.sql) }
       : action === "print.cancel" ? { id: uid("print") }
         : action === "print.claim" ? {} : action === "orders.delete" || action === "orders.copies" ? { orderId }
-          : action === "orders.copy_confirm" ? { orderId, copyId: `sheet-${orderId}`, evidenceRef: "ticket-1" } : { orderId, filename: "card.png" };
+          : action === "orders.copy_confirm" ? { orderId, copyId: `sheet-${orderId}`, evidenceRef: "ticket-1" }
+            : action === "orders.finding_review" ? { orderId, finding: 1, evidenceRef: "ticket-1" } : { orderId, filename: "card.png" };
     const direct = t.open({});
     try {
       if (action === "orders.copy_confirm") {
         await insert(t.sql, "external_copies", { copy_id: `sheet-${orderId}`, order_id: orderId, kind: "ai_vendor", registered_at: new Date(Date.now() - 1_000) });
         await new PostgresDeletionStore(direct, async () => { throw new Error("unused"); }).beginDeletion({ orderId, horizonMs: 1_000 });
         await over(t, orderId);
+      }
+      if (action === "orders.finding_review") {
+        await new PostgresDeletionStore(direct, async () => { throw new Error("unused"); }).beginDeletion({ orderId, horizonMs: 1_000 });
+        await turnedUpAgain(t, orderId, 1);
       }
       const result = await runAgentDenialDrill({
         database: direct, action, createHandler: http.withGuard,
@@ -363,6 +368,20 @@ async function over(t: { sql: Parameters<typeof insert>[0] }, orderId: string) {
   await t.sql.query("set session_replication_role = replica");
   try {
     await t.sql.query("update order_fences set deletion_state = 'DELETED' where order_id = $1", [orderId]);
+    await t.sql.query("update deletion_receipt_revisions set horizon_satisfied = true, internal_prefix_empty_verified_at = issued_at where order_id = $1", [orderId]);
+  } finally {
+    await t.sql.query("set session_replication_role = origin");
+  }
+}
+
+/** Media after the end of a deletion, as the scan records it. */
+async function turnedUpAgain(t: { sql: Parameters<typeof insert>[0] }, orderId: string, seq: number) {
+  await t.sql.query("set session_replication_role = replica");
+  try {
+    await insert(t.sql, "deletion_sweeps", {
+      order_id: orderId, seq, kind: "second", horizon_expires_at: new Date(), began_at: new Date(), recorded_at: new Date(), leftovers: 1, confirmed_copies: 0,
+    });
+    await t.sql.query("update order_fences set deletion_state = 'DELETED', outdated_up_to_seq = $2 where order_id = $1", [orderId, seq]);
   } finally {
     await t.sql.query("set session_replication_role = origin");
   }
@@ -471,7 +490,7 @@ describeWithDatabase("Plane C deletions", (t) => {
     const confirm = (copyId: string, evidenceRef = "ticket-1", id = orderId) => ask("orders/copies/confirm", { orderId: id, copyId, evidenceRef });
     const copy = (copyId: string, confirmedAt: unknown = null) => ({ copyId, kind: "print_vendor", registeredAt: expect.any(String), confirmedAt });
 
-    expect(await list()).toEqual({ state: "ACTIVE", receipt: null, copies: [copy(sheet), copy(second)] });
+    expect(await list()).toEqual({ state: "ACTIVE", receipt: null, copies: [copy(sheet), copy(second)], finding: null });
     expect(await confirm(sheet)).toEqual({ status: 409, body: { error: "deletion_not_finished" } });
     await remove({ orderId, confirm: (await remove({ orderId })).body.confirm });
     // A link may still give the file out.
@@ -487,13 +506,50 @@ describeWithDatabase("Plane C deletions", (t) => {
     expect(await q("select actor_id, details from audit_log where target_id = $1 and action = 'orders.copy_confirm'", orderId)).toEqual([
       { actor_id: owner, details: { copy_id: sheet } },
     ]);
-    expect(await list()).toEqual({ state: "DELETED", receipt: "PROVISIONAL", copies: [confirmed.body.copy, copy(second)] });
+    expect(await list()).toEqual({ state: "DELETED", receipt: "PROVISIONAL", copies: [confirmed.body.copy, copy(second)], finding: null });
 
     for (const answer of [confirm(foreign), confirm("sheet_unknown"), confirm(sheet, "ticket-1", "ord_unknown"), ask("orders/copies", { orderId: "ord_unknown" })]) {
       expect((await answer).status).toBe(404);
     }
     for (const proof of ["a@example.test", "a".repeat(121)]) expect((await confirm(second, proof)).status).toBe(400);
     expect(await q("select confirmed_at from external_copies where copy_id = any($1)", [foreign, second])).toEqual([{ confirmed_at: null }, { confirmed_at: null }]);
+  });
+
+  it("stores who found out why media turned up again, for that finding only", async () => {
+    const orderId = await seedOrder(t.sql);
+    await remove({ orderId, confirm: (await remove({ orderId })).body.confirm });
+    const review = (finding: number, evidenceRef = "ticket-1", id = orderId) => ask("orders/findings/review", { orderId: id, finding, evidenceRef });
+    const finding = async () => (await ask("orders/copies", { orderId })).body.finding;
+    // As long as the deletion goes on, leftovers are no finding.
+    expect(await finding()).toBeNull();
+    expect(await review(1)).toEqual({ status: 409, body: { error: "no_finding" } });
+    const found = (seq: number) => turnedUpAgain(t, orderId, seq);
+    await found(1);
+    expect(await finding()).toEqual({ id: 1, foundAt: expect.any(String), reviewed: false });
+    await found(2);
+    // They saw the first one and not this one.
+    expect(await review(1)).toEqual({ status: 409, body: { error: "no_finding" } });
+    expect(await review(2)).toEqual({ status: 200, body: { result: "reviewed" } });
+    expect(await review(2, "ticket-2")).toEqual({ status: 200, body: { result: "already" } });
+    expect(await finding()).toMatchObject({ id: 2, reviewed: true });
+    const audit = await q("select actor_id from audit_log where target_id = $1 and action = 'orders.finding_review'", orderId);
+    expect(audit).toHaveLength(1);
+    expect(await q("select finding, reviewed_by, evidence_ref from deletion_reviews where order_id = $1", orderId)).toEqual([
+      { finding: 2, reviewed_by: audit[0].actor_id, evidence_ref: "ticket-1" },
+    ]);
+    await found(3);
+    expect(await finding()).toMatchObject({ id: 3, reviewed: false });
+    await q("set session_replication_role = replica");
+    try {
+      await q("update deletion_receipt_revisions set horizon_satisfied = true, internal_prefix_empty_verified_at = now() where order_id = $1", orderId);
+    } finally {
+      await q("set session_replication_role = origin");
+    }
+    expect(await finding()).toBeNull();
+    expect((await review(3)).status).toBe(409);
+    expect((await review(3, "ticket-1", "ord_unknown")).status).toBe(404);
+    expect((await review(3, "a@example.test")).status).toBe(400);
+    expect((await review(0)).status).toBe(400);
   });
 
   it("knows no other orders and takes no other input", async () => {

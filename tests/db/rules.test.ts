@@ -35,6 +35,7 @@ const rights: Record<string, string> = {
   delete_orders: "INSERT,SELECT",
   deletion_incidents: "INSERT,SELECT",
   deletion_receipt_revisions: "INSERT,SELECT",
+  deletion_reviews: "INSERT,SELECT",
   deletion_sweeps: "INSERT,SELECT", // and UPDATE of the result
   disputes: "INSERT,SELECT", // and UPDATE of what a later report can change
   edition_pointers: "INSERT,SELECT", // and UPDATE of publication fields and status
