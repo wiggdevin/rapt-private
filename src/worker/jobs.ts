@@ -188,7 +188,7 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
   return [
     ...LANES.map((lane) => drainJob(processor, lane, forMs)),
     sweepJob(deps),
-    ...cardJobs({ database: deps.database, store: new PostgresCardStore(deps.database, deps.config.emailHmacKey) }, deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
+    ...cardJobs({ database: deps.database, store: new PostgresCardStore(deps.database, deps.config.emailHmacKey), emailHmacKey: deps.config.emailHmacKey }, deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
     ...(deps.mail ? [mailJob(deps.database, deps.config.emailHmacKey, deps.mail, { forMs })] : []),
     staleMailJob(deps.database, deps.config.emailHmacKey, forMs),
     abandonedJob(deps.database, forMs),

@@ -53,6 +53,9 @@ class FakePrinter implements PrintVendorPort {
     found!.canceled = true;
     return "cancelled" as const;
   }
+  async follow() {
+    return { stage: "accepted" as const, attention: null, parcels: [] };
+  }
   of(reference: string) {
     return [...this.orders.values()].find(({ order }) => order.reference === reference);
   }
@@ -77,7 +80,7 @@ describeWithDatabase("print jobs at the printer", (t) => {
 
   const links = (now = Date.now) => new MediaLinkSigner({ ...BUCKET, now, orders: new PostgresDeletionStore(t.database, () => Promise.reject(new Error())), allowedHosts: [mediaLinkScope(BUCKET)] });
   const worker = (over: { links?: Pick<MediaLinkSigner, "sign">; timeout?: number } = {}) => {
-    const jobs = new Printer(t.database, { vendor: printer, links: over.links ?? links(), files: { get: async (key) => { const body = files.get(key); return body ? { body, etag: "test" } : null; } } }, (file) => gate(file), { forMs: 60_000, printerTimeoutMs: over.timeout ?? 2_000 }, describeError).jobs();
+    const jobs = new Printer(t.database, Buffer.alloc(32, 1), { vendor: printer, links: over.links ?? links(), files: { get: async (key) => { const body = files.get(key); return body ? { body, etag: "test" } : null; } } }, (file) => gate(file), { forMs: 60_000, printerTimeoutMs: over.timeout ?? 2_000 }, describeError).jobs();
     return { submit: (signal = QUIET) => jobs[0]!.run(signal), withdraw: (signal = QUIET) => jobs[1]!.run(signal) };
   };
   const submit = () => worker().submit();

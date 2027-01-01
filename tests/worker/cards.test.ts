@@ -43,7 +43,7 @@ describeWithDatabase("cards of paid orders", (t) => {
     await q("update orders set status = 'canceled' where status in ('paid', 'generating')");
   });
 
-  const jobs = (work: CardWork | undefined = { keys, ledger }, forMs = 60_000) => cardJobs({ database: app, store }, work, { forMs, callTimeoutMs: 200 }, describeError);
+  const jobs = (work: CardWork | undefined = { keys, ledger }, forMs = 60_000) => cardJobs({ database: app, store, emailHmacKey: Buffer.alloc(32, 1) }, work, { forMs, callTimeoutMs: 200 }, describeError);
   const run = (name: string, signal = QUIET, work?: CardWork) => (jobs(work).find((job) => job.name === name) as Job).run(signal);
   const make = (signal?: AbortSignal) => run("cards-make", signal);
   const switchOn = (signal?: AbortSignal) => run("cards-switch-on", signal);
@@ -386,7 +386,7 @@ describeWithDatabase("cards of paid orders", (t) => {
       const orders = list.slice(from, from + limit);
       return { count: orders.length > 0 ? list.length : 0, orders };
     } } as unknown as PostgresCardStore;
-    const [waitingJob] = cardJobs({ database: app, store: long }, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError);
+    const [waitingJob] = cardJobs({ database: app, store: long, emailHmacKey: Buffer.alloc(32, 1) }, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError);
     const names = async () => {
       const facts = await waitingJob!.run(new AbortController().signal);
       return facts && [facts["waitingCount"], ...(facts["waiting"] as { orderId: string }[]).map(({ orderId }) => orderId)].filter((_, n) => n < 2);
@@ -402,6 +402,6 @@ describeWithDatabase("cards of paid orders", (t) => {
 
   it("makes cards without a ledger and keeps them off, and only reports without a key", async () => {
     expect(jobs({ keys }).map(({ name }) => name)).toEqual(["orders-waiting", "cards-make"]);
-    expect(cardJobs({ database: app, store }, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError).map(({ name }) => name)).toEqual(["orders-waiting"]);
+    expect(cardJobs({ database: app, store, emailHmacKey: Buffer.alloc(32, 1) }, undefined, { forMs: 1, callTimeoutMs: 1 }, describeError).map(({ name }) => name)).toEqual(["orders-waiting"]);
   });
 });

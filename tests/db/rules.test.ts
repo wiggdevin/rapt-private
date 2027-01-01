@@ -60,6 +60,7 @@ const rights: Record<string, string> = {
   print_inventory: "DELETE,INSERT,SELECT", // and UPDATE of the columns that no trigger maintains
   print_job_items: "INSERT,SELECT", // and filling in the artwork digest once
   print_jobs: "INSERT,SELECT", // and UPDATE of submission, fulfillment and withdrawal fields
+  print_parcels: "INSERT,SELECT", // and UPDATE of what the carrier says. They are deleted with the address
   publication_approvals: "INSERT,SELECT", // and UPDATE of decision fields
   qa_decisions: "INSERT,SELECT",
   qa_exceptions: "INSERT,SELECT", // and UPDATE of the claim and the resolution

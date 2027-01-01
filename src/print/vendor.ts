@@ -30,6 +30,22 @@ export interface VendorOrder {
   canceled: boolean;
 }
 
+/** How far an order is at the printer. */
+export interface PrintProgress {
+  /** `shipped` only once everything left. `accepted` also if the printer's answer does not say. */
+  stage: "accepted" | "in_production" | "shipped" | "cancelled";
+  /** Why a person should look at it there, as a short code. Null if nothing is wrong. */
+  attention: string | null;
+  /** Those that left. */
+  parcels: {
+    /** The printer's own, the same at every look. Null if it gives none. */
+    id: string | null;
+    carrier: string | null;
+    trackingNumber: string | null;
+    trackingUrl: string | null;
+  }[];
+}
+
 /**
  * The printer will never take this order as it is, and has not taken it: an address that it cannot send to, for example.
  * Not for a wrong key or setting, a full queue or a limit, which say nothing about the order.
@@ -51,4 +67,6 @@ export interface PrintVendorPort {
   lookup(reference: string): Promise<VendorOrder | null>;
   /** `cancelled` once the printer confirms it, also when it was before. `refused` if it can no longer be stopped. */
   cancel(order: { reference: string; vendorOrderId: string }): Promise<"cancelled" | "refused">;
+  /** How far an order is that the printer took. */
+  follow(order: { reference: string; vendorOrderId: string }): Promise<PrintProgress>;
 }
