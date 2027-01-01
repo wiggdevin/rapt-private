@@ -23,6 +23,7 @@
     { "idx": 20, "tag": "0020_print_handover" },
     { "idx": 21, "tag": "0021_print_parcels" },
     { "idx": 22, "tag": "0022_media_bucket_identity" },
-    { "idx": 23, "tag": "0023_deletion_reviews" }
+    { "idx": 23, "tag": "0023_deletion_reviews" },
+    { "idx": 24, "tag": "0024_card_withdrawals" }
   ]
 }

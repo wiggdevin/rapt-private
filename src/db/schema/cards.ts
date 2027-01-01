@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   check,
   foreignKey,
@@ -7,6 +8,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   unique,
   uniqueIndex,
@@ -102,6 +104,7 @@ export const cardEntitlements = pgTable(
     uniqueIndex("card_entitlements_hmac_idx").on(t.keyId, t.secretHmacHex),
     index("card_entitlements_order_idx").on(t.orderId),
     index("card_entitlements_item_idx").on(t.orderItemId),
+    index("card_entitlements_restricted_idx").on(t.orderId).where(sql`order_id is not null and status <> 'active' and restricted_at is not null`),
     index("card_entitlements_never_on_idx").on(t.orderId).where(sql`order_id is not null and status = 'pending_durable' and restricted_at is null`),
     foreignKey({
       name: "card_entitlements_item_fk",
@@ -126,6 +129,28 @@ export const cardEntitlements = pgTable(
       "card_entitlements_media_prefix_check",
       sql`personalized_media_prefix is null or (order_id is not null and starts_with(personalized_media_prefix, 'orders/' || order_id || '/') and personalized_media_prefix ~ '^([A-Za-z0-9_-]+/)+$')`,
     ),
+  ],
+);
+
+/**
+ * The ledger's answer for a card that is off for good: WITHDRAW_COPY is in both of its logs. `round` is 1, and one more for
+ * each reinstatement of the card, because the next withdrawal is another one.
+ */
+export const cardWithdrawals = pgTable(
+  "card_withdrawals",
+  {
+    copyId: text("copy_id").notNull().references(() => cardEntitlements.copyId),
+    round: integer("round").notNull(),
+    ledgerSeq: bigint("ledger_seq", { mode: "number" }).notNull(),
+    headHash: text("head_hash").notNull(),
+    recordedAt: tstz("recorded_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.copyId, t.round] }),
+    unique("card_withdrawals_head_hash_key").on(t.headHash),
+    check("card_withdrawals_numbers_check", sql`round > 0 and ledger_seq > 0`),
+    check("card_withdrawals_hash_check", hex64("head_hash")),
+    check("card_withdrawals_times_check", usableTimes("recorded_at")),
   ],
 );
 

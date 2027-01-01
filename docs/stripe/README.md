@@ -326,9 +326,9 @@ table yet. `mayPlayOrPrint` then has to weigh that record against the restrictio
 permanent restriction for it. A repeat delivery of the old event would find none, and take the card off
 again.
 
-The current adapter commits the database restriction only. Before live intake each withdrawal must also
-go through Log A, Witness B and the single decision file per operation. Keep the pending restriction
-until the ledger has the withdrawal and only then count `withdraw_playback` as applied.
+`withdraw_playback` is applied once the permanent restriction is in the database. It does not wait for the ledger, so an
+outage there holds up no event. The worker then [records each card](../db/cards.md#withdrawn-cards) in Log A and Witness B.
+Before live intake, that worker must be the one that the coordinator starts.
 
 **Media deletion.** A refund does not delete media by itself: deletion cannot be undone, so the owner starts it.
 `fullyRefunded` means a full refund was issued, not that it arrived: it can be canceled within minutes

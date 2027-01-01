@@ -112,8 +112,8 @@ hour. A job that runs every 5 seconds slows down to once a minute.
 ### With the ledger
 
 The ledger lives in `rapt-coordinator`, which this package does not know. So that side starts the worker: it imports
-`dist/worker/index.js` and calls `runWorker({ ledger, deletions })`. `ledger` is its `CardLedgerPort` (`src/cards/ledger.ts`), and
-`deletions` its `AppendDeleteOrder` ([what it must answer](docs/db/deletion-store.md#the-ledger)). The settings are the
+`dist/worker/index.js` and calls `runWorker({ ledger, withdrawals, deletions })`. `ledger` is its `CardLedgerPort` and `withdrawals` its `AppendWithdrawCopy`
+(both in `src/cards/ledger.ts`, and neither is accepted without the other), and `deletions` its `AppendDeleteOrder` ([what it must answer](docs/db/deletion-store.md#the-ledger)). The settings are the
 same, and `CARD_MASTER_KEY` is required then. `npm run start:worker` starts it without the ledger: cards stay off, and a
 started deletion waits with its media still there. The worker refuses to print without the deletions.
 

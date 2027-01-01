@@ -255,6 +255,7 @@ export const deletionReviews = pgTable(
     primaryKey({ columns: [t.orderId, t.finding] }),
     check("deletion_reviews_reviewed_by_check", reasonCode("reviewed_by")),
     check("deletion_reviews_evidence_check", reasonCode("evidence_ref")),
+    check("deletion_reviews_finding_check", sql`finding > 0`),
     check("deletion_reviews_times_check", usableTimes("reviewed_at")),
   ],
 );

@@ -210,8 +210,8 @@ After the second sweep, media can only come back if one of the limits did not ho
 bucket. While the receipt of a `DELETED` order is still PROVISIONAL, a repeated second sweep and a confirmation look too,
 and throw `OrphanedMediaError`. After FINAL only the scan looks, and a sweep that was already running when another call
 finished the deletion. That one throws the same error, also from `initiateDeletion`. The finding is recorded first, and
-only what was recorded is removed after that. A file that arrives in the meantime stays for the next scan, which records
-it.
+only what was recorded is removed after that. A file that arrives in the meantime under a new key stays for the next scan,
+which records it. Under a listed key it can be removed without a record ([known limits](#known-limits)).
 
 | Result of the scan | Meaning |
 |---|---|
@@ -247,7 +247,8 @@ Check `isSendableDeletionReceipt(receipt)` before `toDeletionReceiptInput`: the 
   moment under a listed key can be removed without a record.
 - **A late file that is replaced while it is removed.** A scan records what it listed and then removes it by key. If another
   file took the same key in between, that one is removed too, and the record says nothing about it. The order has a finding
-  by then, so its receipt waits for a person. Neither R2 nor B2 documents a delete that depends on the ETag.
+  by then, so its receipt waits for a person. But a removal that is held up for long enough can come after another scan, the review
+  and a FINAL receipt, and then nobody hears of the second file. Neither R2 nor B2 documents a delete that depends on the ETag.
 - **Provider page markers.** The fence follows the provider's continuation markers. A marker that skips an item
   can leave media behind even when both listings agree and the receipt reaches FINAL. The adapter cannot infer
   the boundary from the last returned item. Before the live drill, check how the provider paginates a known set

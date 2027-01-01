@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cardWorkOf, deletionWorkOf, runWorker } from "../../src/worker/index.js";
 
 const ledger = { record: async () => {} };
+const withdrawals = async () => ({ ledgerSeq: 1, headHash: "a".repeat(64) });
 const cardMasterKey = Buffer.alloc(32, 2);
 let printed: unknown[][];
 
@@ -18,14 +19,16 @@ afterEach(() => {
 it("makes cards with a key, and switches them on only with the ledger", () => {
   expect(cardWorkOf({ cardMasterKey: null }, {})).toBeUndefined();
   expect(cardWorkOf({ cardMasterKey }, {})).toMatchObject({ keys: {}, ledger: undefined });
-  expect(cardWorkOf({ cardMasterKey }, { ledger })?.ledger).toBe(ledger);
+  expect(cardWorkOf({ cardMasterKey }, { ledger, withdrawals })).toMatchObject({ ledger, withdrawals });
+  // Otherwise a refunded card would come back with a database rebuilt from the ledger.
+  for (const half of [{ ledger }, { withdrawals }]) expect(() => cardWorkOf({ cardMasterKey }, half)).toThrow("come together");
   // Orders would wait for cards that nobody makes.
-  expect(() => cardWorkOf({ cardMasterKey: null }, { ledger })).toThrow("CARD_MASTER_KEY");
+  expect(() => cardWorkOf({ cardMasterKey: null }, { ledger, withdrawals })).toThrow("CARD_MASTER_KEY");
 });
 
 it("says by name what is missing, and never a value", async () => {
   vi.stubEnv("STRIPE_LIVEMODE", "secret-value");
-  await expect(runWorker({ ledger })).resolves.toBeUndefined();
+  await expect(runWorker({ ledger, withdrawals })).resolves.toBeUndefined();
   expect(process.exitCode).toBe(1);
   expect(printed).toHaveLength(1);
   expect(String(printed[0])).toMatch(/^The worker could not start: ServerConfigError: .*STRIPE_LIVEMODE/);

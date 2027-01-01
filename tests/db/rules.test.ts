@@ -21,6 +21,7 @@ const rights: Record<string, string> = {
   auth_users: "INSERT,SELECT", // and UPDATE of everything but the id and when it was made
   card_batches: "INSERT,SELECT",
   card_entitlements: "INSERT,SELECT", // and UPDATE of status and the media prefix
+  card_withdrawals: "INSERT,SELECT",
   consumed_approvals: "INSERT,SELECT",
   content_approvals: "INSERT,SELECT",
   content_items: "INSERT,SELECT",
