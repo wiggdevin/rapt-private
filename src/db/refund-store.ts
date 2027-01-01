@@ -14,16 +14,16 @@ const SETTLED_AFTER = sql`interval '1 day'`;
 
 const deletionBegan = new Set(["order_not_active", "email_outbox_generation_check"]);
 
-/** The refund `r` is about the payment `p`, by the rules the books use: one id is equal, and neither is another one. */
+/** The refund `r` is money of the payment `p`, by the rules the books use: one id is equal, and neither is another one. */
 const ofPayment: SQL = sql`(r.stripe_payment_intent_id = p.stripe_payment_intent_id or r.stripe_charge_id = p.stripe_charge_id)
   and coalesce(r.stripe_payment_intent_id, p.stripe_payment_intent_id) = p.stripe_payment_intent_id
   and coalesce(r.stripe_charge_id, p.stripe_charge_id) = p.stripe_charge_id
-  and r.currency = p.currency and r.amount_cents <= p.amount_cents`;
+  and r.currency = p.currency and r.amount_cents between 1 and p.amount_cents`;
 
 /**
- * All of the payment `p` went back, no report about it is younger than a day, and none waits to be booked. The day counts from when it was stored,
- * not from when Stripe made it: after an outage, the one that takes a refund back can still be waiting in the inbox. There it has a pending
- * restriction only until the cards are off, and is booked after that.
+ * All of the payment `p` went back, no report about it is younger than a day, and none waits to be booked. The day counts
+ * from when it was stored, not from when Stripe made it: after an outage, the one that takes a refund back can still be
+ * waiting in the inbox. There it has a pending restriction only until the cards are off, and is booked after that.
  */
 const settledInFull: SQL = sql`(select sum(r.amount_cents) from refunds r where r.status = 'succeeded' and ${ofPayment}) = p.amount_cents
   and not exists (select 1 from refunds r where ${ofPayment} and r.updated_at > now() - ${SETTLED_AFTER})

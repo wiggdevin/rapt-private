@@ -76,7 +76,7 @@ describeWithDatabase("refunds", (t) => {
 
   it.each([
     ["is pending", { status: "pending" }], ["failed", { status: "failed" }], ["is in another currency", { currency: "EUR" }],
-    ["is for more than was paid", { amount_cents: 901 }], ["names the charge of another payment", { stripe_charge_id: "ch_other" }],
+    ["is for more than was paid", { amount_cents: 901 }], ["is for nothing", { amount_cents: 0 }], ["names the charge of another payment", { stripe_charge_id: "ch_other" }],
     ["names the intent of another payment", (charge: string) => ({ stripe_payment_intent_id: "pi_other", stripe_charge_id: charge })],
   ])("does nothing for a refund that %s", async (_why, overrides) => {
     const { orderId, intent, charge } = await paid();
