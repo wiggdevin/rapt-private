@@ -4,7 +4,7 @@ import { createdAtColumn, currencyCode, filled, oneOf, opaqueId, stripeId, tstz,
 import { orderFences } from "./deletion.js";
 import { printInventory } from "./inventory.js";
 
-/** A buyer. `email` and `name` are personal data and are stored nowhere else. */
+/** An erased buyer retains an opaque address placeholder for the unique key. */
 export const customers = pgTable(
   "customers",
   {
@@ -12,6 +12,7 @@ export const customers = pgTable(
     email: text("email").notNull(),
     name: text("name"),
     stripeCustomerId: text("stripe_customer_id"),
+    erasedAt: tstz("erased_at"),
     createdAt: createdAtColumn(),
     updatedAt: updatedAtColumn(),
   },
@@ -22,6 +23,10 @@ export const customers = pgTable(
     check("customers_email_lowercase_check", sql`email = lower(email)`),
     check("customers_email_filled_check", filled("email")),
     check("customers_stripe_customer_check", stripeId("stripe_customer_id")),
+    check("customers_erased_check", sql`(${usableTimes("erased_at")}) and
+      case when erased_at is null then email !~ '@erased[.]invalid$'
+      else email = 'erased-' || encode(convert_to(id, 'UTF8'), 'hex') || '@erased.invalid'
+        and name is null and stripe_customer_id is null end`),
     check("customers_times_check", usableTimes("created_at", "updated_at")),
   ],
 );

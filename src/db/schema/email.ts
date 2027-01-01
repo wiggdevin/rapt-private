@@ -43,6 +43,7 @@ export const emailOutbox = pgTable(
     index("email_outbox_order_idx").on(t.orderId, t.deletionReceiptRevision),
     index("email_outbox_item_idx").on(t.orderItemId),
     index("email_outbox_customer_idx").on(t.customerId),
+    index("email_outbox_hmac_idx").on(t.recipientEmailHmac).where(sql`recipient_email_hmac is not null`),
     index("email_outbox_queue_idx").on(t.nextAttemptAt).where(sql`status = 'pending'`),
     index("email_outbox_lease_idx").on(t.leaseExpiresAt).where(sql`status = 'sending'`),
     foreignKey({

@@ -22,6 +22,15 @@ const rights: Record<string, string> = {
   card_batches: "INSERT,SELECT",
   card_entitlements: "INSERT,SELECT", // and UPDATE of status and the media prefix
   consumed_approvals: "INSERT,SELECT",
+  content_approvals: "INSERT,SELECT",
+  content_items: "INSERT,SELECT",
+  content_posts: "INSERT,SELECT",
+  content_revisions: "INSERT,SELECT",
+  crm_contact_tags: "DELETE,INSERT,SELECT",
+  crm_contacts: "INSERT,SELECT",
+  crm_interactions: "INSERT,SELECT",
+  crm_notes: "DELETE,INSERT,SELECT",
+  crm_tags: "INSERT,SELECT",
   customers: "INSERT,SELECT", // and UPDATE of the email, the name and the Stripe id
   delete_orders: "INSERT,SELECT",
   deletion_incidents: "INSERT,SELECT",
@@ -32,6 +41,7 @@ const rights: Record<string, string> = {
   email_events: "INSERT,SELECT",
   email_outbox: "INSERT,SELECT", // and UPDATE of delivery state, lease and acknowledgement fields
   email_suppressions: "INSERT,SELECT", // and UPDATE of reason
+  erased_email_hashes: "INSERT,SELECT",
   external_copies: "INSERT,SELECT", // and UPDATE of the confirmation
   inventory_movements: "INSERT,SELECT",
   inventory_reservations: "INSERT,SELECT,UPDATE",
@@ -177,12 +187,14 @@ describeWithDatabase("shared rules", (t) => {
     await denied("select nextval('audit_log_id_seq')");
   });
 
-  it("a function that runs as the owner or guards the sign-in, inventory, order, payment, Stripe, card, print, media or email tables uses nothing that somebody else put into the public schema", async () => {
-    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders|payments|email|media|print|stripe|approver|card|consume|edition|publication|reinstatement|restricted|restriction)_') and pronamespace = 'public'::regnamespace order by 1");
+  it("a function that runs as the owner or guards application tables uses nothing that somebody else put into the public schema", async () => {
+    const { rows } = await q("select proname::text as name, proconfig as settings from pg_proc where (prosecdef or proname ~ '^rapt_(auth|inventory|orders|payments|email|crm|erase|content|media|print|stripe|approver|card|consume|edition|publication|reinstatement|restricted|restriction)_') and pronamespace = 'public'::regnamespace order by 1");
     const names = ["rapt_apply_inventory_movement", "rapt_apply_inventory_reservation", "rapt_approver_is_current",
       "rapt_auth_invites_cancel_others", "rapt_auth_invites_guard", "rapt_auth_passkeys_guard", "rapt_auth_passkeys_use_invite", "rapt_auth_users_audit",
-      "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_edition_pointer_guard",
-      "rapt_email_check", "rapt_email_eligibility", "rapt_email_outbox_guard", "rapt_email_suppression_guard",
+      "rapt_card_entitlement_guard", "rapt_consume_approval_guard", "rapt_content_approval_guard", "rapt_content_post_guard",
+      "rapt_crm_child_guard", "rapt_crm_contact_guard", "rapt_crm_contact_sweep", "rapt_crm_customer_guard", "rapt_crm_customer_sweep", "rapt_crm_hash_guard", "rapt_crm_hash_sweep", "rapt_crm_live",
+      "rapt_edition_pointer_guard",
+      "rapt_email_check", "rapt_email_eligibility", "rapt_email_fence_sweep", "rapt_email_outbox_guard", "rapt_email_privacy", "rapt_email_suppression_guard", "rapt_erase_customer",
       "rapt_generated_id", "rapt_inventory_audit", "rapt_inventory_quantity_guard", "rapt_inventory_reserved_names", "rapt_inventory_stamp",
       "rapt_media_check", "rapt_media_copy_guard", "rapt_media_eligibility", "rapt_media_job_guard",
       "rapt_orders_audit", "rapt_orders_dates", "rapt_orders_forget_recipient", "rapt_orders_guard", "rapt_orders_line_changed", "rapt_orders_line_guard", "rapt_orders_may_play_or_print", "rapt_orders_need_active", "rapt_orders_recipient_guard", "rapt_outdate_sweeps",

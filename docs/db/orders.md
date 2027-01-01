@@ -39,8 +39,8 @@ log and Stripe all take. `newId("ord")` gives one.
 |---|---|
 | Lines | `pending_payment`, no checkout page yet, ACTIVE. Otherwise `order_items_frozen` or `order_not_active` |
 | Discount, shipping, tax, fulfilment mode, checkout session | The same. Otherwise `orders_frozen` or `order_not_active` |
-| The recipient | `pending_payment`, `paid`, `generating`, `qa_flagged` and `printing`, and ACTIVE. Otherwise `order_recipients_closed` or `order_not_active` |
-| Removing the recipient | `delivered`, `payment_failed`, `canceled` and `refunded`, or not ACTIVE. Otherwise `order_recipients_needed` |
+| The recipient | `pending_payment`, `paid`, `generating`, `qa_flagged` and `printing`, and ACTIVE with a live customer. Otherwise `order_recipients_closed`, `order_not_active` or `customer_erased` |
+| Removing the recipient | `delivered`, `payment_failed`, `canceled` and `refunded`, during deletion or after customer erasure. Otherwise `order_recipients_needed` |
 | Customer, currency, id and `created_at` of an order; order, number and SKU of a line; order of a recipient | Never. Remove a line and add another one instead |
 
 | Status | Leads to |
@@ -61,7 +61,9 @@ the database sets `paid_at`. An order that is not ACTIVE cannot become `paid`, `
 can still be stopped, shipped and delivered.
 
 When the order becomes DELETED, a trigger on `order_fences` deletes its recipient in the same transaction. The order and
-its lines stay, and so does the customer.
+its lines stay, and so does the customer. [Customer erasure](crm-content.md) also removes recipients from every
+order of that buyer, including active orders. Adding or changing a recipient takes a shared lock on the buyer
+after the order and fence locks. Retry the transaction on `40001`.
 
 ## Two connections at once
 
@@ -108,5 +110,4 @@ errors that it throws, never those of the driver.
   `payment_failed` or final in another way, must become a reason for a review, so that a person sees the money. It must
   not be tried again and again against `payments_order_waits`.
 - **Print jobs.** While a vendor works on an order, its address must not change. Until then `printing` allows it.
-- **Erasure of a customer.** There is no column for it yet, and an email cannot be empty.
 - **Editions.** `edition_id` refers to the edition of the SKU, not to a table of editions.
