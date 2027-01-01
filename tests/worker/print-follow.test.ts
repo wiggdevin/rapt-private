@@ -154,6 +154,10 @@ describeWithDatabase("orders that the printer took", (t) => {
     answer = () => at("accepted", [], "asset_download");
     expect(await follow()).toEqual({ needAttention: [id], needAttentionCount: 1 });
     expect(await waiting()).toEqual([{ orderId, reason: "print_attention" }]);
+    // Not once the job ended and another one has its cards.
+    await force(`update print_jobs set status = 'cancelled' where id = '${id}'; update print_job_items set print_job_id = 'print_other' where print_job_id = '${id}'`);
+    expect(await waiting()).toEqual([]);
+    await force(`update print_jobs set status = 'accepted' where id = '${id}'; update print_job_items set print_job_id = '${id}' where print_job_id = 'print_other'`);
     answer = () => at("in_production");
     await due(id);
     await follow();
@@ -268,11 +272,31 @@ describeWithDatabase("orders that the printer took", (t) => {
     expect(await mails(orderId)).toHaveLength(1);
   });
 
-  it("stores no parcel when a deletion begins at the same moment", async () => {
+  it("keeps what happened when the address is suppressed just before the mail is stored", async () => {
     const { id, orderId } = await accepted();
     answer = () => at("shipped", [PARCEL]);
+    await q(`create function test_late() returns trigger language plpgsql as $$ begin
+        insert into email_suppressions (email_hmac_hex, reason) values (new.recipient_email_hmac, 'complaint'); return null; end $$;
+      create trigger test_late after insert on email_outbox for each row execute function test_late()`);
+    try {
+      expect(await follow()).toEqual({ shipped: [id], shippedCount: 1, notTold: 1 });
+    } finally {
+      await q("drop trigger test_late on email_outbox; drop function test_late()");
+    }
+    expect(await parcels(orderId)).toHaveLength(1);
+    expect(await mails(orderId)).toEqual([]);
+  });
+
+  it.each(["deletion", "erasure"])("stores no parcel during a %s that begins at the same moment", async (what) => {
+    const { id, orderId, customerId } = await accepted();
+    answer = () => at("in_production", [PARCEL]);
+    await follow();
+    const [mail] = await mails(orderId);
+    answer = () => at("shipped", [PARCEL, { ...PARCEL, id: "shp_2", trackingNumber: "TEST0002" }]);
+    await due(id);
     await q("begin");
-    await startDeletion(t.sql, orderId);
+    if (what === "deletion") await startDeletion(t.sql, orderId);
+    else await q("select rapt_erase_customer($1, $2)", customerId, mail.recipient_email_hmac);
     const running = follow();
     try {
       await expect.poll(async () => (await q("select from pg_locks where not granted and pg_backend_pid() = any (pg_blocking_pids(pid))")).length).toBe(1);
@@ -280,8 +304,8 @@ describeWithDatabase("orders that the printer took", (t) => {
       await q("commit");
     }
     expect(await running).toMatchObject({ shipped: [id] });
-    expect(await parcels(orderId)).toEqual([]);
-    expect(await mails(orderId)).toEqual([]);
+    expect(await parcels(orderId)).toHaveLength(what === "deletion" ? 1 : 0); // the one from before goes when the deletion ends
+    expect(await mails(orderId)).toHaveLength(1);
   });
 
   it("lets one of two workers ask", async () => {

@@ -73,7 +73,7 @@ const endedAs = (status: "failed" | "cancelled"): SQL => jobsOf(sql`j.status = $
 export const printProblem: SQL = sql`case
   when ${endedAs("failed")} then 'print_failed'
   when ${endedAs("cancelled")} then 'print_cancelled'
-  when ${jobsOf(sql`j.attention is not null`)} then 'print_attention'
+  when ${jobsOf(sql`j.status in ('accepted', 'in_production') and j.attention is not null`)} then 'print_attention'
   when ${jobsOf(sql`j.status in ('accepted', 'in_production') and j.submitted_at < ${LATE}`)} then 'not_shipped'
   when ${jobsOf(sql`j.status = 'submitting' and j.handed_over_at < ${OVERDUE}`)} then 'print_unresolved'
   when ${jobsOf(sql`j.status in ('queued', 'submitting') and j.handed_over_at is null and j.created_at < ${OVERDUE}`)} then 'not_sent'

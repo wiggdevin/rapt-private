@@ -124,6 +124,7 @@ day late after three weeks, and the date in the mail is when we heard.
 - Carrier text that is too long and links that are not `https` are left out. They do not hold up the order.
 - If the buyer may not be told at that moment, for example during a dispute, the parcel is still stored and the run counts it as `notTold`.
   Nobody sends that mail later. Any other error in queueing the mail fails the job, and it is asked about again.
+- Connect this only once every worker knows `card_shipped`. An older one puts such mail off by an hour.
 - Once the deletion of an order began, or the address is gone, no parcel is stored.
 
 An order goes from `printing` to `shipped` once each of its cards is in a job that left. `delivered` is never set: the printer does not say.

@@ -5,6 +5,7 @@ import type { PlaneCDatabase, PlaneCTransaction } from "./client.js";
 import { safeDbError } from "./errors.js";
 import { newId } from "./ids.js";
 import { PostgresMailOutbox } from "./mail-store.js";
+import { hasCards } from "./order-steps.js";
 
 const VENDOR = "prodigi";
 /** Longer than one question to the printer. Until then, no other run asks about the job. */
@@ -15,7 +16,10 @@ const FIRST_LOOK_AFTER = sql`interval '1 hour'`;
 /** Reasons why the buyer does not get the mail. Any other refusal is a fault, and must not pass for one of these. */
 const buyerRefusals = new Set([
   "order_not_active", "media_order_ineligible", "media_edition_restricted", "media_card_ineligible", "email_outbox_card_required",
+  "email_outbox_suppressed", "email_erased", "customer_erased",
 ]);
+
+type Buyer = { customerId: string; recipientEmail: string };
 
 /** What became of an answer of the printer. */
 export interface Recorded {
@@ -75,8 +79,11 @@ export class PostgresPrintFollowStore {
       if (!job) return null;
       let told = 0;
       let notTold = 0;
+      // An erasure locks the buyer before the address, so this does too.
+      const { rows: [buyer] } = await tx.execute<Buyer>(sql`select c.id as "customerId", c.email as "recipientEmail" from customers c
+        where c.id = (select customer_id from orders where id = ${order.orderId}) and c.erased_at is null for share`);
       // Once the address is gone, or is about to go, nothing that leads to it is stored any more.
-      for (const parcel of order.active ? parcels : []) {
+      for (const parcel of buyer && order.active ? parcels : []) {
         const parcelKey = parcelId(id, parcel);
         const { rows: [stored] } = await tx.execute<{ created: boolean }>(sql`
           insert into print_parcels (id, print_job_id, order_id, carrier, tracking_number, tracking_url)
@@ -87,7 +94,7 @@ export class PostgresPrintFollowStore {
             tracking_url = coalesce(excluded.tracking_url, print_parcels.tracking_url)
           returning xmax = 0 as created`);
         if (!stored?.created) continue;
-        if (await this.tell(tx, parcelKey, order.orderId, job.generation)) told++;
+        if (await this.tell(tx, buyer!, parcelKey, order.orderId, job.generation)) told++;
         else notTold++;
       }
       return { status: job.status, told, notTold };
@@ -95,17 +102,15 @@ export class PostgresPrintFollowStore {
   }
 
   /** Queues the mail. A refusal, for example during a dispute, must not take the stored facts with it. */
-  private async tell(tx: PlaneCTransaction, parcelKey: string, orderId: string, orderGeneration: number): Promise<boolean> {
-    const { rows: [buyer] } = await tx.execute<{ customerId: string; recipientEmail: string }>(sql`
-      select c.id as "customerId", c.email as "recipientEmail" from customers c
-      where c.id = (select customer_id from orders where id = ${orderId}) and c.erased_at is null for share`);
-    if (!buyer) return false;
+  private async tell(tx: PlaneCTransaction, buyer: Buyer, parcelKey: string, orderId: string, orderGeneration: number): Promise<boolean> {
     await tx.execute(sql`savepoint tell_buyer`);
     try {
       const result = await this.mail.enqueue({
         ...buyer, id: newId("mail"), templateName: "card_shipped", idempotencyKey: `card_shipped/${parcelKey}`,
         orderId, orderGeneration, templateRefs: { order_id: orderId },
       }, tx);
+      // The check that the database makes at the commit, now, while a refusal still takes only the mail.
+      await tx.execute(sql`set constraints public.email_outbox_commit immediate; set constraints public.email_outbox_commit deferred`);
       await tx.execute(sql`release savepoint tell_buyer`);
       return result === "created" || result === "exists";
     } catch (error) {
@@ -121,7 +126,7 @@ export class PostgresPrintFollowStore {
     return this.database.withTransaction(async (tx) => {
       const { rowCount } = await tx.execute(sql`update orders set status = 'shipped' where id in (
         select o.id from orders o where o.status = 'printing'
-          and exists (select 1 from card_entitlements c where c.order_id = o.id) and not exists (select 1 from card_entitlements c where c.order_id = o.id
+          and ${hasCards} and not exists (select 1 from card_entitlements c where c.order_id = o.id
           and not exists (select 1 from print_job_items i join print_jobs j on j.id = i.print_job_id
             where i.copy_id = c.copy_id and j.status in ('shipped', 'delivered')))
         order by o.id limit 100 for no key update of o skip locked)`);
