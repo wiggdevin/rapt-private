@@ -3,6 +3,7 @@ import { pruneExpiredAuthRows } from "../auth/maintenance.js";
 import { PlaneCDatabaseError, CommitOutcomeUnknownError, DatabaseBusyError, safeDbError } from "../db/errors.js";
 import { PostgresCardStore } from "../db/card-store.js";
 import type { PlaneCDatabase } from "../db/client.js";
+import { PostgresRefundStore } from "../db/refund-store.js";
 import { PostgresStorefrontOrders } from "../db/storefront-orders.js";
 import { PostgresWebhookInbox } from "../db/stripe-inbox.js";
 import { PostgresOrderCommands } from "../db/stripe-orders.js";
@@ -181,6 +182,39 @@ function abandonedJob(database: PlaneCDatabase, forMs: number): Job {
   };
 }
 
+function refundsJob(database: PlaneCDatabase, emailHmacKey: Buffer, forMs: number): Job {
+  const refunds = new PostgresRefundStore(database, emailHmacKey);
+  /** Refunds of blocked addresses. They leave no mail behind, so without this every run would begin with all of them. An address can be corrected. */
+  const blocked = new Set<string>();
+  let forgetAt = performance.now() + HOUR;
+  return {
+    name: "orders-refunded", everyMs: MINUTE, overdueAfterMs: 15 * MINUTE,
+    async run(signal) {
+      // First, so that no mail can keep an order from ending.
+      const until = performance.now() + forMs;
+      const goOn = () => !signal.aborted && performance.now() < until;
+      let refunded = 0;
+      for (let found = 1; found > 0 && goOn();) refunded += found = await refunds.finish();
+      if (performance.now() >= forgetAt) {
+        blocked.clear();
+        forgetAt = performance.now() + HOUR;
+      }
+      const seen = [...blocked];
+      let told = 0;
+      let notTold = 0;
+      for (let found = 1; found > 0 && goOn();) {
+        const batch = await refunds.tellBuyers(seen);
+        found = batch.seen.length;
+        seen.push(...batch.seen);
+        for (const id of batch.blocked) blocked.add(id);
+        told += batch.told;
+        notTold += batch.notTold;
+      }
+      return orNothing({ ...counted("told", told), ...counted("notTold", notTold), ...counted("refunded", refunded) });
+    },
+  };
+}
+
 /** What the worker does, each on its own clock. */
 export function createWorkerJobs(deps: WorkerDeps): Job[] {
   const processor = createStripeProcessor(deps);
@@ -191,6 +225,7 @@ export function createWorkerJobs(deps: WorkerDeps): Job[] {
     ...cardJobs({ database: deps.database, store: new PostgresCardStore(deps.database, deps.config.emailHmacKey), emailHmacKey: deps.config.emailHmacKey }, deps.cards, { forMs, callTimeoutMs: deps.config.callTimeoutMs }, describeError),
     ...(deps.mail ? [mailJob(deps.database, deps.config.emailHmacKey, deps.mail, { forMs })] : []),
     staleMailJob(deps.database, deps.config.emailHmacKey, forMs),
+    refundsJob(deps.database, deps.config.emailHmacKey, forMs),
     abandonedJob(deps.database, forMs),
     {
       name: "sign-in-cleanup", everyMs: HOUR, overdueAfterMs: 3 * HOUR,
