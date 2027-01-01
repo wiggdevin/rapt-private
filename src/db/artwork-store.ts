@@ -83,7 +83,8 @@ export class PostgresArtworkStore {
 
   /**
    * Queues all cards of an order that are in no job yet, one job for each printer, all of them or none. `checked` is what the
-   * gate called printable. Zero if anything about it has changed since, and then nothing is queued.
+   * gate called printable. Zero if anything about it has changed since, and then nothing is queued. A product that changes
+   * its printer meanwhile is not locked out: the order then counts as queued before the change, and a job keeps its printer.
    */
   queue(orderId: string, checked: readonly CardToPrint[]): Promise<number> {
     return this.database.withTransaction(async (tx) => {

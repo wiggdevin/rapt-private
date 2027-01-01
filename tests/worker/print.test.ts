@@ -403,6 +403,20 @@ describeWithDatabase("artwork and print jobs of paid orders", (t) => {
     expect(await artworksOf(id)).toHaveLength(2);
   });
 
+  it("draws once for each of two settings that do not accept each other's approvals, and lets one of them print", async () => {
+    const { id } = await order();
+    await print();
+    await decide(id, "approve");
+    const product = CONFIG.products[SKU]!.front!;
+    const changed = { qa: { config: { ...CONFIG, products: { ...CONFIG.products, [SKU]: { front: { ...product, requiredDpi: 39 } } } } } };
+    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
+    await decide(id, "approve");
+    for (let again = 0; again < 2; again++) expect(await failure(print())).toEqual({ orderId: id, failure: "artwork_outdated" });
+    expect([(await artworksOf(id)).length, files.stored.size]).toEqual([2, 2]);
+    expect(await print(changed)).toEqual({ orders: 1, cards: 1 });
+    expect(await itemsOf(id)).toMatchObject([{ artwork_sha256: (await artworksOf(id))[1].content_sha256 }]);
+  });
+
   it("stops at the last revision before it stores a file, and says so", async () => {
     const { id } = await order();
     await print();

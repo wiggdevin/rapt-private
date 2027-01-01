@@ -12,7 +12,7 @@ import { QA_DEFAULT_CONFIG, qaConfigVersion, type QaConfig } from "../qa/config.
 import { qaPrintAreaOf } from "../qa/measured-against.js";
 import { PixelQrVerifier } from "../qa/qr.js";
 import { QaGateError, QaGateService, type QaGateServiceDeps } from "../qa/service.js";
-import { QaEvaluateInputSchema, type QaEvaluateInput } from "../qa/types.js";
+import { QA_DECISION_VERSION, QaEvaluateInputSchema, type QaEvaluateInput } from "../qa/types.js";
 import { callPort } from "../stripe/failures.js";
 
 export interface PrintWork {
@@ -37,7 +37,7 @@ export class CardPrinting {
   private readonly gate: QaGateService;
   private readonly config: QaConfig;
   private readonly linkOf: ReturnType<typeof createCardLinks>;
-  /** Refused artwork is drawn again once this is one that the card has not had. */
+  /** All that decides on a file and on the answer about it. Artwork that does not count is drawn again once per recipe. */
   private readonly recipe: string;
 
   constructor(database: PlaneCDatabase, private readonly work: PrintWork, keys: CardKeys, private readonly callTimeoutMs: number) {
@@ -46,7 +46,10 @@ export class CardPrinting {
     this.promotions = new PostgresDeletionStore(database, () => Promise.reject(new Error("This lane deletes nothing")));
     this.linkOf = createCardLinks(linkBase, keys);
     const config = this.config = qa?.config ?? QA_DEFAULT_CONFIG;
-    this.recipe = createHash("sha256").update(JSON.stringify([ARTWORK_RENDERER, artwork.version, linkBase, qaConfigVersion(config)])).digest("hex");
+    this.recipe = createHash("sha256").update(JSON.stringify([
+      ARTWORK_RENDERER, artwork.version, linkBase, qaConfigVersion(config), QA_DECISION_VERSION,
+      qa?.vision?.adapterId, qa?.vision?.adapterVersion, qa?.approvalPolicy,
+    ])).digest("hex");
     this.gate = new QaGateService({
       vision: null, ...qa, config,
       media: {
@@ -94,7 +97,9 @@ export class CardPrinting {
       if (answer === "needs_reevaluation") stale.push(card);
       else if (answer !== "printable") return 0;
     }
-    return stale.length > 0 ? this.draw(orderId, stale, signal) : this.store.queue(orderId, cards);
+    if (stale.length === 0) return this.store.queue(orderId, cards);
+    const fresh = stale.filter(({ recipes }) => !recipes.includes(this.recipe));
+    return this.draw(orderId, fresh.length > 0 ? fresh : stale, signal);
   }
 
   /** A recipe that the card has had does not count, or two versions of the worker would draw over each other during a deployment. */
@@ -111,6 +116,8 @@ export class CardPrinting {
       this.linkOf(card);
       const checked = card.state === "unchecked" && await this.accepts(orderId, card, card.artwork);
       if (!checked) {
+        // Another version of the worker has replaced this recipe. Drawing it again would go back and forth between the two.
+        if (card.recipes.includes(this.recipe)) throw new ArtworkError("artwork_outdated");
         if (card.artwork && card.artwork.revision >= MAX_REVISIONS) throw new ArtworkError("artwork_exhausted");
         if (last?.sku !== card.sku) last = { sku: card.sku, front: await this.front(card, signal) };
         if (!await this.accepts(orderId, card, await this.storeNew(orderId, card, last.front))) throw new ArtworkError("artwork_not_settled");
