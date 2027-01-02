@@ -64,3 +64,38 @@ it("takes the media bucket with all of its settings, none of them, and nothing b
     expect(() => workerConfigFromEnv({ ...env, ...all, [name]: "not/valid" })).toThrow(/^The media bucket cannot be used: (?!.*not\/valid)/);
   }
 });
+
+it("validates CARD_LINK_BASE, CARD_ARTWORK_DIR, and WORKER_REQUIRE_FULFILLMENT", () => {
+  expect(workerConfigFromEnv(env)).toMatchObject({ linkBase: null, artworkDir: null, requireFulfillment: false });
+  expect(
+    workerConfigFromEnv({
+      ...env,
+      CARD_LINK_BASE: "https://raptcards.com/c",
+      CARD_ARTWORK_DIR: "/srv/rapt-artwork",
+      WORKER_REQUIRE_FULFILLMENT: "true",
+    }),
+  ).toMatchObject({
+    linkBase: "https://raptcards.com/c",
+    artworkDir: "/srv/rapt-artwork",
+    requireFulfillment: true,
+  });
+
+  expect(() => workerConfigFromEnv({ ...env, CARD_ARTWORK_DIR: "/srv/art" })).toThrow("CARD_LINK_BASE is required with CARD_ARTWORK_DIR");
+  expect(() => workerConfigFromEnv({ ...env, CARD_LINK_BASE: "http://raptcards.com/c" })).toThrow("CARD_LINK_BASE");
+  expect(() => workerConfigFromEnv({ ...env, CARD_LINK_BASE: "https://raptcards.com/c/" })).toThrow("CARD_LINK_BASE");
+  expect(() => workerConfigFromEnv({ ...env, CARD_LINK_BASE: "https://raptcards.com/c", CARD_ARTWORK_DIR: "relative/art" })).toThrow("CARD_ARTWORK_DIR");
+  expect(() => workerConfigFromEnv({ ...env, WORKER_REQUIRE_FULFILLMENT: "yes" })).toThrow("WORKER_REQUIRE_FULFILLMENT");
+
+  const mediaEnv = {
+    ...env,
+    CLOUDFLARE_ACCOUNT_ID: "local",
+    R2_BUCKET_MEDIA: "test-media",
+    R2_ACCESS_KEY_ID: "id-of-key",
+    R2_SECRET_ACCESS_KEY: "value-of-key",
+  };
+  expect(
+    workerConfigFromEnv({ ...mediaEnv, PRINT_ASSET_ALLOWED_HOSTS: "local.r2.cloudflarestorage.com/test-media/orders/" }).printAssetAllowedHosts,
+  ).toEqual(["local.r2.cloudflarestorage.com/test-media/orders/"]);
+  expect(() => workerConfigFromEnv({ ...mediaEnv, PRINT_ASSET_ALLOWED_HOSTS: " , " })).toThrow("PRINT_ASSET_ALLOWED_HOSTS");
+  expect(() => workerConfigFromEnv({ ...mediaEnv, PRINT_ASSET_ALLOWED_HOSTS: "other.r2.cloudflarestorage.com/other/orders/" })).toThrow("Missing media scope");
+});
